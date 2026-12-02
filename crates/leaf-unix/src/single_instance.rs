@@ -147,12 +147,9 @@ pub(crate) fn read_request(r: &mut impl BufRead) -> Option<String> {
             return None;
         }
         let line = line.trim_end_matches(['\n', '\r']);
-        match line.strip_prefix('\u{1}') {
-            Some(h) => {
-                if let Some(t) = h.strip_prefix("activation=") {
-                    crate::activate::offer_token(t);
-                }
-            }
+        // (only the activation token is a header: "\u{1}capture:" and "\u{1}mcp:" lines are requests)
+        match line.strip_prefix("\u{1}activation=") {
+            Some(t) => crate::activate::offer_token(t),
             None => return Some(line.to_string()),
         }
     }
@@ -275,6 +272,15 @@ mod tests {
         // the first ends: its lock goes, the socket file stays (stale); the next launch is the first
         drop(guard);
         assert!(matches!(acquire_app(app, "again"), Role::Primary(_)));
+    }
+
+    #[test]
+    fn only_the_activation_line_is_a_header_and_marked_requests_arrive_whole() {
+        for m in ["\u{1}capture:{\"v\":1}", "\u{1}mcp:{}", "\u{1}select:/tmp/x", "\u{1}new-tab:/tmp/x", "/tmp/x", ""] {
+            assert_eq!(read_request(&mut format!("{m}\n").as_bytes()).as_deref(), Some(m));
+            assert_eq!(read_request(&mut format!("\u{1}activation=test\n{m}\n").as_bytes()).as_deref(), Some(m));
+        }
+        assert_eq!(read_request(&mut "\u{1}activation=test\n".as_bytes()), None);
     }
 
     #[test]
