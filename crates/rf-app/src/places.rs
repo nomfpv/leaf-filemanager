@@ -298,6 +298,19 @@ impl Places {
                 // a pinned folder has a localized name: the views that show it are drawn again
                 let _ = this.update(cx, |_, cx| cx.notify());
             }
+            // a drive that did not answer in time (a mapped share whose server is gone takes 20 s to fail) was listed without its
+            // label and size; once its answer is in, the drives are listed once more (that list waits for nobody)
+            if leaf_sys::drives::pending() {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while leaf_sys::drives::pending() && std::time::Instant::now() < until {
+                    cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+                }
+                let drives = cx.background_spawn(async move { leaf_sys::drives::visible_drives() }).await;
+                let _ = this.update(cx, |p, cx| {
+                    p.drives = drives;
+                    cx.notify();
+                });
+            }
         }));
     }
 }

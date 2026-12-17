@@ -600,6 +600,18 @@ pub fn run_with(ext: ext::Extensions) {
             };
             // a browsable archive (leaf-look's "leaf'ta aç") opens like a folder, here
             let archive = !shell_namespace && archive_view::is_browsable(std::path::Path::new(&arg));
+            // a file's path (`leaf C:\x\notes.txt`, a program that opens "the folder" with a file's path): the file is opened with its
+            // program, as a double click in leaf would (the user's own program for the type, else Windows' default), and no window
+            // opens. Before, it went to explorer.exe (the owner, 2026-12-17: "an manchen stellen im system noch der normale explorer").
+            // A shell open of a file uses the file type's verb, never the folder verb leaf took over: nothing comes back here.
+            if is_dir == Some(false) && !archive && !shell_namespace && std::path::Path::new(&arg).is_file() {
+                leaf_sys::handover::trace("main: a file: opened with its program, this process ends");
+                if let Err(e) = leaf_sys::openrules::open(std::path::Path::new(&arg)) {
+                    log::warn!("open {arg:?}: {e:#}");
+                    let _ = std::process::Command::new("explorer.exe").arg(&arg).spawn();
+                }
+                return;
+            }
             if is_dir == Some(false) && !archive {
                 // Explorer opens folders through the verb we took over: what we just handed it may
                 // come straight back. Never ping-pong; a path is then shown here (with its error).

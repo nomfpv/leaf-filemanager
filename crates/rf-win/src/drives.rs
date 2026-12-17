@@ -62,9 +62,50 @@ pub fn list_drives() -> Vec<Drive> {
     list_drives_except(0)
 }
 
+/// What a drive's volume answered: label, file system, free and total bytes; all empty when it gave no answer (no medium, a
+/// network share that is gone).
+#[derive(Clone, Default)]
+struct VolInfo {
+    label: String,
+    fs: String,
+    free: u64,
+    total: u64,
+}
+
+fn query_volume(root: &str) -> VolInfo {
+    let w = wide(root);
+    let mut label = [0u16; 261];
+    let mut fs = [0u16; 261];
+    let ok = unsafe { GetVolumeInformationW(PCWSTR(w.as_ptr()), Some(&mut label), None, None, None, Some(&mut fs)) }.is_ok();
+    let (mut free, mut total) = (0u64, 0u64);
+    if ok {
+        unsafe {
+            let _ = GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut free), Some(&mut total), None);
+        }
+    }
+    VolInfo { label: from_wide(&label), fs: from_wide(&fs), free, total }
+}
+
+/// The last answer of each letter's volume, and the letters whose question is still out.
+///
+/// WHY (the owner, 2026-12-17: "wenn ich leaf öffne laden meine drives erst nach paar sekunden"): a mapped network drive whose
+/// server is gone takes 20 seconds to fail `GetVolumeInformationW`, and the whole list waited for it. Each
+/// drive is now asked on its own thread; the list waits at most `WAIT` for all of them, and a drive that has not answered by then is
+/// listed with its last known answer (or none: "Network Drive (Z:)"). Its thread finishes on its own and keeps the answer for the
+/// next list; a letter is never asked twice at once, so a dead share costs one waiting thread, not one per refresh.
+static VOLS: std::sync::Mutex<Option<(std::collections::HashMap<char, VolInfo>, u32)>> = std::sync::Mutex::new(None);
+const WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// True while a drive's volume is still being asked (a slow or dead share): a list made now lacks its label and size.
+pub fn pending() -> bool {
+    VOLS.lock().ok().and_then(|g| g.as_ref().map(|(_, busy)| *busy != 0)).unwrap_or(false)
+}
+
 fn list_drives_except(skip: u32) -> Vec<Drive> {
     let mask = unsafe { GetLogicalDrives() } & !skip;
-    let mut out = Vec::new();
+    let (tx, rx) = std::sync::mpsc::channel::<(char, VolInfo)>();
+    let mut asked = 0usize;
+    let mut letters = Vec::new();
     for i in 0..26u32 {
         if mask & (1 << i) == 0 {
             continue;
@@ -80,29 +121,66 @@ fn list_drives_except(skip: u32) -> Vec<Drive> {
             6 => DriveKind::RamDisk,
             _ => DriveKind::Unknown,
         };
-        let mut label = [0u16; 261];
-        let mut fs = [0u16; 261];
-        let has_vol = unsafe {
-            GetVolumeInformationW(PCWSTR(w.as_ptr()), Some(&mut label), None, None, None, Some(&mut fs))
-        }
-        .is_ok();
-        if !has_vol && kind == DriveKind::Optical {
-            // empty DVD tray: still list it, without sizes
-        }
-        let (mut free, mut total) = (0u64, 0u64);
-        if has_vol {
-            unsafe {
-                let _ = GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut free), Some(&mut total), None);
+        letters.push((letter, root.clone(), kind));
+        // ask on its own thread unless the letter's last question is still out
+        let start = {
+            let mut g = VOLS.lock().unwrap_or_else(|e| e.into_inner());
+            let (_, busy) = g.get_or_insert_with(Default::default);
+            let bit = 1u32 << i;
+            if *busy & bit != 0 {
+                false
+            } else {
+                *busy |= bit;
+                true
+            }
+        };
+        if start {
+            asked += 1;
+            let tx = tx.clone();
+            let spawned = std::thread::Builder::new().name(format!("leaf-vol-{letter}")).spawn(move || {
+                let v = query_volume(&root);
+                if let Ok(mut g) = VOLS.lock() {
+                    let (map, busy) = g.get_or_insert_with(Default::default);
+                    map.insert(letter, v.clone());
+                    *busy &= !(1u32 << i);
+                }
+                let _ = tx.send((letter, v));
+            });
+            if spawned.is_err() {
+                asked -= 1;
+                let v = query_volume(&format!("{letter}:\\"));
+                if let Ok(mut g) = VOLS.lock() {
+                    let (map, busy) = g.get_or_insert_with(Default::default);
+                    map.insert(letter, v);
+                    *busy &= !(1u32 << i);
+                }
             }
         }
+    }
+    drop(tx);
+    let deadline = std::time::Instant::now() + WAIT;
+    let mut fresh = std::collections::HashMap::new();
+    while fresh.len() < asked {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left) {
+            Ok((l, v)) => {
+                fresh.insert(l, v);
+            }
+            Err(_) => break,
+        }
+    }
+    let known = VOLS.lock().ok().and_then(|g| g.as_ref().map(|(m, _)| m.clone())).unwrap_or_default();
+    let mut out = Vec::new();
+    for (letter, root, kind) in letters {
+        let v = fresh.get(&letter).or_else(|| known.get(&letter)).cloned().unwrap_or_default();
         out.push(Drive {
             root: PathBuf::from(root),
             letter: Some(letter),
-            label: from_wide(&label),
+            label: v.label,
             kind,
-            total,
-            free,
-            fs: from_wide(&fs),
+            total: v.total,
+            free: v.free,
+            fs: v.fs,
         });
     }
     out

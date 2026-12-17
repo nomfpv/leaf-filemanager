@@ -194,6 +194,11 @@ pub fn policy_hidden() -> u32 {
     0
 }
 
+/// Linux asks every mount at once (`statvfs` in `from_mountinfo`): nothing is left to answer later.
+pub fn pending() -> bool {
+    false
+}
+
 pub fn visible_drives() -> Vec<Drive> {
     list_drives()
 }

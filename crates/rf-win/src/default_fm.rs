@@ -12,6 +12,12 @@
 //!   in its window list, see `shell_window`), and `explorer.exe <folder>` started by another program (what leaf hands to Explorer
 //!   comes back through this verb, hence the loop guard below).
 //! - `CLSID\{52205fd8-…}\shell\opennewwindow`: Win+E. Empty `DelegateExecute` so the command wins over HKLM's handler.
+//! - `CLSID\{20D04FE0-…}\shell\open` (This PC) and `CLSID\{645FF040-…}\shell\open` (Recycle Bin): their desktop icons. Without
+//!   them a double click on either went to Explorer (the owner, 2026-12-17: "an manchen stellen im system noch der normale
+//!   explorer"). leaf shows both itself (`Location::from_shell_name`). Explorer's own navigation pane does not use these verbs.
+//!
+//! Not reachable this way: the taskbar's and the Start menu's "File Explorer" (they start explorer.exe itself, no verb). Pin leaf
+//! there instead.
 //!
 //! Everything it writes is recorded first (`default_fm_journal.rs`), so turning it off puts back exactly what was there.
 
@@ -25,6 +31,11 @@ use journal::Write;
 
 pub const CLASSES: &str = r"Software\Classes";
 const WIN_E_CLSID: &str = r"CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
+/// The desktop icons leaf opens itself: the key of each and the shell name leaf is started with.
+const DESKTOP_ICONS: [(&str, &str); 2] = [
+    (r"CLSID\{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"),
+    (r"CLSID\{645FF040-5081-101B-9F08-00AA002F954E}", "::{645FF040-5081-101B-9F08-00AA002F954E}"),
+];
 /// zip (CompressedFolder) and 7z, rar, tar, gz… (ArchiveFolder): their `open` verbs. Earlier
 /// versions pointed these at leaf; no more: "Open with" then merged Windows' own handler
 /// ("File Explorer") with ours into one entry with Explorer's name. Ours are removed.
@@ -42,6 +53,7 @@ fn set_command(base: &Key, sub: &str, command: &str) -> anyhow::Result<()> {
 fn command_keys(classes_root: &str) -> Vec<String> {
     [r"Folder\shell\open\command".to_string(), r"Folder\shell\explore\command".to_string(), format!(r"{WIN_E_CLSID}\shell\opennewwindow\command")]
         .into_iter()
+        .chain(DESKTOP_ICONS.iter().map(|(k, _)| format!(r"{k}\shell\open\command")))
         .map(|k| format!(r"{classes_root}\{k}"))
         .collect()
 }
@@ -116,7 +128,11 @@ pub fn enable(exe: &str, classes_root: &str) -> anyhow::Result<()> {
     let cmd = format!("\"{target}\" \"%1\"");
     let keys = command_keys(classes_root);
     let mut writes = Vec::new();
-    for (key, cmd) in [(&keys[0], cmd.clone()), (&keys[1], cmd), (&keys[2], format!("\"{target}\""))] {
+    let mut commands = vec![(&keys[0], cmd.clone()), (&keys[1], cmd), (&keys[2], format!("\"{target}\""))];
+    for (i, (_, name)) in DESKTOP_ICONS.iter().enumerate() {
+        commands.push((&keys[3 + i], format!("\"{target}\" \"{name}\"")));
+    }
+    for (key, cmd) in commands {
         writes.push(Write::sz(key.as_str(), "", cmd));
         writes.push(Write::sz(key.as_str(), "DelegateExecute", ""));
     }
@@ -250,7 +266,10 @@ pub fn add_archives(exe: &str, classes_root: &str) -> bool {
         return false;
     }
     // written again whole, through the journal (the state from the first time stays recorded)
-    let stale = ARCHIVE_VERBS.iter().any(|v| ours(classes_root, v)) || !app_registered(exe, classes_root);
+    let stale = ARCHIVE_VERBS.iter().any(|v| ours(classes_root, v))
+        || !app_registered(exe, classes_root)
+        // a registration from before the desktop icons were taken over
+        || DESKTOP_ICONS.iter().any(|(k, _)| !ours(classes_root, &format!(r"{k}\shell\open")));
     stale && enable(exe, classes_root).is_ok()
 }
 
@@ -268,6 +287,11 @@ pub fn disable(classes_root: &str) -> anyhow::Result<()> {
     for sub in [r"Folder\shell\open", r"Folder\shell\explore", WIN_E_CLSID] {
         // missing keys are fine
         let _ = base.remove_tree(sub);
+    }
+    for (k, _) in DESKTOP_ICONS {
+        if ours(classes_root, &format!(r"{k}\shell\open")) {
+            let _ = base.remove_tree(format!(r"{k}\shell\open"));
+        }
     }
     remove_archive_verbs(classes_root);
     unregister_app(classes_root);

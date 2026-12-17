@@ -104,8 +104,8 @@ impl Workspace {
             typed.is_relative() && open_dir.is_some(),
         );
         if !command_possible {
-            // the way it always was: go to the place
-            self.navigate(loc, window, cx);
+            // the way it always was: go to the place (a file is opened)
+            self.go_place(loc, tab, window, cx);
             self.focus_active(window, cx);
             cx.notify();
             return;
@@ -120,15 +120,47 @@ impl Workspace {
         cx.notify();
     }
 
-    fn finish_address_text(&mut self, outcome: Outcome, tab: Entity<FolderView>, typed: Location, window: &mut Window, cx: &mut Context<Self>) {
-        let go = |ws: &mut Self, loc: Location, window: &mut Window, cx: &mut Context<Self>| {
-            if ws.tabs.get(ws.active).is_some_and(|t| t.view() == &tab) {
-                ws.navigate(loc, window, cx);
-            } else {
-                // the user switched tabs in the meantime: the answer belongs to the tab that asked
-                tab.update(cx, |v, cx| v.navigate(loc, cx));
-            }
+    /// Goes to a typed place in `tab`. A path that names a FILE is opened with its program instead, as Explorer does with a file's
+    /// path typed into its address bar (the owner, 2026-12-17: "wenn ich einen pfad mit der datei direkt aufmache das er die datei
+    /// dann aufmacht"); before, the tab went to the file and showed an error. An archive leaf browses stays a place when browsing
+    /// archives is on. The look at the disk is off the UI thread and bounded: a path that does not answer in time is a place.
+    pub(super) fn go_place(&mut self, loc: Location, tab: Entity<FolderView>, window: &mut Window, cx: &mut Context<Self>) {
+        let file = match &loc {
+            Location::Path(p) if p.is_absolute() && !crate::remote::is_address_path(p) => Some(p.clone()),
+            _ => None,
         };
+        let browse = cx.global::<crate::settings::Settings>().browse_archives;
+        let Some(file) = file else {
+            self.go_in_tab(loc, &tab, window, cx);
+            return;
+        };
+        let look = cx.background_spawn(async move {
+            within(LOOK_LIMIT, move || file.is_file() && !(browse && crate::archive_view::is_browsable(&file))).unwrap_or(false)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let is_file = look.await;
+            let _ = this.update_in(cx, |ws, window, cx| {
+                if is_file && let Location::Path(p) = loc {
+                    crate::folder_view::open_in_background(p, cx);
+                } else {
+                    ws.go_in_tab(loc, &tab, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn go_in_tab(&mut self, loc: Location, tab: &Entity<FolderView>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.get(self.active).is_some_and(|t| t.view() == tab) {
+            self.navigate(loc, window, cx);
+        } else {
+            // the user switched tabs in the meantime: the answer belongs to the tab that asked
+            tab.update(cx, |v, cx| v.navigate(loc, cx));
+        }
+    }
+
+    fn finish_address_text(&mut self, outcome: Outcome, tab: Entity<FolderView>, typed: Location, window: &mut Window, cx: &mut Context<Self>) {
+        let go = |ws: &mut Self, loc: Location, window: &mut Window, cx: &mut Context<Self>| ws.go_place(loc, tab.clone(), window, cx);
         match outcome {
             Outcome::Go(p) => go(self, Location::Path(p), window, cx),
             Outcome::Neither => go(self, typed, window, cx),
