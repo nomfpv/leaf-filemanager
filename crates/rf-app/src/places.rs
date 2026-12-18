@@ -170,6 +170,48 @@ impl Places {
                     if this.update(cx, |p, cx| p.refresh(cx)).is_err() {
                         break;
                     }
+                    continue;
+                }
+                // The free space of the local drives, live as in Explorer (the owner, 2026-12-18: the drives' free space did not
+                // update). Only the local kinds are asked (a network or optical drive can stall), and only while leaf is in front;
+                // the list is drawn again only when a number changed.
+                if !leaf_sys::window::app_in_front() {
+                    continue;
+                }
+                let Ok(roots) = this.update(cx, |p, _| {
+                    p.drives
+                        .iter()
+                        .filter(|d| d.total > 0 && matches!(d.kind, DriveKind::Fixed | DriveKind::Removable | DriveKind::RamDisk))
+                        .map(|d| d.root.clone())
+                        .collect::<Vec<_>>()
+                }) else {
+                    break;
+                };
+                if roots.is_empty() {
+                    continue;
+                }
+                let free = cx
+                    .background_spawn(async move { roots.into_iter().map(|r| (leaf_sys::fileattr::free_space(&r), r)).collect::<Vec<_>>() })
+                    .await;
+                let alive = this.update(cx, |p, cx| {
+                    let mut changed = false;
+                    for (f, root) in free {
+                        if f == 0 {
+                            continue;
+                        }
+                        if let Some(d) = p.drives.iter_mut().find(|d| d.root == root)
+                            && d.free != f
+                        {
+                            d.free = f;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
                 }
             }
         })

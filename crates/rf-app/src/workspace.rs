@@ -4814,7 +4814,7 @@ impl Workspace {
             .when(!demo, |d| d.child(div().mx_2().h(px(1.)).bg(p.divider)).child(div().px_2().py_1().child(settings)))
     }
 
-    /// The free bytes on the volume `path` is on, and its root: read in the background, at most every 20 seconds per volume.
+    /// The free bytes on the volume `path` is on, and its root: read in the background, at most every 3 seconds per volume.
     fn free_space(&mut self, path: &Path, cx: &mut Context<Self>) -> Option<(u64, PathBuf)> {
         let root = path.ancestors().last()?.to_path_buf();
         if crate::remote::is_address_path(path) || root.as_os_str().is_empty() {
@@ -4823,7 +4823,7 @@ impl Workspace {
         let now = std::time::Instant::now();
         if let Some((r, at, bytes)) = &self.free_cache
             && *r == root
-            && now.duration_since(*at) < std::time::Duration::from_secs(20)
+            && now.duration_since(*at) < std::time::Duration::from_secs(3)
         {
             return bytes.map(|b| (b, root));
         }
