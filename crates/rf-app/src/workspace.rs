@@ -6544,7 +6544,7 @@ impl Render for Workspace {
                 let v = this.active_tab().clone();
                 let roots: Vec<PathBuf> = {
                     let v = v.read(cx);
-                    let sel: Vec<PathBuf> = v.selection_paths().into_iter().filter(|p| p.is_dir()).collect();
+                    let sel: Vec<PathBuf> = v.selection_with_kind().into_iter().filter(|(_, dir)| *dir).map(|(p, _)| p).collect();
                     if sel.is_empty() { v.current_dir().into_iter().collect() } else { sel }
                 };
                 if !roots.is_empty() {
@@ -6556,7 +6556,7 @@ impl Render for Workspace {
                 let v = this.active_tab().clone();
                 let root = {
                     let v = v.read(cx);
-                    let sel: Vec<PathBuf> = v.selection_paths().into_iter().filter(|p| p.is_dir()).collect();
+                    let sel: Vec<PathBuf> = v.selection_with_kind().into_iter().filter(|(_, dir)| *dir).map(|(p, _)| p).collect();
                     if sel.len() == 1 { sel.into_iter().next() } else { v.current_dir() }
                 };
                 if let Some(root) = root {
@@ -6607,7 +6607,7 @@ impl Render for Workspace {
                 crate::torrent::ask_magnet(dest, window, cx);
             }))
             .on_action(cx.listener(|this, _: &RemoveMetadata, window, cx| {
-                let paths: Vec<PathBuf> = this.active_tab().read(cx).selection_paths().into_iter().filter(|p| p.is_file()).collect();
+                let paths: Vec<PathBuf> = this.active_tab().read(cx).selection_with_kind().into_iter().filter(|(_, dir)| !*dir).map(|(p, _)| p).collect();
                 if paths.is_empty() {
                     crate::prompt::notice(t!("Remove metadata"), t!("Select one or more files first.").to_string(), window, cx);
                 } else {
@@ -6647,7 +6647,7 @@ impl Render for Workspace {
                 let v = this.active_tab().clone();
                 let dir = {
                     let v = v.read(cx);
-                    let sel: Vec<PathBuf> = v.selection_paths().into_iter().filter(|p| p.is_dir()).collect();
+                    let sel: Vec<PathBuf> = v.selection_with_kind().into_iter().filter(|(_, dir)| *dir).map(|(p, _)| p).collect();
                     if sel.len() == 1 { sel.into_iter().next() } else { v.current_dir() }
                 };
                 if let Some(d) = dir {
@@ -6713,7 +6713,7 @@ impl Render for Workspace {
                 let v = this.active_view();
                 let left = {
                     let v = v.read(cx);
-                    let sel: Vec<PathBuf> = v.selection_paths().into_iter().filter(|p| p.is_dir()).collect();
+                    let sel: Vec<PathBuf> = v.selection_with_kind().into_iter().filter(|(_, dir)| *dir).map(|(p, _)| p).collect();
                     if sel.len() == 1 {
                         crate::sync_ui::address_of_location(&Location::Path(sel[0].clone()))
                     } else {
@@ -6731,7 +6731,7 @@ impl Render for Workspace {
                 // the selected folder when one is, else the folder shown (a folder on this computer only)
                 let folder = {
                     let v = this.active_view().read(cx);
-                    let sel: Vec<PathBuf> = v.selection_paths().into_iter().filter(|p| p.is_dir()).collect();
+                    let sel: Vec<PathBuf> = v.selection_with_kind().into_iter().filter(|(_, dir)| *dir).map(|(p, _)| p).collect();
                     if sel.len() == 1 { Some(sel[0].clone()) } else { v.location().path().map(Path::to_path_buf) }
                 };
                 crate::share_ui::share_folder(folder, window, cx);

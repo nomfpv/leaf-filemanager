@@ -65,7 +65,7 @@ pub(super) enum Folders {
 }
 
 impl Folders {
-    fn of(&self, i: usize) -> &Path {
+    pub(super) fn of(&self, i: usize) -> &Path {
         match self {
             Folders::Same(p) => p,
             Folders::Each(v) => v.get(i).map_or(Path::new(""), |p| p),
@@ -280,7 +280,7 @@ impl FolderView {
         if spec == self.sort {
             self.sorted_cache = Some((spec, entries_gen, Arc::new(order)));
         }
-        self.rebuild_visible();
+        self.rebuild_visible(cx);
         cx.notify();
     }
 
