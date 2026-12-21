@@ -30,10 +30,11 @@ fn card(id: ElementId, p: &Palette) -> Stateful<Div> {
 
 /// The right press on a tile: asks the window for the menu of what it shows.
 fn menu_of(path: std::path::PathBuf, is_dir: bool, cx: &mut Context<FolderView>) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static + use<> {
-    cx.listener(move |_, _: &MouseDownEvent, _, cx| {
+    let view = cx.entity();
+    move |_, _, cx| {
         cx.stop_propagation();
-        cx.emit(FolderEvent::HomeMenu(path.clone(), is_dir));
-    })
+        view.update(cx, |_, cx| cx.emit(FolderEvent::HomeMenu(path.clone(), is_dir)));
+    }
 }
 
 pub fn pinned(v: &mut FolderView, w: &WidgetCx, cx: &mut Context<FolderView>) -> Option<AnyElement> {

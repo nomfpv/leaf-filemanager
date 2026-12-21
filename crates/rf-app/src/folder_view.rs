@@ -6637,7 +6637,8 @@ impl Render for FolderView {
                 };
                 // the list behind the page has no rows of its own: the keyboard goes on to the page
                 if self.focus.is_focused(window) {
-                    rv.read(cx).take_keyboard(window, cx);
+                    let page = rv.read(cx).keyboard();
+                    window.focus(&page, cx);
                 }
                 div().size_full().child(rv).into_any_element()
             }

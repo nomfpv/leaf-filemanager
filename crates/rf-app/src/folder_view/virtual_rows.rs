@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use futures::channel::mpsc;
-use gpui_kit::{Context, Task};
+use gpui_kit::{AppContext as _, Context, Task};
 use rf_core::{Entry, Location};
 
 use super::FolderView;

@@ -193,8 +193,8 @@ impl RecycleView {
     }
 
     /// The keyboard of the pane comes to this page: its arrows, Enter, Escape and Ctrl+A are then the page's own.
-    pub(crate) fn take_keyboard(&self, window: &mut Window, cx: &mut App) {
-        window.focus(&self.focus, cx);
+    pub(crate) fn keyboard(&self) -> FocusHandle {
+        self.focus.clone()
     }
 
     /// Up, Down, Home and End; `extend` with Shift.

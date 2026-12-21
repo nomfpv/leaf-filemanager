@@ -264,7 +264,7 @@ mod tests {
     }
 
     fn tracker() -> Arc<Tracker> {
-        Tracker::new(Box::new(|_, _, _| {}), Arc::new(std::sync::atomic::AtomicBool::new(false)))
+        Arc::new(Tracker::new(Box::new(|_, _, _| {}), Arc::new(std::sync::atomic::AtomicBool::new(false))))
     }
 
     #[test]
