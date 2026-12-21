@@ -1488,6 +1488,10 @@ impl FolderView {
     fn load(&mut self, cx: &mut Context<Self>) {
         // (another listing: a click made before it is not the first click of a double click in it)
         self.load_serial += 1;
+        // the folder shown may change while it is shown: what a side column once read of it is read again afterwards
+        if let Some(p) = self.history.current().path() {
+            self.column_cache.remove(p);
+        }
         // every folder landed on (navigating, Back/Forward, a refresh) is remembered for the palette's folder search
         crate::folder_history::record(self.location());
         if crate::ext::active() {
