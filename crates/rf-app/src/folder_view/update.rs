@@ -3,21 +3,165 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rf_core::Entry;
+use rf_core::{Entry, SortSpec};
 
-/// The entry indices `held` of the listing `old` as indices of `new`, by name; what is gone is left out.
-pub(super) fn carry_by_name(held: &HashSet<u32>, old: &[Entry], new: &[Entry]) -> HashSet<u32> {
-    if held.is_empty() {
-        return HashSet::new();
-    }
-    let names: HashMap<&str, ()> = held.iter().filter_map(|&i| old.get(i as usize)).map(|e| (&*e.name, ())).collect();
-    new.iter().enumerate().filter(|(_, e)| names.contains_key(&*e.name)).map(|(i, _)| i as u32).collect()
+use super::Row;
+
+/// No such entry in the new listing.
+pub(super) const GONE: u32 = u32::MAX;
+
+/// Which request is the newest, which listing the entry indices mean, and which rows are painted.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Stamp {
+    pub view: u64,
+    pub list: u64,
+    pub rows: u64,
 }
 
-/// `rf_core::entry::fold_case(name).starts_with(folded)`, without a string made for every name of the folder on every key.
-pub(super) fn starts_with_folded(name: &str, folded: &str) -> bool {
-    let mut have = name.chars().flat_map(char::to_lowercase).filter(|&c| c != '\u{307}').map(|c| if c == 'ı' { 'i' } else { c });
-    folded.chars().all(|c| have.next() == Some(c))
+impl Stamp {
+    /// Whether a view asked for at `self` may still be put in place at `now`.
+    pub fn current(self, now: Stamp) -> bool {
+        self.view == now.view && self.list == now.list
+    }
+}
+
+/// Old entry index to the index of the same name in `new` (`GONE`).
+pub(super) fn remap_by_name(old: &[Entry], new: &[Entry]) -> Vec<u32> {
+    let at: HashMap<&str, u32> = new.iter().enumerate().map(|(i, e)| (&*e.name, i as u32)).collect();
+    old.iter().map(|e| at.get(&*e.name).copied().unwrap_or(GONE)).collect()
+}
+
+pub(super) struct Patched {
+    pub entries: Vec<Entry>,
+    /// Old index to new (`GONE`). A changed entry maps to where it came in again, at or after `kept`.
+    pub remap: Vec<u32>,
+    /// How many of `entries`, at the front, were left as they were.
+    pub kept: usize,
+}
+
+/// (Windows names ignore case: a rename that only changes case reports the old spelling)
+fn lower(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) { s.into() } else { s.to_lowercase().into() }
+}
+
+/// The listing `old` with the watcher's changes: each changed name with what is there now (None: gone).
+pub(super) fn patch_entries(old: &[Entry], found: Vec<(String, Option<Entry>)>) -> Patched {
+    let mut gone: HashSet<String> = found.iter().map(|(n, _)| lower(n).into_owned()).collect();
+    gone.extend(found.iter().filter_map(|(_, e)| e.as_ref()).map(|e| lower(&e.name).into_owned()));
+    let mut remap = vec![GONE; old.len()];
+    let mut entries = Vec::with_capacity(old.len() + found.len());
+    let mut replaced = Vec::new();
+    for (i, e) in old.iter().enumerate() {
+        if gone.contains(lower(&e.name).as_ref()) {
+            replaced.push(i);
+            continue;
+        }
+        remap[i] = entries.len() as u32;
+        entries.push(e.clone());
+    }
+    let kept = entries.len();
+    let mut added: HashMap<std::sync::Arc<str>, u32> = HashMap::new();
+    for e in found.into_iter().filter_map(|(_, e)| e) {
+        if !added.contains_key(&e.name) {
+            added.insert(e.name.clone(), entries.len() as u32);
+            entries.push(e);
+        }
+    }
+    for i in replaced {
+        remap[i] = added.get(&old[i].name).copied().unwrap_or(GONE);
+    }
+    Patched { entries, remap, kept }
+}
+
+/// The sort order of a patched listing: the kept entries keep theirs, the new ones are put in.
+pub(super) fn patch_order(sort: &SortSpec, entries: &[Entry], kept: usize, sorted_old: &[u32], remap: &[u32]) -> Vec<u32> {
+    let cmp = |a: u32, b: u32| sort.compare(&entries[a as usize], &entries[b as usize]);
+    let old: Vec<u32> = sorted_old.iter().map(|&i| remap[i as usize]).filter(|&j| (j as usize) < kept).collect();
+    let mut new: Vec<u32> = (kept as u32..entries.len() as u32).collect();
+    new.sort_by(|&a, &b| cmp(a, b));
+    let mut out = Vec::with_capacity(entries.len());
+    let mut from = 0;
+    for j in new {
+        let at = from + old[from..].partition_point(|&x| cmp(x, j) == std::cmp::Ordering::Less);
+        out.extend_from_slice(&old[from..at]);
+        out.push(j);
+        from = at;
+    }
+    out.extend_from_slice(&old[from..]);
+    out
+}
+
+/// [`patch_order`] for a sort by rank (tag, path): a changed entry keeps the rank its name had.
+pub(super) fn patch_ranks(sort: &SortSpec, old: &[Entry], entries: &[Entry], kept: usize, sorted_old: &[u32], remap: &[u32], ranks: &[u32]) -> Vec<u32> {
+    let lost: HashMap<String, u32> = old.iter().zip(remap).zip(ranks).filter(|((_, j), _)| **j as usize >= kept).map(|((e, _), &r)| (lower(&e.name).into_owned(), r)).collect();
+    let stayed: Vec<u32> = remap.iter().map(|&j| if (j as usize) < kept { j } else { GONE }).collect();
+    rf_core::sortkeys::patch_ranked(sort, entries, kept, sorted_old, &stayed, ranks, |e| lost.get(lower(&e.name).as_ref()).copied().unwrap_or(rf_core::sortkeys::NO_RANK))
+}
+
+/// The rows of a view with the entries moved to their new indices and the gone ones left out (a header left without items
+/// goes too).
+pub(super) fn keep_rows(visible: &[u32], rows: &[Row], remap: &[u32]) -> (Vec<u32>, Vec<Row>) {
+    let to_new = |i: u32| remap.get(i as usize).copied().filter(|&j| j != GONE);
+    if rows.is_empty() {
+        return (visible.iter().copied().filter_map(to_new).collect(), Vec::new());
+    }
+    let (mut out, mut kept) = (Vec::with_capacity(visible.len()), Vec::with_capacity(rows.len()));
+    let mut header: Option<(usize, usize)> = None;
+    let close = |kept: &mut Vec<Row>, header: Option<(usize, usize)>| {
+        if let Some((at, n)) = header {
+            match &mut kept[at] {
+                // (a folded group has no item rows: its count stays)
+                Row::Header(..) if n == 0 => {}
+                Row::Header(_, count) => *count = n,
+                Row::Item(_) => {}
+            }
+        }
+    };
+    for r in rows {
+        match r {
+            Row::Header(..) => {
+                close(&mut kept, header);
+                header = Some((kept.len(), 0));
+                kept.push(r.clone());
+            }
+            Row::Item(vi) => {
+                if let Some(j) = visible.get(*vi).copied().and_then(to_new) {
+                    kept.push(Row::Item(out.len()));
+                    out.push(j);
+                    if let Some((_, n)) = header.as_mut() {
+                        *n += 1;
+                    }
+                }
+            }
+        }
+    }
+    close(&mut kept, header);
+    (out, kept)
+}
+
+/// The view without the items of the folded groups; their headers stay.
+pub(super) fn fold(visible: &[u32], rows: &[Row], collapsed: &HashSet<String>) -> (Vec<u32>, Vec<Row>) {
+    let (mut out, mut kept) = (Vec::with_capacity(visible.len()), Vec::with_capacity(rows.len()));
+    let mut hide = false;
+    for r in rows {
+        match r {
+            Row::Header(label, _) => {
+                hide = collapsed.contains(label.as_ref());
+                kept.push(r.clone());
+            }
+            Row::Item(vi) if !hide => {
+                kept.push(Row::Item(out.len()));
+                out.push(visible[*vi]);
+            }
+            Row::Item(_) => {}
+        }
+    }
+    (out, kept)
+}
+
+/// For each item of the view, the row it is drawn in.
+pub(super) fn row_of_vi(rows: &[Row]) -> Vec<usize> {
+    rows.iter().enumerate().filter(|(_, r)| matches!(r, Row::Item(_))).map(|(i, _)| i).collect()
 }
 
 /// Ctrl or Shift click on row `vi`. Ctrl toggles it; Shift selects from `anchor` to it, and with Ctrl as well keeps what
@@ -54,7 +198,7 @@ pub(super) fn enter_targets(cursor: Option<usize>, visible: &[u32], selected: &H
 mod tests {
     // (not `use super::super::*`: that brings gpui's `test` attribute macro into scope and #[test] then loops)
     use super::super::{GroupBy, compute_view};
-    use super::{carry_by_name, enter_targets, pick, row_of, starts_with_folded};
+    use super::{GONE, Patched, Stamp, enter_targets, patch_entries, patch_order, pick, remap_by_name, row_of, starts_with_folded};
     use rf_core::entry::Filter;
     use rf_core::{Entry, EntryKind, SortKey, SortSpec};
     use std::collections::HashSet;
@@ -87,12 +231,73 @@ mod tests {
     #[test]
     fn a_rubber_band_across_a_reload_holds_no_index_of_the_old_listing() {
         let list = |names: &[&str]| -> Vec<Entry> { names.iter().map(|n| Entry::new(n, EntryKind::File, 1, 0, 0, 0)).collect() };
-        let old = list(&["a", "b", "c", "d"]);
-        let new = list(&["d", "b"]);
-        let base: HashSet<u32> = [2, 3].into();
+        let (old, new) = (list(&["a", "b", "c", "d"]), list(&["d", "b"]));
         // c is gone, d moved from 3 to 0
-        assert_eq!(carry_by_name(&base, &old, &new), HashSet::from([0]));
-        assert!(carry_by_name(&base, &old, &[]).is_empty());
+        assert_eq!(remap_by_name(&old, &new), [GONE, 1, GONE, 0]);
+        assert!(remap_by_name(&old, &[]).iter().all(|&j| j == GONE));
+    }
+
+    #[test]
+    fn a_late_view_does_not_replace_a_newer_one() {
+        let asked = Stamp { view: 3, list: 1, rows: 7 };
+        assert!(asked.current(asked));
+        // (the rows changing under it, a group folded, does not make it old)
+        assert!(asked.current(Stamp { rows: 8, ..asked }));
+        assert!(!asked.current(Stamp { view: 4, ..asked }), "a newer request");
+        assert!(!asked.current(Stamp { list: 2, ..asked }), "other entries: its indices mean other items");
+    }
+
+    #[test]
+    fn a_patch_by_names_gives_the_order_of_a_full_sort_and_keeps_the_selection() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut rand = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let name = |r: &mut dyn FnMut(u64) -> u64| -> String { (0..1 + r(8)).map(|_| b"abXY019 _.-"[r(11) as usize] as char).collect() };
+        let entry = |n: &str, r: &mut dyn FnMut(u64) -> u64| Entry::new(n, if r(10) == 0 { EntryKind::Dir } else { EntryKind::File }, r(1000), r(1000) as i64, 0, 0);
+        let mut names = HashSet::new();
+        while names.len() < 5000 {
+            let n = name(&mut rand);
+            names.insert(n.to_lowercase() + &rand(1000).to_string());
+        }
+        let mut names: Vec<String> = names.into_iter().collect();
+        names.sort();
+        let old: Vec<Entry> = names.iter().map(|n| entry(n, &mut rand)).collect();
+        // gone, changed in place, and new
+        let mut found: Vec<(String, Option<Entry>)> = Vec::new();
+        for (i, n) in names.iter().enumerate().step_by(37) {
+            found.push((n.clone(), (i % 2 == 0).then(|| entry(n, &mut rand))));
+        }
+        for i in 0..100 {
+            let n = format!("new {} {i}", name(&mut rand));
+            found.push((n.clone(), Some(entry(&n, &mut rand))));
+        }
+        for key in [SortKey::Name, SortKey::Size, SortKey::Modified] {
+            let sort = SortSpec { key, ..SortSpec::default() };
+            let full = |es: &[Entry]| compute_view(es, &Filter::default(), sort, GroupBy::None, None).visible;
+            let sorted_old = full(&old);
+            let Patched { entries, remap, kept } = patch_entries(&old, found.clone());
+            let patched = patch_order(&sort, &entries, kept, &sorted_old, &remap);
+            let names_of = |v: &[u32]| v.iter().map(|&i| entries[i as usize].name.clone()).collect::<Vec<_>>();
+            assert_eq!(names_of(&patched), names_of(&full(&entries)), "{key:?}");
+            // every selected item that is still there is selected by the same name
+            for (i, e) in old.iter().enumerate() {
+                let deleted = found.iter().any(|(n, now)| **n == *e.name && now.is_none());
+                match remap[i] {
+                    GONE => assert!(deleted, "{}", e.name),
+                    j => assert_eq!(entries[j as usize].name, e.name),
+                }
+            }
+            // and the same through a whole re-read
+            let mut again = entries.clone();
+            again.reverse();
+            for (i, j) in remap_by_name(&entries, &again).into_iter().enumerate() {
+                assert_eq!(again[j as usize].name, entries[i].name);
+            }
+        }
     }
 
     #[test]

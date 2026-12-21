@@ -38,6 +38,9 @@ mod ghosts;
 
 mod update;
 use update::*;
+/// Views and new listings made off the UI thread, and putting them in place.
+mod view_job;
+use view_job::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -311,6 +314,10 @@ struct View {
     sorted: Arc<Vec<u32>>,
     rows: Vec<Row>,
     row_of_vi: Vec<usize>,
+    /// The view as it was before folded groups were taken out of it (`None`: nothing is folded).
+    unfolded: Option<(Vec<u32>, Vec<Row>)>,
+    /// `Stamp::rows` of the rows the last frame painted.
+    painted_rows: u64,
     /// What it was computed with (discarded if the user changed any of these meanwhile).
     spec: (Filter, SortSpec, GroupBy),
     len: usize,
@@ -490,7 +497,8 @@ pub struct FolderView {
     auto_key: Option<auto_cols::Key>,
     pub(crate) grid_style: GridStyle,
     pub(crate) content_width: Pixels,
-    pub(crate) entries: Vec<Entry>,
+    /// Shared with the background jobs that make views from it; changed in place through `Arc::make_mut`.
+    pub(crate) entries: Arc<Vec<Entry>>,
     /// Search mode only: parent folder of each entry (aligned with `entries`).
     parents: Vec<Arc<std::path::Path>>,
     /// Search in file contents: the matching line shown for each hit, by full path.
@@ -506,6 +514,7 @@ pub struct FolderView {
     sorted_cache: Option<(SortSpec, u64, Arc<Vec<u32>>)>,
     /// Changes whenever `entries` do (cache key of `sorted_cache`).
     entries_gen: u64,
+    jobs: Jobs,
     /// Folder compare: what each name of this pane is against the other pane (see `compare_mode`); None: not comparing.
     pub(crate) compare: Option<Arc<std::collections::HashMap<String, crate::compare_mode::Look>>>,
     /// Whether any entry is a cloud file, for the entries generation it was worked out for (the
@@ -708,7 +717,7 @@ impl FolderView {
             this.sortx_tags_changed(cx);
             if this.group == GroupBy::Tag {
                 this.refresh_tag_snap(cx);
-                this.rebuild_visible();
+                this.rebuild_visible(cx);
             }
             cx.notify();
         })
@@ -722,7 +731,7 @@ impl FolderView {
                 this.filter.dot_hidden = dot;
                 // (the side columns were listed with the old rules)
                 this.column_cache.clear();
-                this.rebuild_visible();
+                this.rebuild_visible(cx);
             }
             // folders show (and sort by) size on disk or the sum of their files, as set
             this.resort_for_sizes(cx);
@@ -766,9 +775,10 @@ impl FolderView {
             auto_key: None,
             grid_style: GridStyle::Tiles,
             content_width: px(900.),
-            entries: Vec::new(),
+            entries: Default::default(),
             sorted_cache: None,
             entries_gen: 0,
+            jobs: Jobs::default(),
             compare: None,
             cloud_cache: Default::default(),
             parents: Vec::new(),
@@ -788,6 +798,8 @@ impl FolderView {
             tag_snap: Default::default(),
             rows: Vec::new(),
             row_of_vi: Vec::new(),
+            unfolded: None,
+            painted_rows: 0,
             filter: Filter {
                 show_hidden: prefs.show_hidden,
                 show_system: prefs.show_system_files,
@@ -1559,7 +1571,7 @@ impl FolderView {
             rf_core::entry::KindFilter { folders: b == 0, exts }
         });
         self.kind_at = bucket.map(|_| self.location().clone());
-        self.rebuild_visible();
+        self.rebuild_visible(cx);
         cx.notify();
     }
 
@@ -1676,14 +1688,16 @@ impl FolderView {
             self.soft_started = Instant::now();
         } else {
             self.soft_pending = None;
-            self.entries.clear();
+            self.entries = Default::default();
             self.entries_gen += 1;
+            self.jobs.new_listing();
             self.parents.clear();
             self.hit_lines.clear();
             self.shell_items.clear();
             self.shell_title = None;
             self.search_stage = None;
             self.visible.clear();
+            self.unfolded = None;
             self.selected.clear();
             self.cursor = None;
             self.anchor = None;
@@ -2219,12 +2233,13 @@ impl FolderView {
             return;
         }
         let mut done = false;
-        let mut view = None;
+        let mut view = self.jobs.listing_view.take();
+        let had = self.entries.len();
         for m in msgs {
             match m {
                 Msg::View(v) => view = Some(v),
                 Msg::Batch(b) => {
-                    self.entries.extend(b);
+                    Arc::make_mut(&mut self.entries).extend(b);
                     self.entries_gen += 1;
                 }
                 Msg::Hits(mut es, mut ps) => {
@@ -2239,7 +2254,7 @@ impl FolderView {
                             ps.retain(|_| *k.next().unwrap_or(&true));
                         }
                     }
-                    self.entries.extend(es);
+                    Arc::make_mut(&mut self.entries).extend(es);
                     self.entries_gen += 1;
                     self.parents.extend(ps);
                 }
@@ -2249,7 +2264,7 @@ impl FolderView {
                     }
                 }
                 Msg::Shell(es, items) => {
-                    self.entries.extend(es);
+                    Arc::make_mut(&mut self.entries).extend(es);
                     self.entries_gen += 1;
                     self.shell_items.extend(items);
                 }
@@ -2290,14 +2305,23 @@ impl FolderView {
                 }
             }
         }
-        // Small folders: keep fully sorted while streaming. Huge folders: append now, sort once at the end.
-        if done && self.try_install_view(view) {
+        // Small folders: keep fully sorted while streaming. Big ones: show what is there, sort once, off this thread, at the end.
+        let big = self.entries.len() > SYNC_MAX;
+        if done && self.try_install_view(view.take(), cx) {
             // sorted on the listing thread
-        } else if done || self.entries.len() <= 20_000 || self.group != GroupBy::None {
-            self.rebuild_visible();
+        } else if !big {
+            self.rebuild_visible(cx);
         } else {
-            let start = self.visible.len() as u32;
-            self.visible.extend(start..self.entries.len() as u32);
+            self.jobs.listing_view = view.filter(|_| !done);
+            // (appended as they came: a grouped list keeps the rows it has until the end)
+            if self.group == GroupBy::None {
+                let from = had.min(self.entries.len());
+                let (entries, filter) = (&self.entries, &self.filter);
+                self.visible.extend((from as u32..entries.len() as u32).filter(|&i| filter.accepts(&entries[i as usize])));
+            }
+            if done {
+                self.rebuild_visible(cx);
+            }
         }
         if done {
             self.resort_for_sizes(cx);
@@ -2318,6 +2342,10 @@ impl FolderView {
     }
 
     fn apply_reselect(&mut self, cx: &mut Context<Self>) {
+        // (the list is about to change: asked again when it has)
+        if self.jobs.busy() {
+            return;
+        }
         if let Some((names, until, seen)) = self.reselect_many.take()
             && seen == self.selected_names()
         {
@@ -2401,70 +2429,20 @@ impl FolderView {
         let Some(new_entries) = self.soft_pending.take() else { return };
         self.error = None;
         self.reread_error = None;
-        self.swap_in(new_entries, view, None, cx);
+        self.swap_in(Change::Relist(new_entries, view), cx);
     }
 
     /// Changed entries read from the disk (the folder watcher): `found` is each changed name
     /// with what is there now (None: gone). The rest of the listing is kept; the sort order is
-    /// patched too (no relisting, no sort: a file added to a 100,000-file folder costs a pass).
+    /// patched too (no relisting, no sort).
     fn apply_patch(&mut self, found: Vec<(String, Option<Entry>)>, cx: &mut Context<Self>) {
-        fn fold(s: &str) -> std::borrow::Cow<'_, str> {
-            if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) { s.into() } else { s.to_lowercase().into() }
-        }
         if self.git.is_some() {
             // only `.git` itself changed (another tool at work in the repository, a commit from a terminal): the status follows, but not at once
             let only_git = !found.is_empty() && found.iter().all(|(n, _)| n == ".git");
             self.refresh_git_soon(std::time::Duration::from_secs(if only_git { 5 } else { 2 }), cx);
         }
-        // (Windows names ignore case: a rename that only changes case reports the old spelling)
-        let mut gone: HashSet<String> = found.iter().map(|(n, _)| fold(n).into_owned()).collect();
-        gone.extend(found.iter().filter_map(|(_, e)| e.as_ref()).map(|e| fold(&e.name).into_owned()));
-        // (a sort by tag keeps the ranks of the changed files, so that a modified tagged file stays where it was)
-        let old_ranks = self.sortx_fresh_ranks();
-        let mut gone_ranks: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
-        let old_n = self.entries.len();
-        let mut remap = vec![u32::MAX; old_n];
-        let mut fresh = Vec::with_capacity(old_n + found.len());
-        for (i, e) in self.entries.iter().enumerate() {
-            if gone.contains(fold(&e.name).as_ref()) {
-                if let Some(r) = &old_ranks {
-                    gone_ranks.insert(fold(&e.name).into_owned(), r[i]);
-                }
-                continue;
-            }
-            remap[i] = fresh.len() as u32;
-            fresh.push(e.clone());
-        }
-        let kept = fresh.len();
-        let mut added = HashSet::new();
-        for e in found.into_iter().filter_map(|(_, e)| e) {
-            if added.insert(e.name.clone()) {
-                fresh.push(e);
-            }
-        }
-        let sorted = match &self.sorted_cache {
-            // (a sort by tag or path has its ranks by entry index: the order is made again, not patched)
-            Some((sort, generation, s)) if *sort == self.sort && *generation == self.entries_gen && s.len() == old_n && !sort.key.needs_ranks() => {
-                let mut v: Vec<u32> = s.iter().filter_map(|&i| Some(remap[i as usize]).filter(|&j| j != u32::MAX)).collect();
-                for j in kept..fresh.len() {
-                    let pos = v.partition_point(|&x| self.sort.compare(&fresh[x as usize], &fresh[j]) == std::cmp::Ordering::Less);
-                    v.insert(pos, j as u32);
-                }
-                Some(v)
-            }
-            // a sort by tag or path: the order is patched from the ranks of the old entries (the new ones
-            // come in by their rank) instead of sorted again on this thread; new ranks are made right after
-            Some((sort, generation, s)) if *sort == self.sort && *generation == self.entries_gen && s.len() == old_n && sort.key.needs_ranks() => {
-                old_ranks.as_ref().map(|r| {
-                    rf_core::sortkeys::patch_ranked(&self.sort, &fresh, kept, s, &remap, r, |e| {
-                        gone_ranks.get(fold(&e.name).as_ref()).copied().unwrap_or(rf_core::sortkeys::NO_RANK)
-                    })
-                })
-            }
-            _ => None,
-        };
         self.soft_started = Instant::now();
-        self.swap_in(fresh, None, sorted, cx);
+        self.swap_in(Change::Patch(found), cx);
     }
 
     /// The entries of the old listing that are missing from `new` and that an extension asked to keep painted (see
@@ -2478,7 +2456,7 @@ impl FolderView {
         let present: HashSet<&Arc<str>> = new.iter().map(|e| &e.name).collect();
         let mut names = HashSet::new();
         let mut soonest: Option<Duration> = None;
-        for e in &self.entries {
+        for e in self.entries.iter() {
             let there = present.contains(&e.name);
             // (a name that is still in the new listing and is no ghost is a file like any other)
             if there && !self.ghosts.contains(&e.name) {
@@ -2501,7 +2479,7 @@ impl FolderView {
                 let _ = this.update(cx, |v, cx| {
                     let fresh: Vec<Entry> = v.entries.iter().filter(|e| !v.ghosts.contains(&e.name) || v.path_gone_keep(&e.name)).cloned().collect();
                     if fresh.len() != v.entries.len() {
-                        v.swap_in(fresh, None, None, cx);
+                        v.swap_in(Change::Relist(fresh, None), cx);
                     }
                 });
             })
@@ -2513,113 +2491,6 @@ impl FolderView {
     /// Whether the ghost called `name` is still to be kept painted (its time has not run out).
     fn path_gone_keep(&self, name: &Arc<str>) -> bool {
         self.location().path().is_some_and(|d| crate::ext::keep_for(&d.join(&**name)).is_some())
-    }
-
-    /// Puts a new listing of the same folder in place, keeping the selection, the cursor and a
-    /// rename by name. `sorted`: the new entries' sort order when already known.
-    fn swap_in(&mut self, new_entries: Vec<Entry>, view: Option<View>, sorted: Option<Vec<u32>>, cx: &mut Context<Self>) {
-        let (mut new_entries, mut sorted) = (new_entries, sorted);
-        // rows an extension asked to keep painted: the entries that went are put back, as ghosts, for the time asked
-        if crate::ext::keeping_rows() || !self.ghosts.is_empty() {
-            let kept = self.ghosts_to_keep(&new_entries, cx);
-            if !kept.is_empty() {
-                new_entries.extend(kept);
-                sorted = None;
-            }
-        }
-        let (was_selected, applying) = (self.selected.len(), Instant::now());
-        let selected_names: HashSet<Arc<str>> =
-            self.selected.iter().map(|&i| self.entries[i as usize].name.clone()).collect();
-        let cursor_name = self.cursor.and_then(|c| self.visible.get(c)).map(|&i| self.entries[i as usize].name.clone());
-        let renaming_name = self.renaming.as_ref().map(|(i, _)| self.entries[*i as usize].name.clone());
-        // a rubber band under way keeps what was selected before it, by name
-        if let Some(m) = self.marquee.as_mut() {
-            m.base = carry_by_name(&m.base, &self.entries, &new_entries);
-        }
-        // (the rows as they stood: below, the view is built over the new entries, whose indices mean other items)
-        let old_cursor = self.cursor;
-        let anchor_name = self.anchor.and_then(|c| self.visible.get(c)).map(|&i| self.entries[i as usize].name.clone());
-        // (a grouping by a property keeps each file's group by name until the groups are made again)
-        self.props_before_swap();
-        // (a patched order needs no carried ranks: it is installed as it is)
-        if sorted.is_none() {
-            self.sortx_before_swap();
-        }
-        self.entries = new_entries;
-        self.entries_gen += 1;
-        self.refresh_overlays_soon(cx);
-        if let Some(s) = sorted {
-            self.sorted_cache = Some((self.sort, self.entries_gen, Arc::new(s)));
-        }
-        if !self.try_install_view(view) {
-            self.rebuild_visible();
-        }
-        // measured folder sizes go back into the fresh entries (before the cursor is placed)
-        self.resort_for_sizes(cx);
-        // (only what is shown: a selected item that became hidden must not stay selected out of sight, for Del to take along)
-        self.selected = self.visible.iter().copied().filter(|&i| selected_names.contains(&self.entries[i as usize].name)).collect();
-        if trace_live() {
-            log::info!(
-                "live: update of {} entries, relisted in {} ms, applied in {} ms; selected {} of {}, cursor {:?}",
-                self.entries.len(),
-                self.soft_started.elapsed().as_millis(),
-                applying.elapsed().as_millis(),
-                self.selected.len(),
-                was_selected,
-                self.cursor
-            );
-        }
-        // the cursor's file renamed or deleted in the background: keep the place, not lose it
-        self.anchor = anchor_name.and_then(|n| self.visible.iter().position(|&i| self.entries[i as usize].name == n));
-        self.cursor = cursor_name
-            .and_then(|n| self.visible.iter().position(|&i| self.entries[i as usize].name == n))
-            .or_else(|| old_cursor.filter(|_| !self.visible.is_empty()).map(|c| c.min(self.visible.len() - 1)));
-        if let Some(n) = renaming_name {
-            match self.entries.iter().position(|e| e.name == n) {
-                Some(i) => {
-                    if let Some(r) = self.renaming.as_mut() {
-                        r.0 = i as u32
-                    }
-                }
-                None => {
-                    self.renaming = None;
-                    self._rename_sub = None;
-                }
-            }
-        }
-        self.apply_reselect(cx);
-        // a sort or grouping by a property column is made again for the new entries
-        self.props_entries_changed(cx);
-        self.sortx_ensure(cx);
-        self.refresh_ignored(cx);
-        cx.notify();
-    }
-
-    fn rebuild_visible(&mut self) {
-        let view = {
-            let tags = self.tag_snap.clone();
-            let group = self.group;
-            let key = |i: u32| -> (u32, String) {
-                match group {
-                    GroupBy::Tag => self.path_of(i).and_then(|p| tags.get(&p).cloned()).unwrap_or((u32::MAX, "No tag".into())),
-                    GroupBy::Property => self.props_group_key(i),
-                    _ => (0, self.parent_of(i).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()),
-                }
-            };
-            let extra: Extra = if group.needs_extra() { Some(&key) } else { None };
-            match &self.sorted_cache {
-                // the same entries in the same order: only the filter or grouping changed
-                Some((sort, generation, sorted)) if *sort == self.sort && *generation == self.entries_gen && sorted.len() == self.entries.len() => {
-                    view_from_sorted(&self.entries, sorted.clone(), &self.filter, self.sort, self.group, extra)
-                }
-                _ => {
-                    // (ranks for a sort by tag or path; None for every other key)
-                    let ranks = self.sortx_ranks();
-                    compute_view_ranked(&self.entries, &self.filter, self.sort, self.group, extra, ranks.as_deref().map(|r| r.as_slice()))
-                }
-            }
-        };
-        self.install_view(view);
     }
 
     /// Path → (order, name) of the first tag of every tagged item (for grouping by tag).
@@ -2639,59 +2510,8 @@ impl FolderView {
         if !self.collapsed.remove(label) {
             self.collapsed.insert(label.to_string());
         }
-        self.rebuild_visible();
+        self.refold();
         cx.notify();
-    }
-
-    /// Uses a view computed elsewhere if it still matches the current entries and settings.
-    fn try_install_view(&mut self, view: Option<View>) -> bool {
-        match view {
-            // (a grouping that needs the tag store or the parents was not computed off this thread)
-            Some(v) if v.len == self.entries.len() && v.spec == (self.filter.clone(), self.sort, self.group) && !self.group.needs_extra() => {
-                self.install_view(v);
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn install_view(&mut self, view: View) {
-        // (installed only when it matches the current entries: see try_install_view)
-        // the cursor and the range anchor are rows: they go with their entry to its new row, or Enter would open whatever
-        // the sort, filter or grouping put where the selected file stood
-        let cursor_was = self.cursor.and_then(|c| self.visible.get(c).copied());
-        let anchor_was = self.anchor.and_then(|c| self.visible.get(c).copied());
-        self.sorted_cache = Some((view.spec.1, self.entries_gen, view.sorted));
-        self.rows = view.rows;
-        self.row_of_vi = view.row_of_vi;
-        self.visible = view.visible;
-        // folded groups: their header stays, their items are not in the list
-        if !self.collapsed.is_empty() && !self.rows.is_empty() && matches!(self.view_mode, ViewMode::Details | ViewMode::Grid) {
-            let (mut rows, mut row_of_vi, mut visible) = (Vec::with_capacity(self.rows.len()), Vec::new(), Vec::new());
-            let mut hide = false;
-            for r in std::mem::take(&mut self.rows) {
-                match r {
-                    Row::Header(label, n) => {
-                        hide = self.collapsed.contains(label.as_ref());
-                        rows.push(Row::Header(label, n));
-                    }
-                    Row::Item(vi) if !hide => {
-                        row_of_vi.push(rows.len());
-                        rows.push(Row::Item(visible.len()));
-                        visible.push(self.visible[vi]);
-                    }
-                    Row::Item(_) => {}
-                }
-            }
-            (self.rows, self.row_of_vi, self.visible) = (rows, row_of_vi, visible);
-        }
-        // Never act on items the user can't see (filtered out / hidden).
-        if !self.selected.is_empty() {
-            let vis: HashSet<u32> = self.visible.iter().copied().collect();
-            self.selected.retain(|e| vis.contains(e));
-        }
-        self.cursor = row_of(&self.visible, cursor_was);
-        self.anchor = row_of(&self.visible, anchor_was);
     }
 
     pub fn set_group(&mut self, g: GroupBy, cx: &mut Context<Self>) {
@@ -2701,7 +2521,7 @@ impl FolderView {
         if g == GroupBy::Tag {
             self.refresh_tag_snap(cx);
         }
-        self.rebuild_visible();
+        self.rebuild_visible(cx);
         self.remember_layout(cx);
         cx.notify();
     }
@@ -2972,7 +2792,7 @@ impl FolderView {
     pub fn set_query(&mut self, q: String, cx: &mut Context<Self>) {
         if self.filter.query != q {
             self.filter.query = q;
-            self.rebuild_visible();
+            self.rebuild_visible(cx);
             cx.notify();
         }
     }
@@ -2992,7 +2812,7 @@ impl FolderView {
         self.ignore_on = on;
         let (true, Some(dir)) = (on, dir) else {
             self._ignore_task = None;
-            self.set_ignored(None, 0);
+            self.set_ignored(None, 0, cx);
             return;
         };
         let items: Vec<(String, bool)> = self.entries.iter().map(|e| (e.name.to_string(), e.is_dir())).collect();
@@ -3008,21 +2828,21 @@ impl FolderView {
                         let set: HashSet<String> = names.iter().map(|n| rf_core::pathkey::fold(n)).collect();
                         let plain = Filter { hide: None, ..v.filter.clone() };
                         let n = v.entries.iter().filter(|e| set.contains(&rf_core::pathkey::fold(&e.name)) && plain.accepts(e)).count();
-                        v.set_ignored(Some(Arc::new(set)), n);
+                        v.set_ignored(Some(Arc::new(set)), n, cx);
                     }
-                    _ => v.set_ignored(None, 0),
+                    _ => v.set_ignored(None, 0, cx),
                 }
                 cx.notify();
             });
         }));
     }
 
-    fn set_ignored(&mut self, set: Option<Arc<HashSet<String>>>, n: usize) {
+    fn set_ignored(&mut self, set: Option<Arc<HashSet<String>>>, n: usize, cx: &mut Context<Self>) {
         self.ignored_n = n;
         if self.filter.hide != set {
             self.filter.hide = set;
             self.column_cache.clear();
-            self.rebuild_visible();
+            self.rebuild_visible(cx);
         }
     }
 
@@ -3044,7 +2864,7 @@ impl FolderView {
         // and by the ranks a moment later would be two sorts and a flicker)
         self.sortx_ensure(cx);
         if !self.sortx_must_wait() {
-            self.rebuild_visible();
+            self.rebuild_visible(cx);
         }
         self.remember_layout(cx);
         cx.notify();
@@ -3056,7 +2876,7 @@ impl FolderView {
         self.props_drop_sort();
         self.sortx_ensure(cx);
         if !self.sortx_must_wait() {
-            self.rebuild_visible();
+            self.rebuild_visible(cx);
         }
         self.remember_layout(cx);
         cx.notify();
@@ -3249,7 +3069,7 @@ impl FolderView {
             // (folding is the details list's: every item is back in the other views)
             if !self.collapsed.is_empty() {
                 self.collapsed.clear();
-                self.rebuild_visible();
+                self.rebuild_visible(cx);
             }
             self.scroll.scroll_to_item(0, ScrollStrategy::Top);
             self.remember_layout(cx);
@@ -3638,6 +3458,10 @@ impl FolderView {
 
     fn on_row_mouse_down(&mut self, vi: usize, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
+        // a row painted before the list changed under it: what it was aimed at is not there any more
+        if self.painted_rows != self.rows_stamp() {
+            return;
+        }
         // before anything changes: was this the only selected item, in a focused, active list?
         let on_name = std::mem::take(&mut self.name_hit);
         let was_renaming = self.renaming.is_some();
@@ -3717,6 +3541,9 @@ impl FolderView {
     }
 
     fn on_row_mouse_up(&mut self, vi: usize, ev: &MouseUpEvent, cx: &mut Context<Self>) {
+        if self.painted_rows != self.rows_stamp() {
+            return;
+        }
         let Some(&ei) = self.visible.get(vi) else { return };
         if let Some((_, ctrl, shift)) = self.drag_origin.as_ref().and_then(|p| p.pick_on_release).filter(|p| p.0 == ei) {
             self.drag_origin = None;
@@ -4221,7 +4048,7 @@ impl FolderView {
             if let Some(DirSize::Done(s)) = self.folder_sizes.get(&p) {
                 let b = DirSize::bytes(*s, on_disk);
                 if self.entries[i].size != b {
-                    self.entries[i].size = b;
+                    Arc::make_mut(&mut self.entries)[i].size = b;
                     self.entries_gen += 1;
                     changed = true;
                 }
@@ -4231,10 +4058,15 @@ impl FolderView {
     }
 
     /// Re-sorts when measured folder sizes changed what a Size sort shows.
-    fn resort_for_sizes(&mut self, cx: &App) {
+    fn resort_for_sizes(&mut self, cx: &mut Context<Self>) {
         let on_disk = cx.global::<crate::settings::Settings>().folder_size_on_disk;
         if self.apply_dir_sizes(on_disk) && self.sort.key == SortKey::Size {
-            self.rebuild_visible();
+            // (a sort under way is left to finish: started over at every size that arrives it would never land)
+            if self.jobs.sorting() {
+                self.jobs.resort_again = true;
+            } else {
+                self.rebuild_visible(cx);
+            }
         }
     }
 
@@ -4610,6 +4442,9 @@ impl FolderView {
     fn on_row_right_down(&mut self, vi: usize, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
         window.focus(&self.focus, cx);
+        if self.painted_rows != self.rows_stamp() {
+            return;
+        }
         if let Some(&ei) = self.visible.get(vi) {
             if !self.selected.contains(&ei) {
                 self.select_only(vi);
@@ -5559,6 +5394,9 @@ impl FolderView {
                 .on_mouse_down(
                     MouseButton::Middle,
                     cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        if this.painted_rows != this.rows_stamp() {
+                            return;
+                        }
                         let Some(&ei) = this.visible.get(vi) else { return };
                         if this.entries[ei as usize].is_dir() {
                             if let Some(p) = this.path_of(ei) {
@@ -6390,6 +6228,7 @@ pub(crate) fn open_in_background(path: PathBuf, cx: &mut App) {
 
 impl Render for FolderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.painted_rows = self.rows_stamp();
         if std::mem::take(&mut self.pending_rename) {
             // Create the editor now, but focus it on the next frame: a focus target that is not
             // part of the frame being drawn gets dropped by GPUI.
@@ -7111,7 +6950,7 @@ impl FolderView {
         self.compare = looks;
         self.filter.only = only;
         if changed {
-            self.rebuild_visible();
+            self.rebuild_visible(cx);
         }
         cx.notify();
     }

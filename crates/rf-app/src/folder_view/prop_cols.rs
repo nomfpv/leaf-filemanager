@@ -158,7 +158,7 @@ type GroupKeys = (u64, Arc<Vec<(u32, String)>>);
 
 /// The groups of the entries before the last refresh, found again by name: the list keeps its groups
 /// (and the folded ones) while the new values are read.
-type Carry = (Arc<Vec<(u32, String)>>, HashMap<Arc<str>, u32>);
+type Carry = (Arc<Vec<(u32, String)>>, Arc<HashMap<Arc<str>, u32>>);
 
 struct PropGroup {
     name: Arc<str>,
@@ -664,7 +664,7 @@ impl FolderView {
                     self.sort = spec_of_property_sort(self.sort, s.dir);
                     // the order goes where the view keeps its sort, so every later filter or grouping uses it
                     self.sorted_cache = Some((self.sort, self.entries_gen, order));
-                    self.rebuild_visible();
+                    self.rebuild_visible(cx);
                 }
             }
             JobOutcome::Grouped(keys) => {
@@ -679,7 +679,7 @@ impl FolderView {
                     if first {
                         self.collapsed.clear();
                     }
-                    self.rebuild_visible();
+                    self.rebuild_visible(cx);
                 }
             }
         }
@@ -694,18 +694,20 @@ impl FolderView {
         .detach();
     }
 
-    /// The group of an entry for a grouping by a property (see `rebuild_visible`).
-    pub(super) fn props_group_key(&self, i: u32) -> (u32, String) {
+    /// The groups of a grouping by a property, as a function of an entry that another thread can call (see `rebuild_visible`).
+    pub(super) fn props_group_snapshot(&self) -> Box<dyn Fn(&[Entry], u32) -> (u32, String) + Send> {
         let none = || (u32::MAX, pc::UNSPECIFIED.to_string());
         match &self.props.group {
             Some(PropGroup { keys: Some((generation, keys)), .. }) if *generation == self.entries_gen => {
-                keys.get(i as usize).cloned().unwrap_or_else(none)
+                let keys = keys.clone();
+                Box::new(move |_, i| keys.get(i as usize).cloned().unwrap_or_else(none))
             }
             // entries replaced and the new groups not made yet: a file seen before keeps its group
             Some(PropGroup { carry: Some((old, by_name)), .. }) => {
-                self.entries.get(i as usize).and_then(|e| by_name.get(&e.name)).and_then(|&k| old.get(k as usize)).cloned().unwrap_or_else(none)
+                let (old, by_name) = (old.clone(), by_name.clone());
+                Box::new(move |es, i| es.get(i as usize).and_then(|e| by_name.get(&e.name)).and_then(|&k| old.get(k as usize)).cloned().unwrap_or_else(none))
             }
-            _ => none(),
+            _ => Box::new(move |_, _| none()),
         }
     }
 
@@ -718,7 +720,7 @@ impl FolderView {
             && keys.len() == self.entries.len()
         {
             let by_name = self.entries.iter().enumerate().map(|(i, e)| (e.name.clone(), i as u32)).collect();
-            g.carry = Some((keys.clone(), by_name));
+            g.carry = Some((keys.clone(), Arc::new(by_name)));
         }
     }
 
@@ -847,7 +849,7 @@ impl FolderView {
                 self.group = GroupBy::None;
             }
         }
-        self.rebuild_visible();
+        self.rebuild_visible(cx);
         cx.notify();
     }
 
@@ -937,7 +939,7 @@ struct JobInput {
     id: u64,
     purpose: Purpose,
     base: PathBuf,
-    entries: Vec<Entry>,
+    entries: Arc<Vec<Entry>>,
     name: Arc<str>,
     kind: PropKind,
     spec: SortSpec,
