@@ -167,7 +167,7 @@ Tags > | Tag
 Add to shelf | Inbox | Ctrl+Shift+S
 Context basket | ShoppingBasket
 -
-Open in terminal | SquareTerminal | Ctrl+Shift+`
+Open in terminal | SquareTerminal
 -
 Show more options > | Ellipsis
 
@@ -199,7 +199,7 @@ Context basket | ShoppingBasket
 Copy to other pane | CopyPlus | Shift+F5
 Move to other pane | MoveRight | Shift+F6
 -
-Open in terminal | SquareTerminal | Ctrl+Shift+`
+Open in terminal | SquareTerminal
 -
 Your actions > | Zap
 -
@@ -215,7 +215,7 @@ Copy path as > | ClipboardCopy
 Pin to sidebar | Pin
 -
 -
-Open in terminal | SquareTerminal | Ctrl+Shift+`
+Open in terminal | SquareTerminal
 -
 Show more options > | Ellipsis
 
