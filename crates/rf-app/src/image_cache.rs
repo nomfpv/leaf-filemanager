@@ -488,7 +488,8 @@ mod tests {
         assert!(!own_picture(&dir(0x2)), "a hidden folder is not a customised one");
         assert!(own_picture(&dir(0x1)), "read-only: how Explorer marks a folder with an icon of its own");
         assert!(own_picture(&dir(0x4)), "a system folder (Downloads, Documents)");
-        assert!(own_picture(&Entry::new("a.exe", EntryKind::File, 1, 0, 0, 0x20)));
+        // a program carries an icon of its own on Windows only
+        assert_eq!(own_picture(&Entry::new("a.exe", EntryKind::File, 1, 0, 0, 0x20)), cfg!(windows));
         assert!(!own_picture(&Entry::new("a.txt", EntryKind::File, 1, 0, 0, 0x21)), "a read-only document is still its kind's picture");
     }
     use std::collections::HashMap;

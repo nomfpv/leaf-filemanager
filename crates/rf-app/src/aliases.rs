@@ -117,14 +117,15 @@ pub fn edit_dialog(dir: PathBuf, window: &mut gpui_kit::Window, cx: &mut gpui_ki
 
 #[cfg(test)]
 mod tests {
+    use crate::test_paths::{os, osp};
     use super::*;
 
     #[test]
     fn resolves_names_and_sub_paths() {
-        let list = vec![("proje".to_string(), PathBuf::from(r"D:\İşler\Proje")), ("Ölçüm".to_string(), PathBuf::from(r"E:\data\"))];
-        assert_eq!(resolve_in("@proje", &list).as_deref(), Some(r"D:\İşler\Proje\"));
-        assert_eq!(resolve_in("@PROJE\\src/lib", &list).as_deref(), Some(r"D:\İşler\Proje\src\lib"));
-        assert_eq!(resolve_in(" @ölçüm\\", &list).as_deref(), Some(r"E:\data\"));
+        let list = vec![("proje".to_string(), osp(r"D:\İşler\Proje")), ("Ölçüm".to_string(), osp(r"E:\data\"))];
+        assert_eq!(resolve_in("@proje", &list).as_deref(), Some(os(r"D:\İşler\Proje\").as_str()));
+        assert_eq!(resolve_in("@PROJE\\src/lib", &list).as_deref(), Some(os(r"D:\İşler\Proje\src\lib").as_str()));
+        assert_eq!(resolve_in(" @ölçüm\\", &list).as_deref(), Some(os(r"E:\data\").as_str()));
         assert_eq!(resolve_in("@yok", &list), None);
         assert_eq!(resolve_in(r"C:\proje", &list), None);
         assert!(is_valid_name("iş"));

@@ -6906,7 +6906,7 @@ mod tests {
         assert!(tab_terminal_dir(&Location::Settings).is_none());
         let dir = std::env::temp_dir();
         assert_eq!(tab_terminal_dir(&Location::Path(dir.clone())), Some(dir));
-        assert!(tab_terminal_dir(&Location::Path(PathBuf::from(r"C:\Downloads\photos.zip\2024"))).is_none());
+        assert!(tab_terminal_dir(&Location::Path(osp(r"C:\Downloads\photos.zip\2024"))).is_none());
         assert!(tab_terminal_dir(&Location::Path(PathBuf::from("ftp://example.com/pub"))).is_none());
     }
 }
@@ -6914,15 +6914,16 @@ mod tests {
 #[cfg(test)]
 mod launch_tests {
     use super::{SELECT_PREFIX, parse_launch};
+    use crate::test_paths::{os, osp};
     use rf_core::Location;
     use std::path::PathBuf;
 
     #[test]
     fn select_messages() {
-        let (loc, sel) = parse_launch(&format!(r"{SELECT_PREFIX}C:\Klasör\rapor ü.txt"));
-        assert_eq!(loc, Location::Path(PathBuf::from(r"C:\Klasör")));
+        let (loc, sel) = parse_launch(&format!("{SELECT_PREFIX}{}", os(r"C:\Klasör\rapor ü.txt")));
+        assert_eq!(loc, Location::Path(osp(r"C:\Klasör")));
         assert_eq!(sel.as_deref(), Some("rapor ü.txt"));
-        assert_eq!(parse_launch(r"C:\Windows"), (Location::Path(PathBuf::from(r"C:\Windows")), None));
+        assert_eq!(parse_launch(&os(r"C:\Windows")), (Location::Path(osp(r"C:\Windows")), None));
         assert_eq!(parse_launch("  "), (Location::Home, None));
     }
 
@@ -7056,16 +7057,19 @@ mod named_session_tests {
 #[cfg(test)]
 mod hidden_places_tests {
     use super::visible_places;
+    use crate::test_paths::os;
     use crate::places::Pinned;
     use gpui_kit::assets::IconName as L;
 
     #[test]
     fn a_place_hidden_on_its_own_leaves_the_others() {
-        let place = |p: &str| Pinned { title: p.into(), path: p.into(), icon: L::Cloud };
+        let place = |p: &str| Pinned { title: p.into(), path: os(p).into(), icon: L::Cloud };
         let all = vec![place(r"C:\Users\user\OneDrive"), place(r"C:\Users\user\Proton Drive"), place(r"\wsl.localhost\Ubuntu")];
-        let shown = visible_places(all.clone(), &[r"c:\users\user\onedrive".into()]);
+        // (on Windows the case of a path does not matter)
+        let onedrive = if cfg!(windows) { r"c:\users\user\onedrive".to_string() } else { os(r"C:\Users\user\OneDrive") };
+        let shown = visible_places(all.clone(), &[onedrive]);
         let paths: Vec<_> = shown.iter().map(|p| p.path.to_string_lossy().into_owned()).collect();
-        assert_eq!(paths, [r"C:\Users\user\Proton Drive", r"\wsl.localhost\Ubuntu"], "the case of a path does not matter");
+        assert_eq!(paths, [os(r"C:\Users\user\Proton Drive"), os(r"\wsl.localhost\Ubuntu")], "only the hidden one is gone");
         assert_eq!(visible_places(all, &[]).len(), 3);
     }
 }

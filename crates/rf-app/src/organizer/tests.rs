@@ -3,6 +3,7 @@ use super::{Problem, Source, blank_rule, classify, editor, from_outcome, kind_la
 use rf_core::organize::store::RulesFile;
 use rf_core::organize::{Action, Condition, FileKind, ProtectedPaths};
 use std::path::{Path, PathBuf};
+use crate::test_paths::{os, osp};
 
 /// Every user-facing text of the engine and the runner (marked `T!("...")` / `tx("...")` there)
 /// is English, so nothing shows up in another language.
@@ -69,22 +70,23 @@ fn the_starter_is_the_downloads_to_pictures_example_and_is_not_saved() {
 #[test]
 fn rules_are_grouped_by_folder_whatever_the_spelling() {
     let mut f = RulesFile::default();
-    let mut a = blank_rule(PathBuf::from(r"C:\Users\user\Downloads"));
+    let mut a = blank_rule(osp(r"C:\Users\user\Downloads"));
     a.name = "a".into();
     f.add(a.clone());
-    a.folder = PathBuf::from(r"c:/users/user/DOWNLOADS/");
+    // (another spelling: a trailing separator, and on Windows other case and slashes)
+    a.folder = PathBuf::from(if cfg!(windows) { r"c:/users/user/DOWNLOADS/".to_string() } else { os(r"C:\Users\user\Downloads\") });
     a.name = "b".into();
     f.add(a.clone());
-    a.folder = PathBuf::from(r"C:\Users\user\Desktop");
+    a.folder = osp(r"C:\Users\user\Desktop");
     a.name = "c".into();
     f.add(a.clone());
-    a.folder = PathBuf::from(r"C:\Users\user\Downloads");
+    a.folder = osp(r"C:\Users\user\Downloads");
     a.name = "kapalı".into();
     a.enabled = false;
     f.add(a);
-    let names: Vec<String> = rules_of_folder(&f, Path::new(r"C:\USERS\USER\downloads")).into_iter().map(|r| r.name).collect();
+    let names: Vec<String> = rules_of_folder(&f, &if cfg!(windows) { PathBuf::from(r"C:\USERS\USER\downloads") } else { osp(r"C:\Users\user\Downloads") }).into_iter().map(|r| r.name).collect();
     assert_eq!(names, ["a", "b"], "same place spelled differently, switched-off rules left out");
-    assert!(rules_of_folder(&f, Path::new(r"C:\Users\user\Documents")).is_empty());
+    assert!(rules_of_folder(&f, &osp(r"C:\Users\user\Documents")).is_empty());
 }
 
 #[test]
@@ -213,7 +215,7 @@ fn a_junction_to_a_protected_place_is_refused_like_the_place_itself() {
     struct Cleanup(PathBuf, PathBuf);
     impl Drop for Cleanup {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir(&self.1); // (the junction itself, not what it points to)
+            let _ = std::fs::remove_dir(&self.1); // (the junction itself, not what it points to; a symlink goes with the folder)
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
@@ -224,8 +226,13 @@ fn a_junction_to_a_protected_place_is_refused_like_the_place_itself() {
     std::fs::write(real.join("a.jpg"), "x").unwrap();
     let link = base.join("kisayol");
     let _cleanup = Cleanup(base.clone(), link.clone());
-    let ok = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&real).stdout(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
-    assert!(ok, "mklink /J failed");
+    #[cfg(windows)]
+    {
+        let ok = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&real).stdout(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+        assert!(ok, "mklink /J failed");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &link).unwrap();
     let mut protected = ProtectedPaths::default();
     protected.app_dirs.push(real.clone());
     // the text of the path does not give it away ...
@@ -244,7 +251,7 @@ fn a_junction_to_a_protected_place_is_refused_like_the_place_itself() {
 #[test]
 fn skipped_files_are_named_by_reason() {
     use leaf_sys::organize::{Skip, Why};
-    let skip = |n: &str, why| Skip { path: PathBuf::from(format!(r"C:\x\{n}")), why };
+    let skip = |n: &str, why| Skip { path: osp(r"C:\x").join(n), why };
     let lines = super::skipped_lines(&[skip("a.zip", Why::InUse), skip("b.zip", Why::InUse), skip("c.txt", Why::Hidden), skip("d.zip", Why::InUse), skip("e.zip", Why::InUse), skip("f.zip", Why::InUse)]);
     assert_eq!(lines.len(), 2, "one line per reason: {lines:?}");
     assert!(lines[0].contains("a.zip, b.zip, d.zip +2"), "{lines:?}");

@@ -297,6 +297,7 @@ mod tests {
     use rf_core::openrules::OpenRule;
 
     use super::{exts_answer, rule_line};
+    use crate::test_paths::os;
 
     fn rule(exts: &[&str], programs: &[&str], double_click: bool) -> OpenRule {
         OpenRule { exts: exts.iter().map(|s| s.to_string()).collect(), programs: programs.iter().map(|s| s.to_string()).collect(), double_click }
@@ -318,8 +319,8 @@ mod tests {
     #[test]
     fn a_lists_line_says_what_a_double_click_does() {
         {
-            assert_eq!(rule_line(&rule(&["dll"], &[r"C:\t\dnSpy.exe", r"C:\t\ghidraRun.bat"], true)), "Double click: dnSpy");
-            assert!(rule_line(&rule(&["exe"], &[r"C:\t\ghidraRun.bat"], false)).starts_with("A double click opens with the system's default"));
+            assert_eq!(rule_line(&rule(&["dll"], &[&os(r"C:\t\dnSpy.exe"), &os(r"C:\t\ghidraRun.bat")], true)), "Double click: dnSpy");
+            assert!(rule_line(&rule(&["exe"], &[&os(r"C:\t\ghidraRun.bat")], false)).starts_with("A double click opens with the system's default"));
             assert!(rule_line(&rule(&["dll"], &[], true)).starts_with("No program yet"));
         }
     }

@@ -1415,6 +1415,7 @@ mod tests {
 
 #[cfg(test)]
 mod pick_tests {
+    use crate::test_paths::os;
     use std::collections::HashMap;
     use std::path::PathBuf;
 
@@ -1490,16 +1491,18 @@ mod pick_tests {
     #[test]
     fn the_item_the_picks_speak_for_most_becomes_the_first_row_whatever_its_kind() {
         let local = vec![app("Rapor Aracı", 840), app("Radyo", 830), web("ra")];
-        let files = vec![file("C:\\rapor.xlsx", 700), file("C:\\raf.txt", 650)];
+        let (rapor, raf) = (os(r"C:\rapor.xlsx"), os(r"C:\raf.txt"));
+        let files = vec![file(&rapor, 700), file(&raf, 650)];
+        let picked = files[0].target.key();
         // nothing learned: the sections in their order, as before
         let plain = merge_with(&HashMap::new(), local.clone(), files.clone());
         assert_eq!(plain.iter().map(|i| i.section).collect::<Vec<_>>(), [Section::Apps, Section::Apps, Section::Files, Section::Files, Section::Web]);
         // the file was opened for these letters: it is the first row, under a heading of its own, and the rest keeps its order
         let mut p = Picks::new();
-        note_pick(&mut p, "ra", "path:c:\\rapor.xlsx", NOW);
+        note_pick(&mut p, "ra", &picked, NOW);
         let got = merge_with(&pick_weights(&p, "ra", NOW), local.clone(), files.clone());
-        assert_eq!((got[0].title.as_str(), got[0].section), ("C:\\rapor.xlsx", Section::Best));
-        assert_eq!(got.iter().skip(1).map(|i| i.title.as_str()).collect::<Vec<_>>(), ["Rapor Aracı", "Radyo", "C:\\raf.txt", "ra"]);
+        assert_eq!((got[0].title.as_str(), got[0].section), (rapor.as_str(), Section::Best));
+        assert_eq!(got.iter().skip(1).map(|i| i.title.as_str()).collect::<Vec<_>>(), ["Rapor Aracı", "Radyo", raf.as_str(), "ra"]);
         // an app chosen more often for the same letters is the best match instead; there is only ever one
         note_pick(&mut p, "ra", "app:id-Radyo", NOW);
         note_pick(&mut p, "ra", "app:id-Radyo", NOW);

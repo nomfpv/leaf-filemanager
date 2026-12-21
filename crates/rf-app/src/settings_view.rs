@@ -4136,6 +4136,7 @@ mod hyperglass_tests {
     }
 
     #[test]
+    #[cfg(windows)] // (drive letters)
     fn hiding_and_showing_a_drive_keeps_the_letters_once_and_in_order() {
         let mut s = crate::settings::Settings::default();
         super::set_drive_hidden(&mut s, 'v', true);

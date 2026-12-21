@@ -252,10 +252,11 @@ mod tests {
     use std::path::Path;
 
     use super::{QuickCommand, valid_program};
+    use crate::test_paths::{os, osp};
 
     #[test]
     fn an_icon_only_command_does_not_require_a_button_label() {
-        let mut command: QuickCommand = serde_json::from_str(r#"{"program":"C:\\Tools\\update_all.bat","tooltip":"Update tools"}"#).unwrap();
+        let mut command: QuickCommand = serde_json::from_value(serde_json::json!({ "program": os(r"C:\Tools\update_all.bat"), "tooltip": "Update tools" })).unwrap();
         assert_eq!(command.button_label(), None);
         assert_eq!(command.name(), "update_all");
         assert_eq!(command.tooltip_text(), "Update tools");
@@ -266,15 +267,17 @@ mod tests {
 
     #[test]
     fn toolbar_accepts_environment_paths_and_commands_saved_before_icons() {
-        let command: QuickCommand = serde_json::from_str(r#"{"label":"Editor","program":"%SystemRoot%\\notepad.exe","arguments":"\"%sel%\""}"#).unwrap();
+        // a variable this system has
+        let (var, program) = if cfg!(windows) { ("SystemRoot", r"%SystemRoot%\notepad.exe") } else { ("HOME", "$HOME/notepad.exe") };
+        let command: QuickCommand = serde_json::from_value(serde_json::json!({ "label": "Editor", "program": program, "arguments": "\"%sel%\"" })).unwrap();
         assert!(valid_program(&command.program));
-        assert!(!valid_program(r"relative\tool.exe"));
+        assert!(!valid_program(&os(r"relative\tool.exe")));
         assert!(command.icon.is_none());
         assert_eq!(command.button_label(), Some("Editor"));
         assert_eq!(command.tooltip_text(), "Editor");
         assert!(!command.in_menu);
-        assert_eq!(command.icon_path(), Some(format!(r"{}\notepad.exe", std::env::var("SystemRoot").unwrap())));
-        let path = Path::new(r"C:\A folder\file.txt").to_path_buf();
+        assert_eq!(command.icon_path(), Some(format!("{}{}notepad.exe", std::env::var(var).unwrap(), std::path::MAIN_SEPARATOR)));
+        let path = osp(r"C:\A folder\file.txt");
         assert_eq!(command.arguments(None, std::slice::from_ref(&path)).unwrap(), (vec![path.into_os_string()], true));
     }
 

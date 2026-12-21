@@ -228,8 +228,10 @@ mod tests {
         assert_eq!(q(&[r"/select,C:\a b.txt", ""]), r#""/select,C:\a b.txt" """#);
         assert_eq!(q(&[]), "");
 
-        assert!(is_launcher(std::path::Path::new(r"C:\Users\user\AppData\Local\leaf-default-fm\leaf-open.exe"), None));
-        assert!(is_launcher(std::path::Path::new(r"C:\x\LEAF-OPEN.EXE"), None));
-        assert!(!is_launcher(std::path::Path::new(r"C:\x\leaf.exe"), None));
+        // (joined, so that the path is one on the system that runs the test)
+        let in_folder = |name: &str| std::path::Path::new("leaf-default-fm").join(name);
+        assert!(is_launcher(&in_folder("leaf-open.exe"), None));
+        assert!(is_launcher(&in_folder("LEAF-OPEN.EXE"), None));
+        assert!(!is_launcher(&in_folder("leaf.exe"), None));
     }
 }

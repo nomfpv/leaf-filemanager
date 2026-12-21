@@ -334,7 +334,9 @@ mod tests {
         let near = |c: gpui_kit::Hsla, a: f32| (c.a - a).abs() < 1e-6;
         // no glass yet (or never): the plain panel, dark 0x1C1C1E at 82 %, light 0xF5F5F7 at 86 %
         let (d, l) = (panel_fill(true, true), panel_fill(false, true));
-        assert!(near(d, 0.82) && near(l, 0.86));
+        // (opaque off Windows: there are no materials there, the plain panel is all there is)
+        let (want_d, want_l) = if cfg!(windows) { (0.82, 0.86) } else { (1.0, 1.0) };
+        assert!(near(d, want_d) && near(l, want_l));
         let (d, l) = (gpui_kit::Rgba::from(d), gpui_kit::Rgba::from(l));
         let ch = |v: u32| v as f32 / 255.0;
         for (got, want) in [(d.r, ch(0x1C)), (d.g, ch(0x1C)), (d.b, ch(0x1E)), (l.r, ch(0xF5)), (l.g, ch(0xF5)), (l.b, ch(0xF7))] {

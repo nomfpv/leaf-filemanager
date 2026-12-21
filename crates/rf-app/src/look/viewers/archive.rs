@@ -386,15 +386,16 @@ impl Render for ArchiveView {
 #[cfg(test)]
 mod tests {
     use super::{build_tree, rows, leaf_launch};
+    use crate::test_paths::os;
 
     #[test]
     fn archives_open_in_leaf_as_folder_or_selected() {
-        let zip = std::path::Path::new(r"C:\a b\x.zip");
-        assert_eq!(leaf_launch(zip), (r"C:\a b\x.zip".to_string(), r"C:\a b\x.zip".to_string()));
-        let gz = std::path::Path::new(r"C:\a\log.gz");
+        let zip = &crate::test_paths::osp(r"C:\a b\x.zip");
+        assert_eq!(leaf_launch(zip), (os(r"C:\a b\x.zip"), os(r"C:\a b\x.zip")));
+        let gz = &crate::test_paths::osp(r"C:\a\log.gz");
         let (msg, arg) = leaf_launch(gz);
-        assert_eq!(msg, format!("{}C:\\a\\log.gz", crate::workspace::SELECT_PREFIX));
-        assert_eq!(arg, r"/select,C:\a\log.gz");
+        assert_eq!(msg, format!("{}{}", crate::workspace::SELECT_PREFIX, os(r"C:\a\log.gz")));
+        assert_eq!(arg, format!("/select,{}", os(r"C:\a\log.gz")));
         // ileti leaf tarafında doğru çözülür
         assert_eq!(crate::workspace::parse_launch(&msg).1.as_deref(), Some("log.gz"));
     }

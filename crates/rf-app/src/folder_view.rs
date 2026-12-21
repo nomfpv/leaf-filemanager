@@ -7316,17 +7316,20 @@ fn valid_item_drop(sources: &[PathBuf], target: &std::path::Path, is_dir: bool) 
 #[cfg(test)]
 mod file_drop_tests {
     use super::valid_item_drop;
-    use std::path::{Path, PathBuf};
+    use crate::test_paths::osp;
+    use std::path::PathBuf;
 
     #[test]
     fn a_child_folder_or_program_accepts_a_file_but_never_itself() {
-        let file = PathBuf::from(r"C:\files\report.txt");
-        let folder = Path::new(r"C:\files\sub");
-        let program = Path::new(r"C:\files\sign.EXE");
+        let file = osp(r"C:\files\report.txt");
+        let folder = &osp(r"C:\files\sub");
+        let program = &osp(r"C:\files\sign.EXE");
         assert!(valid_item_drop(std::slice::from_ref(&file), folder, true));
         assert!(valid_item_drop(&[file], program, false));
         assert!(!valid_item_drop(&[folder.to_path_buf()], folder, true));
-        assert!(!valid_item_drop(&[PathBuf::from(r"c:\files\SIGN.exe")], program, false));
+        // itself, on Windows also when the case differs
+        let same = if cfg!(windows) { PathBuf::from(r"c:\files\SIGN.exe") } else { program.clone() };
+        assert!(!valid_item_drop(&[same], program, false));
     }
 }
 

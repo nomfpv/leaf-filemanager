@@ -322,16 +322,19 @@ fn folder_dialog(root: PathBuf, main: PathBuf, branch: String, existing: bool, m
 #[cfg(test)]
 mod tests {
     use super::{Worktree, current_of, default_folder};
-    use std::path::{Path, PathBuf};
+    use crate::test_paths::{os, osp};
+    use std::path::PathBuf;
 
     #[test]
     fn folder_and_membership() {
-        let main = Path::new("D:\\work\\app");
-        assert_eq!(default_folder(main, "feature/x"), Path::new("D:\\work").join("app-feature-x"));
+        let main = &osp(r"D:\work\app");
+        assert_eq!(default_folder(main, "feature/x"), osp(r"D:\work").join("app-feature-x"));
+        // (git writes forward slashes on Windows too)
+        let git = |p: &str| os(p).replace('\\', "/");
         let wt = |p: &str| Worktree { path: PathBuf::from(p), branch: None, head: String::new(), bare: false, locked: false, prunable: false };
-        let list = vec![wt("D:/work/app"), wt("D:/work/app/sub-wt")];
-        assert_eq!(current_of(&list, Path::new("d:\\work\\app\\src")), Some(0));
-        assert_eq!(current_of(&list, Path::new("D:\\work\\app\\sub-wt\\x")), Some(1));
-        assert_eq!(current_of(&list, Path::new("D:\\other")), None);
+        let list = vec![wt(&git(r"D:\work\app")), wt(&git(r"D:\work\app\sub-wt"))];
+        assert_eq!(current_of(&list, &if cfg!(windows) { PathBuf::from(r"d:\work\app\src") } else { osp(r"D:\work\app\src") }), Some(0));
+        assert_eq!(current_of(&list, &osp(r"D:\work\app\sub-wt\x")), Some(1));
+        assert_eq!(current_of(&list, &osp(r"D:\other")), None);
     }
 }

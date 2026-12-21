@@ -91,6 +91,7 @@ pub fn label_paths(path: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_paths::{os, osp};
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
@@ -156,12 +157,12 @@ mod tests {
 
     #[test]
     fn a_path_into_an_archive_still_splits() {
-        let disk = SlowDisk::new(0).with_file(r"C:\data\x.zip");
-        let got = archive_split(&disk, Path::new(r"C:\data\x.zip\in\a.txt"));
-        assert_eq!(got, Some((PathBuf::from(r"C:\data\x.zip"), PathBuf::from(r"in\a.txt"))));
+        let disk = SlowDisk::new(0).with_file(&os(r"C:\data\x.zip"));
+        let got = archive_split(&disk, &osp(r"C:\data\x.zip\in\a.txt"));
+        assert_eq!(got, Some((osp(r"C:\data\x.zip"), osp(r"in\a.txt"))));
         // the archive itself splits as its own root
-        let got = archive_split(&disk, Path::new(r"C:\data\x.zip"));
-        assert_eq!(got, Some((PathBuf::from(r"C:\data\x.zip"), PathBuf::new())));
+        let got = archive_split(&disk, &osp(r"C:\data\x.zip"));
+        assert_eq!(got, Some((osp(r"C:\data\x.zip"), PathBuf::new())));
     }
 
     #[test]
@@ -175,13 +176,13 @@ mod tests {
 
     #[test]
     fn the_names_alone_tell_what_may_hold_an_archive() {
-        assert!(!may_hold_archive(Path::new(r"\\wsl.localhost\Ubuntu\home\me")));
-        assert!(!may_hold_archive(Path::new(r"C:\")));
-        assert!(may_hold_archive(Path::new(r"C:\data\x.zip")));
-        assert!(may_hold_archive(Path::new(r"\\wsl.localhost\Ubuntu\home\me\x.tar.gz\inner")));
+        assert!(!may_hold_archive(&osp(r"\\wsl.localhost\Ubuntu\home\me")));
+        assert!(!may_hold_archive(&osp(r"C:\")));
+        assert!(may_hold_archive(&osp(r"C:\data\x.zip")));
+        assert!(may_hold_archive(&osp(r"\\wsl.localhost\Ubuntu\home\me\x.tar.gz\inner")));
         // a split set, by its name or (a bare `.001`) as a maybe
-        assert!(may_hold_archive(Path::new(r"C:\data\x.7z.001")));
-        assert!(may_hold_archive(Path::new(r"C:\data\backup.001\sub")));
+        assert!(may_hold_archive(&osp(r"C:\data\x.7z.001")));
+        assert!(may_hold_archive(&osp(r"C:\data\backup.001\sub")));
     }
 
     /// The answers did not change with the order of the questions: the same table through a copy of the first version.
@@ -264,10 +265,12 @@ mod tests {
 
     #[test]
     fn the_folders_a_breadcrumb_asks_for() {
-        let got = label_paths(Path::new(r"C:\Users\user"));
-        assert_eq!(got, vec![PathBuf::from("C:"), PathBuf::from(r"C:\Users"), PathBuf::from(r"C:\Users\user"), PathBuf::from(r"C:\")]);
-        let got = label_paths(Path::new(r"\\wsl.localhost\Ubuntu\home"));
-        assert!(got.contains(&PathBuf::from(r"\\wsl.localhost\Ubuntu\home")));
+        let got = label_paths(&osp(r"C:\Users\user"));
+        // the drive as the breadcrumb writes it and its root; elsewhere "C" is a folder in the root `/`
+        let (drive, root) = if cfg!(windows) { ("C:", r"C:\") } else { ("/C", "/") };
+        assert_eq!(got, vec![PathBuf::from(drive), osp(r"C:\Users"), osp(r"C:\Users\user"), PathBuf::from(root)]);
+        let got = label_paths(&osp(r"\\wsl.localhost\Ubuntu\home"));
+        assert!(got.contains(&osp(r"\\wsl.localhost\Ubuntu\home")));
         assert_eq!(label_paths(Path::new("")), Vec::<PathBuf>::new());
     }
 

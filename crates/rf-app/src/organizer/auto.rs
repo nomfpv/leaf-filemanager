@@ -315,6 +315,7 @@ fn retry_later(key: String, paths: Vec<PathBuf>, rescan: bool, after: Duration, 
 mod tests {
     // (not `use super::*`: gpui's own `test` attribute would come with it)
     use super::{Msg, Pending, wanted, wanted_and_missing};
+    use crate::test_paths::{os, osp};
     use rf_core::organize::store::RulesFile;
     use rf_core::organize::{Action, Condition, ProtectedPaths, Rule};
     use std::path::PathBuf;
@@ -341,18 +342,18 @@ mod tests {
     }
 
     fn prot() -> ProtectedPaths {
-        ProtectedPaths { user_profile: Some(PathBuf::from(r"C:\Users\user")), windows: Some(PathBuf::from(r"C:\Windows")), ..ProtectedPaths::default() }
+        ProtectedPaths { user_profile: Some(osp(r"C:\Users\user")), windows: Some(osp(r"C:\Windows")), ..ProtectedPaths::default() }
     }
 
     #[test]
     fn nothing_is_wanted_unless_the_master_switch_and_an_automatic_rule_say_so() {
         let yes = |_: &std::path::Path| true;
-        let rules = vec![rule(1, r"C:\Users\user\Downloads", true, false)];
+        let rules = vec![rule(1, &os(r"C:\Users\user\Downloads"), true, false)];
         assert!(wanted(&file(false, rules.clone()), &prot(), &yes).is_empty(), "master switch off");
         assert_eq!(wanted(&file(true, rules), &prot(), &yes).len(), 1);
-        assert!(wanted(&file(true, vec![rule(1, r"C:\Users\user\Downloads", false, false)]), &prot(), &yes).is_empty(), "no rule runs by itself");
+        assert!(wanted(&file(true, vec![rule(1, &os(r"C:\Users\user\Downloads"), false, false)]), &prot(), &yes).is_empty(), "no rule runs by itself");
         assert!(wanted(&file(true, vec![]), &prot(), &yes).is_empty());
-        let mut off = rule(1, r"C:\Users\user\Downloads", true, false);
+        let mut off = rule(1, &os(r"C:\Users\user\Downloads"), true, false);
         off.enabled = false;
         assert!(wanted(&file(true, vec![off]), &prot(), &yes).is_empty(), "a switched-off rule does not watch");
     }
@@ -362,15 +363,15 @@ mod tests {
         let yes = |_: &std::path::Path| true;
         let f = file(
             true,
-            vec![rule(1, r"C:\", true, false), rule(2, r"C:\Windows\Temp", true, false), rule(3, r"C:\Users\user", true, false), rule(4, "Downloads", true, false), rule(5, r"C:\Users\user\Desktop", true, false)],
+            vec![rule(1, if cfg!(windows) { r"C:\" } else { "/" }, true, false), rule(2, &os(r"C:\Windows\Temp"), true, false), rule(3, &os(r"C:\Users\user"), true, false), rule(4, "Downloads", true, false), rule(5, &os(r"C:\Users\user\Desktop"), true, false)],
         );
         let w = wanted(&f, &prot(), &yes);
-        assert_eq!(w.iter().map(|w| w.folder.to_string_lossy().into_owned()).collect::<Vec<_>>(), [r"C:\Users\user\Desktop"]);
+        assert_eq!(w.iter().map(|w| w.folder.to_string_lossy().into_owned()).collect::<Vec<_>>(), [os(r"C:\Users\user\Desktop")]);
         // a folder that is not there cannot be watched
         let no = |_: &std::path::Path| false;
         assert!(wanted(&f, &prot(), &no).is_empty());
         // an invalid rule (no destination)
-        let mut bad = rule(1, r"C:\Users\user\Downloads", true, false);
+        let mut bad = rule(1, &os(r"C:\Users\user\Downloads"), true, false);
         bad.action = Action::MoveTo { folder: PathBuf::new() };
         assert!(wanted(&file(true, vec![bad]), &prot(), &yes).is_empty());
     }
@@ -381,15 +382,15 @@ mod tests {
         let f = file(
             true,
             vec![
-                rule(1, r"C:\Users\user\Downloads", true, false),
-                rule(2, r"c:\users\user\downloads\", true, true),
-                rule(3, r"D:\Gelen", true, false),
-                rule(4, r"D:\Gelen", false, true),
+                rule(1, &os(r"C:\Users\user\Downloads"), true, false),
+                rule(2, &if cfg!(windows) { r"c:\users\user\downloads\".to_string() } else { os(r"C:\Users\user\Downloads\") }, true, true),
+                rule(3, &os(r"D:\Gelen"), true, false),
+                rule(4, &os(r"D:\Gelen"), false, true),
             ],
         );
         let w = wanted(&f, &prot(), &yes);
         assert_eq!(w.len(), 2);
-        assert_eq!(w.iter().map(|w| (w.key.as_str(), w.tree)).collect::<Vec<_>>(), [(r"c:\users\user\downloads", true), (r"d:\gelen", false)]);
+        assert_eq!(w.iter().map(|w| (w.key.as_str(), w.tree)).collect::<Vec<_>>(), if cfg!(windows) { [(r"c:\users\user\downloads", true), (r"d:\gelen", false)] } else { [("/C/Users/user/Downloads", true), ("/D/Gelen", false)] });
     }
 
     #[test]
@@ -397,7 +398,7 @@ mod tests {
         use rf_core::organize::{Cmp, TimeField};
         let yes = |_: &std::path::Path| true;
         let age = |cmp| Condition::Age { field: TimeField::Modified, cmp, days: 30 };
-        let mut old = rule(1, r"C:\Users\user\Downloads", true, false);
+        let mut old = rule(1, &os(r"C:\Users\user\Downloads"), true, false);
         old.conditions = vec![age(Cmp::Greater)];
         // files unpacked or copied in keep their old dates: the watcher must not take them for old files
         assert!(wanted(&file(true, vec![old.clone()]), &prot(), &yes).is_empty());
@@ -409,13 +410,13 @@ mod tests {
     #[test]
     fn a_folder_that_is_gone_is_reported_not_silently_dropped() {
         let no = |_: &std::path::Path| false;
-        let f = file(true, vec![rule(7, r"E:\Gelen", true, false), rule(8, r"C:\Windows\Temp", true, false)]);
+        let f = file(true, vec![rule(7, &os(r"E:\Gelen"), true, false), rule(8, &os(r"C:\Windows\Temp"), true, false)]);
         let (wants, missing) = wanted_and_missing(&f, &prot(), &no);
         assert!(wants.is_empty());
         // (the protected folder is refused for its own reason, not reported as missing)
         assert_eq!(missing, [(f.rules[0].id, "r7".to_string())]);
         // the master switch off: nothing is said either
-        let off = file(false, vec![rule(7, r"E:\Gelen", true, false)]);
+        let off = file(false, vec![rule(7, &os(r"E:\Gelen"), true, false)]);
         assert_eq!(wanted_and_missing(&off, &prot(), &no), (vec![], vec![]));
     }
 

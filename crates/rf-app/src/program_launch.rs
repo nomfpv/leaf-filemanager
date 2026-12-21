@@ -54,7 +54,8 @@ pub(crate) fn launch_error(error: anyhow::Error, window: &mut Window, cx: &mut A
     crate::prompt::notice(tx("Could not start the program"), error.to_string(), window, cx);
 }
 
-#[cfg(test)]
+// (a batch file and a .lnk shortcut)
+#[cfg(all(test, windows))]
 mod tests {
     use super::launch;
 
