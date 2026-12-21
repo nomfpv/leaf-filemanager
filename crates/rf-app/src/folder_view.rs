@@ -6314,6 +6314,10 @@ impl Render for FolderView {
         if self.view_mode == ViewMode::Details {
             self.refresh_auto_cols(window, cx);
         }
+        // the Trash page is made anew on each visit (back and forward too): its listing is not to be an old one
+        if !matches!(self.location(), Location::RecycleBin) {
+            self.recycle = None;
+        }
         let content = match self.location() {
             Location::Home => crate::home::render(self, &p, cx),
             Location::Settings => crate::settings_view::render(&p, window, cx, self.lens_owner, &self.settings_scroll),
@@ -6517,6 +6521,10 @@ impl Render for FolderView {
                         rv
                     }
                 };
+                // the list behind the page has no rows of its own: the keyboard goes on to the page
+                if self.focus.is_focused(window) {
+                    rv.read(cx).take_keyboard(window, cx);
+                }
                 div().size_full().child(rv).into_any_element()
             }
             _ => self.render_details(&p, cx),
