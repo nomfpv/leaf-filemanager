@@ -100,6 +100,18 @@ pub struct NamedSession {
     pub active: usize,
 }
 
+/// One more window of the saved session, beside the one `session_tabs` describes: written the same way, with where it stood
+/// (as `window` and `window_display`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionWindow {
+    pub tabs: Vec<String>,
+    pub panes: Vec<SessionPane>,
+    pub active: usize,
+    pub window: Option<[f32; 5]>,
+    pub display: Option<(String, [f32; 2])>,
+}
+
 /// The second pane of a tab in the saved session (issue 20: a window split in two came back with one pane, at the left pane's
 /// folder; only the left pane of each tab was written).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -583,6 +595,8 @@ pub struct Settings {
     /// The tabs of the last session that were split in two: the second pane of each (see [`SessionPane`]). A tab that is not named
     /// here had one pane.
     pub session_panes: Vec<SessionPane>,
+    /// The other windows that were open: they come back with the first one.
+    pub session_windows: Vec<SessionWindow>,
     /// Sessions saved by name (the tab strip's menu: "Save session…", "Open session").
     pub saved_sessions: Vec<NamedSession>,
     /// User pins. `None` = the default known folders.
@@ -1013,6 +1027,7 @@ impl Default for Settings {
             restore_session: true,
             session_tabs: Vec::new(),
             session_panes: Vec::new(),
+            session_windows: Vec::new(),
             session_active: 0,
             saved_sessions: Vec::new(),
             pinned: None,

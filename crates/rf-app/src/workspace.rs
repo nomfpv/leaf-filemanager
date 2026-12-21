@@ -561,9 +561,43 @@ pub fn save_all_sessions(cx: &mut App) {
     for (handle, ws) in list {
         let Some(ws) = ws.upgrade() else { continue };
         let _ = handle.update(cx, |_, window, cx| {
-            ws.update(cx, |w, cx| w.save_session(window, cx));
+            ws.update(cx, |w, cx| w.save_session(window, false, cx));
         });
     }
+}
+
+/// The session of every open window, the first opened first.
+#[derive(Default)]
+struct OpenSessions(Vec<(WindowId, WeakEntity<Workspace>, crate::settings::SessionWindow)>);
+impl Global for OpenSessions {}
+
+/// The windows' sessions in the settings: the first where the session of one window always was (an older leaf reads that), the
+/// others beside it. The first one's place is the window's saved place, so that the others do not come back on top of it.
+fn write_sessions(windows: &[crate::settings::SessionWindow], s: &mut crate::settings::Settings) {
+    let Some((first, rest)) = windows.split_first() else { return };
+    s.session_tabs = first.tabs.clone();
+    s.session_panes = first.panes.clone();
+    s.session_active = first.active;
+    s.session_windows = rest.to_vec();
+    if !rest.is_empty() && first.window.is_some() {
+        s.window = first.window;
+        s.window_display = first.display.clone();
+    }
+}
+
+/// Takes window `id`'s session into the settings. `leaving`: it is not to come back, unless no other window is open.
+fn keep_session(id: WindowId, ws: WeakEntity<Workspace>, session: crate::settings::SessionWindow, leaving: bool, cx: &mut App) {
+    let list = &mut cx.default_global::<OpenSessions>().0;
+    list.retain(|(i, w, _)| *i == id || w.upgrade().is_some());
+    match list.iter_mut().find(|(i, _, _)| *i == id) {
+        Some(entry) => entry.2 = session,
+        None => list.push((id, ws, session)),
+    }
+    if leaving && list.len() > 1 {
+        list.retain(|(i, _, _)| *i != id);
+    }
+    let all: Vec<_> = list.iter().map(|(_, _, s)| s.clone()).collect();
+    cx.update_global::<crate::settings::Settings, _>(|s, _| write_sessions(&all, s));
 }
 
 /// A saved session waiting for the window that opens it (`open_named_session` -> `Workspace::new`).
@@ -921,7 +955,7 @@ impl Workspace {
         let ws = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             if let Some(ws) = ws.upgrade() {
-                ws.update(cx, |w, cx| w.save_session(window, cx));
+                ws.update(cx, |w, cx| w.save_session(window, true, cx));
             }
             Self::release_preview_host(window);
             true
@@ -1022,7 +1056,8 @@ impl Workspace {
             // a saved session asked for by name (`open_named_session`): its tabs, its split panes, its active tab
             None if PENDING_NAMED.lock().unwrap().is_some() => {
                 let named = PENDING_NAMED.lock().unwrap().take().unwrap_or_default();
-                this.session_name = Some(named.name.clone());
+                // (the windows of the last session come this way too, without a name)
+                this.session_name = Some(named.name.clone()).filter(|n| !n.is_empty());
                 for t in &named.tabs {
                     this.open_tab(session_place(t), window, cx);
                 }
@@ -1045,6 +1080,18 @@ impl Workspace {
                 }
                 let a = prefs.session_active.min(this.tabs.len() - 1);
                 this.activate(a, window, cx);
+                // the other windows of that session, when this is the first window to open
+                let me = window.window_handle();
+                let alone = cx.default_global::<OpenWorkspaces>().0.iter().all(|(h, w)| *h == me || w.upgrade().is_none());
+                if alone {
+                    for w in prefs.session_windows.clone().into_iter().filter(|w| !w.tabs.is_empty()) {
+                        cx.defer(move |cx| {
+                            *PENDING_NAMED.lock().unwrap() = Some(crate::settings::NamedSession { name: String::new(), tabs: w.tabs, panes: w.panes, active: w.active });
+                            crate::open_session_window(w.window, w.display, cx);
+                            PENDING_NAMED.lock().unwrap().take();
+                        });
+                    }
+                }
             }
             None if prefs.startup == crate::settings::StartupPref::Pages && !prefs.startup_pages.is_empty() => {
                 for t in &prefs.startup_pages {
@@ -1073,23 +1120,28 @@ impl Workspace {
         self.active_tab().clone()
     }
 
-    fn save_session(&mut self, window: &Window, cx: &mut Context<Self>) {
+    /// Writes this window's session into the settings, beside the other windows'; `closing`: the window is going, so it leaves
+    /// the session unless it is the last one.
+    fn save_session(&mut self, window: &Window, closing: bool, cx: &mut Context<Self>) {
         let placement = MainPlacement::capture(window, cx);
         if let Some(placement) = &placement {
             cx.default_global::<MainPlacements>().0.insert(window.window_handle().window_id(), placement.clone());
+            let placement = placement.clone();
+            cx.update_global::<crate::settings::Settings, _>(|s, _| placement.apply(s));
         }
-        let (tabs, panes) = self.session_now(cx);
-        let active = self.active;
-        cx.update_global::<crate::settings::Settings, _>(|s, _| {
-            s.session_tabs = tabs;
-            s.session_panes = panes;
-            s.session_active = active;
-            if let Some(placement) = placement {
-                placement.apply(s);
-            }
-        });
+        let record = self.session_window(window, cx);
+        // (a window that only shows Settings, as the tray opens one, is not one to bring back)
+        let closing = closing || self.tabs.iter().all(|t| matches!(t.view().read(cx).location(), Location::Settings));
+        keep_session(window.window_handle().window_id(), cx.entity().downgrade(), record, closing, cx);
         // synchronous: the process is about to exit
         cx.global::<crate::settings::Settings>().save();
+    }
+
+    /// This window as the session keeps it, now.
+    fn session_window(&self, window: &Window, cx: &mut Context<Self>) -> crate::settings::SessionWindow {
+        let (tabs, panes) = self.session_now(cx);
+        let placement = cx.default_global::<MainPlacements>().0.get(&window.window_handle().window_id()).cloned();
+        crate::settings::SessionWindow { tabs, panes, active: self.active, window: placement.as_ref().map(|p| p.bounds), display: placement.and_then(|p| p.display) }
     }
 
     /// The tabs as the session keeps them, now ([`session_record`]).
@@ -1520,7 +1572,7 @@ impl Workspace {
         // the active index may stay the same while the tab under it changes: re-scroll
         self.tab_scrolled_to = None;
         if self.tabs.len() <= 1 {
-            self.save_session(window, cx);
+            self.save_session(window, true, cx);
             Self::release_preview_host(window);
             window.remove_window();
             return;
@@ -6190,13 +6242,11 @@ impl Render for Workspace {
         let key = session_key(&session, &panes);
         if key != self.last_session {
             self.last_session = key;
-            let active = self.active;
+            let record = self.session_window(window, cx);
+            let settings_only = self.tabs.iter().all(|t| matches!(t.view().read(cx).location(), Location::Settings));
+            let (id, me) = (window.window_handle().window_id(), cx.entity().downgrade());
             cx.defer(move |cx| {
-                cx.update_global::<crate::settings::Settings, _>(|s, _| {
-                    s.session_tabs = session;
-                    s.session_panes = panes;
-                    s.session_active = active;
-                });
+                keep_session(id, me, record, settings_only, cx);
                 let snapshot = cx.global::<crate::settings::Settings>().clone();
                 std::thread::spawn(move || snapshot.save());
             });
@@ -6991,6 +7041,25 @@ mod launch_tests {
         assert_ne!(session_key(&one.0, &one.1), session_key(&moved.0, &moved.1));
         assert_ne!(session_key(&one.0, &one.1), session_key(&closed.0, &closed.1));
         assert_eq!(session_key(&one.0, &one.1), session_key(&focus.0, &focus.1));
+    }
+
+    #[test]
+    fn two_windows_are_written_and_read_back_and_an_old_session_still_loads() {
+        use crate::settings::{SessionWindow, Settings};
+        let first = SessionWindow { tabs: vec!["one".into()], window: Some([10., 20., 800., 600., 0.]), ..Default::default() };
+        let second = SessionWindow { tabs: vec!["two".into(), String::new()], active: 1, window: Some([900., 20., 800., 600., 0.]), ..Default::default() };
+        let mut s = Settings::default();
+        super::write_sessions(&[first.clone(), second.clone()], &mut s);
+        let back: Settings = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.session_tabs, first.tabs);
+        assert_eq!(back.window, first.window);
+        assert_eq!(back.session_windows, [second]);
+        // one window left: the other one is gone from the file
+        super::write_sessions(&[first], &mut s);
+        assert!(s.session_windows.is_empty());
+        let old: Settings = toml::from_str("session_tabs = [\"a\"]\nsession_active = 0").unwrap();
+        assert_eq!(old.session_tabs, ["a"]);
+        assert!(old.session_windows.is_empty());
     }
 
     #[test]
