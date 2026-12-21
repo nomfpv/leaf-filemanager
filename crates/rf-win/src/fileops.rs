@@ -84,28 +84,32 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path) -> anyhow:
     if same_dir {
         flags |= FOF_RENAMEONCOLLISION.0 as u32;
     }
-    transfer_through_engine(kind, sources, dest_dir, flags, quiet_tracker())
+    transfer_through_engine(kind, sources, &[], dest_dir, flags, quiet_tracker())
 }
 
-/// The engine part of every transfer: `flags` as the caller wants them, `tracker` the one the sink reports to.
-fn transfer_through_engine(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, flags: u32, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
+/// The engine part of every transfer: `flags` as the caller wants them, `tracker` the one the sink reports to. `names`: the name
+/// each source gets at the destination (empty: its own).
+fn transfer_through_engine(kind: Transfer, sources: &[PathBuf], names: &[String], dest_dir: &Path, flags: u32, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     let op_kind = if kind == Transfer::Copy { Op::Copy } else { Op::Move };
     needs_shell(op_kind)?;
     refuse_shadowed(sources.iter().map(PathBuf::as_path).chain([dest_dir]))?;
     // folders that are there already are merged into, not made: an undo must never take one of them (copying into the items' own
     // folder makes new names, nothing to note)
-    let merged = if sources.iter().all(|s| s.parent() == Some(dest_dir)) { Default::default() } else { existing_folders(sources, dest_dir) };
+    let merged = if sources.iter().all(|s| s.parent() == Some(dest_dir)) { Default::default() } else { existing_folders(sources, names, dest_dir) };
+    let names = names.to_vec();
     let (results, before) = (tracker.clone(), tracker.results.lock().unwrap().len());
     let (sources, dest_dir) = (sources.to_vec(), dest_dir.to_path_buf());
     let r = engine(op_kind, move |life| {
         let op = new_op(flags)?;
         let dest = item(&dest_dir)?;
-        for s in &sources {
+        for (i, s) in sources.iter().enumerate() {
             let it = item(s)?;
+            let name = names.get(i).map(wide);
+            let name = name.as_ref().map_or(PCWSTR::null(), |w| PCWSTR(w.as_ptr()));
             unsafe {
                 match kind {
-                    Transfer::Copy => op.CopyItem(&it, &dest, PCWSTR::null(), None)?,
-                    Transfer::Move => op.MoveItem(&it, &dest, PCWSTR::null(), None)?,
+                    Transfer::Copy => op.CopyItem(&it, &dest, name, None)?,
+                    Transfer::Move => op.MoveItem(&it, &dest, name, None)?,
                 }
             }
         }
@@ -119,9 +123,13 @@ fn transfer_through_engine(kind: Transfer, sources: &[PathBuf], dest_dir: &Path,
 }
 
 /// The destination folders (lowercase) that already exist where `sources` will be merged into `dest_dir`.
-fn existing_folders(sources: &[PathBuf], dest_dir: &Path) -> std::collections::HashSet<String> {
+fn existing_folders(sources: &[PathBuf], names: &[String], dest_dir: &Path) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
-    let mut stack: Vec<(PathBuf, PathBuf)> = sources.iter().filter_map(|s| Some((s.clone(), dest_dir.join(s.file_name()?)))).collect();
+    let mut stack: Vec<(PathBuf, PathBuf)> = sources
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| Some((s.clone(), dest_dir.join(names.get(i).map(std::ffi::OsStr::new).or_else(|| s.file_name())?))))
+        .collect();
     while let Some((src, dst)) = stack.pop() {
         if !std::fs::metadata(verbatim(&dst)).is_ok_and(|m| m.is_dir()) {
             continue;
@@ -422,7 +430,14 @@ pub fn transfer_tracked(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tr
     if same_dir {
         flags |= FOF_RENAMEONCOLLISION.0 as u32;
     }
-    transfer_through_engine(kind, sources, dest_dir, flags, tracker)
+    transfer_through_engine(kind, sources, &[], dest_dir, flags, tracker)
+}
+
+/// [`transfer_tracked`] with a name of its own for each source. A name that turns out to be taken gets another one: nothing is
+/// ever replaced.
+pub(crate) fn transfer_named(kind: Transfer, sources: &[PathBuf], names: &[String], dest_dir: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
+    let flags = FOF_ALLOWUNDO.0 as u32 | FOF_NOCONFIRMMKDIR.0 as u32 | FOFX_ADDUNDORECORD.0 | FOF_SILENT.0 as u32 | FOF_RENAMEONCOLLISION.0 as u32;
+    transfer_through_engine(kind, sources, names, dest_dir, flags, tracker)
 }
 
 /// `delete` with in-app progress.
@@ -472,13 +487,35 @@ mod tests {
         std::fs::create_dir_all(d.join("src/A/old")).unwrap();
         std::fs::create_dir_all(d.join("src/A/new")).unwrap();
         std::fs::create_dir_all(d.join("dst/A/old")).unwrap();
-        let got = existing_folders(&[d.join("src/A")], &d.join("dst"));
+        let got = existing_folders(&[d.join("src/A")], &[], &d.join("dst"));
         let want = |p: &str| d.join("dst").join(p).to_string_lossy().to_lowercase();
         assert_eq!(got, [want("A"), d.join("dst").join("A").join("old").to_string_lossy().to_lowercase()].into_iter().collect());
         std::fs::write(d.join("r"), b"x").unwrap();
         assert!(shadowed(&d.join("r.")) && shadowed(&d.join("r ")));
         assert!(!shadowed(&d.join("r")) && !shadowed(&d.join("lonely.")));
         assert!(delete_flags(false) & FOF_WANTNUKEWARNING.0 as u32 != 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The shell gets the planned name, and a name taken after all is never replaced.
+    #[test]
+    fn a_named_copy_keeps_its_name_and_replaces_nothing() {
+        if guard::not_run_without_shell("fileops::tests::a_named_copy_keeps_its_name_and_replaces_nothing") {
+            return;
+        }
+        let d = scratch("named");
+        std::fs::create_dir_all(d.join("dst")).unwrap();
+        std::fs::write(d.join("f.txt"), b"new").unwrap();
+        std::fs::write(d.join("dst").join("f.txt"), b"keep").unwrap();
+        let t = quiet_tracker();
+        assert!(transfer_named(Transfer::Copy, &[d.join("f.txt")], &["f (2).txt".into()], &d.join("dst"), t.clone()).unwrap());
+        assert_eq!(std::fs::read(d.join("dst").join("f.txt")).unwrap(), b"keep");
+        assert_eq!(std::fs::read(d.join("dst").join("f (2).txt")).unwrap(), b"new");
+        std::fs::write(d.join("f.txt"), b"newer").unwrap();
+        assert!(transfer_named(Transfer::Copy, &[d.join("f.txt")], &["f (2).txt".into()], &d.join("dst"), t).unwrap());
+        assert_eq!(std::fs::read(d.join("dst").join("f (2).txt")).unwrap(), b"new");
+        assert_eq!(std::fs::read(d.join("dst").join("f.txt")).unwrap(), b"keep");
+        assert_eq!(std::fs::read_dir(d.join("dst")).unwrap().count(), 3);
         let _ = std::fs::remove_dir_all(&d);
     }
 

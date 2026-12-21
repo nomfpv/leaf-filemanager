@@ -616,7 +616,7 @@ fn run_job_inner(j: &Job, run: &Run) -> windows::core::Result<()> {
 pub struct Outcome {
     /// Only what really was done, never the plan.
     pub undo: Vec<(PathBuf, PathBuf)>,
-    /// Single files that failed here, and folders that could not be made: (source, destination folder).
+    /// Single files that failed here, and folders that could not be made: (source, planned destination).
     pub failed: Vec<(PathBuf, PathBuf)>,
     /// Top-level sources the shell should transfer whole.
     pub whole: Vec<PathBuf>,
@@ -754,13 +754,13 @@ fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, mut journal: Option<
         .into_inner()
         .unwrap()
         .into_iter()
-        .filter_map(|i| jobs[i].dst.parent().map(|d| (jobs[i].src.clone(), d.to_path_buf())))
+        .map(|i| (jobs[i].src.clone(), jobs[i].dst.clone()))
         .collect();
     let mut broken = None;
     for (d, e) in bad {
         let src = p.new_dirs.iter().find(|(_, x)| x == d).map(|(s, _)| s);
         match (src, d.parent()) {
-            (Some(s), Some(parent)) if s.file_name() == d.file_name() => failed.push((s.clone(), parent.to_path_buf())),
+            (Some(s), Some(_)) if s.file_name() == d.file_name() => failed.push((s.clone(), d.to_path_buf())),
             _ => {
                 broken.get_or_insert((d.to_path_buf(), e));
             }
@@ -885,21 +885,32 @@ fn finish_pairs(kind: Transfer, dest_dir: &Path, tracker: &Arc<Tracker>, out: Ou
     } else if !out.whole.is_empty() {
         ok &= absorb_no_shell(crate::fileops::transfer_tracked(kind, &out.whole, dest_dir, tracker.clone()), out.whole.len(), &mut left)?;
     }
-    // failed single files: one shell call per destination folder
-    let mut by_dir: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
-    for (f, d) in &out.failed {
-        match by_dir.iter_mut().find(|(x, _)| x == d) {
-            Some((_, v)) => v.push(f.clone()),
-            None => by_dir.push((d.clone(), vec![f.clone()])),
+    // failed single files: one shell call per destination folder, and a call apart for those planned under another name than
+    // their own ("keep both"): the shell gets that name, under the source's it could replace the very file that was to be kept
+    let mut by_dir: Vec<(PathBuf, bool, Vec<(PathBuf, String)>)> = Vec::new();
+    for (f, to) in &out.failed {
+        let (Some(d), Some(name)) = (to.parent(), to.file_name()) else { continue };
+        let renamed = f.file_name() != Some(name);
+        let name = name.to_string_lossy().into_owned();
+        // (a name the shell would cut short is not handed over)
+        if renamed && !tracker.own_engine_only && name.ends_with(['.', ' ']) {
+            left += 1;
+            ok = false;
+            continue;
+        }
+        match by_dir.iter_mut().find(|(x, r, _)| x == d && *r == renamed) {
+            Some((_, _, v)) => v.push((f.clone(), name)),
+            None => by_dir.push((d.to_path_buf(), renamed, vec![(f.clone(), name)])),
         }
     }
     if tracker.own_engine_only {
         by_dir.clear();
     }
-    for (d, fs) in by_dir {
+    for (d, renamed, items) in by_dir {
+        let (fs, names): (Vec<PathBuf>, Vec<String>) = items.into_iter().unzip();
         // (a tracker of its own: its progress is not the job's; what it did is undone like the rest)
         let t = Arc::new(Tracker::new(Box::new(|_, _, _| {}), tracker.cancel.clone()));
-        let r = crate::fileops::transfer_tracked(kind, &fs, &d, t.clone());
+        let r = if renamed { crate::fileops::transfer_named(kind, &fs, &names, &d, t.clone()) } else { crate::fileops::transfer_tracked(kind, &fs, &d, t.clone()) };
         let pairs = std::mem::take(&mut *t.results.lock().unwrap());
         // (inside a whole new folder the folder's own pair covers it)
         let covered = |to: &Path| out.undo.iter().any(|(_, d)| to.starts_with(d));
@@ -2202,7 +2213,7 @@ mod tests {
         let pair = (src.join("done.txt"), dst.join("done.txt"));
         let out = Outcome {
             undo: vec![pair.clone()],
-            failed: vec![(src.join("locked.txt"), dst.clone())],
+            failed: vec![(src.join("locked.txt"), dst.join("locked.txt"))],
             whole: vec![src.join("tree")],
             copied: vec![pair],
             src_dirs: Vec::new(),
