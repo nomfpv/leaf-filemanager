@@ -371,6 +371,10 @@ pub fn trash_tracked(paths: &[PathBuf], tracker: Arc<Tracker>) -> anyhow::Result
     let mut plan = Vec::new();
     let mut none = Vec::new();
     for p in paths {
+        // already gone (a stale selection, an undo after a rename): nothing to move, and no question about a trash
+        if std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            continue;
+        }
         match trash_for(p) {
             Some(t) => plan.push((p, t)),
             None => none.push(p.clone()),
@@ -701,6 +705,14 @@ mod tests {
         assert_eq!(std::fs::read_dir(t.info()).unwrap().count(), 0);
         assert_eq!(parse_info("[Trash Info]\nPath=sub/f%C3%BC.txt\nDeletionDate=2026-11-21T07:00:00\n", Some(Path::new("/media/usb"))).unwrap().0, PathBuf::from("/media/usb/sub/fü.txt"));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_item_that_is_gone_asks_no_question_about_a_trash() {
+        let gone = std::env::temp_dir().join(format!("leaf-unix-trash-gone-{}", std::process::id())).join("nothing");
+        let t = Arc::new(Tracker::new(Box::new(|_, _, _| {}), Default::default()));
+        assert!(trash_tracked(std::slice::from_ref(&gone), t.clone()).unwrap());
+        assert!(t.results.lock().unwrap().is_empty());
     }
 
     #[test]
