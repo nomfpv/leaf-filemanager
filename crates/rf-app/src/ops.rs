@@ -232,7 +232,7 @@ impl FolderView {
         shell
     }
 
-    pub fn copy_to_clipboard(&mut self, kind: Transfer, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn copy_to_clipboard(&mut self, kind: Transfer, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.location(), rf_core::Location::Shell { .. }) {
             // items of a phone: copied out with the shell's engine; cut becomes copy
             crate::shell_view::copy_items(cx, self.selection_shell());
@@ -254,6 +254,9 @@ impl FolderView {
         if in_archive {
             // items inside an archive: extract them (Status Center), then the copies go on
             // the clipboard; cut becomes copy
+            if kind == Transfer::Move {
+                crate::prompt::notice(t!("Cut"), t!("Items cannot be cut out of an archive. They are copied: the originals stay in the archive.").to_string(), window, cx);
+            }
             crate::archive_view::copy_items(cx, paths);
             return;
         }

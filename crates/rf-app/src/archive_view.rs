@@ -129,6 +129,17 @@ pub fn add_into(cx: &mut gpui_kit::App, archive: PathBuf, inner: PathBuf, source
     });
 }
 
+/// A move into an archive only adds to it: said, so that nobody deletes the "moved" files' only other copy by mistake.
+pub(crate) fn say_originals_stay(cx: &mut gpui_kit::App) {
+    let Some(w) = cx.active_window() else { return };
+    // (deferred: this may run inside that window's own update)
+    cx.defer(move |cx| {
+        let _ = w.update(cx, |_, window, cx| {
+            crate::prompt::notice(t!("Added to the archive"), t!("Moving into an archive copies: the originals stay where they are.").to_string(), window, cx);
+        });
+    });
+}
+
 /// F2 inside an archive: renames the entry (a folder renames everything below it).
 pub fn rename_inside(cx: &mut gpui_kit::App, archive: PathBuf, inner: String, new_name: String) {
     let title = format!("{} {} → {new_name}", t!("Renaming in archive:"), inner.rsplit('/').next().unwrap_or_default());
