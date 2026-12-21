@@ -345,7 +345,7 @@ fn scan(src: &Path, dst: &Path, bytes: &mut u64, conflicts: &mut Vec<Conflict>, 
 }
 
 /// Bytes of the regular files under `p` (no links followed).
-fn tree_bytes(p: &Path, cancel: &std::sync::atomic::AtomicBool) -> u64 {
+pub(crate) fn tree_bytes(p: &Path, cancel: &std::sync::atomic::AtomicBool) -> u64 {
     let Ok(m) = std::fs::symlink_metadata(p) else { return 0 };
     match kind(&m) {
         Kind::File => m.len(),
@@ -1270,10 +1270,11 @@ fn run(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracke
 
 /// Moves one item to `dst` (which must not exist) across devices, all or nothing: copied, fsynced and checked; when every part was
 /// copied, the source is removed; otherwise the partial copy is removed and the source stays whole. (The trash's "Move to home
-/// trash" and the restore of such an item.)
-pub(crate) fn move_across(src: &Path, dst: &Path) -> anyhow::Result<()> {
-    let tracker = Tracker::new(Box::new(|_, _, _| {}), Default::default());
-    let mut job = Job::new(&tracker, Verify::Quick, true, std::fs::symlink_metadata(src).ok().map(|m| m.dev()));
+/// trash" and the restore of such an item.) Progress, pause, cancel and the speed limit are `tracker`'s: `done` of `total` bytes
+/// came before this item.
+pub(crate) fn move_across(src: &Path, dst: &Path, tracker: &Tracker, done: u64, total: u64) -> anyhow::Result<()> {
+    let mut job = Job::new(tracker, Verify::Quick, true, std::fs::symlink_metadata(src).ok().map(|m| m.dev()));
+    (job.done, job.total) = (done, total);
     let mut copied = Copied::default();
     let r = copy_tree(&mut job, src, dst, Verify::Quick, &mut copied, false);
     if !matches!(r, Ok(true)) || job.failed_count > 0 || !job.skipped.is_empty() {

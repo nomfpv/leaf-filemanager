@@ -409,6 +409,11 @@ pub fn to_home_trash(paths: &[PathBuf], tracker: Arc<Tracker>) -> anyhow::Result
     ready(&t, dev)?;
     let total = paths.len() as u32;
     let mut failed = Vec::new();
+    // the bytes of everything, for one bar over the whole job
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let sizes: Vec<u64> = paths.iter().map(|p| crate::fastcopy::tree_bytes(p, &never)).collect();
+    let all: u64 = sizes.iter().sum();
+    let mut done = 0;
     for (i, p) in paths.iter().enumerate() {
         while tracker.paused.load(Ordering::Relaxed) && !tracker.cancel.load(Ordering::Relaxed) {
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -416,20 +421,23 @@ pub fn to_home_trash(paths: &[PathBuf], tracker: Arc<Tracker>) -> anyhow::Result
         if tracker.cancel.load(Ordering::Relaxed) {
             return Ok(false);
         }
-        (tracker.on_progress)(total, i as u32, p.file_name().map(|n| n.to_string_lossy().into_owned()));
         let mover = |from: &Path, to: &Path| -> io::Result<()> {
             if std::fs::symlink_metadata(to).is_ok() {
                 return Err(io::ErrorKind::AlreadyExists.into());
             }
-            crate::fastcopy::move_across(from, to).map_err(io::Error::other)
+            crate::fastcopy::move_across(from, to, &tracker, done, all).map_err(io::Error::other)
         };
-        match put_with(&t, p, &mover) {
+        let moved = put_with(&t, p, &mover);
+        done += sizes[i];
+        match moved {
             Ok((dst, warn)) => {
                 tracker.results.lock().unwrap().push((p.clone(), dst));
                 if let Some(e) = warn {
                     failed.push(format!("{}: moved to the trash, but some originals could not be removed: {e}", p.display()));
                 }
             }
+            // (cancelled in the middle of a copy: it was taken back, and nothing has failed)
+            Err(_) if tracker.cancel.load(Ordering::Relaxed) => return Ok(false),
             Err(e) => failed.push(format!("{}: {e}", p.display())),
         }
     }
@@ -498,7 +506,9 @@ fn restore_one(t: &Trash, at: &Path) -> anyhow::Result<PathBuf> {
     match crate::fileops::renameat2(at, &orig, libc::RENAME_NOREPLACE) {
         Ok(()) => {}
         // an item that came into the home trash from another device: copied back whole, then removed from the trash
-        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => crate::fastcopy::move_across(at, &orig)?,
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+            crate::fastcopy::move_across(at, &orig, &Tracker::new(Box::new(|_, _, _| {}), Default::default()), 0, 0)?
+        }
         Err(e) => anyhow::bail!("{}: {e}", orig.display()),
     }
     // (the item is back; a record that cannot be removed only leaves a hidden orphan)
