@@ -894,6 +894,7 @@ pub fn start_with_id(
                 }
                 if finished {
                     ops.ended_one();
+                    crate::workspace::files_changed(cx, &[]);
                     crate::transfer_view::release_retired(cx);
                     if ops.ops.iter().any(|o| o.id == id && matches!(o.phase, OpPhase::Failed(_))) && !ops.open {
                         ops.unseen_failure = true;

@@ -37,6 +37,7 @@ pub(crate) mod sort_ext;
 mod ghosts;
 
 mod update;
+mod virtual_rows;
 use update::*;
 /// Views and new listings made off the UI thread, and putting them in place.
 mod view_job;
@@ -545,6 +546,7 @@ pub struct FolderView {
     cursor: Option<usize>,
     /// Where the next right-click menu opens when a key asked for it (not at the pointer).
     pub(crate) menu_at: Option<Point<Pixels>>,
+    virtual_rows: virtual_rows::Virtual,
     /// A right-click on a row of a side column (Columns view): the folder gone to, the item, where the menu opens and until when
     /// it is worth opening. Shown once that folder is listed with the item selected.
     column_menu: Option<(PathBuf, String, Point<Pixels>, Instant)>,
@@ -820,6 +822,7 @@ impl FolderView {
             ghosts: HashSet::new(),
             cursor: None,
             menu_at: None,
+            virtual_rows: Default::default(),
             column_menu: None,
             anchor: None,
             pane_inactive: false,
@@ -1618,6 +1621,7 @@ impl FolderView {
     fn start_watch(&mut self, cx: &mut Context<Self>) {
         self._watch = None;
         self._watch_task = None;
+        self.watch_library(cx);
         if self.is_search() {
             return;
         }
@@ -3989,6 +3993,7 @@ impl FolderView {
             let names: Vec<String> = arrived.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
             let _ = this.update(cx, |v, cx| {
                 if v.current_dir().as_deref() == Some(dir.as_path()) {
+                    v.rows_added(&arrived, cx);
                     v.select_when_listed(names, cx);
                 }
             });

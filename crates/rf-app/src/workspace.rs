@@ -649,6 +649,22 @@ pub(crate) fn select_in_open_folder(file: &std::path::Path, cx: &mut App) -> boo
     false
 }
 
+/// leaf changed files (an operation ended; `moves`: what was renamed or moved): the lists no watcher patches look again.
+pub(crate) fn files_changed(cx: &mut App, moves: &[(PathBuf, PathBuf)]) {
+    let moves = moves.to_vec();
+    // (deferred: the caller may be inside a window's own update)
+    cx.defer(move |cx| {
+        let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
+        for (_, ws) in list {
+            let Some(ws) = ws.upgrade() else { continue };
+            let views: Vec<_> = ws.read(cx).tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
+            for v in views {
+                v.update(cx, |v, cx| v.files_changed(&moves, cx));
+            }
+        }
+    });
+}
+
 /// Selects what was just made (they share one folder) in the newest window showing that folder, as soon as it is listed.
 pub(crate) fn select_made(files: &[PathBuf], cx: &mut App) {
     let Some(dir) = files.first().and_then(|f| f.parent()) else { return };

@@ -728,6 +728,8 @@ impl FolderView {
                     crate::undo::push(crate::undo::UndoOp::Created { path: path.clone() });
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
                     let _ = this.update(cx, |v, cx| {
+                        // (search results and libraries are not read again: the new item gets its row)
+                        v.rows_added(std::slice::from_ref(&path), cx);
                         v.expect_new_item(name, cx);
                     });
                 }

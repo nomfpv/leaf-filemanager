@@ -299,6 +299,13 @@ impl FolderView {
         }));
     }
 
+    /// Puts new rows in place in a list of several folders (see `virtual_rows`).
+    pub(super) fn install_rows(&mut self, rows: super::virtual_rows::Rows, cx: &mut Context<Self>) {
+        self.soft_started = Instant::now();
+        self.parents = rows.parents;
+        self.install_swap(Swapped { entries: Arc::new(rows.entries), remap: rows.remap, sorted: None, view: None }, cx);
+    }
+
     fn install_swap(&mut self, new: Swapped, cx: &mut Context<Self>) {
         let (was_selected, applying) = (self.selected.len(), Instant::now());
         let view = new.view.filter(|v| v.spec == (self.filter.clone(), self.sort, self.group));
