@@ -87,7 +87,12 @@ fn handle(msg: Msg, cx: &mut App) {
                 LookManager::close(cx);
             } else {
                 super::system::app_source(cx);
-                super::system::show_filtered(p, ShowOpts::default(), cx);
+                if !super::system::show_filtered(p, ShowOpts::default(), cx) {
+                    // leaf took the request for an open window: say that none is, so the next Space opens
+                    std::thread::spawn(|| {
+                        let _ = leaf_sys::single_instance::send_to(&leaf_sys::single_instance::instance_name(), &ToApp::LookClosed.encode());
+                    });
+                }
             }
         }
         Msg::Follow(p) => {

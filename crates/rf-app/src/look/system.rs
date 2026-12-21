@@ -77,13 +77,14 @@ impl LookFilter {
     }
 }
 
-/// Süzgeçten geçerse gösterir.
-pub fn show_filtered(path: PathBuf, opts: ShowOpts, cx: &mut App) {
+/// Süzgeçten geçerse gösterir. false: the filter keeps this kind of file out, nothing was shown.
+pub fn show_filtered(path: PathBuf, opts: ShowOpts, cx: &mut App) -> bool {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if !LookFilter::from_settings(cx.global::<LookSettings>()).allows(&name) {
-        return;
+        return false;
     }
     LookManager::show(path, opts, cx);
+    true
 }
 
 /// Sistem geneli Hızlı Bakış: kanca ve Explorer'dan açılan önizlemenin kaynağı.
