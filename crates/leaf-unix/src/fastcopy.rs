@@ -1394,6 +1394,24 @@ fn run(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracke
     Ok(true)
 }
 
+/// [`move_across`] failed and the partial copy could not be taken away again: what is at `dst` is not the whole item.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct Partial(String);
+
+/// Gives the owner back the write and search bits of the folders of a copy that is to be removed: a finished folder has its
+/// original's mode, and one without the write bit cannot be emptied.
+fn make_removable(p: &Path) {
+    let Ok(m) = std::fs::symlink_metadata(p) else { return };
+    if !m.is_dir() {
+        return;
+    }
+    let _ = std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(m.mode() & 0o7777 | 0o700));
+    for e in std::fs::read_dir(p).into_iter().flatten().flatten() {
+        make_removable(&e.path());
+    }
+}
+
 /// Moves one item to `dst` (which must not exist) across devices, all or nothing: copied, fsynced and checked; when every part was
 /// copied, the source is removed; otherwise the partial copy is removed and the source stays whole. (The trash's "Move to home
 /// trash" and the restore of such an item.) Progress, pause, cancel and the speed limit are `tracker`'s: `done` of `total` bytes
@@ -1406,10 +1424,18 @@ pub(crate) fn move_across(src: &Path, dst: &Path, tracker: &Tracker, done: u64, 
     if !matches!(r, Ok(true)) || job.failed_count > 0 || !job.skipped.is_empty() {
         let theirs = matches!(&r, Err(e) if e.kind() == io::ErrorKind::AlreadyExists);
         if !theirs && std::fs::symlink_metadata(dst).is_ok() {
+            make_removable(dst);
             let _ = crate::fastdelete::remove_tree(dst);
         }
+        let why = match &r {
+            Err(e) => e.to_string(),
+            Ok(_) => [job.failed.join("; "), job.skipped.join(", ")].join(" "),
+        };
+        if !theirs && std::fs::symlink_metadata(dst).is_ok() {
+            return Err(Partial(format!("{}: not every part could be copied ({why}), and the partial copy is still at {}", src.display(), dst.display())).into());
+        }
         r?;
-        anyhow::bail!("{}: not every part could be copied ({})", src.display(), [job.failed.join("; "), job.skipped.join(", ")].join(" "));
+        anyhow::bail!("{}: not every part could be copied ({why})", src.display());
     }
     remove_copied(&mut job, &copied);
     anyhow::ensure!(job.failed_count == 0, "{}", job.failed.join("; "));

@@ -354,7 +354,8 @@ fn put_with(t: &Trash, path: &Path, mover: &dyn Fn(&Path, &Path) -> io::Result<(
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 let _ = std::fs::remove_file(&info);
             }
-            Err(e) if std::fs::symlink_metadata(&dst).is_ok() => return Ok((dst, Some(e))),
+            // (only a whole copy is a trashed item: a partial one that could not be removed gets no record)
+            Err(e) if std::fs::symlink_metadata(&dst).is_ok() && !e.get_ref().is_some_and(|i| i.is::<crate::fastcopy::Partial>()) => return Ok((dst, Some(e))),
             Err(e) => {
                 let _ = std::fs::remove_file(&info);
                 return Err(e);
@@ -425,12 +426,7 @@ pub fn to_home_trash(paths: &[PathBuf], tracker: Arc<Tracker>) -> anyhow::Result
         if tracker.cancel.load(Ordering::Relaxed) {
             return Ok(false);
         }
-        let mover = |from: &Path, to: &Path| -> io::Result<()> {
-            if std::fs::symlink_metadata(to).is_ok() {
-                return Err(io::ErrorKind::AlreadyExists.into());
-            }
-            crate::fastcopy::move_across(from, to, &tracker, done, all).map_err(io::Error::other)
-        };
+        let mover = |from: &Path, to: &Path| copy_into_trash(from, to, &tracker, done, all);
         let moved = put_with(&t, p, &mover);
         done += sizes[i];
         match moved {
@@ -448,6 +444,17 @@ pub fn to_home_trash(paths: &[PathBuf], tracker: Arc<Tracker>) -> anyhow::Result
     (tracker.on_progress)(total, total, None);
     anyhow::ensure!(failed.is_empty(), "{} item(s) could not be moved to the trash: {}", failed.len(), failed.join("; "));
     Ok(true)
+}
+
+/// The `mover` of [`put_with`] for an item of another device.
+fn copy_into_trash(from: &Path, to: &Path, tracker: &Tracker, done: u64, total: u64) -> io::Result<()> {
+    if std::fs::symlink_metadata(to).is_ok() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    crate::fastcopy::move_across(from, to, tracker, done, total).map_err(|e| match e.downcast::<crate::fastcopy::Partial>() {
+        Ok(partial) => io::Error::other(partial),
+        Err(e) => io::Error::other(e),
+    })
 }
 
 /// The items of one trash.
@@ -760,6 +767,30 @@ DeletionDate=2026-11-21T07:00:00
         assert_eq!(std::fs::read_dir(t.files()).unwrap().count(), 0);
         assert_eq!(std::fs::read_dir(t.info()).unwrap().count(), 0);
         assert_eq!(std::fs::read(outside.join("keep/a.txt")).unwrap(), b"mine", "the link's target survives");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_move_into_the_home_trash_leaves_no_partial_copy_and_no_record() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("leaf-unix-trash-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let d = root.join("stick/D");
+        std::fs::create_dir_all(d.join("ro")).unwrap();
+        std::fs::write(d.join("ro/a.txt"), b"a").unwrap();
+        // (a socket is not copied: the move fails, with the read-only folder already copied or still to come)
+        let _socket = std::os::unix::net::UnixListener::bind(d.join("s")).unwrap();
+        std::fs::set_permissions(d.join("ro"), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let t = Trash { dir: root.join("Trash"), top: None };
+        ready(&t, std::fs::metadata(&root).unwrap().dev()).unwrap();
+        let tracker = Tracker::new(Box::new(|_, _, _| {}), Default::default());
+        let mover = |from: &Path, to: &Path| copy_into_trash(from, to, &tracker, 0, 1);
+        let r = put_with(&t, &d, &mover);
+        std::fs::set_permissions(d.join("ro"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(r.is_err(), "nothing was trashed");
+        assert_eq!(std::fs::read_dir(t.files()).unwrap().count(), 0, "no partial copy");
+        assert_eq!(std::fs::read_dir(t.info()).unwrap().count(), 0, "no record");
+        assert_eq!(std::fs::read(d.join("ro/a.txt")).unwrap(), b"a");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
