@@ -386,7 +386,8 @@ impl FolderView {
         items.push(Item::action(t!("Refresh"), icon(L::RefreshCw), act(&me, |v, _, cx| v.refresh(cx))));
         let properties = act(&me, move |v, _, cx| if background { v.folder_properties(cx) } else { v.properties(cx) });
         items.push(Item::action(t!("Properties"), icon(L::Wrench), properties).hint("Alt+Enter"));
-        fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
+        let at = self.menu_point(window);
+        fluent_menu::show(Menu { quick: Vec::new(), items }, at, window, cx);
     }
 
     /// The background of a list that is not a folder (a tag's files): no new, paste or shell items, only the list's own view options.
@@ -398,7 +399,8 @@ impl FolderView {
             Item::sub(t!("View"), icon(L::LayoutGrid), layout_items(&me, self.view_mode, self.grid_style)),
             Item::sub(t!("Sort"), icon(L::ArrowUpDown), sort_items(&me, self.sort, self.sort_offers(cx))),
         ];
-        fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
+        let at = self.menu_point(window);
+        fluent_menu::show(Menu { quick: Vec::new(), items }, at, window, cx);
     }
 
     /// Opens our context menu for the selection (or the folder background) at the mouse.
@@ -415,7 +417,8 @@ impl FolderView {
             self.show_remote_menu(background, window, cx);
             return;
         }
-        let shift = leaf_sys::input::shift_down();
+        // (Shift+F10 holds Shift too: a menu asked for by key is ours, at the row)
+        let shift = leaf_sys::input::shift_down() && self.menu_at.is_none();
         if shift {
             // power users: the full classic Explorer menu (extended verbs)
             self.show_native_menu(background, cx);
@@ -443,7 +446,8 @@ impl FolderView {
             let ctx = crate::ext::CmdCtx { dir: Some(dir.clone()), selection: items.clone() };
             crate::ext::extend_menu(&mut menu, crate::ext::target_of(background, &items), &ctx);
         }
-        let menu_view = fluent_menu::show(menu, window.mouse_position(), window, cx);
+        let at = self.menu_point(window);
+        let menu_view = fluent_menu::show(menu, at, window, cx);
 
         // Shell items in the background: QueryContextMenu can take a second with slow extensions.
         let target = if background { ShellTarget::Background(dir.clone()) } else { ShellTarget::Items(items.clone()) };
@@ -1503,7 +1507,8 @@ impl FolderView {
             menu.items.push(Item::Separator);
             menu.items.push(Item::action(t!("Refresh"), icon(L::RotateCw), act(&me, |v, _, cx| v.refresh(cx))).hint("Ctrl+R"));
         }
-        let menu_view = fluent_menu::show(menu, window.mouse_position(), window, cx);
+        let at = self.menu_point(window);
+        let menu_view = fluent_menu::show(menu, at, window, cx);
         let target = match items.as_slice() {
             [] => ShellTarget::Background(PathBuf::from(&parsing)),
             [one] => ShellTarget::One(one.clone()),

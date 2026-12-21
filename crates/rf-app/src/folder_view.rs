@@ -543,6 +543,8 @@ pub struct FolderView {
     /// Names of rows an extension asked to keep painted after the file went (greyed, not clickable, see `ext::keep_for`).
     ghosts: HashSet<Arc<str>>,
     cursor: Option<usize>,
+    /// Where the next right-click menu opens when a key asked for it (not at the pointer).
+    pub(crate) menu_at: Option<Point<Pixels>>,
     anchor: Option<usize>,
     /// The other pane of a split tab has the focus: the selection here is drawn in the neutral colour (set by the workspace).
     pub pane_inactive: bool,
@@ -814,6 +816,7 @@ impl FolderView {
             ext_prev: None,
             ghosts: HashSet::new(),
             cursor: None,
+            menu_at: None,
             anchor: None,
             pane_inactive: false,
             kind_at: None,
@@ -4461,6 +4464,39 @@ impl FolderView {
         }
     }
 
+    /// Where a menu opens: where a key put it, else at the pointer.
+    pub(crate) fn menu_point(&mut self, window: &Window) -> Point<Pixels> {
+        self.menu_at.take().unwrap_or_else(|| window.mouse_position())
+    }
+
+    /// The spot just under the cursor's row (without a selection: the list's top left), for the Menu key and Shift+F10, as in
+    /// Explorer. `None` where the list's place is not known (columns view, nothing drawn): then at the pointer.
+    fn keyboard_menu_point(&mut self) -> Option<Point<Pixels>> {
+        if self.view_mode == ViewMode::Columns {
+            return None;
+        }
+        let (bounds, offset) = {
+            let state = self.scroll.0.borrow();
+            (state.base_handle.bounds(), state.base_handle.offset())
+        };
+        if bounds.size.height <= px(0.) {
+            return None;
+        }
+        let Some(vi) = self.cursor.filter(|&c| !self.selected.is_empty() && c < self.visible.len()) else {
+            return Some(bounds.origin + point(px(40.), px(20.)));
+        };
+        let (line, height, x) = if self.view_mode == ViewMode::Grid {
+            let cols = self.grid_cols.max(1);
+            let height = if self.grid_grouped() { self.grid_slices().1 } else { self.grid_row_h() };
+            let tile = bounds.size.width / cols as f32;
+            (self.grid_line_of(vi), height, tile * (vi % cols) as f32 + px(20.))
+        } else {
+            (self.list_row(vi), self.row_h(), px(40.))
+        };
+        let y = (offset.y + height * (line + 1) as f32).clamp(px(0.), bounds.size.height);
+        Some(bounds.origin + point(x, y))
+    }
+
     fn on_row_right_down(&mut self, vi: usize, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
         window.focus(&self.focus, cx);
@@ -6657,13 +6693,7 @@ impl Render for FolderView {
                     this.delete_selected(true, w, cx)
                 }
             }))
-            .on_action(cx.listener(|this, _: &RenameItem, window, cx| {
-                if this.selected.len() > 1 {
-                    cx.emit(FolderEvent::BulkRename(this.selection_paths()));
-                } else {
-                    this.begin_rename(window, cx)
-                }
-            }))
+            .on_action(cx.listener(|this, _: &RenameItem, window, cx| this.rename_selection(window, cx)))
             .on_action(cx.listener(|this, _: &NewFolder, _, cx| this.create_new(true, cx)))
             .on_action(cx.listener(|this, _: &NewTextFile, _, cx| this.create_new(false, cx)))
             .on_action(cx.listener(|this, _: &CopyPath, _, cx| this.copy_path(cx)))
@@ -6750,7 +6780,9 @@ impl Render for FolderView {
             }))
             .on_action(cx.listener(|this, _: &ShowContextMenu, window, cx| {
                 let bg = this.selected.is_empty();
-                this.show_context_menu(bg, window, cx)
+                this.menu_at = this.keyboard_menu_point();
+                this.show_context_menu(bg, window, cx);
+                this.menu_at = None;
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_typeahead(ev, cx)))
             .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _, cx| this.on_key_up(ev, cx)))
