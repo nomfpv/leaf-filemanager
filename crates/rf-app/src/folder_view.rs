@@ -1153,7 +1153,7 @@ impl FolderView {
                     .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, is_dir, &p))
                     .when_some(self.remote_drop_target(ei), |d, to| remote_drop_row(d, to, cx.entity().downgrade(), &p))
                     .when_some(self.drag_out_value(ei, cx), drag_out_row)
-                    .when_some(self.remote_drag_value(ei, cx), |d, val| d.on_drag(val, |d: &crate::remote::RemoteDrag, _, _, cx| cx.new(|_| d.clone())))
+                    .when_some(self.remote_drag_value(ei, cx), |d, val| d.on_drag(val, |d: &crate::remote::RemoteDrag, _, _, cx| cx.new(|_| RemoteChip(d.clone()))))
                     // Settings → "Select files and folders on hover"
                     .when(hover_select, |d| d.on_hover(cx.listener(move |this, on: &bool, _, cx| this.hover_row(vi, *on, cx))))
                     .into_any_element(),
@@ -3433,7 +3433,7 @@ impl FolderView {
                     .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, e.is_dir(), &p))
                 .when_some(self.remote_drop_target(ei), |d, to| remote_drop_row(d, to, cx.entity().downgrade(), &p))
                     .when_some(self.drag_out_value(ei, cx), drag_out_row)
-                    .when_some(self.remote_drag_value(ei, cx), |d, val| d.on_drag(val, |d: &crate::remote::RemoteDrag, _, _, cx| cx.new(|_| d.clone())))
+                    .when_some(self.remote_drag_value(ei, cx), |d, val| d.on_drag(val, |d: &crate::remote::RemoteDrag, _, _, cx| cx.new(|_| RemoteChip(d.clone()))))
                     // Settings → "Select files and folders on hover"; in a sliced row also the tile's fill (`grid_hover`)
                     .when(hover_select || part.is_some(), |d| {
                         let sliced = part.is_some();
@@ -5411,7 +5411,7 @@ impl FolderView {
                 .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, e.is_dir(), &p))
                 .when_some(self.remote_drop_target(ei), |d, to| remote_drop_row(d, to, cx.entity().downgrade(), &p))
                 .when_some(self.drag_out_value(ei, cx), drag_out_row)
-                .when_some(self.remote_drag_value(ei, cx), |d, val| d.on_drag(val, |d: &crate::remote::RemoteDrag, _, _, cx| cx.new(|_| d.clone())))
+                .when_some(self.remote_drag_value(ei, cx), |d, val| d.on_drag(val, |d: &crate::remote::RemoteDrag, _, _, cx| cx.new(|_| RemoteChip(d.clone()))))
                 .on_mouse_down(
                     MouseButton::Middle,
                     cx.listener(move |this, _: &MouseDownEvent, _, cx| {
@@ -5845,14 +5845,21 @@ impl FolderView {
                     }))
                     // items dragged from a folder on a server: downloaded into this local folder; onto a folder on a server,
                     // moved within the same server, copied from another one
-                    .on_drop(cx.listener(|this, d: &crate::remote::RemoteDrag, _, cx| {
+                    .on_drag_move::<crate::remote::RemoteDrag>(cx.listener(|this, ev: &DragMoveEvent<crate::remote::RemoteDrag>, window, cx| {
+                        if ev.bounds.contains(&ev.event.position) {
+                            let moves = this.download_dir().is_none()
+                                && this.remote_writable_dir().is_some_and(|dir| drag_moves(&ev.drag(cx).0, &dir, window.modifiers().control));
+                            say_drag(ev.event.position, moves);
+                        }
+                    }))
+                    .on_drop(cx.listener(|this, d: &crate::remote::RemoteDrag, window, cx| {
                         if let Some(dir) = this.download_dir() {
                             let after = this.select_arrived(dir.clone(), cx);
                             crate::remote::download(cx, d.0.clone(), dir, Some(after));
                         } else if let Some(dir) = this.remote_writable_dir() {
-                            let same = d.0.iter().all(|(v, _)| v.scheme() == dir.scheme() && v.authority() == dir.authority());
+                            let mv = drag_moves(&d.0, &dir, window.modifiers().control);
                             let after = crate::remote::refresh_when_done(cx.entity().downgrade());
-                            crate::remote::transfer(cx, d.0.clone(), dir, same, Some(after));
+                            crate::remote::transfer(cx, d.0.clone(), dir, mv, Some(after));
                         }
                     }))
                     .child(body)
@@ -7082,11 +7089,41 @@ fn left_still_held(ev: &MouseMoveEvent) -> bool {
     }
 }
 
+thread_local! {
+    /// What the drop target under the pointer will do with dragged server items: where the pointer was, and whether it moves.
+    static DRAG_SAYS: std::cell::Cell<Option<(Point<Pixels>, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+fn say_drag(at: Point<Pixels>, moves: bool) {
+    DRAG_SAYS.set(Some((at, moves)));
+}
+
+/// What follows the pointer while server items are dragged: their chip, and "Move" or "Copy" over a list that will take them.
+/// (Said in the chip, not by the pointer: the toolkit has no copy pointer on Windows.)
+struct RemoteChip(crate::remote::RemoteDrag);
+
+impl Render for RemoteChip {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::for_window(window);
+        let label = match self.0.0.as_slice() {
+            [(v, _)] => v.name().to_string(),
+            items => crate::i18n::items(items.len()),
+        };
+        // (only what was said for where the pointer is now: over anything else nothing is claimed)
+        let what = DRAG_SAYS.get().filter(|(at, _)| *at == window.mouse_position()).map(|(_, moves)| if moves { t!("Move") } else { t!("Copy") });
+        let label = match what {
+            Some(what) => format!("{what}: {label}"),
+            None => label,
+        };
+        div().px_3().py_1p5().rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(p.accent).text_sm().text_color(p.text).child(label)
+    }
+}
+
 /// A folder row in a folder on a server: files of this PC are uploaded into it, items of a server are moved or copied into
 /// it. Highlighted like a local folder row.
 fn remote_drop_row(row: Stateful<Div>, to: rf_core::vpath::VPath, view: WeakEntity<FolderView>, p: &Palette) -> Stateful<Div> {
     let (color, border) = (p.selection, p.accent);
-    let (hover, over, dest) = (to.clone(), view.clone(), to.clone());
+    let (hover, over, dest, to_move) = (to.clone(), view.clone(), to.clone(), to.clone());
     row.drag_over::<ExternalPaths>(move |s, paths, _, _| if paths.paths().is_empty() { s } else { s.bg(color).border_1().border_color(border) })
         .on_drag_move::<ExternalPaths>(|ev, _, _| {
             if ev.bounds.contains(&ev.event.position) {
@@ -7097,6 +7134,14 @@ fn remote_drop_row(row: Stateful<Div>, to: rf_core::vpath::VPath, view: WeakEnti
             if !paths.paths().is_empty() {
                 let after = crate::remote::refresh_when_done(over.clone());
                 crate::remote::upload(cx, paths.paths().to_vec(), to.clone(), Some(after));
+            }
+        })
+        .on_drag_move::<crate::remote::RemoteDrag>({
+            let to = to_move;
+            move |ev, window, cx| {
+                if ev.bounds.contains(&ev.event.position) && drops_into(&ev.drag(cx).0, &to) {
+                    say_drag(ev.event.position, drag_moves(&ev.drag(cx).0, &to, window.modifiers().control));
+                }
             }
         })
         .drag_over::<crate::remote::RemoteDrag>(move |s, d, _, _| if drops_into(&d.0, &hover) { s.bg(color).border_1().border_color(border) } else { s })

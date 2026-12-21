@@ -230,7 +230,7 @@ pub(super) fn enter_targets(cursor: Option<usize>, visible: &[u32], selected: &H
 mod tests {
     // (not `use super::super::*`: that brings gpui's `test` attribute macro into scope and #[test] then loops)
     use super::super::{GroupBy, compute_view};
-    use super::{Carried, GONE, Patched, Stamp, carried, enter_targets, patch_entries, patch_order, pick, remap_by_name, row_of, starts_with_folded};
+    use super::{Carried, GONE, Patched, Stamp, carried, drag_moves, drops_into, enter_targets, patch_entries, patch_order, pick, remap_by_name, row_of, starts_with_folded};
     use rf_core::entry::Filter;
     use rf_core::{Entry, EntryKind, SortKey, SortSpec};
     use std::collections::HashSet;
@@ -338,6 +338,19 @@ mod tests {
         assert_eq!(carried(true, 100_000, false, false), Carried::Nothing);
         assert_eq!(carried(false, 100_000, false, false), Carried::One);
         assert_eq!(carried(true, 3, false, false), Carried::Selection);
+    }
+
+    #[test]
+    fn a_drag_on_a_server_moves_only_within_it_and_never_into_itself() {
+        let at = |s: &str| rf_core::vpath::VPath::parse(s).unwrap();
+        let items = [(at("sftp://me@one/home/a"), true)];
+        assert!(drag_moves(&items, &at("sftp://me@one/srv"), false));
+        assert!(!drag_moves(&items, &at("sftp://me@one/srv"), true), "Ctrl copies");
+        assert!(!drag_moves(&items, &at("sftp://me@two/srv"), false), "another server");
+        assert!(drops_into(&items, &at("sftp://me@one/home/b")));
+        assert!(!drops_into(&items, &at("sftp://me@one/home/a")));
+        assert!(!drops_into(&items, &at("sftp://me@one/home/a/sub")));
+        assert!(!drops_into(&[], &at("sftp://me@one/srv")));
     }
 
     #[test]
