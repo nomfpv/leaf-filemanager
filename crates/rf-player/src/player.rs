@@ -51,6 +51,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Runs one of the player's threads: a panic on the file's data stops playback instead of leaving the picture frozen while
+/// the sound goes on.
+fn guarded(s: &Shared, work: impl FnOnce()) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
+        let mut c = lock(&s.ctl);
+        c.playing = false;
+        c.ended = true;
+    }
+}
+
 pub struct Player {
     shared: Arc<Shared>,
     threads: Vec<JoinHandle<()>>,
@@ -71,10 +81,10 @@ impl Player {
         let mut threads = Vec::new();
         if info.has_video() {
             let (s, m) = (shared.clone(), media.clone());
-            threads.push(std::thread::Builder::new().name("player-video".into()).spawn(move || video_loop(&s, &m)).expect("player video thread"));
+            threads.push(std::thread::Builder::new().name("player-video".into()).spawn(move || guarded(&s, || video_loop(&s, &m))).expect("player video thread"));
         }
         let s = shared.clone();
-        threads.push(std::thread::Builder::new().name("player-clock".into()).spawn(move || clock_loop(&s, &media, sink)).expect("player clock thread"));
+        threads.push(std::thread::Builder::new().name("player-clock".into()).spawn(move || guarded(&s, || clock_loop(&s, &media, sink))).expect("player clock thread"));
         Player { shared, threads }
     }
 

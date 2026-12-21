@@ -189,7 +189,7 @@ impl rarchive::Sink for DiskSink<'_> {
         }
         let wanted = self.sh.dest.join(&rel);
         // one member's name is the trouble: it is left out, the others go on
-        let leave_out = || {
+        let leave_out = || -> io::Result<bool> {
             self.sh.stats.lock().unwrap().rejected.push(name.clone());
             Ok(false)
         };
@@ -313,7 +313,9 @@ pub(crate) fn extract(
         let (tx, rx) = std::sync::mpsc::channel();
         let (a, sh) = (&a, &sh);
         s.spawn(move || {
-            let r = a.extract_parallel(rarchive::threads(), || DiskSink { sh, open: None });
+            // (a panicking decoder ends the extraction as failed; the sinks remove their unfinished files)
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a.extract_parallel(rarchive::threads(), || DiskSink { sh, open: None })))
+                .unwrap_or(Err(rarchive::Error::Corrupt("the archive couldn't be decoded")));
             let _ = tx.send(r);
         });
         loop {

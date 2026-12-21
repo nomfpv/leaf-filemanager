@@ -210,7 +210,7 @@ impl ArchiveView {
         let p = path.clone();
         let opts = crate::archive_view::options(&path);
         // the tree is built off the UI thread too (hundreds of thousands of entries take a while)
-        let task = cx.background_spawn(async move { rf_archive::list_with(&p, &opts).map(|list| build_tree(&list)) });
+        let task = cx.background_spawn(async move { crate::guarded_result(|| rf_archive::list_with(&p, &opts).map(|list| build_tree(&list))) });
         let task = cx.spawn(async move |this, cx| {
             let r = task.await;
             let _ = this.update(cx, |v, cx| {

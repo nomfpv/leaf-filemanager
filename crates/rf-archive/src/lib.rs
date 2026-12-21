@@ -936,6 +936,8 @@ impl<'a> Extractor<'a> {
             self.stats.renamed += 1;
         }
         self.emit(display, true);
+        // (a panic in a decoder: the half-written file goes too)
+        let mut partial = Partial(Some(&target));
         let res = (|| -> Result<u64> {
             let mut w = BufWriter::with_capacity(CHUNK, &mut file);
             let mut n = 0u64;
@@ -964,16 +966,28 @@ impl<'a> Extractor<'a> {
             Ok(n)
         })();
         drop(file);
+        if res.is_ok() {
+            partial.0 = None;
+        }
+        drop(partial);
         match res {
             Ok(n) => {
                 self.stats.files += 1;
                 self.stats.bytes += n;
                 Ok(())
             }
-            Err(e) => {
-                let _ = fs::remove_file(&target); // partial file
-                Err(e)
-            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Removes the file it names when dropped (a failed or panicked extraction of it).
+struct Partial<'a>(Option<&'a Path>);
+
+impl Drop for Partial<'_> {
+    fn drop(&mut self) {
+        if let Some(p) = self.0 {
+            let _ = fs::remove_file(p);
         }
     }
 }

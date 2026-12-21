@@ -258,7 +258,7 @@ fn listing(archive: &Path) -> anyhow::Result<Listing> {
             }
         }
     }
-    let l: Listing = Arc::new(rf_archive::list_with(archive, &options(archive))?);
+    let l: Listing = Arc::new(crate::guarded_result(|| rf_archive::list_with(archive, &options(archive)))?);
     let mut g = LISTINGS.lock().unwrap();
     let c = g.get_or_insert_with(HashMap::new);
     if c.len() > 32 {
@@ -348,7 +348,7 @@ pub fn extract_items(paths: &[PathBuf], cancelled: &dyn Fn() -> bool, progress: 
         let dir = temp_root().join(format!("{stem}-{stamp:x}{n}"));
         let mut opts = options(&archive);
         opts.only = inners.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
-        let stats = match rf_archive::extract_with(&archive, &dir, &opts, progress, cancelled) {
+        let stats = match crate::guarded_result(|| rf_archive::extract_with(&archive, &dir, &opts, &mut *progress, cancelled)) {
             Ok(s) => s,
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&dir);

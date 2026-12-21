@@ -137,7 +137,7 @@ impl InfoView {
             v.count_folder(cx);
         } else if exists && has_ext(&v.path, &["cer", "crt", "der", "pem"]) {
             let file = v.path.clone();
-            let task = cx.background_spawn(async move { leaf_sys::cert::info(&file) });
+            let task = cx.background_spawn(async move { crate::guarded(|| leaf_sys::cert::info(&file), || None) });
             cx.spawn(async move |this, cx| {
                 if let Some(i) = task.await {
                     let _ = this.update(cx, |v, cx| {
@@ -150,9 +150,14 @@ impl InfoView {
         } else if exists && leaf_sys::apppkg::kind_of(&v.path).is_some() {
             let file = v.path.clone();
             let task = cx.background_spawn(async move {
-                let (kind, mut info) = leaf_sys::apppkg::info(&file)?;
-                let icon = info.icon_png.take().and_then(|b| leaf_sys::apppkg::icon(&b, 256));
-                Some((kind, info, icon))
+                crate::guarded(
+                    || {
+                        let (kind, mut info) = leaf_sys::apppkg::info(&file)?;
+                        let icon = info.icon_png.take().and_then(|b| leaf_sys::apppkg::icon(&b, 256));
+                        Some((kind, info, icon))
+                    },
+                    || None,
+                )
             });
             cx.spawn(async move |this, cx| {
                 if let Some((kind, info, icon)) = task.await {
@@ -166,7 +171,7 @@ impl InfoView {
             .detach();
         } else if exists && !is_dir && !is_pe_ext(&v.path) && maybe_elf(&v.path) {
             let file = v.path.clone();
-            let task = cx.background_spawn(async move { leaf_sys::elf::is_elf(&file).then(|| leaf_sys::elf::info(&file)).flatten() });
+            let task = cx.background_spawn(async move { crate::guarded(|| leaf_sys::elf::is_elf(&file).then(|| leaf_sys::elf::info(&file)).flatten(), || None) });
             cx.spawn(async move |this, cx| {
                 if let Some(i) = task.await {
                     let _ = this.update(cx, |v, cx| {
@@ -178,7 +183,7 @@ impl InfoView {
             .detach();
         } else if exists && is_pe_ext(&v.path) {
             let file = v.path.clone();
-            let task = cx.background_spawn(async move { leaf_sys::pe::info(&file) });
+            let task = cx.background_spawn(async move { crate::guarded(|| leaf_sys::pe::info(&file), || None) });
             cx.spawn(async move |this, cx| {
                 if let Some(i) = task.await {
                     let _ = this.update(cx, |v, cx| {

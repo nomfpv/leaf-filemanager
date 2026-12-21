@@ -180,7 +180,10 @@ fn worker(rx: &Mutex<Receiver<Job>>, sh: &Shared) {
         };
         let n = job.data.len() as u64;
         if !sh.stop.load(Ordering::Relaxed) && !sh.failed.load(Ordering::Relaxed) {
-            match write_new(&job.wanted, &job.data, job.mtime, &sh.made) {
+            // (a panic must not leave `queued` unreduced: `submit` would wait for ever)
+            let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write_new(&job.wanted, &job.data, job.mtime, &sh.made)))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Couldn't write: {}", job.wanted.display())));
+            match written {
                 Ok(renamed) => {
                     sh.files.fetch_add(1, Ordering::Relaxed);
                     sh.bytes.fetch_add(n, Ordering::Relaxed);

@@ -414,31 +414,42 @@ impl TextView {
 
     /// Satır başlarını arka planda dizinler; liste büyüdükçe güncellenir.
     fn index(&mut self, f: Arc<TextFile>, cx: &mut Context<Self>) {
-        let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+        // (false: the indexing failed)
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<bool>();
         let worker = f.clone();
         std::thread::Builder::new()
             .name("look-textindex".into())
             .spawn(move || {
-                let mut last = std::time::Instant::now();
-                let mut first = true;
-                while worker.index_chunk() {
-                    if first || last.elapsed() > Duration::from_millis(120) {
-                        first = false;
-                        last = std::time::Instant::now();
-                        if tx.unbounded_send(()).is_err() {
-                            return;
+                let ok = crate::guarded(
+                    || {
+                        let mut last = std::time::Instant::now();
+                        let mut first = true;
+                        while worker.index_chunk() {
+                            if first || last.elapsed() > Duration::from_millis(120) {
+                                first = false;
+                                last = std::time::Instant::now();
+                                if tx.unbounded_send(true).is_err() {
+                                    break;
+                                }
+                            }
                         }
-                    }
-                }
-                let _ = tx.unbounded_send(());
+                        true
+                    },
+                    || false,
+                );
+                let _ = tx.unbounded_send(ok);
             })
             .ok();
         self.sync_count();
         self._tasks.push(cx.spawn(async move |this, cx| {
             use futures::StreamExt;
-            while rx.next().await.is_some() {
+            while let Some(ok) = rx.next().await {
                 if this
                     .update(cx, |v, cx| {
+                        if !ok {
+                            v.file = None;
+                            v.error = Some(t!("Couldn't read this file").to_string());
+                        }
                         v.sync_count();
                         cx.notify();
                     })
@@ -539,9 +550,14 @@ impl TextView {
         let spans = self.spans.clone();
         let dark = cx.window_appearance_dark();
         let task = cx.background_spawn(async move {
-            let bytes = std::fs::read(&path).ok()?;
-            let (text, _) = rf_core::textload::detect_and_decode(&bytes);
-            syntax_highlight(&path, &text, dark)
+            crate::guarded(
+                || {
+                    let bytes = std::fs::read(&path).ok()?;
+                    let (text, _) = rf_core::textload::detect_and_decode(&bytes);
+                    syntax_highlight(&path, &text, dark)
+                },
+                || None,
+            )
         });
         self._tasks.push(cx.spawn(async move |this, cx| {
             if let Some(s) = task.await {

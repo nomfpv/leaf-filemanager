@@ -57,7 +57,9 @@ impl Viewer for DocumentViewer {
         let (path, kind) = (f.path.clone(), kind(f));
         self.view = Some(cx.new(|cx| {
             if let Some(kind) = kind {
-                let task = cx.background_spawn(async move { leaf_sys::docs::read(&path, kind, &|s| crate::i18n::t(s).to_string()).map_err(|e| format!("{e:#}")) });
+                let task = cx.background_spawn(async move {
+                    crate::guarded_result(|| leaf_sys::docs::read(&path, kind, &|s| crate::i18n::t(s).to_string())).map_err(|e| format!("{e:#}"))
+                });
                 cx.spawn(async move |this, cx| {
                     let doc = task.await;
                     let _ = this.update(cx, |v: &mut DocView, cx| {

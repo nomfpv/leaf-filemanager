@@ -198,6 +198,17 @@ mod placement_tests {
     }
 }
 
+/// Runs work that reads a file's data. A panic in a decoder or parser ends as `failed()` (the panic hook has logged it) instead
+/// of coming up where the task is awaited, on the UI thread.
+pub(crate) fn guarded<T>(work: impl FnOnce() -> T, failed: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| failed())
+}
+
+/// [`guarded`] for work that reports errors.
+pub(crate) fn guarded_result<T>(work: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    guarded(work, || Err(anyhow::anyhow!("{}", crate::i18n::t("Couldn't read this file"))))
+}
+
 /// Panics are written to %APPDATA%\leaf\crash.log (the app has no console in release).
 pub(crate) fn install_panic_log() {
     let prev = std::panic::take_hook();
@@ -983,4 +994,16 @@ pub fn run_with(ext: ext::Extensions) {
 fn retired_arg(a: &str) -> bool {
     matches!(a, "--pick" | "--dock" | "--shell" | "--shell-probe" | "--snip" | "--bar-preview" | "--desktop-preview" | "--switcher-preview" | "--no-window" | "--downloads" | "--update-splash")
         || a.starts_with("--hd-follow=")
+}
+
+#[cfg(test)]
+mod guard_tests {
+    #[test]
+    fn a_decoder_that_panics_ends_the_job_with_an_error() {
+        let odd: &[u8] = b"";
+        let r: anyhow::Result<u8> = super::guarded_result(|| Ok(odd[3]));
+        assert!(r.unwrap_err().to_string().contains("read this file"));
+        // and the thread goes on
+        assert_eq!(super::guarded_result(|| Ok(1u8)).unwrap(), 1);
+    }
 }

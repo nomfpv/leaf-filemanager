@@ -93,7 +93,8 @@ pub(crate) async fn load_viewer(path: PathBuf, cx: &mut AsyncApp) -> (Box<dyn Vi
     log::debug!("look: {} → {} (opened off the UI thread)", probe.path.display(), viewer.name());
     if let Some(load) = viewer.loader() {
         let p = probe.clone();
-        let loaded = cx.background_executor().spawn(async move { load(&p) }).await;
+        // (a loader that panics hands nothing back: the viewer's `prepare` says it couldn't read the file)
+        let loaded = cx.background_executor().spawn(async move { crate::guarded(|| load(&p), || Box::new(())) }).await;
         viewer.take_loaded(loaded);
     }
     (viewer, probe)

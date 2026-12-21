@@ -29,6 +29,8 @@ enum Out {
     Page { page: u32, width: u32, img: Bgra },
     /// The real sizes of pages `from..` (until then they are assumed to be the first page's).
     Sizes { from: usize, sizes: Vec<(f32, f32)> },
+    /// The worker gave up on the file.
+    Failed,
 }
 
 /// Pages whose size is read between two renders (a long PDF opens without reading them all).
@@ -63,7 +65,13 @@ fn open_pdf(path: PathBuf, wait: Duration) -> Opened {
     let (out_tx, out) = futures::channel::mpsc::unbounded::<Out>();
     std::thread::Builder::new()
         .name("look-pdf".into())
-        .spawn(move || worker(path, opened_tx, req_rx, out_tx))
+        .spawn(move || {
+            let tell = out_tx.clone();
+            // (a panic while opening drops `opened`, which the waiting side reads as "could not be opened")
+            crate::guarded(|| worker(path, opened_tx, req_rx, out_tx), || {
+                let _ = tell.unbounded_send(Out::Failed);
+            })
+        })
         .ok();
     let result = opened_rx.recv_timeout(wait).unwrap_or_else(|_| Err(t!("The PDF could not be opened.").to_string()));
     Opened { result, req, out }
@@ -204,6 +212,13 @@ impl PdfView {
                             break;
                         }
                         continue;
+                    }
+                    Out::Failed => {
+                        let _ = this.update(cx, |v, cx| {
+                            v.error = Some(t!("This file can't be read as a PDF; it may be damaged.").to_string());
+                            cx.notify();
+                        });
+                        break;
                     }
                 };
                 let Some(ri) = render_image(img) else { continue };

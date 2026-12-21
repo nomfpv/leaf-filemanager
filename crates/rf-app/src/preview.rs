@@ -761,6 +761,7 @@ impl Preview {
                 None
             } else if crate::archive_view::is_browsable(path) {
                 Some(cx.background_spawn(async move {
+                    // (the listing itself is guarded in archive_view)
                     let all = crate::archive_view::list_inside(&p, Path::new("")).ok()?;
                     let total = all.len();
                     let mut v: Vec<(String, bool, u64)> = all.into_iter().map(|e| (e.name.to_string(), e.is_dir(), e.size)).collect();
@@ -770,7 +771,7 @@ impl Preview {
                 }))
             } else if &*e.ext == "lnk" {
                 Some(cx.background_spawn(async move {
-                    let s = leaf_sys::shortcut::resolve(&p).ok()?;
+                    let s = crate::guarded(|| leaf_sys::shortcut::resolve(&p).ok(), || None)?;
                     Some(Extra::Shortcut {
                         target: s.target.to_string_lossy().into_owned(),
                         args: s.args,
@@ -801,7 +802,7 @@ impl Preview {
             if rich && !e.is_dir() && !e.is_cloud_placeholder() {
                 let p = path.clone();
                 let p2 = path.clone();
-                let work = cx.background_spawn(async move { leaf_sys::props::media_props(&p2) });
+                let work = cx.background_spawn(async move { crate::guarded(|| leaf_sys::props::media_props(&p2), Default::default) });
                 self._media_task = Some(cx.spawn(async move |this, cx| {
                     let props = work.await;
                     let _ = this.update(cx, |v, cx| {
@@ -886,9 +887,9 @@ impl Preview {
                     }
                     // inside an archive: the extracted copy (small members only)
                     let real = if p2.exists() { Some(p2.clone()) } else { crate::archive_view::real_copy(&p2) };
-                    let text = real.and_then(|r| read_text_head(&r, sniff))?;
+                    let text = real.and_then(|r| crate::guarded(|| read_text_head(&r, sniff), || None))?;
                     // colours here, off the UI thread (markdown has its own look)
-                    let marks = if markdown { None } else { text_marks(&p2, &text, dark) };
+                    let marks = if markdown { None } else { crate::guarded(|| text_marks(&p2, &text, dark), || None) };
                     Some((text, marks))
                 });
                 self._task = Some(cx.spawn(async move |this, cx| {

@@ -790,7 +790,8 @@ pub fn start_with_id(
         .spawn(move || {
             leaf_sys::shell::ensure_com();
             // (a failure the shell's absence causes gets a sentence that says so: shellless.rs)
-            let r = work(tracker).map_err(|e| crate::shellless::op_failure_text(&e));
+            // (a panic on a file's data ends the job as failed, with a message)
+            let r = crate::guarded_result(|| work(tracker)).map_err(|e| crate::shellless::op_failure_text(&e));
             let _ = tx.unbounded_send(Ev::Done(r));
         })
         .ok();

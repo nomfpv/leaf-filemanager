@@ -302,7 +302,8 @@ impl Lane {
                             let req = q.lock().pop();
                             let Some(req) = req else { break };
                             let started = std::time::Instant::now();
-                            let image = urgent_image(&req.path, req.size, req.kind).map(Arc::new);
+                            // (a panic on one odd file costs that picture, not the thread)
+                            let image = std::panic::catch_unwind(|| urgent_image(&req.path, req.size, req.kind)).unwrap_or(None).map(Arc::new);
                             on_done(Response { key: req.key, image, dropped: false, waited: started - req.queued(), took: started.elapsed(), urgent: true });
                         }
                     }
@@ -348,7 +349,7 @@ impl ThumbPool {
                             let req = stack.lock().pop();
                             let Some(req) = req else { break };
                             let started = std::time::Instant::now();
-                            let image = get_image(&req.path, req.size, req.kind).ok().map(Arc::new);
+                            let image = std::panic::catch_unwind(|| get_image(&req.path, req.size, req.kind).ok()).unwrap_or(None).map(Arc::new);
                             on_done(Response { key: req.key, image, dropped: false, waited: started - req.queued(), took: started.elapsed(), urgent: false });
                         }
                     }
