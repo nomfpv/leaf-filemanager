@@ -25,6 +25,7 @@ mod command_palette;
 mod compare_mode;
 mod conflict_dialog;
 mod ctx_menu;
+mod md_images;
 mod menu_model;
 mod modules;
 mod setup;

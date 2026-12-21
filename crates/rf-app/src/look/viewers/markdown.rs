@@ -101,7 +101,7 @@ impl MarkdownViewer {
                 .text_color(p.text)
                 .px_8()
                 .py_6()
-                .child(gpui_kit::component::text::TextView::markdown("dl-md", t.clone()))
+                .child(gpui_kit::component::text::TextView::markdown("dl-md", t.clone()).image_source(crate::md_images::source(&self.path)))
                 .into_any_element(),
             (None, e) => div().size_full().p_4().text_color(p.danger).child(e.clone().unwrap_or_default()).into_any_element(),
         }
