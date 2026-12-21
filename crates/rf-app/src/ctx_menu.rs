@@ -800,6 +800,12 @@ impl FolderView {
         let me = cx.entity().downgrade();
         let items = match which {
             BarMenu::New => {
+                // on a server: a folder or an empty file (it has no shell templates and nothing is downloaded into it)
+                if self.remote_writable_dir().is_some() {
+                    let items = own_new_items(&me).into_iter().take(2).collect();
+                    fluent_menu::show(Menu { quick: Vec::new(), items }, pos, window, cx);
+                    return;
+                }
                 let Some(dir) = self.current_dir() else { return };
                 let view = fluent_menu::show(Menu { quick: Vec::new(), items: own_new_items(&me) }, pos, window, cx);
                 // the shell's templates (Word, Excel…) join as soon as the shell answers
@@ -825,11 +831,14 @@ impl FolderView {
                 let (undo, redo) = crate::undo::next_labels();
                 let none = self.selected.is_empty();
                 // (the commands the tool bar leaves out to stay as short as the mockups': paste, cut by its own name, share)
-                let paste_ok = self.location().path().is_some() && leaf_sys::clipboard::can_paste();
+                let remote = matches!(self.location(), Location::Remote(_));
+                let server_writable = self.remote_writable_dir().is_some();
+                let paste_ok = (self.location().path().is_some() && leaf_sys::clipboard::can_paste())
+                    || (server_writable && (crate::remote::clipboard_items(cx).is_some() || leaf_sys::clipboard::can_paste()));
                 let mut more = vec![
                     Item::action(t!("Paste"), icon(L::ClipboardPaste), act(&me, |v, w, cx| v.paste(w, cx))).hint("Ctrl+V").enabled(paste_ok),
-                    Item::action(t!("Cut"), icon(L::Scissors), act(&me, |v, w, cx| v.copy_to_clipboard(leaf_sys::fileops::Transfer::Move, w, cx))).hint("Ctrl+X").enabled(!none),
-                    Item::action(t!("Share"), icon(L::Share2), act(&me, |v, w, cx| v.share(w, cx))).enabled(!none),
+                    Item::action(t!("Cut"), icon(L::Scissors), act(&me, |v, w, cx| v.copy_to_clipboard(leaf_sys::fileops::Transfer::Move, w, cx))).hint("Ctrl+X").enabled(!none && (!remote || server_writable)),
+                    Item::action(t!("Share"), icon(L::Share2), act(&me, |v, w, cx| v.share(w, cx))).enabled(!none && !remote),
                     Item::Separator,
                     Item::action(undo_text(undo.as_deref()), icon(L::Undo2), move |_, cx| crate::undo::undo(cx)).hint("Ctrl+Z").enabled(undo.is_some()),
                     Item::action(redo_text(redo.as_deref()), icon(L::Redo2), move |_, cx| crate::undo::redo(cx)).hint("Ctrl+Y").enabled(redo.is_some()),

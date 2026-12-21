@@ -3630,14 +3630,20 @@ impl Workspace {
         use crate::fluent_menu::{Item, Menu, MenuIcon};
 
         let tab = self.active_tab().read(cx);
-        let in_folder = tab.location().path().is_some();
+        let local = tab.location().path().is_some();
+        // a folder on a server: what its right-click menu and its keys do there, the bar offers too
+        let remote = matches!(tab.location(), Location::Remote(_));
+        let server_writable = tab.remote_writable_dir().is_some();
+        let server_shell = matches!(tab.location(), Location::Remote(v) if v.scheme() == "sftp");
+        let in_folder = local || remote;
+        let can_create = local || server_writable;
         // a tag's or a library's list: real paths from many folders, no folder of its own (no New, Paste, terminal or hidden-files here, as in
         // its right-click menu), but sort, view, filter and every item command work
         let listed = matches!(tab.location(), Location::Tag(_) | Location::Library { .. });
         let (sel, _, _) = tab.selection_summary();
         let has_sel = sel > 0;
         // a phone's folder is read-only here: changing commands are greyed out, not refused later
-        let writable_sel = has_sel && !matches!(tab.location(), Location::Shell { .. });
+        let writable_sel = has_sel && !matches!(tab.location(), Location::Shell { .. }) && (!remote || server_writable);
         let split = self.tabs.get(self.active).is_some_and(|t| t.right.is_some());
         let mode = tab.view_mode;
         let sort_asc = tab.sort.dir == rf_core::SortDir::Asc;
@@ -3806,7 +3812,7 @@ impl Workspace {
             .text_size(px(p.fs))
             // New folder, with the other new items (file types, shortcut, ...) under the arrow beside it
             .children((on("new") && !listed).then(|| {
-                cmd("cb-newfolder", L::FolderPlus, Some("New folder"), "New folder  (Ctrl+Shift+N)", in_folder, cx, |_, w, cx| w.dispatch_action(Box::new(NewFolder), cx))
+                cmd("cb-newfolder", L::FolderPlus, Some("New folder"), "New folder  (Ctrl+Shift+N)", can_create, cx, |_, w, cx| w.dispatch_action(Box::new(NewFolder), cx))
             }))
             .children((on("new") && !listed).then(|| {
                 div()
@@ -3819,10 +3825,10 @@ impl Workspace {
                     .items_center()
                     .justify_center()
                     .rounded(px(p.control_radius))
-                    .text_color(if in_folder { p.text_tertiary } else { p.text_disabled })
+                    .text_color(if can_create { p.text_tertiary } else { p.text_disabled })
                     .when(!popups_open, |d| d.tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("New item")).build(w, cx)))
                     .child(Icon::new(L::ChevronDown).size(px(12.)))
-                    .when(in_folder, |d| {
+                    .when(can_create, |d| {
                         d.hover(|s| s.bg(p.hover).text_color(p.text)).on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
                             let pos = point(ev.position().x - px(14.), ev.position().y + px(18.));
                             this.active_tab().clone().update(cx, |v, cx| v.show_bar_menu(crate::ctx_menu::BarMenu::New, pos, window, cx));
@@ -3854,13 +3860,13 @@ impl Workspace {
             .children(on("delete").then(|| {
                 cmd("cb-delete", L::Trash, Some("Delete"), "Delete  (Del)", writable_sel, cx, |this, w, cx| this.with_tab(cx, |v, cx| v.delete_selected(false, w, cx)))
             }))
-            .children(on("share").then(|| cmd("cb-share", L::Share2, None, "Share", writable_sel, cx, |this, w, cx| this.with_tab(cx, |v, cx| v.share(w, cx)))))
+            .children(on("share").then(|| cmd("cb-share", L::Share2, None, "Share", writable_sel && !remote, cx, |this, w, cx| this.with_tab(cx, |v, cx| v.share(w, cx)))))
             .children(on("props").then(|| {
                 cmd("cb-props", L::Wrench, None, "Properties  (Alt+Enter)", in_folder || (listed && has_sel), cx, |this, _, cx| {
                     this.with_tab(cx, |v, cx| if v.selection_paths().is_empty() { v.folder_properties(cx) } else { v.properties(cx) })
                 })
             }))
-            .children((extra("terminal") && !listed).then(|| cmd("cb-terminal", L::SquareTerminal, None, "Open in Terminal  (Ctrl+Shift+`)", in_folder, cx, |_, w, cx| w.dispatch_action(Box::new(OpenTerminal), cx))))
+            .children((extra("terminal") && !listed).then(|| cmd("cb-terminal", L::SquareTerminal, None, "Open in Terminal  (Ctrl+Shift+`)", local || server_shell, cx, |_, w, cx| w.dispatch_action(Box::new(OpenTerminal), cx))))
             .children((extra("hidden") && !listed).then(|| cmd("cb-hidden", L::Eye, None, "Show/hide hidden items  (Ctrl+H)", in_folder, cx, |_, w, cx| w.dispatch_action(Box::new(ToggleHidden), cx))))
             .children(extra("refresh").then(|| cmd("cb-refresh", L::RotateCw, None, "Refresh  (F5)", true, cx, |_, w, cx| w.dispatch_action(Box::new(Refresh), cx))))
             // undo, the selection commands, properties, Settings (issue 55, Explorer's "See more")
