@@ -40,6 +40,12 @@ pub(super) fn refuse(what: &'static str, older: Option<String>, cx: &mut App) {
     });
 }
 
+/// Whether a delete that left no way back did delete: one of `paths` is gone, or `unfinished` (a permanent delete that did not
+/// run to its end may have removed things inside a folder that is still there).
+pub(crate) fn gone_for_good(unfinished: bool, paths: &[PathBuf]) -> bool {
+    unfinished || paths.iter().any(|p| std::fs::symlink_metadata(fileops::verbatim(p)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+}
+
 /// After "New folder with selection": the creation of `folder` and the move into it become one record.
 pub fn gather(folder: &Path) {
     gather_in(&mut STACK.lock(), folder);
@@ -296,6 +302,16 @@ mod tests {
         assert!(ungather(made, pairs, &tracker()).unwrap());
         assert!(dir.join("a.txt").is_file() && dir.join("sub").join("b.txt").is_file());
         assert!(!folder.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_delete_that_left_nothing_behind_counts_as_done() {
+        let dir = temp("gone");
+        std::fs::write(dir.join("there"), b"x").unwrap();
+        assert!(super::gone_for_good(false, &[dir.join("deleted")]));
+        assert!(!super::gone_for_good(false, &[dir.join("there")]));
+        assert!(super::gone_for_good(true, &[dir.join("there")]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

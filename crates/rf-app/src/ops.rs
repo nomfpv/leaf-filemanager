@@ -343,6 +343,10 @@ impl FolderView {
                     errors.push(format!("{}: {e:#}", p.file_name().unwrap_or_default().to_string_lossy()));
                 }
             }
+            // (no undo record of its own: Ctrl+Z must not reach past it to something older)
+            if errors.len() < paths.len() {
+                crate::undo::more::push_final(t!("Rotate"));
+            }
             errors
         });
         cx.spawn_in(window, async move |this, cx| {

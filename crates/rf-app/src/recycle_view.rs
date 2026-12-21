@@ -260,7 +260,7 @@ impl RecycleView {
         #[cfg(windows)]
         {
             let _ = window;
-            self.run(cx, || leaf_sys::recycle::empty(true));
+            self.run(cx, || emptied(leaf_sys::recycle::empty(true)));
         }
         // Linux has no system dialog: our own, then the call that does not ask
         #[cfg(not(windows))]
@@ -272,7 +272,7 @@ impl RecycleView {
                 None,
                 vec![
                     crate::prompt::Button::new(t!("Empty Trash"), crate::prompt::Kind::Danger, move |_, _, cx| {
-                        let _ = me.update(cx, |v, cx| v.run(cx, || leaf_sys::recycle::empty(false)));
+                        let _ = me.update(cx, |v, cx| v.run(cx, || emptied(leaf_sys::recycle::empty(false))));
                         Ok(())
                     }),
                     crate::prompt::Button::cancel(),
@@ -331,6 +331,10 @@ impl RecycleView {
         let work = cx.background_spawn(async move { rf_core::recycle_bin::delete_through(&leaf_sys::recycle::ShellBin, &keys) });
         cx.spawn(async move |this, cx| {
             let report = work.await;
+            // (nothing brings it back: Ctrl+Z must not reach past this to something older)
+            if report.deleted > 0 {
+                crate::undo::more::push_final(t!("Delete"));
+            }
             if report.error.is_some() || report.collateral > 0 {
                 log::warn!("recycle delete: requested {}, deleted {}, left {}, collateral {}, error {:?}", report.requested, report.deleted, report.left, report.collateral, report.error);
             }
@@ -772,6 +776,14 @@ mod tests {
 /// Bumped whenever leaf's own work may have changed the Recycle Bin (an operation ended, the page re-read the bin); the
 /// sidebar's count re-asks at once when it sees a new value, the 15-second timer stays for changes from outside.
 static BIN_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The end of an "Empty Trash": nothing brings it back, so Ctrl+Z must not reach past it to something older.
+fn emptied<T, E>(r: Result<T, E>) -> Result<T, E> {
+    if r.is_ok() {
+        crate::undo::more::push_final(t!("Empty Trash"));
+    }
+    r
+}
 
 pub fn bin_changed() {
     BIN_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

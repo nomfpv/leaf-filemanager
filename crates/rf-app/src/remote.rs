@@ -1549,17 +1549,28 @@ fn delete_now(items: Vec<(VPath, bool)>, view: WeakEntity<crate::folder_view::Fo
         title,
         move |tr| {
             let fs = leaf_vfs::fs_for(items[0].0.scheme()).map_err(anyhow_of)?;
-            for (i, (v, _)) in items.iter().enumerate() {
-                if tr.cancel.load(Ordering::Relaxed) {
-                    return Ok(false);
+            // (whether anything was started: a folder that fails part way has lost some of what was in it)
+            let mut began = false;
+            let mut all = || {
+                for (i, (v, _)) in items.iter().enumerate() {
+                    if tr.cancel.load(Ordering::Relaxed) {
+                        return Ok(false);
+                    }
+                    (tr.on_progress)(items.len() as u32, i as u32, Some(v.name().to_string()));
+                    began = true;
+                    match leaf_remote::trash::delete_for_good(&*fs, v) {
+                        Ok(()) => {}
+                        Err(e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
+                    }
                 }
-                (tr.on_progress)(items.len() as u32, i as u32, Some(v.name().to_string()));
-                match leaf_remote::trash::delete_for_good(&*fs, v) {
-                    Ok(()) => {}
-                    Err(e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
-                }
+                Ok(true)
+            };
+            let r = all();
+            // (nothing brings it back: Ctrl+Z must not reach past this to something older)
+            if began {
+                crate::undo::more::push_final(t!("Delete"));
             }
-            Ok(true)
+            r
         },
         Some(refresh_when_done(view)),
     );

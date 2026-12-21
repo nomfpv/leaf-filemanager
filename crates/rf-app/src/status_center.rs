@@ -2023,6 +2023,9 @@ pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, 
         if record && !permanent && !pairs.is_empty() {
             *marker.lock().unwrap() = pairs.first().map(|(_, bin)| bin.clone());
             crate::undo::push(crate::undo::UndoOp::Recycled { pairs });
+        } else if record && pairs.is_empty() && crate::undo::more::gone_for_good(permanent && !matches!(r, Ok(true)), &paths) {
+            // (permanent, or a drive without a trash: Ctrl+Z must say so, not undo something older)
+            crate::undo::more::push_final(t!("Delete"));
         }
         r
     }, on_done);
