@@ -12,7 +12,7 @@
 use std::io::Read;
 use std::path::Path;
 
-use leaf_vfs::{Fs, FsError, Kind, Meta, VPath, WriteOpts};
+use leaf_vfs::{Fs, FsError, Kind, Meta, MetaChange, VPath, WriteOpts};
 
 use crate::SftpFs;
 
@@ -212,7 +212,13 @@ pub(crate) fn save_back_with(fs: &SftpFs, v: &VPath, local: &Path, fetched: &Fet
     }
 }
 
-pub(crate) fn save_as_copy_with(fs: &SftpFs, v: &VPath, local: &Path, cancelled: &dyn Fn() -> bool) -> Result<VPath, FsError> {
+pub(crate) fn save_as_copy_with(fs: &dyn Fs, v: &VPath, local: &Path, cancelled: &dyn Fn() -> bool) -> Result<VPath, FsError> {
+    // the copy is no more open than the file it is a version of (that one gone: only the user's)
+    let mode = match fs.stat(v) {
+        Ok(m) => m.mode.map(|m| m & 0o777),
+        Err(FsError::NotFound) => Some(0o600),
+        Err(e) => return Err(e),
+    };
     let parent = v.parent().ok_or(FsError::Denied)?;
     let name = v.name();
     let (stem, ext) = match name.rfind('.') {
@@ -222,16 +228,48 @@ pub(crate) fn save_as_copy_with(fs: &SftpFs, v: &VPath, local: &Path, cancelled:
     for n in 1..1000 {
         let cand = if n == 1 { format!("{stem} (edited){ext}") } else { format!("{stem} (edited {n}){ext}") };
         let to = leaf_vfs::names::address_child(&parent, &cand).map_err(|why| FsError::Other(why.into()))?;
-        match fs.open_write(&to, WriteOpts::CREATE_NEW) {
-            Ok(w) => {
-                send(local, w, cancelled).map(|_| ())?;
-                return Ok(to);
-            }
-            Err(FsError::Exists) => continue,
+        match fs.stat(&to) {
+            Ok(_) => continue,
+            Err(FsError::NotFound) => {}
             Err(e) => return Err(e),
+        }
+        // written under a part name, so that the mode is set (and seen to be) before a byte is sent
+        let part = parent.join(&leaf_vfs::copy::part_name(&cand));
+        match write_copy(fs, local, &part, mode, cancelled).and_then(|()| fs.rename(&part, &to, false)) {
+            Ok(()) => return Ok(to),
+            Err(e) => {
+                let _ = fs.remove(&part, false);
+                if e != FsError::Exists {
+                    return Err(e);
+                }
+            }
         }
     }
     Err(FsError::Exists)
+}
+
+/// `local` into the new file `part`, which has `mode` from before the first byte; a mode that cannot be set on a file
+/// that not everyone may read ends it there.
+fn write_copy(fs: &dyn Fs, local: &Path, part: &VPath, mode: Option<u32>, cancelled: &dyn Fn() -> bool) -> Result<(), FsError> {
+    let Some(mode) = mode else { return send(local, fs.open_write(part, WriteOpts::CREATE_NEW)?, cancelled).map(|_| ()) };
+    let exact = || match fs.set_meta(part, &MetaChange { modified_ms: None, mode: Some(mode) }) {
+        Err(e) if mode & 0o044 != 0o044 => Err(e),
+        r => {
+            if let Err(e) = r {
+                log::warn!("remote: the permissions of a copy could not be set ({e})");
+            }
+            Ok(())
+        }
+    };
+    // (writable by the owner while it is written)
+    let w = fs.open_write_with_mode(part, WriteOpts::CREATE_NEW, mode | 0o600)?;
+    exact()?;
+    send(local, w, cancelled)?;
+    // (a shell host sets the mode it was opened with when the write ends)
+    if mode != mode | 0o600 {
+        exact()?;
+    }
+    Ok(())
 }
 
 /// The local file's bytes into `w`; only a finished upload takes the name (dropped on error or cancel).

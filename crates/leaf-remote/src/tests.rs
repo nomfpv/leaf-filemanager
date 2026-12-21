@@ -1359,3 +1359,29 @@ fn server_copy_replace_keeps_the_mode() {
         assert_eq!(names.len(), 2, "no part file left");
     }
 }
+
+/// "Save as copy on server" of a secret: the copy is not more open than the original, or nothing is sent.
+#[test]
+fn save_as_copy_keeps_the_mode() {
+    let tmp = Temp::new("copy-mode");
+    let local = tmp.0.join("key");
+    std::fs::write(&local, b"mine").unwrap();
+    let v = VPath::parse("mem://h/key").unwrap();
+    for refuse in [false, true] {
+        let fs = Modes { refuse, ..Modes::default() };
+        fs.mem.put_file(&v, b"theirs".to_vec(), 1);
+        fs.modes.lock().unwrap().insert(v.clone(), 0o600);
+        let r = crate::edit::save_as_copy_with(&fs, &v, &local, &|| false);
+        let mut names = Vec::new();
+        fs.list(&v.parent().unwrap(), 10, &|| false, &mut |b| names.extend(b)).unwrap();
+        if refuse {
+            assert_eq!(r.err(), Some(FsError::Denied));
+            assert_eq!(names.len(), 1, "nothing left on the server");
+        } else {
+            let to = r.unwrap();
+            assert_eq!(to.name(), "key (edited)");
+            assert_eq!((fs.stat(&to).unwrap().mode, fs.stat(&to).unwrap().size), (Some(0o600), 4));
+            assert_eq!(names.len(), 2);
+        }
+    }
+}
