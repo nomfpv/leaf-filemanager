@@ -304,6 +304,16 @@ pub fn list_inside(archive: &Path, inner: &Path) -> anyhow::Result<Vec<Entry>> {
 
 /// Where items opened or copied out of archives are extracted.
 pub(crate) fn temp_root() -> PathBuf {
+    // /tmp is everyone's: what comes out of a password-protected archive goes into the user's own cache, closed to others
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let root = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("leaf").join("archive");
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&root);
+        let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+        root
+    }
+    #[cfg(not(unix))]
     std::env::temp_dir().join("leaf-archive")
 }
 
