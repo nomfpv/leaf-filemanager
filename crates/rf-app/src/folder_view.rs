@@ -1151,6 +1151,7 @@ impl FolderView {
                         cx.listener(move |this, _: &MouseDownEvent, window, cx| this.on_row_right_down(vi, window, cx)),
                     )
                     .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, is_dir, &p))
+                    .when_some(self.remote_drop_target(ei), |d, to| remote_drop_row(d, to, cx.entity().downgrade(), &p))
                     .when_some(self.drag_out_value(ei, cx), drag_out_row)
                     .when_some(self.remote_drag_value(ei, cx), |d, val| d.on_drag(val, |d: &crate::remote::RemoteDrag, _, _, cx| cx.new(|_| d.clone())))
                     // Settings → "Select files and folders on hover"
@@ -3430,6 +3431,7 @@ impl FolderView {
                         cx.listener(move |this, _: &MouseDownEvent, window, cx| this.on_row_right_down(vi, window, cx)),
                     )
                     .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, e.is_dir(), &p))
+                .when_some(self.remote_drop_target(ei), |d, to| remote_drop_row(d, to, cx.entity().downgrade(), &p))
                     .when_some(self.drag_out_value(ei, cx), drag_out_row)
                     .when_some(self.remote_drag_value(ei, cx), |d, val| d.on_drag(val, |d: &crate::remote::RemoteDrag, _, _, cx| cx.new(|_| d.clone())))
                     // Settings → "Select files and folders on hover"; in a sliced row also the tile's fill (`grid_hover`)
@@ -3963,6 +3965,13 @@ impl FolderView {
     /// item: a drag too quick for a frame in between then does nothing instead of part of the job.
     fn carried(&self, ei: u32, cx: &App) -> Carried {
         carried(self.selected.contains(&ei), self.selected.len(), self.drag_origin.as_ref().is_some_and(|p| p.ei == ei), cx.has_active_drag())
+    }
+
+    /// The folder on a server that a drop on the row of `ei` goes into.
+    fn remote_drop_target(&self, ei: u32) -> Option<rf_core::vpath::VPath> {
+        let dir = self.remote_writable_dir()?;
+        let e = self.entries.get(ei as usize).filter(|e| e.is_dir() && !e.link)?;
+        Some(dir.join(&e.name))
     }
 
     fn remote_drag_value(&self, ei: u32, cx: &App) -> Option<crate::remote::RemoteDrag> {
@@ -5400,6 +5409,7 @@ impl FolderView {
                     cx.listener(move |this, _: &MouseDownEvent, window, cx| this.on_row_right_down(vi, window, cx)),
                 )
                 .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, e.is_dir(), &p))
+                .when_some(self.remote_drop_target(ei), |d, to| remote_drop_row(d, to, cx.entity().downgrade(), &p))
                 .when_some(self.drag_out_value(ei, cx), drag_out_row)
                 .when_some(self.remote_drag_value(ei, cx), |d, val| d.on_drag(val, |d: &crate::remote::RemoteDrag, _, _, cx| cx.new(|_| d.clone())))
                 .on_mouse_down(
@@ -7070,6 +7080,33 @@ fn left_still_held(ev: &MouseMoveEvent) -> bool {
         Some(b) => b == MouseButton::Left,
         None => !cfg!(windows),
     }
+}
+
+/// A folder row in a folder on a server: files of this PC are uploaded into it, items of a server are moved or copied into
+/// it. Highlighted like a local folder row.
+fn remote_drop_row(row: Stateful<Div>, to: rf_core::vpath::VPath, view: WeakEntity<FolderView>, p: &Palette) -> Stateful<Div> {
+    let (color, border) = (p.selection, p.accent);
+    let (hover, over, dest) = (to.clone(), view.clone(), to.clone());
+    row.drag_over::<ExternalPaths>(move |s, paths, _, _| if paths.paths().is_empty() { s } else { s.bg(color).border_1().border_color(border) })
+        .on_drag_move::<ExternalPaths>(|ev, _, _| {
+            if ev.bounds.contains(&ev.event.position) {
+                crate::platform::gpui::dnd_hint::set(crate::platform::gpui::dnd_hint::COPY);
+            }
+        })
+        .on_drop(move |paths: &ExternalPaths, _, cx| {
+            if !paths.paths().is_empty() {
+                let after = crate::remote::refresh_when_done(over.clone());
+                crate::remote::upload(cx, paths.paths().to_vec(), to.clone(), Some(after));
+            }
+        })
+        .drag_over::<crate::remote::RemoteDrag>(move |s, d, _, _| if drops_into(&d.0, &hover) { s.bg(color).border_1().border_color(border) } else { s })
+        .on_drop(move |d: &crate::remote::RemoteDrag, window, cx| {
+            if drops_into(&d.0, &dest) {
+                let mv = drag_moves(&d.0, &dest, window.modifiers().control);
+                let after = crate::remote::refresh_when_done(view.clone());
+                crate::remote::transfer(cx, d.0.clone(), dest.clone(), mv, Some(after));
+            }
+        })
 }
 
 /// Use the rendered path, so a refresh during a drag cannot retarget it by shifting row indices.

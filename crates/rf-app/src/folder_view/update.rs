@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use rf_core::vpath::VPath;
 use rf_core::{Entry, SortSpec};
 
 use super::Row;
@@ -183,6 +184,16 @@ pub(super) fn carried(selected: bool, count: usize, held: bool, dragging: bool) 
     } else {
         Carried::Nothing
     }
+}
+
+/// Whether items of a server can be dropped into its folder `to`: not a folder into itself or below itself.
+pub(super) fn drops_into(items: &[(VPath, bool)], to: &VPath) -> bool {
+    !items.is_empty() && !items.iter().any(|(v, _)| to.starts_with(v))
+}
+
+/// A drag of items on a server moves them within that server (with Ctrl it copies); to another server it copies.
+pub(super) fn drag_moves(items: &[(VPath, bool)], to: &VPath, ctrl: bool) -> bool {
+    !ctrl && items.iter().all(|(v, _)| v.scheme() == to.scheme() && v.authority() == to.authority())
 }
 
 /// Ctrl or Shift click on row `vi`. Ctrl toggles it; Shift selects from `anchor` to it, and with Ctrl as well keeps what
