@@ -102,6 +102,18 @@ pub struct NamedSession {
     pub active: usize,
 }
 
+/// One more window of the saved session, beside the one `session_tabs` describes: written the same way, with where it stood
+/// (as `window` and `window_display`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionWindow {
+    pub tabs: Vec<String>,
+    pub panes: Vec<SessionPane>,
+    pub active: usize,
+    pub window: Option<[f32; 5]>,
+    pub display: Option<(String, [f32; 2])>,
+}
+
 /// The second pane of a tab in the saved session (issue 20: a window split in two came back with one pane, at the left pane's
 /// folder; only the left pane of each tab was written).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -585,6 +597,8 @@ pub struct Settings {
     /// The tabs of the last session that were split in two: the second pane of each (see [`SessionPane`]). A tab that is not named
     /// here had one pane.
     pub session_panes: Vec<SessionPane>,
+    /// The other windows that were open: they come back with the first one.
+    pub session_windows: Vec<SessionWindow>,
     /// Sessions saved by name (the tab strip's menu: "Save session…", "Open session").
     pub saved_sessions: Vec<NamedSession>,
     /// User pins. `None` = the default known folders.
@@ -1015,6 +1029,7 @@ impl Default for Settings {
             restore_session: true,
             session_tabs: Vec::new(),
             session_panes: Vec::new(),
+            session_windows: Vec::new(),
             session_active: 0,
             saved_sessions: Vec::new(),
             pinned: None,
@@ -2150,8 +2165,8 @@ theme = \"dark\"
     }
 }
 
-/// Starts or stops the name index when the setting changes. The first start waits a few seconds
-/// so it never competes with opening the window.
+/// Starts or stops the name index when the setting changes. The first start waits until the window has been quiet (`warmup`)
+/// so it never competes with opening it.
 fn sync_name_index(on: bool, excluded: &[String]) {
     use std::sync::atomic::{AtomicU8, Ordering};
     // leaf-look reads these settings too: the index is leaf's (a second indexer would walk
@@ -2181,9 +2196,7 @@ fn sync_name_index(on: bool, excluded: &[String]) {
         std::thread::spawn(leaf_sys::indexer::stop);
         return;
     }
-    let delay = if was == 0 { 5 } else { 0 };
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(delay));
+    let start = move || {
         // extra instances (tests, the speed test's) leave it to the main one
         // (LEAF_INDEX=1 indexes there too, for testing)
         let extra = (std::env::var_os("LEAF_MULTI_INSTANCE").is_some() || std::env::var_os("LEAF_INSTANCE").is_some()) && std::env::var_os("LEAF_INDEX").is_none();
@@ -2210,5 +2223,10 @@ fn sync_name_index(on: bool, excluded: &[String]) {
             Err(_) => leaf_sys::indexer::local_roots(),
         };
         leaf_sys::indexer::start(roots, dir);
-    });
+    };
+    if was == 0 {
+        crate::warmup::when_quiet(2, start);
+    } else {
+        std::thread::spawn(start);
+    }
 }

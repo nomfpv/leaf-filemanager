@@ -108,6 +108,10 @@ pub enum TreeEvent {
     Menu(PathBuf),
     /// The menu key, Shift+F10: the sidebar's folder menu next to the row (the point), never Windows' classic menu.
     KeyMenu(PathBuf, Point<Pixels>),
+    /// Del (Shift+Del: for good) on the keyboard's folder, as its menu's Delete.
+    Delete(PathBuf, bool),
+    /// F2 on the keyboard's folder, as its menu's Rename.
+    Rename(PathBuf),
     /// Escape, Tab: give the focus back to the file list.
     Leave,
 }
@@ -480,6 +484,15 @@ impl SidebarTree {
             {
                 cx.stop_propagation();
                 cx.emit(TreeEvent::KeyMenu(path, self.row_anchor(row)));
+            }
+            return;
+        }
+        // Del and F2, as the folder's menu shows them (a drive's root can be neither deleted nor renamed)
+        if key == "delete" || (key == "f2" && !m.shift) {
+            cx.stop_propagation();
+            let path = self.model.cursor_row().and_then(|row| self.model.rows().get(row)).and_then(|r| self.model.path_of(r.id));
+            if let Some(path) = path.filter(|p| p.parent().is_some()).map(Path::to_path_buf) {
+                cx.emit(if key == "delete" { TreeEvent::Delete(path, m.shift) } else { TreeEvent::Rename(path) });
             }
             return;
         }
@@ -962,6 +975,11 @@ impl Workspace {
             TreeEvent::Menu(path) => self.sidebar_menu(path.clone(), window, cx),
             // from the keyboard: not the physical Shift key's classic menu, and next to the row, not at the mouse
             TreeEvent::KeyMenu(path, at) => self.sidebar_menu_at(path.clone(), false, *at, window, cx),
+            TreeEvent::Delete(path, permanent) => {
+                let (path, permanent) = (path.clone(), *permanent);
+                self.active_tab().clone().update(cx, |v, cx| v.delete_paths(vec![path], permanent, window, cx));
+            }
+            TreeEvent::Rename(path) => self.rename_place(path.clone(), window, cx),
             TreeEvent::Leave => {
                 self.focus_active(window, cx);
                 self.active_tab().clone().update(cx, |v, cx| v.keyboard_entered(cx));

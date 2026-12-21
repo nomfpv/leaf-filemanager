@@ -213,6 +213,10 @@ impl FolderView {
 
     /// Takes over a changed listing of the folder shown, keeping the selection, the cursor and a rename on their items.
     pub(super) fn swap_in(&mut self, change: Change, cx: &mut Context<Self>) {
+        // (the side columns' copy of this folder is old now)
+        if let Some(p) = self.history.current().path() {
+            self.column_cache.remove(p);
+        }
         let change = match change {
             Change::Patch(found) if self.jobs.swap.is_some() => {
                 let names: HashSet<&str> = found.iter().map(|(n, _)| n.as_str()).collect();
@@ -297,6 +301,13 @@ impl FolderView {
                 v.install_swap(swapped, cx);
             });
         }));
+    }
+
+    /// Puts new rows in place in a list of several folders (see `virtual_rows`).
+    pub(super) fn install_rows(&mut self, rows: super::virtual_rows::Rows, cx: &mut Context<Self>) {
+        self.soft_started = Instant::now();
+        self.parents = rows.parents;
+        self.install_swap(Swapped { entries: Arc::new(rows.entries), remap: rows.remap, sorted: None, view: None }, cx);
     }
 
     fn install_swap(&mut self, new: Swapped, cx: &mut Context<Self>) {

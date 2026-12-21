@@ -466,7 +466,9 @@ mod tests {
             let copy = keep_copy(&p).unwrap();
             assert_eq!(save_with(&p, &table("a = 1\n"), &table("a = 2\n")), Saved::ReplacedBroken);
             assert_eq!(std::fs::read_to_string(&copy).unwrap(), text, "{name}: what the user had is kept");
-            assert_eq!(std::fs::read_dir(p.parent().unwrap()).unwrap().count(), 2, "{name}: one copy, one file");
+            // (only the copies: the lock file beside the settings stays on Linux, by design)
+            let copies = std::fs::read_dir(p.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".corrupt-")).count();
+            assert_eq!(copies, 1, "{name}: one copy");
             let _ = std::fs::remove_dir_all(p.parent().unwrap());
         }
     }

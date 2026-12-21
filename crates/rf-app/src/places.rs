@@ -216,31 +216,39 @@ impl Places {
             }
         })
         .detach();
-        // Phones come and go without a drive letter: ask the shell now and then. Off the UI
+        // Phones come and go without a drive letter: ask the shell when the system says a device came or went (and a few times
+        // after that, as the shell is a moment behind), else once a minute for what says nothing (Phone Link's). Off the UI
         // thread, and the list is only replaced when it changed. Not while no window is in front
         // of the user (minimised, or another app active): enumerating This PC loads shell
         // extensions and can touch the drives; the look happens again when one comes back.
-        cx.spawn(async move |this, cx| loop {
-            if !leaf_sys::window::app_in_front() {
-                cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
-                if this.upgrade().is_none() {
+        cx.spawn(async move |this, cx| {
+            let (mut seen, mut looked, mut again) = (None, std::time::Instant::now(), 0u8);
+            loop {
+                let changes = leaf_sys::removal::device_changes();
+                let changed = seen != Some(changes);
+                if !leaf_sys::window::app_in_front() || !devices_due(changed, again, looked.elapsed()) {
+                    cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
+                    if this.upgrade().is_none() {
+                        break;
+                    }
+                    continue;
+                }
+                again = if changed { 3 } else { again.saturating_sub(1) };
+                (seen, looked) = (Some(changes), std::time::Instant::now());
+                let found = cx.background_spawn(async move { leaf_sys::shellfolder::devices() }).await;
+                let alive = this
+                    .update(cx, |p, cx| {
+                        if p.devices != found {
+                            p.devices = found;
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive {
                     break;
                 }
-                continue;
+                cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
             }
-            let found = cx.background_spawn(async move { leaf_sys::shellfolder::devices() }).await;
-            let alive = this
-                .update(cx, |p, cx| {
-                    if p.devices != found {
-                        p.devices = found;
-                        cx.notify();
-                    }
-                })
-                .is_ok();
-            if !alive {
-                break;
-            }
-            cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
         })
         .detach();
         this
@@ -446,5 +454,22 @@ mod pins_follow_tests {
         );
         assert_eq!(pins_after(&pins, &osp(r"C:\a\Wor"), None), None, "a name that only starts the same is another folder");
         assert_eq!(pins_after(&pins, &osp(r"E:\x"), None), None);
+    }
+}
+
+/// Whether This PC is to be listed again for its phones and cameras.
+fn devices_due(changed: bool, again: u8, since: std::time::Duration) -> bool {
+    changed || again > 0 || since >= std::time::Duration::from_secs(60)
+}
+
+#[cfg(test)]
+mod device_tick_tests {
+    #[test]
+    fn this_pc_is_listed_after_a_device_change_and_else_once_a_minute() {
+        use std::time::Duration;
+        assert!(super::devices_due(true, 0, Duration::ZERO));
+        assert!(super::devices_due(false, 1, Duration::from_secs(5)));
+        assert!(!super::devices_due(false, 0, Duration::from_secs(55)));
+        assert!(super::devices_due(false, 0, Duration::from_secs(60)));
     }
 }

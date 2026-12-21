@@ -110,6 +110,14 @@ pub fn runtime() -> Option<tokio::runtime::Handle> {
     RUNTIME.get().map(|f| f())
 }
 
+type ListenerFn = Box<dyn Fn() + Send + Sync>;
+static LISTENER: Mutex<Option<ListenerFn>> = Mutex::new(None);
+
+/// `f` is called after every change of [`state`], from whichever thread made it (one listener: the newest).
+pub fn on_change(f: impl Fn() + Send + Sync + 'static) {
+    *LISTENER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+}
+
 /// Goes up on every change of [`state`].
 pub fn changes() -> u64 {
     CHANGES.load(Ordering::Acquire)
@@ -130,6 +138,10 @@ fn set_state(generation: u64, s: State) {
         });
         m.state = s;
         CHANGES.fetch_add(1, Ordering::AcqRel);
+        drop(m);
+        if let Some(f) = LISTENER.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            f();
+        }
     }
 }
 

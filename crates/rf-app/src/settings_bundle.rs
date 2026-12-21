@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 const FORMAT: &str = "leaf-settings-bundle-1";
 const TAGS: &str = "tags.json";
 /// Entries of the settings file that belong to this PC and are kept on import.
-const LOCAL_KEYS: [&str; 3] = ["window", "session_tabs", "session_active"];
+const LOCAL_KEYS: [&str; 5] = ["window", "session_tabs", "session_active", "session_panes", "session_windows"];
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Bundle {

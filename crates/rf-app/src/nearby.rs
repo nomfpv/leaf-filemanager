@@ -153,8 +153,11 @@ struct Started {
 #[derive(Default)]
 pub struct NearbyService {
     nearby: Option<Arc<Nearby>>,
-    /// The LocalSend engine: made at start, silent (nothing bound, nothing sent) until a search or receiving.
+    /// The LocalSend engine: made at its first use (see [`localsend`]), silent (nothing bound, nothing sent) until a search or
+    /// receiving.
     ls: Option<Arc<LocalSend>>,
+    /// It could not be made: not tried again in this run.
+    ls_failed: bool,
     ls_devices: Vec<LsDevice>,
     /// Why LocalSend could not receive (the port taken, ...), for the Settings page.
     ls_problem: Option<String>,
@@ -207,8 +210,17 @@ pub fn init(cx: &mut App) {
     if cx.global::<Settings>().nearby_visibility == NearbyVisibility::Everyone {
         settings::update(cx, |s| s.nearby_visibility = NearbyVisibility::Trusted);
     }
-    ls_start(cx);
     apply(cx);
+}
+
+/// The LocalSend engine, made at its first use (its identity and two threads cost a start something, and most runs send
+/// nothing). `None` outside the main process, or when it cannot be made.
+pub(crate) fn localsend(cx: &mut App) -> Option<Arc<LocalSend>> {
+    let f = cx.try_global::<NearbyService>()?;
+    if f.ls.is_none() && !f.ls_failed {
+        ls_start(cx);
+    }
+    cx.global::<NearbyService>().ls.clone()
 }
 
 fn ls_start(cx: &mut App) {
@@ -223,13 +235,17 @@ fn ls_start(cx: &mut App) {
     let cfg = LsConfig { alias: name_of(cx.global::<Settings>()), model: model.into(), state_dir: dir.to_string_lossy().into_owned(), port: LS_PORT, multicast: true, local_only: false, pin: None };
     match LocalSend::new(cfg, Arc::new(LsL(tx))) {
         Ok(ls) => cx.global_mut::<NearbyService>().ls = Some(ls),
-        Err(e) => log::warn!("localsend: cannot start: {e}"),
+        Err(e) => {
+            log::warn!("localsend: cannot start: {e}");
+            cx.global_mut::<NearbyService>().ls_failed = true;
+        }
     }
 }
 
 /// Receiving from LocalSend devices follows its setting (and the name they see follows the device name).
 fn ls_apply(cx: &mut App) {
-    let Some(ls) = cx.global::<NearbyService>().ls.clone() else { return };
+    let receive = cx.global::<Settings>().nearby_localsend_receive;
+    let Some(ls) = (if receive { localsend(cx) } else { cx.global::<NearbyService>().ls.clone() }) else { return };
     let s = cx.global::<Settings>();
     ls.set_alias(&name_of(s));
     ls.set_pin(Some(&s.nearby_localsend_pin));
@@ -352,7 +368,7 @@ fn inbox_of(s: &Settings) -> PathBuf {
 /// Whether Nearby runs (the menu offers it only then).
 pub(crate) fn running(cx: &App) -> bool {
     // (the LocalSend side needs no setting to send: the menu is there whenever the service is)
-    cx.try_global::<NearbyService>().is_some_and(|f| f.nearby.is_some() || f.ls.is_some())
+    cx.try_global::<NearbyService>().is_some_and(|f| f.nearby.is_some() || (f.events.is_some() && !f.ls_failed))
 }
 
 fn on_event(ev: Ev, cx: &mut App) {
@@ -992,6 +1008,7 @@ pub(crate) fn send_selection(paths: Vec<PathBuf>, cx: &mut App) {
     if paths.is_empty() || !cx.has_global::<NearbyService>() {
         return;
     }
+    localsend(cx);
     let f = cx.global::<NearbyService>();
     let (ls, devs, last) = (f.ls.clone(), f.ls_devices.clone(), f.ls_last.clone());
     if let Some(ls) = &ls {
@@ -1194,6 +1211,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
 fn ls_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     use crate::settings_view::{button, card, section, switch};
     let recv = s.nearby_localsend_receive;
+    localsend(cx);
     let (ls, devices, problem) = cx.try_global::<NearbyService>().map(|f| (f.ls.clone(), f.ls_devices.clone(), f.ls_problem.clone())).unwrap_or_default();
     if let Some(ls) = &ls {
         ls.scan_if_stale();
