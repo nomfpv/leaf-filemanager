@@ -165,7 +165,7 @@ fn build_item(p: &MenuPlace, b: &Build) -> Item {
         Slot::Duplicate => Item::action(label, ic, act(me, |v, _, cx| v.duplicate_selected(cx))),
         Slot::Shortcut => {
             let link_items = b.items.to_vec();
-            Item::action(label, ic, move |_, _| create_shortcuts(link_items.clone()))
+            Item::action(label, ic, move |_, cx| create_shortcuts(link_items.clone(), cx))
         }
         Slot::FolderWithSelection => {
             let sel = b.items.to_vec();
@@ -1168,29 +1168,29 @@ fn open_terminal(d: PathBuf, cx: &App) {
 }
 
 /// "<name> - Kısayol.lnk" next to each item (unique name), like Explorer's "Create shortcut".
-fn create_shortcuts(items: Vec<PathBuf>) {
+fn create_shortcuts(items: Vec<PathBuf>, cx: &mut App) {
+    let (tx, rx) = futures::channel::oneshot::channel();
     std::thread::spawn(move || {
         leaf_sys::shell::ensure_com();
         let mut made = Vec::new();
         for target in items {
-            let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else { continue };
-            let base = format!("{} - {}", name.to_string_lossy(), t!("Shortcut"));
-            let ext = if cfg!(windows) { ".lnk" } else { "" };
-            let mut link = parent.join(format!("{base}{ext}"));
-            let mut n = 2;
-            while link.symlink_metadata().is_ok() {
-                link = parent.join(format!("{base} ({n}){ext}"));
-                n += 1;
-            }
+            let Some(parent) = target.parent() else { continue };
+            let link = crate::ops::shortcut_path(parent, &target);
             match leaf_sys::shortcut::create(&link, &target) {
                 Ok(()) => made.push(link),
                 Err(e) => log::warn!("shortcut: {e:#}"),
             }
         }
         if !made.is_empty() {
-            crate::undo::more::push_made(t!("Create shortcut"), made);
+            crate::undo::more::push_made(t!("Create shortcut"), made.clone());
         }
+        let _ = tx.send(made);
     });
+    cx.spawn(async move |cx| {
+        let Ok(made) = rx.await else { return };
+        cx.update(|cx| crate::workspace::select_made(&made, cx));
+    })
+    .detach();
 }
 
 /// One of the user's own programs for a kind of file, and its icon when the shell gave one.

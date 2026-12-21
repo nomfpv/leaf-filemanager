@@ -649,6 +649,22 @@ pub(crate) fn select_in_open_folder(file: &std::path::Path, cx: &mut App) -> boo
     false
 }
 
+/// Selects what was just made (they share one folder) in the newest window showing that folder, as soon as it is listed.
+pub(crate) fn select_made(files: &[PathBuf], cx: &mut App) {
+    let Some(dir) = files.first().and_then(|f| f.parent()) else { return };
+    let names: Vec<String> = files.iter().filter_map(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
+    let want = rf_core::pathkey::path_key_trimmed(dir);
+    let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
+    for (_, ws) in list.into_iter().rev() {
+        let Some(ws) = ws.upgrade() else { continue };
+        let view = ws.read(cx).active_view();
+        if matches!(view.read(cx).location(), Location::Path(p) if rf_core::pathkey::path_key_trimmed(p) == want) {
+            view.update(cx, |v, cx| v.select_when_listed(names, cx));
+            return;
+        }
+    }
+}
+
 /// The `/select,` file of the first launch, picked up by the first window.
 pub static START_SELECT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 

@@ -1676,7 +1676,7 @@ impl Extraction {
 pub fn compress_opts(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, format: rf_archive::Format, level: u32, opts: rf_archive::CompressOptions) {
     crate::ext::kind_hint(crate::ext::OpKind::Compress);
     let title = format!("{} {} → {}", t!("Compressing:"), crate::i18n::items(sources.len()), short(&dest));
-    start(cx, title, move |t| {
+    start_compress(cx, title, move |t| {
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
         match rf_archive::compress_with(&sources, &dest, format, level, &opts, &mut prog, &|| cancel.load(Ordering::Relaxed)) {
@@ -1685,12 +1685,12 @@ pub fn compress_opts(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::
                 if opts.volume_size.is_some() {
                     crate::undo::more::push_final(t!("Compress"));
                 } else {
-                    crate::undo::more::push_made(t!("Compress"), vec![made.path]);
+                    crate::undo::more::push_made(t!("Compress"), vec![made.path.clone()]);
                 }
                 crate::usage::bump(crate::usage::Counter::ArchivesMade, 1);
-                Ok(true)
+                Ok(Some(made.path))
             },
-            Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
+            Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(None),
             Err(e) => Err(e),
         }
     });
@@ -1700,7 +1700,7 @@ pub fn compress_opts(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::
 pub fn compress_rar(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, level: u32, password: Option<String>) {
     crate::ext::kind_hint(crate::ext::OpKind::Compress);
     let title = format!("{} {} → {}", t!("Compressing:"), crate::i18n::items(sources.len()), short(&dest));
-    start(cx, title, move |t| {
+    start_compress(cx, title, move |t| {
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
         let fresh = dest.symlink_metadata().is_err();
@@ -1712,12 +1712,33 @@ pub fn compress_rar(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::p
                     crate::undo::more::push_final(t!("Compress"));
                 }
                 crate::usage::bump(crate::usage::Counter::ArchivesMade, 1);
-                Ok(true)
+                Ok(Some(dest))
             },
-            Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
+            Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(None),
             Err(e) => Err(e),
         }
     });
+}
+
+/// A compress job: the archive it made (`None`: cancelled) is selected in its folder.
+fn start_compress(cx: &mut App, title: String, work: impl FnOnce(Arc<Tracker>) -> anyhow::Result<Option<std::path::PathBuf>> + Send + 'static) {
+    let slot = Arc::new(std::sync::Mutex::new(None));
+    let made = slot.clone();
+    start_with(
+        cx,
+        title,
+        move |t| {
+            let path = work(t)?;
+            let ok = path.is_some();
+            *slot.lock().unwrap() = path;
+            Ok(ok)
+        },
+        Some(Box::new(move |_, cx| {
+            if let Some(path) = made.lock().unwrap().take() {
+                crate::workspace::select_made(&[path], cx);
+            }
+        })),
+    );
 }
 
 pub fn compress(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, format: rf_archive::Format) {
@@ -1728,16 +1749,16 @@ pub fn compress(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path:
 pub fn compress_level(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, format: rf_archive::Format, level: u32) {
     crate::ext::kind_hint(crate::ext::OpKind::Compress);
     let title = format!("{} {} → {}", t!("Compressing:"), crate::i18n::items(sources.len()), short(&dest));
-    start(cx, title, move |t| {
+    start_compress(cx, title, move |t| {
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
         match rf_archive::compress(&sources, &dest, format, level, &mut prog, &|| cancel.load(Ordering::Relaxed)) {
             Ok(made) => {
-                crate::undo::more::push_made(t!("Compress"), vec![made.path]);
+                crate::undo::more::push_made(t!("Compress"), vec![made.path.clone()]);
                 crate::usage::bump(crate::usage::Counter::ArchivesMade, 1);
-                Ok(true)
+                Ok(Some(made.path))
             },
-            Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
+            Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(None),
             Err(e) => Err(e),
         }
     });

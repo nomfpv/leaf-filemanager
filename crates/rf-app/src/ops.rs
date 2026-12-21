@@ -417,26 +417,22 @@ impl FolderView {
             let work = cx.background_spawn(async move {
                 let mut made = Vec::new();
                 for p in paths {
-                    let stem = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Shortcut".into());
-                    // never overwrite: "x.lnk", "x (2).lnk", …
-                    let ext = if cfg!(windows) { ".lnk" } else { "" };
-                    let mut link = dir.join(format!("{stem}{ext}"));
-                    let mut n = 2;
-                    while link.symlink_metadata().is_ok() {
-                        link = dir.join(format!("{stem} ({n}){ext}"));
-                        n += 1;
-                    }
+                    let link = shortcut_path(&dir, &p);
                     match leaf_sys::shortcut::create(&link, &p) {
                         Ok(()) => made.push(link),
                         Err(e) => log::warn!("shortcut {link:?}: {e:#}"),
                     }
                 }
                 if !made.is_empty() {
-                    crate::undo::more::push_made(t!("Paste shortcut"), made);
+                    crate::undo::more::push_made(t!("Paste shortcut"), made.clone());
                 }
+                (dir, made)
             });
-            work.await;
-            let _ = this.update(cx, |v, cx| v.refresh(cx));
+            let (dir, made) = work.await;
+            // the new shortcuts are selected, as pasted files are; the list keeps its place
+            if let Ok(after) = this.update(cx, |v, cx| v.select_arrived(dir, cx)) {
+                cx.update(|cx| after(made, cx));
+            }
         })
         .detach();
     }
@@ -1372,6 +1368,20 @@ impl FolderView {
             });
         }
     }
+}
+
+/// Where a shortcut to `target` goes in `dir`: "name - Shortcut.lnk", as Explorer names it, numbered when that is taken.
+pub(crate) fn shortcut_path(dir: &std::path::Path, target: &std::path::Path) -> PathBuf {
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let base = format!("{name} - {}", t!("Shortcut"));
+    let ext = if cfg!(windows) { ".lnk" } else { "" };
+    let mut link = dir.join(format!("{base}{ext}"));
+    let mut n = 2;
+    while link.symlink_metadata().is_ok() {
+        link = dir.join(format!("{base} ({n}){ext}"));
+        n += 1;
+    }
+    link
 }
 
 #[cfg(test)]
