@@ -36,6 +36,8 @@ impl Viewer for HexViewer {
             && !looks_like_text(&f.head)
             && !INFO_CARD.contains(&f.ext.as_str())
             && leaf_sys::apppkg::kind_of(&f.path).is_none()
+            // where there is no video viewer, a video or a song gets the info card, not its bytes
+            && !(cfg!(not(windows)) && rf_player::can_open(&f.path))
             && !f.head.starts_with(b"ELF")
     }
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {

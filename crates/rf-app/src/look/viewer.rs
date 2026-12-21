@@ -195,7 +195,9 @@ mod tests {
         assert_eq!(pick(&probe("a.unknownext", b"\0\0\x01")).name(), "hex");
         assert_eq!(pick(&probe("setup.exe", b"MZ\x90\0\x03\0\0\0")).name(), "info");
         assert_eq!(pick(&probe("notlar.unknownext", b"metin")).name(), "text");
-        assert_eq!(pick(&probe("klip.mp4", b"\0\0\0\x18ftypmp42")).name(), "video");
+        // (the video viewer is Windows'; elsewhere a video gets the info card)
+        let video = if cfg!(windows) { "video" } else { "info" };
+        assert_eq!(pick(&probe("klip.mp4", b"\0\0\0\x18ftypmp42")).name(), video);
         assert_eq!(pick(&probe("rapor.pdf", b"%PDF-1.7\n")).name(), "pdf");
         // a PDF with the wrong extension is still a PDF
         assert_eq!(pick(&probe("rapor.dat", b"%PDF-1.4\n")).name(), "pdf");
@@ -215,7 +217,7 @@ mod tests {
         ts[0] = 0x47;
         ts[188] = 0x47;
         ts[376] = 0x47;
-        assert_eq!(pick(&probe("kayit.ts", &ts)).name(), "video");
+        assert_eq!(pick(&probe("kayit.ts", &ts)).name(), if cfg!(windows) { "video" } else { "info" });
     }
 
     #[test]

@@ -197,6 +197,10 @@ impl Viewer for TextViewer {
         if !f.is_file() {
             return false;
         }
+        // `.ts` is also MPEG-TS video: its bytes are not text, whether or not a viewer here can play it
+        if f.ext == "ts" && rf_core::tssource::is_transport_stream(&f.head) {
+            return false;
+        }
         if EXTENSIONS.contains(&f.ext.as_str()) {
             return true;
         }
