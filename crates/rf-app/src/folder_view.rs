@@ -607,6 +607,8 @@ pub struct FolderView {
     load_serial: u64,
     /// Entries of an in-flight background refresh (swapped in atomically when complete).
     soft_pending: Option<Vec<Entry>>,
+    /// Changes reported while a listing was running.
+    held: HeldChanges,
     /// Why the last re-read of the folder failed; the list shown is the one from before it.
     reread_error: Option<String>,
     /// When Space opened Quick Look (a long press closes it again on release).
@@ -857,6 +859,7 @@ impl FolderView {
             first_click: None,
             load_serial: 0,
             soft_pending: None,
+            held: HeldChanges::default(),
             reread_error: None,
             space_hold: None,
             soft_started: Instant::now(),
@@ -1663,7 +1666,12 @@ impl FolderView {
     /// Re-lists the current folder in the background and swaps the result in, keeping
     /// selection and scroll position (used by the folder watcher and after file operations).
     pub fn soft_reload(&mut self, cx: &mut Context<Self>) {
-        if self.loading || self.location().path().is_none() || self.is_search() {
+        if self.location().path().is_none() || self.is_search() {
+            return;
+        }
+        // (asked for while the first listing runs: once more when it is in)
+        if self.loading {
+            self.held.add(None);
             return;
         }
         if self.git.is_some() {
@@ -1719,15 +1727,36 @@ impl FolderView {
                 return;
             }
             while let Some(patch) = rx.next().await {
-                let r = this.update(cx, |v, cx| match patch {
-                    Some(p) if !v.loading && v.soft_pending.is_none() && !v.is_search() => v.apply_patch(p, cx),
-                    _ => v.soft_reload(cx),
-                });
+                let r = this.update(cx, |v, cx| v.folder_changed(patch, cx));
                 if r.is_err() {
                     break;
                 }
             }
         }));
+    }
+
+    /// The watcher's report: the changed names, or `None` for "list it again". While the folder is being listed it is kept and
+    /// applied once the listing is in: a listing started over at every change never finished in a large folder that was written
+    /// to, and a change that came during the first listing was lost.
+    fn folder_changed(&mut self, patch: Option<Vec<(String, Option<Entry>)>>, cx: &mut Context<Self>) {
+        if !self.is_search() && (self.loading || self.soft_pending.is_some()) {
+            self.held.add(patch);
+            return;
+        }
+        match patch {
+            Some(p) if !self.is_search() => self.apply_patch(p, cx),
+            _ => self.soft_reload(cx),
+        }
+    }
+
+    /// The changes that came while the folder was being listed, now that the listing is in.
+    fn apply_held(&mut self, cx: &mut Context<Self>) {
+        let held = std::mem::take(&mut self.held);
+        if held.relist {
+            self.soft_reload(cx);
+        } else if !held.patches.is_empty() {
+            self.apply_patch(held.patches, cx);
+        }
     }
 
     pub(crate) fn selected_is_single_dir(&self) -> bool {
@@ -1739,6 +1768,8 @@ impl FolderView {
         self.cancel = Arc::new(AtomicBool::new(false));
         self.generation += 1;
         self._load_task = None;
+        // (what was held for the listing that is being started over is in the new one)
+        self.held = HeldChanges::default();
         // a soft reload (watcher) keeps sizes and running walks; a real load starts over
         if !soft {
             self.props_reset();
@@ -2397,6 +2428,9 @@ impl FolderView {
             self.apply_reselect(cx);
             // a sort by tag or path makes its ranks now that the listing is complete
             self.sortx_ensure(cx);
+            if self.error.is_none() {
+                self.apply_held(cx);
+            }
         }
         cx.notify();
     }
@@ -2497,6 +2531,7 @@ impl FolderView {
         self.error = None;
         self.reread_error = None;
         self.swap_in(Change::Relist(new_entries, view), cx);
+        self.apply_held(cx);
     }
 
     /// Changed entries read from the disk (the folder watcher): `found` is each changed name
@@ -7410,6 +7445,56 @@ mod selection_key_tests {
         assert_ne!(k(&[1, 4], 7), k(&[2, 3], 7));
         assert_ne!(k(&[0], 7), k(&[], 7));
         assert_ne!(k(&[1, 2], 7), k(&[1, 2], 8));
+    }
+}
+
+/// More held names than this and listing the folder once more is cheaper.
+const MAX_HELD: usize = 1_000;
+
+/// What the watcher reported while a listing was running.
+#[derive(Default)]
+struct HeldChanges {
+    patches: Vec<(String, Option<Entry>)>,
+    relist: bool,
+}
+
+impl HeldChanges {
+    /// Takes one report in: of a name reported twice the newer word counts; `None` (or too many names) means "list it again".
+    fn add(&mut self, patch: Option<Vec<(String, Option<Entry>)>>) {
+        match patch {
+            Some(new) if !self.relist => {
+                self.patches.retain(|(n, _)| !new.iter().any(|(m, _)| m == n));
+                self.patches.extend(new);
+                self.relist = self.patches.len() > MAX_HELD;
+            }
+            _ => self.relist = true,
+        }
+        if self.relist {
+            self.patches.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+mod held_changes_tests {
+    use super::{HeldChanges, MAX_HELD};
+    use rf_core::{Entry, EntryKind};
+
+    #[test]
+    fn changes_during_a_listing_are_kept_with_the_newest_word_for_a_name() {
+        let there = |n: &str| (n.to_string(), Some(Entry::new(n, EntryKind::File, 1, 0, 0, 0)));
+        let mut h = HeldChanges::default();
+        h.add(Some(vec![there("a"), there("b")]));
+        h.add(Some(vec![("a".into(), None)]));
+        assert!(!h.relist);
+        assert_eq!(h.patches.iter().map(|(n, e)| (n.as_str(), e.is_some())).collect::<Vec<_>>(), [("b", true), ("a", false)]);
+        h.add(None);
+        assert!(h.relist && h.patches.is_empty());
+        h.add(Some(vec![there("c")]));
+        assert!(h.relist && h.patches.is_empty());
+        let mut many = HeldChanges::default();
+        many.add(Some((0..=MAX_HELD).map(|i| there(&i.to_string())).collect()));
+        assert!(many.relist && many.patches.is_empty());
     }
 }
 
