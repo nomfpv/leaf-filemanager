@@ -32,6 +32,9 @@ pub fn shortfall(kind: Transfer, sources: &[PathBuf], dest: &Path) -> Option<(u6
     if kind == Transfer::Move && sources.iter().all(|s| leaf_sys::fileops::same_device(s, dest)) {
         return None;
     }
+    // (Windows tells a move within a drive in [`needed`])
+    #[cfg(windows)]
+    let _ = kind;
     let free = leaf_sys::fileattr::free_space(dest);
     if free == 0 {
         return None;
