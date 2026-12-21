@@ -12,7 +12,7 @@
 use std::io::Read;
 use std::path::Path;
 
-use leaf_vfs::{Fs, FsError, Kind, Meta, VPath, WriteOpts};
+use leaf_vfs::{Fs, FsError, Kind, Meta, MetaChange, VPath, WriteOpts};
 
 use crate::SftpFs;
 
@@ -108,6 +108,61 @@ pub fn set_aside_unsent(local: &Path, server: &Meta) -> std::io::Result<Leftover
     Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
 }
 
+/// What [`refresh`] did.
+#[derive(Debug, Default)]
+pub struct Refreshed {
+    /// The server's version that is in the copy now (`None`: the copy was left as it is).
+    pub fetched: Option<Fetched>,
+    /// Where a copy with an unsent change was moved to.
+    pub aside: Option<std::path::PathBuf>,
+}
+
+/// "Edit" again on a file that is open for editing, `local` being its copy of `fetched`: when the server's file is another
+/// one now (or the copy is gone) it is fetched again, beside the copy. Only once it is all there is the copy looked at
+/// (`unsent`: it has a change the server never got, a save made during the download too), moved aside if so, and the new
+/// file put in its place. A download that fails or is cancelled moves nothing.
+#[allow(clippy::too_many_arguments)]
+pub fn refresh(
+    fs: &dyn Fs,
+    v: &VPath,
+    local: &Path,
+    fetched: &Fetched,
+    unsent: &dyn Fn() -> bool,
+    max: u64,
+    cancelled: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<Refreshed, FsError> {
+    let server = fs.stat(v)?;
+    let mut out = Refreshed::default();
+    if fetched.same_as(&Fetched::of(&server)) && local.exists() {
+        return Ok(out);
+    }
+    let name = local.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let new = local.with_file_name(leaf_vfs::copy::part_name(&name));
+    let m = leaf_vfs::copy::fetch_file(fs, v, &new, max, None, cancelled, progress)?;
+    out.fetched = Some(Fetched::of(&m));
+    let placed = (|| -> std::io::Result<()> {
+        if unsent() {
+            match set_aside_unsent(local, &m)? {
+                // (the copy is the server's version already)
+                Leftover::Same => return std::fs::remove_file(&new),
+                Leftover::SetAside(p) => out.aside = Some(p),
+                Leftover::None => {}
+            }
+        }
+        std::fs::rename(&new, local)
+    })();
+    if let Err(e) = placed {
+        let _ = std::fs::remove_file(&new);
+        return Err(match &out.aside {
+            // the user must learn where their change went
+            Some(p) => FsError::Other(format!("The new version could not be put in place ({e}). Your unsent change is kept at {}", p.display())),
+            None => e.into(),
+        });
+    }
+    Ok(out)
+}
+
 /// The name of the one backup kept beside an edited file.
 pub fn backup_name(name: &str) -> String {
     format!("{name}.leaf-bak")
@@ -157,7 +212,13 @@ pub(crate) fn save_back_with(fs: &SftpFs, v: &VPath, local: &Path, fetched: &Fet
     }
 }
 
-pub(crate) fn save_as_copy_with(fs: &SftpFs, v: &VPath, local: &Path, cancelled: &dyn Fn() -> bool) -> Result<VPath, FsError> {
+pub(crate) fn save_as_copy_with(fs: &dyn Fs, v: &VPath, local: &Path, cancelled: &dyn Fn() -> bool) -> Result<VPath, FsError> {
+    // the copy is no more open than the file it is a version of (that one gone: only the user's)
+    let mode = match fs.stat(v) {
+        Ok(m) => m.mode.map(|m| m & 0o777),
+        Err(FsError::NotFound) => Some(0o600),
+        Err(e) => return Err(e),
+    };
     let parent = v.parent().ok_or(FsError::Denied)?;
     let name = v.name();
     let (stem, ext) = match name.rfind('.') {
@@ -166,17 +227,49 @@ pub(crate) fn save_as_copy_with(fs: &SftpFs, v: &VPath, local: &Path, cancelled:
     };
     for n in 1..1000 {
         let cand = if n == 1 { format!("{stem} (edited){ext}") } else { format!("{stem} (edited {n}){ext}") };
-        let to = leaf_vfs::names::vchild(&parent, &cand).map_err(|why| FsError::Other(why.into()))?;
-        match fs.open_write(&to, WriteOpts::CREATE_NEW) {
-            Ok(w) => {
-                send(local, w, cancelled).map(|_| ())?;
-                return Ok(to);
-            }
-            Err(FsError::Exists) => continue,
+        let to = leaf_vfs::names::address_child(&parent, &cand).map_err(|why| FsError::Other(why.into()))?;
+        match fs.stat(&to) {
+            Ok(_) => continue,
+            Err(FsError::NotFound) => {}
             Err(e) => return Err(e),
+        }
+        // written under a part name, so that the mode is set (and seen to be) before a byte is sent
+        let part = parent.join(&leaf_vfs::copy::part_name(&cand));
+        match write_copy(fs, local, &part, mode, cancelled).and_then(|()| fs.rename(&part, &to, false)) {
+            Ok(()) => return Ok(to),
+            Err(e) => {
+                let _ = fs.remove(&part, false);
+                if e != FsError::Exists {
+                    return Err(e);
+                }
+            }
         }
     }
     Err(FsError::Exists)
+}
+
+/// `local` into the new file `part`, which has `mode` from before the first byte; a mode that cannot be set on a file
+/// that not everyone may read ends it there.
+fn write_copy(fs: &dyn Fs, local: &Path, part: &VPath, mode: Option<u32>, cancelled: &dyn Fn() -> bool) -> Result<(), FsError> {
+    let Some(mode) = mode else { return send(local, fs.open_write(part, WriteOpts::CREATE_NEW)?, cancelled).map(|_| ()) };
+    let exact = || match fs.set_meta(part, &MetaChange { modified_ms: None, mode: Some(mode) }) {
+        Err(e) if mode & 0o044 != 0o044 => Err(e),
+        r => {
+            if let Err(e) = r {
+                log::warn!("remote: the permissions of a copy could not be set ({e})");
+            }
+            Ok(())
+        }
+    };
+    // (writable by the owner while it is written)
+    let w = fs.open_write_with_mode(part, WriteOpts::CREATE_NEW, mode | 0o600)?;
+    exact()?;
+    send(local, w, cancelled)?;
+    // (a shell host sets the mode it was opened with when the write ends)
+    if mode != mode | 0o600 {
+        exact()?;
+    }
+    Ok(())
 }
 
 /// The local file's bytes into `w`; only a finished upload takes the name (dropped on error or cancel).

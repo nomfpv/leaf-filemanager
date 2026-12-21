@@ -68,6 +68,9 @@ pub struct Copy<'a> {
     pub on_conflict: &'a mut dyn FnMut(&VPath, &Meta) -> Conflict,
     /// Called with the part file once its bytes are written, before it gets its name (the app marks downloads there).
     pub on_written: Option<&'a mut dyn FnMut(&VPath)>,
+    /// For a target that takes `a` and `A` for one name: what this job has written so far (the caller keeps it across its
+    /// runs). Such a second name never replaces or merges into the first one; it is kept beside it.
+    pub taken: Option<&'a mut std::collections::HashSet<String>>,
     report: CopyReport,
     depth: usize,
 }
@@ -108,7 +111,7 @@ impl<'a> Copy<'a> {
         on_progress: &'a mut dyn FnMut(&Progress),
         on_conflict: &'a mut dyn FnMut(&VPath, &Meta) -> Conflict,
     ) -> Copy<'a> {
-        Copy { from_fs, to_fs, opts: CopyOpts::default(), cancelled, on_progress, on_conflict, on_written: None, report: CopyReport::default(), depth: 0 }
+        Copy { from_fs, to_fs, opts: CopyOpts::default(), cancelled, on_progress, on_conflict, on_written: None, taken: None, report: CopyReport::default(), depth: 0 }
     }
 
     /// Copies `from` (a file or a folder) to `to` (the new item's own path, not the folder it goes into). A folder that is
@@ -120,6 +123,16 @@ impl<'a> Copy<'a> {
         let m = self.from_fs.stat(from)?;
         self.item(from, &m, to)?;
         Ok(self.report)
+    }
+
+    fn is_taken(&self, to: &VPath) -> bool {
+        self.taken.as_ref().is_some_and(|t| t.contains(&to.path().to_lowercase()))
+    }
+
+    fn take(&mut self, to: &VPath) {
+        if let Some(t) = self.taken.as_mut() {
+            t.insert(to.path().to_lowercase());
+        }
     }
 
     fn item(&mut self, from: &VPath, m: &Meta, to: &VPath) -> Result<(), FsError> {
@@ -150,6 +163,11 @@ impl<'a> Copy<'a> {
 
     fn dir_in(&mut self, from: &VPath, m: &Meta, to: &VPath) -> Result<(), FsError> {
         let to = match self.to_fs.stat(to) {
+            Ok(_) if self.is_taken(to) => {
+                let free = self.free_name(to)?;
+                self.to_fs.mkdir(&free)?;
+                free
+            }
             Ok(t) if t.is_dir() => to.clone(),
             Ok(t) => match (self.on_conflict)(to, &t) {
                 Conflict::Cancel => return Err(FsError::Cancelled),
@@ -170,6 +188,7 @@ impl<'a> Copy<'a> {
             }
             Err(e) => return Err(e),
         };
+        self.take(&to);
         self.report.dirs += 1;
         let mut children = Vec::new();
         self.from_fs.list(from, 1024, self.cancelled, &mut |b| children.extend(b))?;
@@ -182,6 +201,11 @@ impl<'a> Copy<'a> {
                     continue;
                 }
             };
+            // (a name that is not valid text arrives with U+FFFD in it and names nothing: reported, not a failed copy)
+            if e.name.contains('\u{FFFD}') && matches!(self.from_fs.stat(&src), Err(FsError::NotFound)) {
+                self.report.refused.push((from.clone(), e.name.to_string(), "the name is not valid text"));
+                continue;
+            }
             let meta = Meta::from_entry(&e);
             self.item(&src, &meta, &dst)?;
         }
@@ -192,14 +216,20 @@ impl<'a> Copy<'a> {
     }
 
     fn file(&mut self, from: &VPath, m: &Meta, to: &VPath) -> Result<(), FsError> {
+        // the permissions of a file that is replaced: the new version gets the same ones
+        let mut old_mode = None;
         let (target, replace) = match self.to_fs.stat(to) {
+            Ok(_) if self.is_taken(to) => (self.free_name(to)?, false),
             Ok(t) => match (self.on_conflict)(to, &t) {
                 Conflict::Cancel => return Err(FsError::Cancelled),
                 Conflict::Skip => {
                     self.report.skipped.push((from.clone(), "skipped"));
                     return Ok(());
                 }
-                Conflict::Replace if t.kind == Kind::File => (to.clone(), true),
+                Conflict::Replace if t.kind == Kind::File => {
+                    old_mode = t.mode.filter(|_| self.to_fs.caps().permissions).map(|m| m & 0o7777);
+                    (to.clone(), true)
+                }
                 Conflict::Replace => {
                     self.report.skipped.push((from.clone(), "skipped"));
                     return Ok(());
@@ -211,14 +241,29 @@ impl<'a> Copy<'a> {
         };
         let parent = target.parent().ok_or(FsError::Denied)?;
         let part = parent.join(&part_name(target.name()));
-        let r = self.write_part(from, m, &part);
+        let r = self.write_part(from, m, &part, old_mode);
         let r = r.and_then(|_| {
             // (before the time is set: writing a stream may touch it)
             if let Some(f) = self.on_written.as_mut() {
                 f(&part);
             }
-            if self.opts.keep_mtime && self.to_fs.caps().set_times && m.modified_ms > 0 {
-                self.to_fs.set_meta(&part, &MetaChange { modified_ms: Some(m.modified_ms), mode: None })?;
+            // (a server that refuses to set times still has the whole file)
+            if self.opts.keep_mtime
+                && self.to_fs.caps().set_times
+                && m.modified_ms > 0
+                && let Err(e) = self.to_fs.set_meta(&part, &MetaChange { modified_ms: Some(m.modified_ms), mode: None })
+            {
+                log::warn!("copy: the time of a file could not be set ({e})");
+            }
+            if let Some(mode) = old_mode
+                && let Err(e) = self.to_fs.set_meta(&part, &MetaChange { modified_ms: None, mode: Some(mode) })
+            {
+                // someone was not allowed to read the old file: it is not replaced by one they might read, or one whose
+                // permissions are unknown
+                if mode & 0o044 != 0o044 {
+                    return Err(e);
+                }
+                log::warn!("copy: the permissions of a replaced file could not be kept ({e})");
             }
             self.to_fs.rename(&part, &target, replace)
         });
@@ -226,13 +271,18 @@ impl<'a> Copy<'a> {
             let _ = self.to_fs.remove(&part, false);
             return Err(e);
         }
+        self.take(&target);
         self.report.files += 1;
         Ok(())
     }
 
-    fn write_part(&mut self, from: &VPath, m: &Meta, part: &VPath) -> Result<(), FsError> {
+    fn write_part(&mut self, from: &VPath, m: &Meta, part: &VPath, mode: Option<u32>) -> Result<(), FsError> {
         let mut src = self.from_fs.open_read(from, 0)?;
-        let mut sink = self.to_fs.open_write(part, WriteOpts::CREATE_NEW)?;
+        let mut sink = match mode {
+            // (writable by the owner while it is written)
+            Some(mode) => self.to_fs.open_write_with_mode(part, WriteOpts::CREATE_NEW, mode & 0o777 | 0o600)?,
+            None => self.to_fs.open_write(part, WriteOpts::CREATE_NEW)?,
+        };
         let mut buf = vec![0u8; self.opts.chunk.max(1)];
         let mut done = 0u64;
         loop {

@@ -8,6 +8,7 @@
 //!   characters `* ? " < > |`, the device names (`CON`, `NUL`, `COM1`, `LPT1`..., with or without an extension) and a final dot or
 //!   space (Windows drops them, so `a.` would land on `a`).
 //! - [`local_child`] / [`vchild`]: the checked join, which also verifies that the result's parent IS the folder.
+//! - [`address_child`]: the checked join for what stays on a server (delete, rename, new item there): only the address rules.
 //! - [`safe_local_name`]: a usable local name made from any name (for cache files, which also carry a hash).
 
 use std::path::{Component, Path, PathBuf};
@@ -96,6 +97,19 @@ pub fn local_child(dir: &Path, name: &str) -> Result<PathBuf, &'static str> {
 /// The same check for an address: `dir.join(name)` only when its parent is `dir` and its name is `name` again.
 pub fn vchild(dir: &VPath, name: &str) -> Result<VPath, &'static str> {
     if let Some(p) = local_problem(name) {
+        return Err(p);
+    }
+    let child = dir.join(name);
+    if child.parent().as_ref() != Some(dir) || child.name() != name {
+        return Err("the name leads out of the folder");
+    }
+    Ok(child)
+}
+
+/// `dir.join(name)` for an operation that stays on the server: the name need not be one this PC could have (`a:b`, `x?`),
+/// but it must be one part of an address and the result exactly one level below `dir`.
+pub fn address_child(dir: &VPath, name: &str) -> Result<VPath, &'static str> {
+    if let Some(p) = address_problem(name) {
         return Err(p);
     }
     let child = dir.join(name);

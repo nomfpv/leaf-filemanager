@@ -445,6 +445,11 @@ fn probe_way(h: &Host, tunnel_up: bool) -> ProbeWay {
     }
 }
 
+/// Whether there is a server's port to knock on: an rclone remote's name is no host name, and Docker is asked, not dialled.
+fn probed(h: &Host) -> bool {
+    !h.scheme.eq_ignore_ascii_case("rclone") && !h.scheme.eq_ignore_ascii_case("docker")
+}
+
 fn probe_host(h: &Host, seen_before: Option<i64>) -> Probe {
     use std::net::ToSocketAddrs;
     let scheme = h.scheme.to_ascii_lowercase();
@@ -453,6 +458,7 @@ fn probe_host(h: &Host, seen_before: Option<i64>) -> Probe {
         "smb" => 445,
         "dav" => 80,
         "davs" => 443,
+        "nfs" => 2049,
         _ => 22,
     });
     let started = std::time::Instant::now();
@@ -476,6 +482,9 @@ fn refresh_probes(hosts: &[Host], cx: &mut Context<crate::folder_view::FolderVie
         cx.set_global(Probes::default());
     }
     for h in hosts {
+        if !probed(h) {
+            continue;
+        }
         let (stale, seen_before) = {
             let p = cx.global_mut::<Probes>().0.entry(h.name.clone()).or_default();
             let stale = !p.running && p.at.is_none_or(|t| t.elapsed() > PROBE_EVERY);
@@ -515,6 +524,7 @@ pub fn widget(_: &mut crate::folder_view::FolderView, w: &crate::home::WidgetCx,
         let loc = location(&h);
         let probe = cx.global::<Probes>().0.get(&h.name).cloned().unwrap_or_default();
         let (dot, state) = match (probe.online, probe.ping_ms) {
+            _ if !probed(&h) => (p.text_tertiary, t!("Opens when used").to_string()),
             _ if probe.waits_vpn => (p.text_tertiary, t!("Waits for the VPN").to_string()),
             (Some(true), Some(ms)) => (p.success, format!("{} \u{b7} {ms} ms", t!("Online"))),
             (Some(true), None) => (p.success, t!("Online").to_string()),

@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use leaf_vfs::copy::part_name;
-use leaf_vfs::{Fs, FsError, Kind, VPath};
+use leaf_vfs::{Fs, FsError, Kind, MetaChange, VPath};
 
 use crate::checksum::shell_path;
 
@@ -236,10 +236,12 @@ pub fn copy_with(
         Kind::Dir => true,
         Kind::Link => return Err(FsError::Unsupported),
     };
+    // the permissions of a file that is replaced: the new version gets the same ones (`cp -a` brings the source's)
+    let mut old_mode = None;
     match fs.stat(to) {
         Err(FsError::NotFound) => {}
         // a folder is merged, never replaced: that is the generic copy's work
-        Ok(t) if replace && !is_dir && t.kind == Kind::File => {}
+        Ok(t) if replace && !is_dir && t.kind == Kind::File => old_mode = t.mode.filter(|_| fs.caps().permissions).map(|m| m & 0o7777),
         // (and a folder where "Replace" was said for a file: the generic copy leaves it out and says so)
         Ok(_) if is_dir || replace => return Err(FsError::Unsupported),
         Ok(_) => return Err(FsError::Exists),
@@ -261,6 +263,16 @@ pub fn copy_with(
             }
         }
         return Err(e);
+    }
+    if let Some(mode) = old_mode
+        && let Err(e) = fs.set_meta(&part, &MetaChange { modified_ms: None, mode: Some(mode) })
+    {
+        // someone was not allowed to read the old file: it is not replaced by one they might read (as in `leaf_vfs::copy`)
+        if mode & 0o044 != 0o044 {
+            let _ = fs.remove(&part, true);
+            return Err(e);
+        }
+        log::warn!("remote: the permissions of a replaced file could not be kept ({e})");
     }
     if let Err(e) = fs.rename(&part, to, replace) {
         let _ = fs.remove(&part, true);

@@ -54,7 +54,7 @@ fn parse_smb_shares(text: &str) -> Vec<Share> {
 pub struct Server {
     /// What to show (the service's name, else the host).
     pub name: String,
-    /// The address to open: `smb://host`, `nfs://host`, `sftp://host`, `ftp://host`, `webdav://host`.
+    /// The address to open: `smb://host`, `nfs://host`, `sftp://host`, `ftp://host`, `dav://host` (`davs://host`).
     pub uri: String,
 }
 
@@ -62,7 +62,7 @@ pub struct Server {
 pub const DISCOVERS: bool = true;
 
 /// Servers on the local network, the way a KDE desktop's Network place lists them: DNS-SD (`avahi-browse -ptr`, for `_smb._tcp`,
-/// `_nfs._tcp`, `_sftp-ssh._tcp`, `_ftp._tcp`, `_webdav._tcp`) and, for Windows-style neighbours that do not announce themselves, `smbtree -N -S`
+/// `_nfs._tcp`, `_sftp-ssh._tcp`, `_ftp._tcp`, `_webdav._tcp`, `_webdavs._tcp`) and, for Windows-style neighbours that do not announce themselves, `smbtree -N -S`
 /// when installed. Each source only when its program exists; none: an empty list. Blocks (a few seconds): worker threads only.
 pub fn servers() -> Vec<Server> {
     let mut v: Vec<Server> = Vec::new();
@@ -95,7 +95,8 @@ fn parse_avahi(text: &str) -> Vec<Server> {
                 "_nfs._tcp" => "nfs",
                 "_sftp-ssh._tcp" => "sftp",
                 "_ftp._tcp" => "ftp",
-                "_webdav._tcp" => "webdav",
+                "_webdav._tcp" => "dav",
+                "_webdavs._tcp" => "davs",
                 _ => return None,
             };
             let host = f[6].trim();

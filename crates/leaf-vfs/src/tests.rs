@@ -310,3 +310,113 @@ fn registry_and_test_servers() {
         assert_eq!(LocalFs::native(&VPath::parse("file://server/share/d").unwrap()), std::path::Path::new(r"\\server\share\d"));
     }
 }
+
+/// `mem://` with Unix permissions, as an SFTP host has them: what the copy does with a replaced file's mode.
+#[derive(Default)]
+struct Modes {
+    mem: MemFs,
+    modes: std::sync::Mutex<std::collections::HashMap<VPath, u32>>,
+    /// Whether a mode was set on a file while it was still empty.
+    set_while_empty: std::sync::atomic::AtomicBool,
+    refuse: bool,
+}
+
+impl Fs for Modes {
+    fn caps(&self) -> Caps {
+        Caps { permissions: true, ..self.mem.caps() }
+    }
+    fn list(&self, d: &VPath, b: usize, c: &dyn Fn() -> bool, on: &mut dyn FnMut(Vec<Entry>)) -> Result<usize, FsError> {
+        self.mem.list(d, b, c, on)
+    }
+    fn stat(&self, p: &VPath) -> Result<Meta, FsError> {
+        Ok(Meta { mode: self.modes.lock().unwrap().get(p).copied(), ..self.mem.stat(p)? })
+    }
+    fn open_read(&self, p: &VPath, o: u64) -> Result<Box<dyn Read + Send>, FsError> {
+        self.mem.open_read(p, o)
+    }
+    fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn WriteSink>, FsError> {
+        self.mem.open_write(p, o)
+    }
+    fn mkdir(&self, p: &VPath) -> Result<(), FsError> {
+        self.mem.mkdir(p)
+    }
+    fn rename(&self, a: &VPath, b: &VPath, replace: bool) -> Result<(), FsError> {
+        self.mem.rename(a, b, replace)?;
+        let mut m = self.modes.lock().unwrap();
+        match m.remove(a) {
+            Some(x) => m.insert(b.clone(), x),
+            None => m.remove(b),
+        };
+        Ok(())
+    }
+    fn remove(&self, p: &VPath, r: bool) -> Result<(), FsError> {
+        self.mem.remove(p, r)
+    }
+    fn set_meta(&self, p: &VPath, c: &MetaChange) -> Result<(), FsError> {
+        let Some(mode) = c.mode else { return Ok(()) };
+        if self.refuse {
+            return Err(FsError::Denied);
+        }
+        if self.mem.stat(p)?.size == 0 {
+            self.set_while_empty.store(true, Ordering::Relaxed);
+        }
+        self.modes.lock().unwrap().insert(p.clone(), mode);
+        Ok(())
+    }
+}
+
+#[test]
+fn copy_replace_keeps_the_mode() {
+    let src = MemFs::new();
+    let from = VPath::parse("mem://s/key").unwrap();
+    src.put_file(&from, b"new".to_vec(), 0);
+    let to = VPath::parse("mem://d/key").unwrap();
+    for refuse in [false, true] {
+        let fs = Modes { refuse, ..Modes::default() };
+        fs.mem.put_file(&to, b"old".to_vec(), 0);
+        fs.modes.lock().unwrap().insert(to.clone(), 0o600);
+        let mut progress = |_: &crate::copy::Progress| {};
+        let mut conflict = |_: &VPath, _: &Meta| Conflict::Replace;
+        let r = Copy::new(&src, &fs, &|| false, &mut progress, &mut conflict).run(&from, &to);
+        if refuse {
+            // the mode cannot be kept: the old file stays
+            assert_eq!(r.err(), Some(FsError::Denied));
+            assert_eq!(read(&fs, &to, 0), b"old");
+        } else {
+            r.unwrap();
+            assert_eq!(read(&fs, &to, 0), b"new");
+            assert!(fs.set_while_empty.load(Ordering::Relaxed), "restricted before the first byte");
+        }
+        assert_eq!(fs.stat(&to).unwrap().mode, Some(0o600));
+        assert_eq!(names(&fs, &to.parent().unwrap()), vec!["key"], "no part file left");
+    }
+}
+
+#[test]
+fn address_child_takes_server_names_and_stays_inside() {
+    let d = VPath::parse("sftp://h/a/b").unwrap();
+    for ok in ["backup-12:00.tar", "what?", "x.", "CON", "a b "] {
+        assert_eq!(names::address_child(&d, ok).unwrap().parent().as_ref(), Some(&d), "{ok}");
+    }
+    for bad in ["", ".", "..", "a/b", "../x", "a\\b", "a\0b"] {
+        assert!(names::address_child(&d, bad).is_err(), "{bad:?}");
+    }
+}
+
+/// REM-20: on a target that ignores case, `a.txt` and `A.txt` of one folder both arrive, also with "Replace".
+#[test]
+fn copy_keeps_both_names_that_differ_only_in_case() {
+    let src = MemFs::new();
+    let root = VPath::parse("mem://s/d").unwrap();
+    src.put_file(&root.join("a.txt"), b"small".to_vec(), 0);
+    src.put_file(&root.join("A.txt"), b"big".to_vec(), 0);
+    let dest = TempDir::new("case");
+    let to = LocalFs::address(&dest.0).join("d");
+    let mut progress = |_: &crate::copy::Progress| {};
+    let mut conflict = |_: &VPath, _: &Meta| Conflict::Replace;
+    let mut taken = std::collections::HashSet::new();
+    let mut c = Copy::new(&src, &LocalFs, &|| false, &mut progress, &mut conflict);
+    c.taken = Some(&mut taken);
+    c.run(&root, &to).unwrap();
+    assert_eq!(names(&LocalFs, &to).len(), 2);
+}

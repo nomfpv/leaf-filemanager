@@ -1162,3 +1162,230 @@ fn cfg_forget(fs: &SftpFs, store: &Arc<crate::secrets::MemoryStore>, id: &crate:
     crate::secrets::Vault::new(store.clone()).forget(id).unwrap();
     assert!(!store.saved.lock().unwrap().contains_key(id));
 }
+
+/// REM-3: "Empty server trash" takes names this PC could not have as files.
+#[test]
+fn empty_trash_removes_names_this_pc_cannot_have() {
+    let fs = leaf_vfs::MemFs::new();
+    let home = VPath::parse("mem://h/home/u").unwrap();
+    let item = crate::trash::root(&home).join("stamp:1");
+    fs.put_file(&item, b"x".to_vec(), 0);
+    crate::trash::empty(&fs, &home, &|| false).unwrap();
+    assert_eq!(fs.stat(&item).err(), Some(FsError::NotFound));
+}
+
+/// REM-24: "not found" from inside a folder is not "the folder is deleted".
+#[test]
+fn delete_for_good_reports_a_folder_that_stays() {
+    struct Half(leaf_vfs::MemFs);
+    impl Fs for Half {
+        fn caps(&self) -> leaf_vfs::Caps {
+            self.0.caps()
+        }
+        fn list(&self, d: &VPath, b: usize, c: &dyn Fn() -> bool, on: &mut dyn FnMut(Vec<leaf_vfs::Entry>)) -> Result<usize, FsError> {
+            self.0.list(d, b, c, on)
+        }
+        fn stat(&self, p: &VPath) -> Result<leaf_vfs::Meta, FsError> {
+            self.0.stat(p)
+        }
+        fn open_read(&self, p: &VPath, o: u64) -> Result<Box<dyn std::io::Read + Send>, FsError> {
+            self.0.open_read(p, o)
+        }
+        fn open_write(&self, p: &VPath, o: leaf_vfs::WriteOpts) -> Result<Box<dyn leaf_vfs::WriteSink>, FsError> {
+            self.0.open_write(p, o)
+        }
+        fn mkdir(&self, p: &VPath) -> Result<(), FsError> {
+            self.0.mkdir(p)
+        }
+        fn rename(&self, a: &VPath, b: &VPath, r: bool) -> Result<(), FsError> {
+            self.0.rename(a, b, r)
+        }
+        fn remove(&self, _: &VPath, _: bool) -> Result<(), FsError> {
+            Err(FsError::NotFound)
+        }
+        fn set_meta(&self, p: &VPath, m: &leaf_vfs::MetaChange) -> Result<(), FsError> {
+            self.0.set_meta(p, m)
+        }
+    }
+    let fs = Half(leaf_vfs::MemFs::new());
+    let dir = VPath::parse("mem://h/d").unwrap();
+    fs.0.put_dir(&dir, 0);
+    assert_eq!(crate::trash::delete_for_good(&fs, &dir), Err(FsError::NotFound));
+    assert_eq!(crate::trash::delete_for_good(&fs, &dir.join("gone")), Ok(()));
+    // "Empty server trash" says it too
+    let home = VPath::parse("mem://h/home").unwrap();
+    fs.0.put_dir(&crate::trash::root(&home).join("stamp"), 0);
+    assert_eq!(crate::trash::empty(&fs, &home, &|| false), Err(FsError::NotFound));
+}
+
+/// REM-5: "Edit" again takes the server's new version, and never over an unsent change.
+#[test]
+fn edit_again_fetches_a_changed_file_and_keeps_the_unsent_copy() {
+    use crate::edit::{Fetched, refresh};
+    let tmp = Temp::new("refresh");
+    let local = tmp.0.join("a.txt");
+    let fs = leaf_vfs::MemFs::new();
+    let v = VPath::parse("mem://h/a.txt").unwrap();
+    fs.put_file(&v, b"one".to_vec(), 1_000);
+    std::fs::write(&local, b"one").unwrap();
+    let old = Fetched::of(&fs.stat(&v).unwrap());
+    let run = |unsent: bool| refresh(&fs, &v, &local, &old, &|| unsent, 1 << 20, &|| false, &mut |_, _| {}).unwrap();
+    // unchanged on the server: the copy stays
+    let r = run(true);
+    assert!(r.fetched.is_none() && r.aside.is_none());
+    // changed there, nothing unsent: fetched again
+    fs.put_file(&v, b"two!".to_vec(), 5_000);
+    let r = run(false);
+    assert!(r.fetched.is_some() && r.aside.is_none());
+    assert_eq!(std::fs::read(&local).unwrap(), b"two!");
+    // changed there and here: ours is moved aside first
+    std::fs::write(&local, b"mine, unsent").unwrap();
+    let r = run(true);
+    assert_eq!(std::fs::read(r.aside.unwrap()).unwrap(), b"mine, unsent");
+    assert_eq!(std::fs::read(&local).unwrap(), b"two!");
+}
+
+/// REM-22: only the letter case of a name changes, on a server that ignores case.
+#[test]
+fn sftp_rename_that_changes_only_the_case() {
+    if !cfg!(windows) {
+        return;
+    }
+    let tmp = Temp::new("case");
+    let served = Temp::new("case-served");
+    let server = TestServer::start(&served.0, "pw", new_key().public_key().clone(), new_key());
+    let (fs, _) = trusted_fs(&tmp.0, &server, "pw");
+    std::fs::write(served.0.join("a.txt"), b"x").unwrap();
+    let root = server.addr("/");
+    fs.rename(&root.join("a.txt"), &root.join("A.txt"), false).unwrap();
+    assert_eq!(names_in(&served.0), ["A.txt"]);
+}
+
+/// The editor saves while the new version downloads: that save is kept; a cancelled download moves nothing.
+#[test]
+fn edit_again_keeps_a_save_made_during_the_download() {
+    use crate::edit::{Fetched, refresh};
+    let tmp = Temp::new("refresh-race");
+    let local = tmp.0.join("a.txt");
+    let fs = leaf_vfs::MemFs::new();
+    let v = VPath::parse("mem://h/a.txt").unwrap();
+    fs.put_file(&v, b"one".to_vec(), 1_000);
+    let old = Fetched::of(&fs.stat(&v).unwrap());
+    fs.put_file(&v, b"two!".to_vec(), 5_000);
+    std::fs::write(&local, b"one").unwrap();
+    let changed = || std::fs::read(&local).unwrap() != b"one";
+    // cancelled after the first bytes: the copy stays where it is, nothing new beside it
+    let stop = std::cell::Cell::new(false);
+    let r = refresh(&fs, &v, &local, &old, &changed, 1 << 20, &|| stop.get(), &mut |_, _| stop.set(true));
+    assert_eq!(r.err(), Some(FsError::Cancelled));
+    assert_eq!(names_in(&tmp.0), ["a.txt"]);
+    let r = refresh(&fs, &v, &local, &old, &changed, 1 << 20, &|| false, &mut |_, _| std::fs::write(&local, b"typed meanwhile").unwrap()).unwrap();
+    assert_eq!(std::fs::read(r.aside.unwrap()).unwrap(), b"typed meanwhile");
+    assert_eq!(std::fs::read(&local).unwrap(), b"two!");
+    assert_eq!(names_in(&tmp.0).len(), 2);
+}
+
+/// `mem://` with Unix permissions, as an SFTP host has them.
+#[derive(Default)]
+struct Modes {
+    mem: leaf_vfs::MemFs,
+    modes: Mutex<std::collections::HashMap<VPath, u32>>,
+    refuse: bool,
+}
+
+impl Fs for Modes {
+    fn caps(&self) -> leaf_vfs::Caps {
+        leaf_vfs::Caps { permissions: true, ..self.mem.caps() }
+    }
+    fn list(&self, d: &VPath, b: usize, c: &dyn Fn() -> bool, on: &mut dyn FnMut(Vec<leaf_vfs::Entry>)) -> Result<usize, FsError> {
+        self.mem.list(d, b, c, on)
+    }
+    fn stat(&self, p: &VPath) -> Result<leaf_vfs::Meta, FsError> {
+        Ok(leaf_vfs::Meta { mode: self.modes.lock().unwrap().get(p).copied(), ..self.mem.stat(p)? })
+    }
+    fn open_read(&self, p: &VPath, o: u64) -> Result<Box<dyn std::io::Read + Send>, FsError> {
+        self.mem.open_read(p, o)
+    }
+    fn open_write(&self, p: &VPath, o: leaf_vfs::WriteOpts) -> Result<Box<dyn leaf_vfs::WriteSink>, FsError> {
+        self.mem.open_write(p, o)
+    }
+    fn mkdir(&self, p: &VPath) -> Result<(), FsError> {
+        self.mem.mkdir(p)
+    }
+    fn rename(&self, a: &VPath, b: &VPath, r: bool) -> Result<(), FsError> {
+        self.mem.rename(a, b, r)?;
+        let mut m = self.modes.lock().unwrap();
+        match m.remove(a) {
+            Some(x) => m.insert(b.clone(), x),
+            None => m.remove(b),
+        };
+        Ok(())
+    }
+    fn remove(&self, p: &VPath, r: bool) -> Result<(), FsError> {
+        self.mem.remove(p, r)
+    }
+    fn set_meta(&self, p: &VPath, c: &leaf_vfs::MetaChange) -> Result<(), FsError> {
+        let Some(mode) = c.mode else { return Ok(()) };
+        if self.refuse {
+            return Err(FsError::Denied);
+        }
+        self.modes.lock().unwrap().insert(p.clone(), mode);
+        Ok(())
+    }
+}
+
+/// REM-2, paste within one server: the replaced file's mode stays; when it cannot be set, the old file stays.
+#[test]
+fn server_copy_replace_keeps_the_mode() {
+    use crate::server_copy::{Tool, copy_with};
+    let from = VPath::parse("mem://h/public").unwrap();
+    let to = VPath::parse("mem://h/.env").unwrap();
+    for refuse in [false, true] {
+        let fs = Modes { refuse, ..Modes::default() };
+        fs.mem.put_file(&from, b"new".to_vec(), 1);
+        fs.mem.put_file(&to, b"old".to_vec(), 1);
+        fs.modes.lock().unwrap().extend([(from.clone(), 0o644), (to.clone(), 0o600)]);
+        // `cp -a`: the part arrives with the source's mode
+        let mut run = |_: &str, part: &VPath| {
+            fs.mem.put_file(part, b"new".to_vec(), 1);
+            fs.modes.lock().unwrap().insert(part.clone(), 0o644);
+            Ok(())
+        };
+        let r = copy_with(&fs, Tool::Cp, "/home/u", &from, &to, true, &mut run);
+        assert_eq!(r.is_err(), refuse);
+        assert_eq!(fs.stat(&to).unwrap().mode, Some(0o600));
+        assert_eq!(fs.stat(&to).unwrap().size, 3);
+        let mut body = Vec::new();
+        std::io::Read::read_to_end(&mut fs.open_read(&to, 0).unwrap(), &mut body).unwrap();
+        assert_eq!(body, if refuse { b"old" } else { b"new" });
+        let mut names = Vec::new();
+        fs.list(&to.parent().unwrap(), 10, &|| false, &mut |b| names.extend(b)).unwrap();
+        assert_eq!(names.len(), 2, "no part file left");
+    }
+}
+
+/// "Save as copy on server" of a secret: the copy is not more open than the original, or nothing is sent.
+#[test]
+fn save_as_copy_keeps_the_mode() {
+    let tmp = Temp::new("copy-mode");
+    let local = tmp.0.join("key");
+    std::fs::write(&local, b"mine").unwrap();
+    let v = VPath::parse("mem://h/key").unwrap();
+    for refuse in [false, true] {
+        let fs = Modes { refuse, ..Modes::default() };
+        fs.mem.put_file(&v, b"theirs".to_vec(), 1);
+        fs.modes.lock().unwrap().insert(v.clone(), 0o600);
+        let r = crate::edit::save_as_copy_with(&fs, &v, &local, &|| false);
+        let mut names = Vec::new();
+        fs.list(&v.parent().unwrap(), 10, &|| false, &mut |b| names.extend(b)).unwrap();
+        if refuse {
+            assert_eq!(r.err(), Some(FsError::Denied));
+            assert_eq!(names.len(), 1, "nothing left on the server");
+        } else {
+            let to = r.unwrap();
+            assert_eq!(to.name(), "key (edited)");
+            assert_eq!((fs.stat(&to).unwrap().mode, fs.stat(&to).unwrap().size), (Some(0o600), 4));
+            assert_eq!(names.len(), 2);
+        }
+    }
+}

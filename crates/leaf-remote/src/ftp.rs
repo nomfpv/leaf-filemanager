@@ -26,6 +26,8 @@
 //!   step fails); no server-specific "RNTO replaces" behaviour is relied on.
 //! - Links: MLSD hides them on many servers (it reports the target's type). Where a link matters (remove, resume) the parent
 //!   folder is also listed with LIST, whose `l` marks links; a recursive remove unlinks (DELE) a link and never enters it.
+//! - A server without MLST may leave dot files out of a plain LIST: it is listed with `LIST -a` where it understands that
+//!   (found out once per connection), and a name no listing shows is asked for with CWD and SIZE before leaf takes it as free.
 //! - Free space: not offered by FTP (`None`).
 
 use std::collections::{HashMap, HashSet};
@@ -59,6 +61,9 @@ pub fn is_quiet(target: &str, level: log::Level) -> bool {
 const MAX_CONNS: usize = 3;
 /// A connection nothing used for this long is closed the next time the server is used.
 const IDLE_AFTER: Duration = Duration::from_secs(4 * 60);
+/// A connection idle for this long is asked (NOOP) before a write goes over it: servers close idle ones much earlier than
+/// `IDLE_AFTER`, and a write is not tried twice.
+const CHECK_AFTER: Duration = Duration::from_secs(5);
 /// The file the certificates the user trusted are kept in (beside hosts.toml): `host:port SHA256:...` per line. No secret.
 pub const TRUSTED_CERTS_FILE: &str = "ftps-trusted.txt";
 
@@ -138,6 +143,10 @@ struct Session {
     windows: bool,
     /// The server lists `SITE CHMOD` in its HELP SITE (asked once, when first needed).
     site_chmod: Option<bool>,
+    /// Whether `LIST -a <folder>` lists the folder, dot files included (`None`: not found out yet).
+    list_a: Option<bool>,
+    /// A listing of this server has shown a dot name: a dot file that is not listed is not there.
+    shows_dots: bool,
     last_used: Instant,
     /// The route it was made on (see `leaf_vpn::RouteMark`): an idle one made on another route than leaf would take now is
     /// closed, not lent out again.
@@ -376,6 +385,17 @@ impl Inner {
         }
     }
 
+    /// `lease` for a write: an idle connection the server has closed meanwhile is dropped here, before anything is sent.
+    fn lease_write(&self, t: &Target) -> Result<Lease, FsError> {
+        loop {
+            let mut l = self.lease(t, &|| false)?;
+            if l.sess.as_ref().is_some_and(|s| s.last_used.elapsed() < CHECK_AFTER) || l.s().noop().is_ok() {
+                return Ok(l);
+            }
+            l.cut();
+        }
+    }
+
     /// Runs `f` on a connection of `v`'s server. A connection that broke is dropped and `f` tried once more on a new one:
     /// only for requests that change nothing or can be sent twice.
     fn op<T>(&self, v: &VPath, cancelled: &dyn Fn() -> bool, mut f: impl FnMut(&mut Lease) -> Result<T, Fail>) -> Result<T, FsError> {
@@ -402,7 +422,7 @@ impl Inner {
     /// Runs `f` once (a write: never sent twice).
     fn once<T>(&self, v: &VPath, f: impl FnOnce(&mut Lease) -> Result<T, Fail>) -> Result<T, FsError> {
         let t = target(&self.cfg, v)?;
-        let mut l = self.lease(&t, &|| false)?;
+        let mut l = self.lease_write(&t)?;
         match f(&mut l) {
             Ok(x) => Ok(x),
             Err(Fail::Fs(e)) => Err(e),
@@ -559,6 +579,10 @@ impl Inner {
                     }
                     break;
                 }
+                // a 530 for another reason (too many connections, TLS asked for): the password is kept and not asked again
+                Err(FtpError::UnexpectedResponse(r)) if r.status.code() == 530 && !about_password(&reply_text(&r)) => {
+                    return Err(FsError::Other(format!("The server did not take the login. Details: {}", reply_text(&r))));
+                }
                 Err(FtpError::UnexpectedResponse(r)) if matches!(r.status.code(), 530 | 331 | 332) => {
                     lock(&self.shared.passwords).remove(&t.key);
                     if !anonymous {
@@ -587,7 +611,7 @@ impl Inner {
         let home = s.pwd().ok().filter(|h| h.starts_with('/')).unwrap_or_else(|| "/".into());
         let windows = s.custom_command("SYST", &[Status::Name]).is_ok_and(|r| String::from_utf8_lossy(&r.body).to_ascii_lowercase().contains("windows"));
         log::info!("ftp: connected to {} (MLSD {mlsx}, Windows {windows})", t.host);
-        Ok(Session { s, mlsx, home, windows, site_chmod: None, last_used: Instant::now(), route: leaf_vpn::RouteMark::now(&t.host, t.vpn) })
+        Ok(Session { s, mlsx, home, windows, site_chmod: None, list_a: None, shows_dots: false, last_used: Instant::now(), route: leaf_vpn::RouteMark::now(&t.host, t.vpn) })
     }
 
     // -------------------------------------------------------------------------------------------- certificates
@@ -742,6 +766,12 @@ fn io_words(io: &std::io::Error) -> String {
         K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe | K::UnexpectedEof | K::NotConnected => "the connection was closed".into(),
         _ => format!("the connection failed ({io})"),
     }
+}
+
+/// Whether a 530 reply's text can be about the user name or password (not about a limit or the kind of connection).
+fn about_password(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    !["too many", "limit", "maximum", "connections", "busy", "later", "tls", "ssl", "encryption"].iter().any(|w| t.contains(w))
 }
 
 fn reply_text(r: &suppaftp::types::Response) -> String {
@@ -900,6 +930,8 @@ struct Item {
     size: u64,
     modified_ms: i64,
     mode: Option<u32>,
+    /// No listing shows it: only CWD or SIZE said it is there, so it may be a link.
+    unlisted: bool,
 }
 
 impl Item {
@@ -933,7 +965,7 @@ fn parse_mlsx(line: &str) -> Option<Item> {
             (&line[..=i], &line[i + 2..])
         }
     };
-    let mut it = Item { name: name.to_string(), kind: Kind::File, size: 0, modified_ms: 0, mode: None };
+    let mut it = Item { name: name.to_string(), kind: Kind::File, size: 0, modified_ms: 0, mode: None, unlisted: false };
     for f in facts.split(';') {
         let Some((k, v)) = f.split_once('=') else { continue };
         match k.to_ascii_lowercase().as_str() {
@@ -982,7 +1014,7 @@ fn parse_list(line: &str) -> Option<Item> {
         name = n.to_string();
     }
     let modified_ms = f.modified().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-    Some(Item { name, kind, size: if kind == Kind::File { f.size() as u64 } else { 0 }, modified_ms, mode: None })
+    Some(Item { name, kind, size: if kind == Kind::File { f.size() as u64 } else { 0 }, modified_ms, mode: None, unlisted: false })
 }
 
 /// A listing's lines may be this long, and the whole listing this big (a server that sends without end does not fill the
@@ -1044,7 +1076,7 @@ fn list_items(l: &mut Lease, path: &str, use_list: bool) -> Result<Vec<Item>, Fa
             Err(e) => return Err(e),
         }
     } else {
-        read_listing(l, "LIST", path)?
+        list_all(l, path)?
     };
     let mut out = Vec::with_capacity(lines.len());
     let mut left_out = 0usize;
@@ -1068,15 +1100,111 @@ fn list_items(l: &mut Lease, path: &str, use_list: bool) -> Result<Vec<Item>, Fa
     Ok(out)
 }
 
-/// The names in folder `path` that LIST marks as links (`l`): MLSD shows many links as what they point to.
-fn links_in(l: &mut Lease, path: &str) -> Result<HashSet<String>, Fail> {
-    Ok(list_items(l, path, true)?.into_iter().filter(|i| i.kind == Kind::Link).map(|i| i.name).collect())
+/// LIST, with the dot files where the server can (a link with a dot name must not be missed, MLST or not). A server may take `-a` for part of the path (an
+/// error, an empty listing, a listing of something else), so it is first compared with the plain LIST: it must hold every name
+/// of that one and add only dot names. The answer is remembered for the connection.
+fn list_all(l: &mut Lease, path: &str) -> Result<Vec<String>, Fail> {
+    match l.sess.as_ref().and_then(|s| s.list_a) {
+        Some(true) => return read_listing(l, "LIST -a", path),
+        Some(false) => return read_listing(l, "LIST", path),
+        None => {}
+    }
+    let plain = read_listing(l, "LIST", path)?;
+    let all = match read_listing(l, "LIST -a", path) {
+        Ok(lines) => Some(lines),
+        Err(Fail::Fs(_)) => None,
+        Err(lost) => return Err(lost),
+    };
+    let names = |lines: &[String]| lines.iter().filter_map(|x| parse_list(x)).map(|i| i.name).collect::<HashSet<_>>();
+    let have = names(&plain);
+    let Some(all) = all else {
+        if !have.is_empty()
+            && let Some(s) = l.sess.as_mut()
+        {
+            s.list_a = Some(false);
+        }
+        return Ok(plain);
+    };
+    let more = names(&all);
+    let good = have.is_subset(&more) && more.difference(&have).all(|n| n.starts_with('.'));
+    if have.is_empty() {
+        // nothing to compare with (an empty folder, or only dot files): not remembered
+        return Ok(if good { all } else { plain });
+    }
+    // (the login folder and `/` are where the server may be standing: a server that ignores the path would pass there)
+    let elsewhere = path.trim_end_matches('/') != "" && path.trim_end_matches('/') != l.home().trim_end_matches('/');
+    if let Some(s) = l.sess.as_mut() {
+        if !good {
+            s.list_a = Some(false);
+        } else if elsewhere {
+            s.list_a = Some(true);
+        }
+        s.shows_dots |= good && more.iter().any(|n| n.starts_with('.'));
+    }
+    Ok(if good { all } else { plain })
 }
 
-/// What is at `path` (a server path), `None` when nothing is. MLST where the server has it, else the parent's listing.
+/// `path` is in no listing of its folder, and a listing may leave names out: CWD and SIZE are asked before leaf takes the name
+/// as free. A server that answers neither clearly cannot tell about a dot name: that is an error, never "not there".
+fn unlisted(l: &mut Lease, path: &str) -> Result<Option<Item>, Fail> {
+    let name = base_name(path);
+    let found = |kind, size| Some(Item { name: name.to_string(), kind, size, modified_ms: 0, mode: None, unlisted: true });
+    let mut clear = true;
+    match l.s().cwd(path) {
+        Ok(()) => {
+            // a server that shows where a link leads in PWD: not the folder asked for, so a link
+            let same = l.s().pwd().ftp()?.trim_end_matches('/') == path.trim_end_matches('/');
+            let home = l.home().to_string();
+            let _ = l.s().cwd(home);
+            return Ok(found(if same { Kind::Dir } else { Kind::Link }, 0));
+        }
+        Err(FtpError::UnexpectedResponse(r)) if r.status.code() == 550 => {}
+        Err(e) => match fail_of(e) {
+            Fail::Fs(_) => clear = false,
+            lost => return Err(lost),
+        },
+    }
+    match l.s().size(path) {
+        Ok(n) => return Ok(found(Kind::File, n as u64)),
+        Err(FtpError::UnexpectedResponse(r)) if r.status.code() == 550 => {}
+        Err(e) => match fail_of(e) {
+            Fail::Fs(_) => clear = false,
+            lost => return Err(lost),
+        },
+    }
+    // (our own temporary names are new every time: nothing else is there)
+    let ours = is_part_name(name) || name.starts_with('.') && (name.contains(".leaf-up-") || name.contains(".leaf-old-"));
+    if clear || ours || !name.starts_with('.') || l.sess.as_ref().is_some_and(|s| s.shows_dots) {
+        return Ok(None);
+    }
+    Err(Fail::Fs(FsError::Other(format!(
+        "The server cannot say whether {name} is there already (its listing may leave hidden files out), so leaf does not write over it"
+    ))))
+}
+
+/// Removes what no LIST shows, which may be a link whatever MLSD calls it: unlinked (DELE) or, an empty folder, removed
+/// (RMD). Never entered: what it leads to would be emptied.
+fn remove_unentered(l: &mut Lease, path: &str) -> Result<(), Fail> {
+    match l.s().rm(path).ftp() {
+        Ok(()) => return Ok(()),
+        Err(lost @ Fail::Lost(_)) => return Err(lost),
+        Err(Fail::Fs(_)) => {}
+    }
+    match l.s().rmdir(path).ftp() {
+        Err(Fail::Fs(_)) => Err(Fail::Fs(unclear(base_name(path)))),
+        r => r,
+    }
+}
+
+fn unclear(name: &str) -> FsError {
+    FsError::Other(format!("The server's listing does not show {name}, so leaf cannot tell whether it is a folder or a link and does not delete what is in it"))
+}
+
+/// What is at `path` (a server path), `None` when nothing is. MLST where the server has it, else the parent's listing and,
+/// for a name it does not show, CWD and SIZE.
 fn stat_on(l: &mut Lease, path: &str) -> Result<Option<Item>, Fail> {
     if path == "/" {
-        return Ok(Some(Item { name: String::new(), kind: Kind::Dir, size: 0, modified_ms: 0, mode: None }));
+        return Ok(Some(Item { name: String::new(), kind: Kind::Dir, size: 0, modified_ms: 0, mode: None, unlisted: false }));
     }
     if l.mlsx() {
         match l.s().mlst(Some(path)) {
@@ -1093,10 +1221,15 @@ fn stat_on(l: &mut Lease, path: &str) -> Result<Option<Item>, Fail> {
     }
     let (dir, name) = split(path);
     match list_items(l, dir, true) {
-        Ok(items) => Ok(items.into_iter().find(|i| i.name == name)),
-        Err(Fail::Fs(FsError::NotFound)) => Ok(None),
-        Err(e) => Err(e),
+        Ok(items) => {
+            if let Some(i) = items.into_iter().find(|i| i.name == name) {
+                return Ok(Some(i));
+            }
+        }
+        Err(Fail::Fs(FsError::NotFound)) => {}
+        Err(e) => return Err(e),
     }
+    unlisted(l, path)
 }
 
 /// Like `stat_on`, but a link that MLST shows as its target is a link here (the parent's LIST says so), and a link whose
@@ -1112,11 +1245,16 @@ fn lstat_on(l: &mut Lease, path: &str) -> Result<Option<Item>, Fail> {
     let (dir, name) = split(path);
     let listed = match list_items(l, dir, true) {
         Ok(items) => items.into_iter().find(|i| i.name == name),
-        // (a parent the user cannot list: what MLST said)
-        Err(Fail::Fs(FsError::NotFound | FsError::Denied)) => return Ok(it),
+        // (a parent the user cannot list: what MLST said, and nothing says it is no link)
+        Err(Fail::Fs(FsError::NotFound | FsError::Denied)) => return Ok(it.map(|i| Item { unlisted: i.kind == Kind::Dir, ..i })),
         Err(e) => return Err(e),
     };
     Ok(match (it, listed) {
+        // (a folder only MLST knows: it may be a link; a file is unlinked either way, and our part files are resumed)
+        (Some(mut it), None) if it.kind == Kind::Dir => {
+            it.unlisted = true;
+            Some(it)
+        }
         (Some(mut it), Some(li)) if li.kind == Kind::Link => {
             it.kind = Kind::Link;
             Some(it)
@@ -1264,10 +1402,14 @@ impl FtpFs {
             return Err(Fail::Fs(leaf_vfs::copy::too_deep()));
         }
         let items = list_items(l, dir, false)?;
-        let links = if l.mlsx() { links_in(l, dir)? } else { items.iter().filter(|i| i.kind == Kind::Link).map(|i| i.name.clone()).collect() };
+        // what LIST shows of it, and whether that is a link (MLSD shows many links as what they point to)
+        let listed: HashMap<String, bool> = if l.mlsx() { list_items(l, dir, true)? } else { items.clone() }.into_iter().map(|i| (i.name, i.kind == Kind::Link)).collect();
         for it in items {
             let path = child(dir, &it.name);
-            if it.kind == Kind::Dir && !links.contains(&it.name) && really_folder(l, &path)? {
+            let link = listed.get(&it.name);
+            if it.kind == Kind::Dir && link.is_none() {
+                remove_unentered(l, &path)?;
+            } else if it.kind == Kind::Dir && link == Some(&false) && really_folder(l, &path)? {
                 self.remove_tree(l, &path, depth + 1)?;
             } else {
                 // a file, or a link (DELE unlinks it; its target stays)
@@ -1370,7 +1512,7 @@ impl Fs for FtpFs {
             return Err(FsError::Denied);
         }
         let t = target(&self.inner.cfg, p)?;
-        let mut l = self.inner.lease(&t, &|| false)?;
+        let mut l = self.inner.lease_write(&t)?;
         let r = (|| {
             let sp = spath(l.home(), p);
             let existing = lstat_on(&mut l, &sp)?;
@@ -1381,7 +1523,7 @@ impl Fs for FtpFs {
                 WriteMode::At(off) => match &existing {
                     None => return Err(Fail::Fs(FsError::NotFound)),
                     // never through a link (its target would be written)
-                    Some(i) if i.kind == Kind::Link => return Err(Fail::Fs(FsError::Other("This is a link on the server; leaf does not write through it".into()))),
+                    Some(i) if i.kind == Kind::Link || i.unlisted => return Err(Fail::Fs(FsError::Other("This is a link on the server; leaf does not write through it".into()))),
                     Some(i) if i.size != off => return Err(Fail::Fs(FsError::Other("The file on the server is not as long as the part sent; it cannot be resumed here".into()))),
                     Some(_) => (sp.clone(), None, true),
                 },
@@ -1467,9 +1609,13 @@ impl Fs for FtpFs {
         }
         self.inner.once(from, |l| {
             let (a, b) = (spath(l.home(), from), spath(l.home(), to));
-            let src = stat_on(l, &a)?.ok_or(Fail::Fs(FsError::NotFound))?;
+            let src = stat_on(l, &a)?;
+            // (a part file the server shows in no way is still the copy's own file: RNFR says when it is not there)
+            if src.is_none() && !is_part_name(base_name(&a)) {
+                return Err(Fail::Fs(FsError::NotFound));
+            }
             // a folder never replaces anything
-            if src.kind == Kind::Dir && stat_on(l, &b)?.is_some() {
+            if src.is_some_and(|s| s.kind == Kind::Dir) && stat_on(l, &b)?.is_some() {
                 return Err(Fail::Fs(FsError::Exists));
             }
             put_in_place(l, &a, &b, replace).map_err(|e| match e {
@@ -1495,10 +1641,25 @@ impl Fs for FtpFs {
             if norm.is_empty() || norm == home || home.starts_with(&format!("{norm}/")) {
                 return Err(Fail::Fs(FsError::Denied));
             }
-            let it = lstat_on(l, &sp)?.ok_or(Fail::Fs(FsError::NotFound))?;
+            // nor through a dot folder that no LIST shows: it may be a link (our own part file is removed all the same)
+            if !is_part_name(base_name(&sp)) {
+                for (i, _) in sp.match_indices('/').skip(1) {
+                    let above = &sp[..i];
+                    if base_name(above).starts_with('.') && lstat_on(l, above)?.is_some_and(|a| a.unlisted) {
+                        return Err(Fail::Fs(unclear(base_name(above))));
+                    }
+                }
+            }
+            let it = match lstat_on(l, &sp)? {
+                Some(it) => it,
+                None if is_part_name(base_name(&sp)) => return l.s().rm(sp.as_str()).ftp(),
+                None => return Err(Fail::Fs(FsError::NotFound)),
+            };
             match it.kind {
                 // DELE unlinks a link (its target stays) and removes a file
                 Kind::Link | Kind::File => l.s().rm(sp.as_str()).ftp(),
+                // (a folder no listing shows may be a link: never entered)
+                Kind::Dir if recursive && it.unlisted => remove_unentered(l, &sp),
                 Kind::Dir if recursive => {
                     if !really_folder(l, &sp)? {
                         return l.s().rm(sp.as_str()).ftp();
@@ -1518,7 +1679,7 @@ impl Fs for FtpFs {
         let Some(mode) = m.mode.filter(|_| m.modified_ms.is_none()) else { return Err(FsError::Unsupported) };
         self.inner.op(p, &|| false, |l| {
             let sp = spath(l.home(), p);
-            if !l.site_chmod() || lstat_on(l, &sp)?.is_none_or(|i| i.kind == Kind::Link) {
+            if !l.site_chmod() || lstat_on(l, &sp)?.is_none_or(|i| i.kind == Kind::Link || i.unlisted) {
                 return Err(Fail::Fs(FsError::Unsupported));
             }
             l.s().custom_command(format!("SITE CHMOD {:o} {sp}", mode & 0o7777), &[Status::CommandOk]).ftp().map(|_| ())

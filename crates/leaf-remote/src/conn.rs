@@ -822,6 +822,8 @@ async fn login(h: &mut client::Handle<Client>, cfg: &Config, prompter: &Arc<dyn 
     }
 
     // 3. a password (kept in memory for this run; saved in the keyring when asked; else asked), or the server's questions
+    // the password was right and the server wants a second step (`password,keyboard-interactive`)
+    let mut second = false;
     if allows(&methods, MethodKind::Password) {
         // (the keyring calls run off the runtime's worker: a locked Secret Service waits for the user's unlock answer)
         let id = SecretId::password("sftp", user, &t.host, t.port);
@@ -850,6 +852,14 @@ async fn login(h: &mut client::Handle<Client>, cfg: &Config, prompter: &Arc<dyn 
                     log::info!("remote: logged in with a password");
                     return Ok(());
                 }
+                russh::client::AuthResult::Failure { remaining_methods, partial_success: true } => {
+                    cfg.vault.keep_if_asked_async(&id, &pw).await;
+                    lock(&shared.passwords).insert(t.key.clone(), (host_fp.to_string(), pw.remembered(false)));
+                    log::info!("remote: the password was taken; the server asks for more");
+                    methods = Some(remaining_methods);
+                    second = true;
+                    break;
+                }
                 russh::client::AuthResult::Failure { .. } => {
                     lock(&shared.passwords).remove(&t.key);
                     // a saved password the server refuses is deleted from the keyring (then asked)
@@ -858,7 +868,8 @@ async fn login(h: &mut client::Handle<Client>, cfg: &Config, prompter: &Arc<dyn 
                 }
             }
         }
-    } else if allows(&methods, MethodKind::KeyboardInteractive) {
+    }
+    if (second || !allows(&methods, MethodKind::Password)) && allows(&methods, MethodKind::KeyboardInteractive) {
         use russh::client::KeyboardInteractiveAuthResponse as R;
         let mut r = step(limit, h.authenticate_keyboard_interactive_start(user, None)).await?;
         // a server that asks without end (empty questions too) is given up on after a few rounds
