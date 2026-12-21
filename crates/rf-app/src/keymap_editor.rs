@@ -291,7 +291,7 @@ mod tests {
             assert!(!super::goes_on(&(1, "shortcuts"), now, a), "{now:?}");
         }
         assert!(!super::goes_on(&1, Some(1), Duration::from_secs(16)));
-        let k = |s: &str| super::may_be_global(&gpui_kit::Keystroke::parse(s).unwrap());
+        let k = |s: &'static str| super::may_be_global(&gpui_kit::Keystroke::parse(s).unwrap());
         for ok in ["ctrl-j", "alt-a", "win-e", "f2", "shift-f6"] {
             assert!(k(ok), "{ok}");
         }

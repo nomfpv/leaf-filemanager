@@ -17,11 +17,6 @@ pub(crate) fn hwnd_of(window: &Window) -> isize {
     }
 }
 
-/// The owner a system dialog or menu opened for `window` gets: its `HWND` on Windows (null when it has none).
-pub(crate) fn owner_of(window: &Window) -> leaf_sys::Owner {
-    leaf_sys::geom::owner_from_raw(hwnd_of(window))
-}
-
 /// Whether menus, select lists, flyouts and the job list open as pop-up windows of their own (Windows: Acrylic popups placed in screen
 /// space). Off Windows they are drawn inside the app window: Wayland places a new top-level window where it likes (the middle of the
 /// screen) and gives it no grab, so a "menu window" stood apart and went away on its own (first Linux tester). `RF_INWINDOW_MENU=1`
