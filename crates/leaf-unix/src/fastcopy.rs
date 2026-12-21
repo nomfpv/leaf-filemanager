@@ -6,7 +6,7 @@
 //!   opened with `O_NONBLOCK` and checked with `fstat` before any byte is read, in case one was swapped in).
 //! - Nothing at the destination is replaced unless the user chose "Replace" for it through `Tracker.ask`; new items are made with
 //!   `O_EXCL` / `mkdir` / `RENAME_NOREPLACE`. A replace writes a temporary file in the destination folder, fsyncs and checks it, and
-//!   only then renames it over the old file. A file can never replace a folder (or the other way round): such a conflict is skipped.
+//!   only then renames it over the old file. A file can never replace a folder (or the other way round): both are kept then.
 //! - A move on the same device is a no-replace rename. A move across devices copies each file, fsyncs it and the folder holding its
 //!   name, verifies it (at least the size plus the first and last MiB read back), and right then removes that source file, but only
 //!   while its (dev, ino, size, mtime, ctime) still match what was copied; folders go only when empty. Mounts inside the folder are
@@ -91,6 +91,8 @@ struct ResumeState {
     kept: HashMap<PathBuf, PathBuf>,
     /// Destinations the journal recorded as finished.
     finished: HashSet<PathBuf>,
+    /// Sources a move renamed away: whatever is there now is something else.
+    renamed: HashSet<PathBuf>,
 }
 
 impl ResumeState {
@@ -196,6 +198,8 @@ struct Job<'a> {
     resume: Option<ResumeState>,
     /// The disk went away or filled up: the journal stays for a resume.
     cut: bool,
+    /// Every file and link copied inside a tree, as (source, copy): a move's undo pairs for a folder that only partly left.
+    files: Vec<(PathBuf, PathBuf)>,
 }
 
 impl<'a> Job<'a> {
@@ -222,6 +226,7 @@ impl<'a> Job<'a> {
             jr: None,
             resume: None,
             cut: false,
+            files: Vec::new(),
         }
     }
 
@@ -808,6 +813,7 @@ fn copy_tree(job: &mut Job, src: &Path, dst: &Path, verify: Verify, copied: &mut
                     return Ok(false);
                 }
             }
+            job.files.push((src.to_path_buf(), dst.to_path_buf()));
             if remove_now {
                 remove_source_file(job, src, &was);
             } else {
@@ -829,6 +835,7 @@ fn copy_tree(job: &mut Job, src: &Path, dst: &Path, verify: Verify, copied: &mut
                 job.fail(src, "changed during the copy");
                 return Ok(false);
             }
+            job.files.push((src.to_path_buf(), dst.to_path_buf()));
             if remove_now {
                 remove_source_file(job, src, &was);
             } else {
@@ -878,6 +885,20 @@ fn copy_tree(job: &mut Job, src: &Path, dst: &Path, verify: Verify, copied: &mut
         }
     }
 }
+/// Of a move's pairs from `from` on, keeps those whose source is really gone (a cancel, a copy that did not check out or a source
+/// that could not be removed leaves it: moving the copy "back" would go onto the original). A folder whose source is still there is
+/// replaced by those of its `files` that left.
+fn settle_moved(pairs: &mut Vec<(PathBuf, PathBuf)>, from: usize, files: &[(PathBuf, PathBuf)]) {
+    let gone = |p: &Path| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+    for (src, dst) in pairs.split_off(from.min(pairs.len())) {
+        if gone(&src) {
+            pairs.push((src, dst));
+        } else if std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir()) {
+            pairs.extend(files.iter().filter(|(s, _)| s.starts_with(&src) && gone(s)).cloned());
+        }
+    }
+}
+
 /// Removes exactly the source items of a finished move that `copied` lists: files and links, then folders deepest first and only
 /// when empty (something added meanwhile keeps its folder).
 fn remove_copied(job: &mut Job, copied: &Copied) {
@@ -906,6 +927,10 @@ fn keep_both_name(dst: &Path) -> PathBuf {
 /// that was made at the destination.
 fn item(job: &mut Job, kind_of_job: Transfer, src: &Path, dst: &Path) -> io::Result<()> {
     job.check()?;
+    // a resumed move: this one was renamed away before the cut, what is there now was never selected
+    if job.resume.as_ref().is_some_and(|r| r.renamed.contains(src)) {
+        return Ok(());
+    }
     let sm = std::fs::symlink_metadata(src)?;
     let mut dst = dst.to_path_buf();
     let mut replace = false;
@@ -956,14 +981,17 @@ fn item(job: &mut Job, kind_of_job: Transfer, src: &Path, dst: &Path) -> io::Res
             }
             return Ok(());
         }
-        match decision.unwrap_or(Resolve::KeepBoth) {
+        // "replace" never lets a file take a folder's place nor the reverse: both are kept, as on Windows
+        let decision = match decision.unwrap_or(Resolve::KeepBoth) {
+            Resolve::Replace if (sk == Kind::Dir) != (dk == Kind::Dir) => Resolve::KeepBoth,
+            r => r,
+        };
+        match decision {
             Resolve::Skip => return Ok(()),
             Resolve::KeepBoth => {
                 dst = keep_both_name(&dst);
                 job.note_kept(src, &dst);
             }
-            // a file never replaces a folder, nor a folder a file
-            Resolve::Replace if (sk == Kind::Dir) != (dk == Kind::Dir) => return Ok(()),
             Resolve::Replace => replace = true,
         }
     }
@@ -1022,6 +1050,7 @@ fn copy_new(job: &mut Job, kind_of_job: Transfer, src: &Path, sm: &std::fs::Meta
         match r {
             Ok(()) => {
                 job.progress(tree_bytes(&dst, &job.tracker.cancel), Some(src));
+                job.record(&["V", &path_field(src)], true);
                 job.tracker.results.lock().unwrap().push((src.to_path_buf(), dst));
                 return Ok(());
             }
@@ -1081,6 +1110,11 @@ fn copy_new(job: &mut Job, kind_of_job: Transfer, src: &Path, sm: &std::fs::Meta
         remove_copied(job, &copied);
     }
     Ok(())
+}
+
+/// Whether [`transfer`] does this with our engine, which waits while paused: here it always does (rf-win may hand it to the shell).
+pub fn own_engine(_sources: &[PathBuf], _dest_dir: &Path) -> bool {
+    true
 }
 
 /// Copy or move with our own engine. Conflicts are asked once, as one list, through `Tracker.ask` (`None` from it cancels before
@@ -1191,6 +1225,7 @@ fn run(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracke
         job.cut = true;
     }
     job.progress(0, None);
+    let before = tracker.results.lock().unwrap().len();
     let mut cancelled = false;
     for (s, d, _) in &jobs {
         match item(&mut job, kind, s, d) {
@@ -1201,6 +1236,9 @@ fn run(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracke
             Err(e) => job.fail_err(s, e),
             Ok(()) => {}
         }
+    }
+    if kind == Transfer::Move {
+        settle_moved(&mut tracker.results.lock().unwrap(), before, &job.files);
     }
     if let Some(mut j) = job.jr.take() {
         if job.cut && !cancelled {
@@ -1402,6 +1440,11 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
             ("G", n) if n >= 2 => {
                 if let Some(d) = field_path(&r[1]) {
                     rs.finished.insert(d);
+                }
+            }
+            ("V", 2) => {
+                if let Some(s) = field_path(&r[1]) {
+                    rs.renamed.insert(s);
                 }
             }
             ("K", 3) => {
@@ -1750,6 +1793,69 @@ mod tests {
         assert_eq!(std::fs::read(root.join("dest/big.bin")).unwrap(), big);
         std::fs::remove_dir_all(&root).unwrap();
     }
+    /// "Replace" on a file that meets a folder (and the reverse) keeps both: nothing is dropped, nothing replaced.
+    #[test]
+    fn replace_on_a_file_folder_mismatch_keeps_both() {
+        let (root, _) = fresh("mismatch");
+        std::fs::write(root.join("src/x"), b"file").unwrap();
+        std::fs::create_dir_all(root.join("src/y")).unwrap();
+        std::fs::create_dir_all(root.join("dest/x")).unwrap();
+        std::fs::write(root.join("dest/y"), b"old").unwrap();
+        let mut t = Tracker::new(Box::new(|_, _, _| {}), Default::default());
+        t.ask = Some(Box::new(|c| Some(vec![Resolve::Replace; c.len()])));
+        assert!(transfer(Transfer::Copy, &[root.join("src/x"), root.join("src/y")], &root.join("dest"), Arc::new(t)).unwrap());
+        assert!(root.join("dest/x").is_dir());
+        assert_eq!(std::fs::read(root.join("dest/y")).unwrap(), b"old");
+        assert_eq!(std::fs::read(root.join("dest/x (2)")).unwrap(), b"file");
+        assert!(root.join("dest/y (2)").is_dir());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A move across devices (forced here) that is cancelled, or leaves something behind inside a folder: the undo pairs name only
+    /// what left its place.
+    #[test]
+    fn a_move_is_undone_only_for_what_left() {
+        let (root, _) = fresh("move-undo");
+        std::fs::create_dir_all(root.join("src/d")).unwrap();
+        std::fs::write(root.join("src/d/good"), b"good").unwrap();
+        let pipe = crate::fileops::cpath(&root.join("src/d/pipe")).unwrap();
+        // SAFETY: a NUL-terminated path; a FIFO is never copied, so the folder stays.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        let t = quiet();
+        assert!(run(Transfer::Move, &[root.join("src/d")], &root.join("dest"), t.clone(), true, Start::New(None)).is_err());
+        assert_eq!(*t.results.lock().unwrap(), vec![(root.join("src/d/good"), root.join("dest/d/good"))]);
+        // cancelled at the first chunk of a big file
+        std::fs::create_dir_all(root.join("src/e")).unwrap();
+        std::fs::write(root.join("src/e/big.bin"), pattern(9 << 20, 3)).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c = cancel.clone();
+        let t = Arc::new(Tracker::new(Box::new(move |_, done, _| if done > 0 { c.store(true, Ordering::Relaxed) }), cancel));
+        assert!(!run(Transfer::Move, &[root.join("src/e")], &root.join("dest"), t.clone(), true, Start::New(None)).unwrap());
+        assert!(root.join("src/e/big.bin").exists());
+        assert!(t.results.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_resume_leaves_what_appeared_where_a_finished_rename_was() {
+        let (root, _) = fresh("resume-renamed");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/f"), b"moved").unwrap();
+        let sources = [root.join("src/f")];
+        let dest = root.join("dest");
+        let t = quiet();
+        let mut job = Job::new(&t, Verify::Off, false, None);
+        job.jr = journal_start(&root.join("jobs"), Transfer::Move, Verify::Off, &sources, &dest, &HashMap::new());
+        let journal = job.jr.as_ref().unwrap().path.clone();
+        item(&mut job, Transfer::Move, &sources[0], &dest.join("f")).unwrap();
+        drop(job);
+        std::fs::write(&sources[0], b"new, never selected").unwrap();
+        assert!(resume(&journal, quiet()).unwrap());
+        assert_eq!(std::fs::read(&sources[0]).unwrap(), b"new, never selected");
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn a_second_resume_of_a_running_job_is_refused() {
         let (root, jobs) = fresh("twice");
