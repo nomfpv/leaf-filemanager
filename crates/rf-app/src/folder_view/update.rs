@@ -40,20 +40,25 @@ pub(super) struct Patched {
     pub kept: usize,
 }
 
-/// (Windows names ignore case: a rename that only changes case reports the old spelling)
-fn lower(s: &str) -> std::borrow::Cow<'_, str> {
-    if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) { s.into() } else { s.to_lowercase().into() }
+/// The name as the system tells files apart. Windows ignores case (a rename that only changes case reports the old
+/// spelling); elsewhere `Makefile` and `makefile` are two files.
+fn name_key(s: &str, ignore_case: bool) -> std::borrow::Cow<'_, str> {
+    if !ignore_case || s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) { s.into() } else { s.to_lowercase().into() }
 }
 
 /// The listing `old` with the watcher's changes: each changed name with what is there now (None: gone).
 pub(super) fn patch_entries(old: &[Entry], found: Vec<(String, Option<Entry>)>) -> Patched {
-    let mut gone: HashSet<String> = found.iter().map(|(n, _)| lower(n).into_owned()).collect();
-    gone.extend(found.iter().filter_map(|(_, e)| e.as_ref()).map(|e| lower(&e.name).into_owned()));
+    patch_entries_as(old, found, cfg!(windows))
+}
+
+fn patch_entries_as(old: &[Entry], found: Vec<(String, Option<Entry>)>, ignore_case: bool) -> Patched {
+    let mut gone: HashSet<String> = found.iter().map(|(n, _)| name_key(n, ignore_case).into_owned()).collect();
+    gone.extend(found.iter().filter_map(|(_, e)| e.as_ref()).map(|e| name_key(&e.name, ignore_case).into_owned()));
     let mut remap = vec![GONE; old.len()];
     let mut entries = Vec::with_capacity(old.len() + found.len());
     let mut replaced = Vec::new();
     for (i, e) in old.iter().enumerate() {
-        if gone.contains(lower(&e.name).as_ref()) {
+        if gone.contains(name_key(&e.name, ignore_case).as_ref()) {
             replaced.push(i);
             continue;
         }
@@ -94,9 +99,9 @@ pub(super) fn patch_order(sort: &SortSpec, entries: &[Entry], kept: usize, sorte
 
 /// [`patch_order`] for a sort by rank (tag, path): a changed entry keeps the rank its name had.
 pub(super) fn patch_ranks(sort: &SortSpec, old: &[Entry], entries: &[Entry], kept: usize, sorted_old: &[u32], remap: &[u32], ranks: &[u32]) -> Vec<u32> {
-    let lost: HashMap<String, u32> = old.iter().zip(remap).zip(ranks).filter(|((_, j), _)| **j as usize >= kept).map(|((e, _), &r)| (lower(&e.name).into_owned(), r)).collect();
+    let lost: HashMap<String, u32> = old.iter().zip(remap).zip(ranks).filter(|((_, j), _)| **j as usize >= kept).map(|((e, _), &r)| (name_key(&e.name, cfg!(windows)).into_owned(), r)).collect();
     let stayed: Vec<u32> = remap.iter().map(|&j| if (j as usize) < kept { j } else { GONE }).collect();
-    rf_core::sortkeys::patch_ranked(sort, entries, kept, sorted_old, &stayed, ranks, |e| lost.get(lower(&e.name).as_ref()).copied().unwrap_or(rf_core::sortkeys::NO_RANK))
+    rf_core::sortkeys::patch_ranked(sort, entries, kept, sorted_old, &stayed, ranks, |e| lost.get(name_key(&e.name, cfg!(windows)).as_ref()).copied().unwrap_or(rf_core::sortkeys::NO_RANK))
 }
 
 /// The rows of a view with the entries moved to their new indices and the gone ones left out (a header left without items
@@ -230,7 +235,7 @@ pub(super) fn enter_targets(cursor: Option<usize>, visible: &[u32], selected: &H
 mod tests {
     // (not `use super::super::*`: that brings gpui's `test` attribute macro into scope and #[test] then loops)
     use super::super::{GroupBy, compute_view};
-    use super::{Carried, GONE, Patched, Stamp, carried, drag_moves, drops_into, enter_targets, patch_entries, patch_order, pick, remap_by_name, row_of, starts_with_folded};
+    use super::{Carried, GONE, Patched, Stamp, carried, drag_moves, drops_into, enter_targets, patch_entries, patch_entries_as, patch_order, pick, remap_by_name, row_of, starts_with_folded};
     use rf_core::entry::Filter;
     use rf_core::{Entry, EntryKind, SortKey, SortSpec};
     use std::collections::HashSet;
@@ -351,6 +356,17 @@ mod tests {
         assert!(!drops_into(&items, &at("sftp://me@one/home/a")));
         assert!(!drops_into(&items, &at("sftp://me@one/home/a/sub")));
         assert!(!drops_into(&[], &at("sftp://me@one/srv")));
+    }
+
+    #[test]
+    fn a_change_of_one_file_keeps_its_namesake_in_another_case() {
+        let e = |n: &str| Entry::new(n, EntryKind::File, 1, 0, 0, 0);
+        let names = |p: Patched| p.entries.iter().map(|e| e.name.to_string()).collect::<Vec<_>>();
+        let old = [e("Makefile"), e("makefile")];
+        let changed = || vec![("makefile".to_string(), Some(e("makefile")))];
+        assert_eq!(names(patch_entries_as(&old, changed(), false)), ["Makefile", "makefile"]);
+        // (ignoring case they are one name: a rename that only changes case leaves no twin behind)
+        assert_eq!(names(patch_entries_as(&old[..1], changed(), true)), ["makefile"]);
     }
 
     #[test]
