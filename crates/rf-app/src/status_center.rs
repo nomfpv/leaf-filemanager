@@ -1120,10 +1120,10 @@ fn transfer_inner(
     after: Option<Box<dyn FnOnce(bool, Vec<std::path::PathBuf>, &mut App)>>,
 ) {
     // to another drive: the selection's size against the target's free space first (asks before starting when it will not fit)
-    if crate::space_check::needed(&sources, &dest) {
+    if crate::space_check::needed(kind, &sources, &dest) {
         let measured = {
             let (s, d) = (sources.clone(), dest.clone());
-            cx.background_spawn(async move { crate::space_check::shortfall(&s, &d) })
+            cx.background_spawn(async move { crate::space_check::shortfall(kind, &s, &d) })
         };
         cx.spawn(async move |cx| {
             let short_by = measured.await;
