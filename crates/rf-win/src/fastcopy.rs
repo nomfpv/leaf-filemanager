@@ -684,7 +684,11 @@ fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, mut journal: Option<
         }
         jobs.retain(|j| !under(&bad, &j.dst));
     }
-    let tag = journal.as_ref().and_then(|(jr, _)| jr.path.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| std::process::id().to_string());
+    let tag = journal.as_ref().and_then(|(jr, _)| jr.path.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| {
+        // (a number per run as well: two jobs writing one name must not share a part)
+        static N: AtomicUsize = AtomicUsize::new(0);
+        format!("{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))
+    });
     let run = Run {
         tracker,
         tag,
