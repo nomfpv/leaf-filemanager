@@ -91,6 +91,8 @@ struct ResumeState {
     kept: HashMap<PathBuf, PathBuf>,
     /// Destinations the journal recorded as finished.
     finished: HashSet<PathBuf>,
+    /// Sources a move renamed away: whatever is there now is something else.
+    renamed: HashSet<PathBuf>,
 }
 
 impl ResumeState {
@@ -925,6 +927,10 @@ fn keep_both_name(dst: &Path) -> PathBuf {
 /// that was made at the destination.
 fn item(job: &mut Job, kind_of_job: Transfer, src: &Path, dst: &Path) -> io::Result<()> {
     job.check()?;
+    // a resumed move: this one was renamed away before the cut, what is there now was never selected
+    if job.resume.as_ref().is_some_and(|r| r.renamed.contains(src)) {
+        return Ok(());
+    }
     let sm = std::fs::symlink_metadata(src)?;
     let mut dst = dst.to_path_buf();
     let mut replace = false;
@@ -1044,6 +1050,7 @@ fn copy_new(job: &mut Job, kind_of_job: Transfer, src: &Path, sm: &std::fs::Meta
         match r {
             Ok(()) => {
                 job.progress(tree_bytes(&dst, &job.tracker.cancel), Some(src));
+                job.record(&["V", &path_field(src)], true);
                 job.tracker.results.lock().unwrap().push((src.to_path_buf(), dst));
                 return Ok(());
             }
@@ -1435,6 +1442,11 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
                     rs.finished.insert(d);
                 }
             }
+            ("V", 2) => {
+                if let Some(s) = field_path(&r[1]) {
+                    rs.renamed.insert(s);
+                }
+            }
             ("K", 3) => {
                 if let (Some(s), Some(d)) = (field_path(&r[1]), field_path(&r[2])) {
                     rs.kept.insert(s, d);
@@ -1821,6 +1833,26 @@ mod tests {
         assert!(!run(Transfer::Move, &[root.join("src/e")], &root.join("dest"), t.clone(), true, Start::New(None)).unwrap());
         assert!(root.join("src/e/big.bin").exists());
         assert!(t.results.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_resume_leaves_what_appeared_where_a_finished_rename_was() {
+        let (root, _) = fresh("resume-renamed");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/f"), b"moved").unwrap();
+        let sources = [root.join("src/f")];
+        let dest = root.join("dest");
+        let t = quiet();
+        let mut job = Job::new(&t, Verify::Off, false, None);
+        job.jr = journal_start(&root.join("jobs"), Transfer::Move, Verify::Off, &sources, &dest, &HashMap::new());
+        let journal = job.jr.as_ref().unwrap().path.clone();
+        item(&mut job, Transfer::Move, &sources[0], &dest.join("f")).unwrap();
+        drop(job);
+        std::fs::write(&sources[0], b"new, never selected").unwrap();
+        assert!(resume(&journal, quiet()).unwrap());
+        assert_eq!(std::fs::read(&sources[0]).unwrap(), b"new, never selected");
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

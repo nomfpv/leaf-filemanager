@@ -1194,6 +1194,10 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     for (i, mut j) in jobs.into_iter().enumerate() {
         let there = lstat(&j.dst);
         let done = finished.contains(&i);
+        // a finished rename is over: whatever is at the source now was never selected
+        if done && j.op == Op::Rename {
+            continue;
+        }
         let tmp = part_name(&j.dst, &tag);
         if lstat(&j.src).is_none() {
             let matches = |d: &std::fs::Metadata| match j.meta {
@@ -1989,6 +1993,29 @@ mod tests {
         assert!(out.failed.is_empty() && out.whole.is_empty());
         assert_eq!(std::fs::read(verbatim(&b.join("d").join("a."))).unwrap(), b"dotted");
         let _ = std::fs::remove_dir_all(verbatim(&b));
+    }
+
+    #[test]
+    fn a_resume_leaves_what_appeared_where_a_finished_rename_was() {
+        let b = base("resume-renamed");
+        let (src, dst) = (b.join("s"), b.join("d"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("f"), b"moved").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let sources = [src.join("f")];
+        let p = plan(&sources, &dst, true);
+        let jr = journal_start(Transfer::Move, true, Verify::Off, &sources, &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        std::fs::rename(src.join("f"), dst.join("f")).unwrap();
+        jr.done(0);
+        jr.sync();
+        drop(jr);
+        std::fs::write(src.join("f"), b"new, never selected").unwrap();
+        assert!(resume(&journal, Arc::new(tracker())).unwrap());
+        assert_eq!(std::fs::read(src.join("f")).unwrap(), b"new, never selected");
+        assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&b);
     }
 
     #[test]
