@@ -6413,7 +6413,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|_, _: &ToggleTheme, window, cx| {
                 use crate::settings::ThemePref;
                 let dark = crate::theme::Palette::for_window(window).dark;
-                crate::settings::update(cx, |s| s.theme = if dark { ThemePref::Light } else { ThemePref::Dark });
+                static BEFORE: parking_lot::Mutex<Option<(ThemePref, ThemePref)>> = parking_lot::Mutex::new(None);
+                crate::settings::update(cx, |s| s.theme = crate::settings::toggled_theme(s.theme, dark, &mut BEFORE.lock()));
             }))
             .on_action(cx.listener(|this, _: &CompareFolders, window, cx| this.toggle_compare(window, cx)))
             .on_action(cx.listener(|this, _: &FindDuplicates, _, cx| {

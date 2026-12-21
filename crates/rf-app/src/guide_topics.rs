@@ -484,7 +484,7 @@ pub static TOPICS: &[Topic] = &[
             "Press Customize. Buttons appear to add, remove, resize and reorder the widgets.",
             "Press Done when you are happy.",
         ],
-        &["Press Ctrl+Shift+P and choose \"Reset Home\" to put the default widgets back."],
+        &["Press Ctrl+Shift+P and choose \"Reset Home\" to put the default widgets back; leaf asks first."],
         Go::Cmd("CustomizeHome"),
     ),
     t(

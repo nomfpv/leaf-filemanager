@@ -664,6 +664,8 @@ pub struct FolderView {
     adaptive_pending: bool,
     /// The view's first folder has been given its layout (with "sync layout" on, only that first one takes the shared layout).
     layout_seeded: bool,
+    /// The sort and grouping defaults of Settings as last seen: a change there reaches the folders already open.
+    sort_defaults: SortDefaults,
     /// Requested this frame; started together as one batch.
     size_queue: Vec<PathBuf>,
     size_batches: Vec<(Arc<leaf_sys::foldersize::SizeBatch>, Vec<PathBuf>)>,
@@ -735,6 +737,7 @@ impl FolderView {
             }
             // folders show (and sort by) size on disk or the sum of their files, as set
             this.resort_for_sizes(cx);
+            this.follow_sort_defaults(cx);
             let want = cx.global::<crate::settings::Settings>().hide_ignored;
             if want != this.ignore_on {
                 this.refresh_ignored(cx);
@@ -884,6 +887,7 @@ impl FolderView {
             video_lengths: Default::default(),
             adaptive_pending: false,
             layout_seeded: false,
+            sort_defaults: sort_defaults(&prefs),
             size_queue: Default::default(),
             size_batches: Default::default(),
             size_polling: false,
@@ -2653,6 +2657,40 @@ impl FolderView {
         self.apply_layout_values(l, adaptive, cx);
     }
 
+    /// "Folders first", the default sort or grouping changed in Settings: the open folder takes what changed, unless it has a
+    /// layout of its own (which going there again would bring back anyway).
+    fn follow_sort_defaults(&mut self, cx: &mut Context<Self>) {
+        let now = sort_defaults(cx.global::<crate::settings::Settings>());
+        if now == self.sort_defaults {
+            return;
+        }
+        let was = std::mem::replace(&mut self.sort_defaults, now.clone());
+        let synced = cx.global::<crate::settings::Settings>().sync_layout;
+        if !synced && matches!(self.location(), Location::Path(p) if crate::layouts::get(p, cx).is_some()) {
+            return;
+        }
+        if now.0 != was.0 {
+            (self.sort.dirs_first, self.sort.files_first) = now.0;
+        }
+        if now.1 != was.1 {
+            self.sort.key = now.1.0;
+            self.sort.dir = if now.1.1 { SortDir::Desc } else { SortDir::Asc };
+            self.props_drop_sort();
+        }
+        if now.2 != was.2 {
+            self.props_drop_group();
+            self.group = GroupBy::from_index(crate::settings_view::group_ix(&now.2) as u8);
+            self.collapsed.clear();
+            if self.group == GroupBy::Tag {
+                self.refresh_tag_snap(cx);
+            }
+        }
+        self.sortx_ensure(cx);
+        if !self.sortx_must_wait() {
+            self.rebuild_visible(cx);
+        }
+    }
+
     fn apply_layout_values(&mut self, l: crate::layouts::FolderLayout, adaptive: bool, cx: &mut Context<Self>) {
         self.view_mode = match l.view {
             1 | 3 | 4 => ViewMode::Grid,
@@ -2675,6 +2713,13 @@ impl FolderView {
         self.adaptive_pending = adaptive;
     }
 
+}
+
+/// (folders first, files first), (default sort, descending), default grouping.
+type SortDefaults = ((bool, bool), (SortKey, bool), String);
+
+fn sort_defaults(s: &crate::settings::Settings) -> SortDefaults {
+    ((s.folders_first, !s.folders_first && s.files_first), (s.default_sort, s.default_sort_desc), s.default_group.clone())
 }
 
 /// Known folders with a layout of their own in adaptive mode.

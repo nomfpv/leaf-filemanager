@@ -1644,6 +1644,79 @@ pub(crate) fn show_problems(cx: &mut App) {
     .detach();
 }
 
+/// The theme button and Ctrl+Alt+T: light or dark, and from "Use system setting" or "Black" the second press goes back there
+/// (`memory`: the mode left, and what was set instead).
+pub(crate) fn toggled_theme(current: ThemePref, dark_now: bool, memory: &mut Option<(ThemePref, ThemePref)>) -> ThemePref {
+    if let Some((before, set)) = *memory
+        && set == current
+    {
+        *memory = None;
+        return before;
+    }
+    let set = if dark_now { ThemePref::Light } else { ThemePref::Dark };
+    *memory = matches!(current, ThemePref::System | ThemePref::Black).then_some((current, set));
+    set
+}
+
+/// After "Edit settings file": the file is looked at every second while leaf runs, and what was saved in it from outside is taken
+/// over at once, on top of what leaf holds.
+pub(crate) fn watch_file(cx: &mut App) {
+    static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(p) = path() else { return };
+    if ON.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let stamp = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
+    let mut taken = stamp(&p);
+    let mut last = taken;
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+            let now = stamp(&p);
+            // (acted on once it has stood still for a second: an editor may write in steps)
+            if std::mem::replace(&mut last, now) != now || now == taken {
+                continue;
+            }
+            taken = now;
+            cx.update(|cx| take_outside_edit(&p, cx));
+        }
+    })
+    .detach();
+}
+
+/// The settings as `mine` holds them with what `file` changed since `baseline` on top; `None` when it changed nothing.
+fn with_outside_edit(mine: &Settings, baseline: &toml::Table, file: &toml::Table) -> Option<Settings> {
+    let changes = crate::settings_merge::changes(baseline, file);
+    if changes.is_empty() {
+        return None;
+    }
+    let table = crate::settings_merge::apply(toml::Table::try_from(mine).ok()?, &changes);
+    let mut s = Settings::deserialize(toml::Value::Table(table)).ok()?;
+    s.migrate();
+    Some(s)
+}
+
+fn take_outside_edit(p: &std::path::Path, cx: &mut App) {
+    if HOLD_SAVES.load(Ordering::Relaxed) {
+        return;
+    }
+    let file = match Settings::read_file(p) {
+        FileRead::Read(s) => toml::Table::try_from(&*s).ok(),
+        FileRead::Broken { line } => {
+            let at = line.map(|n| format!(" {}", t!("The mistake is in line {n}.").replace("{n}", &n.to_string()))).unwrap_or_default();
+            tell(format!("{}{at}", t!("What you saved in the settings file was not taken over. Correct it and save again.")));
+            None
+        }
+        FileRead::Missing | FileRead::Unreadable(_) => None,
+    };
+    let Some(file) = file else { return };
+    let base = BASELINE.lock().clone().unwrap_or_default();
+    let Some(new) = with_outside_edit(cx.global::<Settings>(), &base, &file) else { return };
+    *BASELINE.lock() = Some(file);
+    update(cx, |s| *s = new);
+    crate::actions::rebind_user(cx);
+}
+
 /// What this process last knew the settings file to hold (see [`Settings::save`]); `None` before the first `load`.
 static BASELINE: crate::settings_merge::BaselineCell = parking_lot::Mutex::new(None);
 
@@ -1885,6 +1958,32 @@ mod lenient_tests {
         let p = scratch("none");
         let got = Settings::load_from(&p, std::time::Duration::ZERO);
         assert!(!got.settings.setup_done && !got.hold && got.problem.is_none());
+    }
+
+    /// What an editor saved is taken over key by key; what leaf changed meanwhile and the file did not stays.
+    #[test]
+    fn an_outside_edit_is_taken_over_on_top_of_what_leaf_holds() {
+        let base = toml::Table::try_from(Settings::default()).unwrap();
+        let file = toml::Table::try_from(Settings { show_hidden: true, ..Settings::default() }).unwrap();
+        let mine = Settings { show_dot_files: false, ..Settings::default() };
+        let got = super::with_outside_edit(&mine, &base, &file).unwrap();
+        assert!(got.show_hidden && !got.show_dot_files);
+        assert!(super::with_outside_edit(&mine, &base, &base).is_none());
+    }
+
+    #[test]
+    fn the_theme_button_gives_system_and_black_back() {
+        use super::{ThemePref as T, toggled_theme};
+        let mut memory = None;
+        for start in [T::System, T::Black] {
+            let set = toggled_theme(start, true, &mut memory);
+            assert_eq!(set, T::Light);
+            assert_eq!(toggled_theme(set, false, &mut memory), start);
+        }
+        // a mode picked in Settings in between is not undone by the button
+        assert_eq!(toggled_theme(T::System, true, &mut memory), T::Light);
+        assert_eq!(toggled_theme(T::Dark, true, &mut memory), T::Light);
+        assert_eq!(toggled_theme(T::Light, false, &mut memory), T::Dark);
     }
 
     /// A file that another program holds: nothing may be written over it in this run.

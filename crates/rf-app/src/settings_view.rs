@@ -2076,7 +2076,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     sub(&pp, crate::i18n::t(w.title), None, switch(SharedString::from(format!("hm-{id}")), &pp, on, move |_, cx| settings::update(cx, |s| crate::home::set_shown(s, id, !on))))
                 })
                 .collect();
-            rows.push(sub(&pp, t!("Default widgets"), None, button("home-reset-settings", &pp, t!("Reset"), |_, cx| settings::update(cx, crate::home::reset))));
+            rows.push(sub(&pp, t!("Default widgets"), None, button("home-reset-settings", &pp, t!("Reset"), |_, cx| crate::home::ask_reset(cx))));
             rows
         },
         cx,
@@ -3350,7 +3350,8 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
     let mut out = vec![
         link_row(p, "export", L::Upload, t!("Export settings"), None, |window, cx| pick_into(window, cx, t!("Export settings"), PickTarget::Export)),
         link_row(p, "import", L::Download, t!("Import settings"), None, |window, cx| pick_into(window, cx, t!("Import settings"), PickTarget::Import)),
-        link_row(p, "edit-file", L::FilePen, t!("Edit settings file"), Some(t!("settings.toml opens in a text editor")), |_, _| {
+        link_row(p, "edit-file", L::FilePen, t!("Edit settings file"), Some(t!("settings.toml opens in a text editor. What you save there is taken over at once; a few things need a restart.")), |_, cx| {
+            settings::watch_file(cx);
             if let Some(path) = settings::path() {
                 std::thread::spawn(move || {
                     #[cfg(windows)]

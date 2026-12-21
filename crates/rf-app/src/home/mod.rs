@@ -392,12 +392,32 @@ pub fn reset(s: &mut Settings) {
     s.home_layout = None;
 }
 
+/// [`reset`] after a question: the arrangement and the widgets' folders are gone with it and nothing brings them back.
+pub fn ask_reset(cx: &mut App) {
+    // (later: the window the request came from may be in the middle of handling it)
+    cx.defer(|cx| {
+        if cx.global::<crate::settings::Settings>().home_layout.is_none() {
+            return;
+        }
+        let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) else { return };
+        let _ = window.update(cx, |_, window, cx| {
+            let answer = crate::prompt::ask(t!("Reset Home"), t!("Put the default widgets back? Your arrangement and the folders chosen for widgets are lost.").to_string(), window, cx);
+            cx.spawn(async move |cx| {
+                if answer.await.unwrap_or(false) {
+                    cx.update(|cx| {
+                        crate::settings::update(cx, reset);
+                        cx.refresh_windows();
+                    });
+                }
+            })
+            .detach();
+        });
+    });
+}
+
 /// `ResetHome` (from anywhere); `CustomizeHome` is the window's (it opens Home in the current tab).
 pub fn init(cx: &mut App) {
-    cx.on_action(|_: &crate::actions::ResetHome, cx| {
-        crate::settings::update(cx, reset);
-        cx.refresh_windows();
-    });
+    cx.on_action(|_: &crate::actions::ResetHome, cx| ask_reset(cx));
     crate::share_card::init(cx);
     crate::speed_hud::init(cx);
     cx.on_action(|_: &crate::actions::ShowThisPc, cx| {
@@ -498,7 +518,7 @@ pub fn render(v: &mut FolderView, p: &Palette, cx: &mut Context<FolderView>) -> 
         .items_center()
         .child(div().flex_1())
         .when(editing, |d| {
-            d.child(home_button("home-reset", L::RotateCcw, t!("Reset"), &p, cx.listener(|_, _, _, cx| crate::settings::update(cx, reset))))
+            d.child(home_button("home-reset", L::RotateCcw, t!("Reset"), &p, cx.listener(|_, _, _, cx| ask_reset(cx))))
         })
         .child(home_button(
             "home-customize",
