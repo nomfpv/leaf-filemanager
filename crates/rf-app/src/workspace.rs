@@ -125,6 +125,10 @@ pub struct Workspace {
     places: Entity<Places>,
     images: Entity<ImageCache>,
     ops: Entity<crate::status_center::Ops>,
+    /// The next redraw was asked for by the running operations (a progress step): the file lists may be painted as they were.
+    ops_tick: bool,
+    /// When the file lists were last drawn anew (see `reuse_lists`).
+    lists_drawn_at: std::time::Instant,
     preview: Entity<Preview>,
     preview_open: bool,
     /// Space: big preview of the focused item over the file list.
@@ -786,7 +790,11 @@ impl Workspace {
         let images = cx.new(ImageCache::new);
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
         let ops = cx.global::<crate::status_center::OpsGlobal>().0.clone();
-        cx.observe(&ops, |_, _, cx| cx.notify()).detach();
+        cx.observe(&ops, |this, _, cx| {
+            this.ops_tick = true;
+            cx.notify()
+        })
+        .detach();
         let preview = {
             let images = images.clone();
             cx.new(|cx| Preview::new(images, cx))
@@ -960,6 +968,8 @@ impl Workspace {
             places,
             images,
             ops,
+            ops_tick: false,
+            lists_drawn_at: std::time::Instant::now(),
             preview,
             quick_look: None,
             preview_open: prefs.preview_open,
@@ -5535,6 +5545,23 @@ fn pane_header(view: &Entity<FolderView>, marked: bool, dual: bool, p: &Palette,
     )
 }
 
+/// Whether a redraw asked for by the running operations may paint the folder lists as they were last drawn: only for a while, so
+/// that something changed without telling its list is at most this old.
+fn reuse_lists(ops_tick: bool, drawn: std::time::Duration) -> bool {
+    ops_tick && drawn < std::time::Duration::from_secs(1)
+}
+
+#[cfg(test)]
+mod reuse_lists_tests {
+    #[test]
+    fn only_a_progress_step_reuses_the_lists_and_not_for_long() {
+        use std::time::Duration;
+        assert!(super::reuse_lists(true, Duration::from_millis(50)));
+        assert!(!super::reuse_lists(false, Duration::from_millis(50)));
+        assert!(!super::reuse_lists(true, Duration::from_secs(1)));
+    }
+}
+
 /// Shows which device draws the window (hybrid renderer) and cycles Auto → GPU → CPU on click.
 fn render_backend_badge(p: &Palette) -> impl IntoElement + use<> {
     use crate::platform::gpui::hybrid::{self, RendererMode};
@@ -6168,6 +6195,12 @@ impl Render for Workspace {
                 });
             }
         }
+        // A copy's progress steps redraw the window up to 20 times a second: the folder listings, which did not change, are not
+        // built anew for them. A list that did change has told the window itself and is drawn again all the same.
+        let reuse = reuse_lists(std::mem::take(&mut self.ops_tick), self.lists_drawn_at.elapsed()) && !cx.has_active_drag() && !crate::ext::active();
+        if !reuse {
+            self.lists_drawn_at = std::time::Instant::now();
+        }
         let pane = |view: Entity<FolderView>, is_right: bool, active: bool, cx: &mut Context<Self>| {
             let marked = dual && active;
             let header = pane_header(&view, marked, dual, &p, cx);
@@ -6189,7 +6222,11 @@ impl Render for Workspace {
                     }
                 }))
                 .children(header)
-                .child(div().flex_1().min_h_0().child(view))
+                .child(div().flex_1().min_h_0().child(if reuse && matches!(view.read(cx).location(), Location::Path(_)) {
+                    view.cached(StyleRefinement::default().size_full()).into_any_element()
+                } else {
+                    view.into_any_element()
+                }))
         };
         let content: AnyElement = match &tab_state.right {
             None => pane(tab_state.left.clone(), false, true, cx).into_any_element(),
