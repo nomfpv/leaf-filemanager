@@ -61,6 +61,9 @@ pub fn is_quiet(target: &str, level: log::Level) -> bool {
 const MAX_CONNS: usize = 3;
 /// A connection nothing used for this long is closed the next time the server is used.
 const IDLE_AFTER: Duration = Duration::from_secs(4 * 60);
+/// A connection idle for this long is asked (NOOP) before a write goes over it: servers close idle ones much earlier than
+/// `IDLE_AFTER`, and a write is not tried twice.
+const CHECK_AFTER: Duration = Duration::from_secs(5);
 /// The file the certificates the user trusted are kept in (beside hosts.toml): `host:port SHA256:...` per line. No secret.
 pub const TRUSTED_CERTS_FILE: &str = "ftps-trusted.txt";
 
@@ -382,6 +385,17 @@ impl Inner {
         }
     }
 
+    /// `lease` for a write: an idle connection the server has closed meanwhile is dropped here, before anything is sent.
+    fn lease_write(&self, t: &Target) -> Result<Lease, FsError> {
+        loop {
+            let mut l = self.lease(t, &|| false)?;
+            if l.sess.as_ref().is_some_and(|s| s.last_used.elapsed() < CHECK_AFTER) || l.s().noop().is_ok() {
+                return Ok(l);
+            }
+            l.cut();
+        }
+    }
+
     /// Runs `f` on a connection of `v`'s server. A connection that broke is dropped and `f` tried once more on a new one:
     /// only for requests that change nothing or can be sent twice.
     fn op<T>(&self, v: &VPath, cancelled: &dyn Fn() -> bool, mut f: impl FnMut(&mut Lease) -> Result<T, Fail>) -> Result<T, FsError> {
@@ -408,7 +422,7 @@ impl Inner {
     /// Runs `f` once (a write: never sent twice).
     fn once<T>(&self, v: &VPath, f: impl FnOnce(&mut Lease) -> Result<T, Fail>) -> Result<T, FsError> {
         let t = target(&self.cfg, v)?;
-        let mut l = self.lease(&t, &|| false)?;
+        let mut l = self.lease_write(&t)?;
         match f(&mut l) {
             Ok(x) => Ok(x),
             Err(Fail::Fs(e)) => Err(e),
@@ -1468,7 +1482,7 @@ impl Fs for FtpFs {
             return Err(FsError::Denied);
         }
         let t = target(&self.inner.cfg, p)?;
-        let mut l = self.inner.lease(&t, &|| false)?;
+        let mut l = self.inner.lease_write(&t)?;
         let r = (|| {
             let sp = spath(l.home(), p);
             let existing = lstat_on(&mut l, &sp)?;
