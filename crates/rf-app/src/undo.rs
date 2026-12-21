@@ -176,6 +176,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn undo_of_a_move_keeps_names_ending_in_a_dot() {
+        let dir = std::env::temp_dir().join(format!("rf-undo-dot-{}", std::process::id()));
+        let real = |p: &std::path::Path| leaf_sys::fileops::verbatim(p);
+        std::fs::create_dir_all(&dir).unwrap();
+        super::recreate_dirs(&[dir.join("proj.")].into_iter().collect()).unwrap();
+        assert!(real(&dir.join("proj.")).is_dir() && !dir.join("proj").exists());
+        std::fs::write(dir.join("a"), b"sibling").unwrap();
+        let (stayed, back) = super::split_undone(vec![(dir.join("x"), dir.join("a."))]);
+        assert_eq!((stayed.len(), back.len()), (0, 1));
+        let _ = std::fs::remove_dir_all(real(&dir));
+    }
+
     /// Redo of a restore takes, for each path, the newest bin item that came from exactly there (the undo deleted it again: that is
     /// the newest), and nothing for a path the bin does not hold.
     #[test]
@@ -374,7 +387,7 @@ fn undo_move(pairs: Vec<(PathBuf, PathBuf)>, cx: &mut App) {
 
 fn recreate_dirs(dirs: &std::collections::BTreeSet<PathBuf>) -> anyhow::Result<()> {
     for d in dirs {
-        std::fs::create_dir_all(d).map_err(|e| anyhow::anyhow!("{}: {}: {e}", t!("The original folder could not be made again"), d.display()))?;
+        std::fs::create_dir_all(leaf_sys::fileops::verbatim(d)).map_err(|e| anyhow::anyhow!("{}: {}: {e}", t!("The original folder could not be made again"), d.display()))?;
     }
     Ok(())
 }
@@ -382,7 +395,8 @@ fn recreate_dirs(dirs: &std::collections::BTreeSet<PathBuf>) -> anyhow::Result<(
 /// The pairs of an undone move whose item is still at the destination, and those whose item left it.
 #[allow(clippy::type_complexity)]
 fn split_undone(pairs: Vec<(PathBuf, PathBuf)>) -> (Vec<(PathBuf, PathBuf)>, Vec<(PathBuf, PathBuf)>) {
-    pairs.into_iter().partition(|(_, dst)| std::fs::symlink_metadata(dst).is_ok())
+    // (verbatim: "a." must not be judged by "a" beside it)
+    pairs.into_iter().partition(|(_, dst)| std::fs::symlink_metadata(leaf_sys::fileops::verbatim(dst)).is_ok())
 }
 
 /// Puts the previous version of `path` (in the Trash at `bin`) back: only while `path` is still what was written (`wrote`), that

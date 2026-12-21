@@ -18,7 +18,8 @@ use windows::core::PCWSTR;
 
 use crate::engine_guard::{self as guard, Life, NoShellEngine, Op, Plan};
 use crate::shell::ensure_com;
-use crate::wide::{verbatim, wide};
+use crate::wide::wide;
+pub use crate::wide::verbatim;
 
 // (the data types are defined once for every system in leaf-common)
 pub use leaf_common::fileops::{ByteProgress, Tracker, Transfer};
