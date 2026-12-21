@@ -1460,8 +1460,14 @@ impl Workspace {
     fn toggle_dual_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ix = self.active;
         if self.tabs[ix].right.is_some() {
-            self.tabs[ix].right = None;
-            self.tabs[ix].right_active = false;
+            // the pane in use is the one that stays
+            let t = &mut self.tabs[ix];
+            let right = t.right.take();
+            if std::mem::take(&mut t.right_active)
+                && let Some(right) = right
+            {
+                t.left = right;
+            }
             self.tabs[ix].left.update(cx, |v, _| v.dual = false);
         } else {
             let loc = self.tabs[ix].left.read(cx).location().clone();
