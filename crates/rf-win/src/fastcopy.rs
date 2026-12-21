@@ -507,7 +507,8 @@ fn move_into_place(from: &Path, to: &Path, replace: bool) -> windows::core::Resu
 /// replaced by a hash of it (FNV-1a: fixed, so a part from before an app update is found again).
 fn part_name(dst: &Path, tag: &str) -> PathBuf {
     let mut name = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    if name.encode_utf16().count() + tag.len() + 9 > 255 {
+    // (bytes: a share or WSL limits a name to 255 of them)
+    if name.len() + tag.len() + 9 > 255 {
         let h = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
         name = format!("{h:016x}");
     }
@@ -2092,6 +2093,13 @@ mod tests {
         assert_eq!(std::fs::read(dst.join("video.mp4")).unwrap(), b"the wh");
         assert_eq!(std::fs::read(dst.join("video (2).mp4")).unwrap(), b"the whole video");
         let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn a_part_name_fits_255_bytes() {
+        let long = "ü".repeat(130);
+        let part = part_name(&Path::new(r"C:\x").join(&long), "123-456-7");
+        assert!(part.file_name().unwrap().len() <= 255, "{part:?}");
     }
 
     #[test]
