@@ -6655,12 +6655,18 @@ impl Render for FolderView {
             .on_action(cx.listener(|this, _: &CopyToOtherPane, _, cx| this.to_other_pane(leaf_sys::fileops::Transfer::Copy, cx)))
             .on_action(cx.listener(|this, _: &MoveToOtherPane, _, cx| this.to_other_pane(leaf_sys::fileops::Transfer::Move, cx)))
             .on_action(cx.listener(|this, _: &DeleteItems, w, cx| {
-                if !this.bin_delete(w, cx) {
+                // (Ctrl+D or the like typed into the rename box must not delete the file being renamed)
+                if this.renaming.is_some() {
+                    cx.propagate();
+                } else if !this.bin_delete(w, cx) {
                     this.delete_selected(false, w, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &DeletePermanently, w, cx| {
-                if !this.bin_delete(w, cx) {
+                // (Ctrl+D or the like typed into the rename box must not delete the file being renamed)
+                if this.renaming.is_some() {
+                    cx.propagate();
+                } else if !this.bin_delete(w, cx) {
                     this.delete_selected(true, w, cx)
                 }
             }))
