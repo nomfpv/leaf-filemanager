@@ -15,7 +15,7 @@ use gpui_kit::*;
 use leaf_sys::thumbs::Bgra;
 
 use super::zoom;
-use crate::look::viewer::{MoreItem, Prepared, Probe, ThemeChoice, Viewer};
+use crate::look::viewer::{Loaded, MoreItem, Prepared, Probe, ThemeChoice, Viewer};
 use gpui_kit::Modifiers;
 use crate::look::config::LookSettings;
 use crate::settings::LookImageTheme;
@@ -45,6 +45,7 @@ pub struct ImageViewer {
     can_step: bool,
     /// Whether the slideshow runs: the "More" menu reads it (it gets no `App`).
     sliding: Rc<Cell<bool>>,
+    loaded: Option<Option<(u32, u32)>>,
 }
 
 impl Viewer for ImageViewer {
@@ -58,9 +59,16 @@ impl Viewer for ImageViewer {
         // design files (CorelDRAW, EPS, Krita…): the picture saved inside them
         f.is_file() && (EXTENSIONS.contains(&f.ext.as_str()) || leaf_sys::design::sniff(&f.ext, &f.head))
     }
+    fn loader(&self) -> Option<fn(&Probe) -> Loaded> {
+        // (off the UI thread on a slow share)
+        Some(|f| Box::new(header_size(&f.path)))
+    }
+    fn take_loaded(&mut self, loaded: Loaded) {
+        self.loaded = loaded.downcast().ok().map(|b| *b);
+    }
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
         let name = super::file_name(&f.path);
-        let dims = leaf_sys::look::decode::dimensions(&f.path);
+        let dims = self.loaded.take().unwrap_or_else(|| header_size(&f.path));
         let path = f.path.clone();
         self.can_step = crate::look::system::opened_from_app(cx);
         self.sliding = Rc::new(Cell::new(false));
@@ -208,6 +216,10 @@ fn ready(d: leaf_sys::look::decode::Decoded) -> Ready {
     let delays = d.frames.iter().map(|(_, ms)| *ms).collect();
     let frames = d.frames.into_iter().filter_map(|(b, _)| render_image_owned(b)).collect();
     Ready { width: d.width, height: d.height, exif: d.exif, has_alpha, delays, frames }
+}
+
+fn header_size(path: &Path) -> Option<(u32, u32)> {
+    crate::guarded(|| leaf_sys::look::decode::dimensions(path), || None)
 }
 
 /// Writes a new file beside `target` and only then puts it there: a full disk leaves what was at `target` as it was.

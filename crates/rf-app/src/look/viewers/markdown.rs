@@ -4,7 +4,7 @@
 use gpui_kit::*;
 
 use super::text::EditSwitch;
-use crate::look::viewer::{MoreItem, Prepared, Probe, Viewer};
+use crate::look::viewer::{Loaded, MoreItem, Prepared, Probe, Viewer};
 
 const EXTENSIONS: &[&str] = &["md", "markdown", "mdx"];
 const READ_MAX: usize = 2 << 20;
@@ -16,6 +16,7 @@ pub struct MarkdownViewer {
     path: std::path::PathBuf,
     /// E: the text viewer's editor on this file; when it ends the file is read again.
     edit: EditSwitch,
+    loaded: Option<std::io::Result<String>>,
 }
 
 fn read(path: &std::path::Path) -> std::io::Result<String> {
@@ -30,7 +31,7 @@ fn read(path: &std::path::Path) -> std::io::Result<String> {
 impl MarkdownViewer {
     fn show(&mut self) {
         self.error = None;
-        match read(&self.path) {
+        match self.loaded.take().unwrap_or_else(|| read(&self.path)) {
             Ok(t) => self.text = Some(t.into()),
             Err(e) => {
                 self.text = None;
@@ -50,6 +51,13 @@ impl Viewer for MarkdownViewer {
     }
     fn can_handle(&self, f: &Probe) -> bool {
         f.is_file() && EXTENSIONS.contains(&f.ext.as_str())
+    }
+    fn loader(&self) -> Option<fn(&Probe) -> Loaded> {
+        // (off the UI thread on a slow share)
+        Some(|f| Box::new(read(&f.path)))
+    }
+    fn take_loaded(&mut self, loaded: Loaded) {
+        self.loaded = loaded.downcast().ok().map(|b| *b);
     }
     fn prepare(&mut self, f: &Probe, _cx: &mut App) -> Prepared {
         self.path = f.path.clone();

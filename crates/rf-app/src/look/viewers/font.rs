@@ -7,13 +7,14 @@ use std::borrow::Cow;
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
 
-use crate::look::viewer::{Prepared, Probe, Viewer};
+use crate::look::viewer::{Loaded, Prepared, Probe, Viewer};
 
 const EXTENSIONS: &[&str] = &["ttf", "otf", "ttc"];
 const SIZES: &[f32] = &[12.0, 18.0, 24.0, 36.0, 48.0, 72.0];
 
 #[derive(Default)]
 pub struct FontViewer {
+    loaded: Option<std::io::Result<Vec<u8>>>,
     info: Option<FontInfo>,
     error: Option<String>,
 }
@@ -59,9 +60,16 @@ impl Viewer for FontViewer {
     fn can_handle(&self, f: &Probe) -> bool {
         f.is_file() && EXTENSIONS.contains(&f.ext.as_str())
     }
+    fn loader(&self) -> Option<fn(&Probe) -> Loaded> {
+        // (off the UI thread on a slow share)
+        Some(|f| Box::new(std::fs::read(&f.path)))
+    }
+    fn take_loaded(&mut self, loaded: Loaded) {
+        self.loaded = loaded.downcast().ok().map(|b| *b);
+    }
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
-        match std::fs::read(&f.path) {
-            Ok(data) => match read_info(&data) {
+        match self.loaded.take().unwrap_or_else(|| std::fs::read(&f.path)) {
+            Ok(data) => match crate::guarded(|| read_info(&data), || None) {
                 Some(info) => {
                     if let Err(e) = cx.text_system().add_fonts(vec![Cow::Owned(data)]) {
                         self.error = Some(e.to_string());
