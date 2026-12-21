@@ -6220,7 +6220,13 @@ impl Render for Workspace {
         // could be under it (pane closed, a dialog or the Status Center open, palette, bulk rename)
         let overlay_open = crate::prompt::current(window, cx).is_some() || crate::conflict_dialog::current(window, cx).is_some() || self.ops.read(cx).open || self.palette.is_some() || self.bulk.is_some() || crate::organizer::is_open(window, cx) || crate::prop_chooser::is_open(window, cx);
         let covered = !pane_shown || overlay_open || self.quick_look.is_some();
-        self.preview.update(cx, |pv, _| pv.set_occluded(covered));
+        let gone = !pane_shown || self.quick_look.is_some();
+        self.preview.update(cx, |pv, _| {
+            pv.set_occluded(covered);
+            if gone {
+                pv.stop_hidden_playback();
+            }
+        });
         // an open QuickLook preview follows the focused item too (`quicklook::selection_is` sends only what changed)
         if cx.global::<crate::settings::Settings>().space_quicklook
             && window.is_window_active()

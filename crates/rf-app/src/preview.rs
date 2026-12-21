@@ -345,6 +345,13 @@ impl Preview {
         if self.target.as_ref().is_some_and(|(p, _)| crate::workspace::on_drive(p, letter)) {
             self.hide_host();
             self.set_target(None, cx);
+    /// The pane was closed (or a full Quick Look took over): nothing would be left to stop its sound with.
+    pub fn stop_hidden_playback(&mut self) {
+        if self.player.is_some() {
+            self.stop_player();
+        }
+    }
+
             cx.notify();
         }
     }
