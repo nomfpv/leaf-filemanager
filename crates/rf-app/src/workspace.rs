@@ -5600,6 +5600,9 @@ fn breadcrumbs(path: &Path) -> Vec<(String, Location)> {
             if let Some(last) = out.last_mut() {
                 let (_, loc): &mut (String, Location) = last;
                 *loc = Location::Path(acc.clone());
+            } else if !cfg!(windows) {
+                // no drive before it: the root is a crumb of its own, or there is no way up to it
+                out.push(("/".to_string(), Location::Path(acc.clone())));
             }
             continue;
         }
@@ -6873,6 +6876,7 @@ impl Render for Workspace {
 #[cfg(test)]
 mod tests {
     use super::{breadcrumbs, parse_location};
+    use crate::test_paths::osp;
     use crate::workspace::tab_terminal_dir;
     use rf_core::Location;
     use std::path::{Path, PathBuf};
@@ -6880,15 +6884,20 @@ mod tests {
     #[test]
     fn crumbs() {
         // the names are read on a worker in the app (FolderView::warm_labels); here the same call, first
-        leaf_sys::localized::warm(crate::nav_touch::label_paths(Path::new(r"C:\Users\user")));
-        let c = breadcrumbs(Path::new(r"C:\Users\user"));
+        leaf_sys::localized::warm(crate::nav_touch::label_paths(&osp(r"C:\Users\user")));
+        let c = breadcrumbs(&osp(r"C:\Users\user"));
         let labels: Vec<_> = c.iter().map(|(l, _)| l.as_str()).collect();
         // C:\Users shows Explorer's localized name ("Kullanıcılar" on Turkish Windows)
-        let users = leaf_sys::localized::label_if_known(Path::new(r"C:\Users")).map_or("Users".to_string(), |l| l.to_string());
-        assert_eq!(labels, vec!["C:", users.as_str(), "user"]);
+        let users = leaf_sys::localized::label_if_known(&osp(r"C:\Users")).map_or("Users".to_string(), |l| l.to_string());
+        // a drive is the first crumb on Windows; elsewhere the root `/` is, and "C" a folder in it
+        let start: &[&str] = if cfg!(windows) { &["C:"] } else { &["/", "C"] };
+        assert_eq!(labels, [start, &[users.as_str(), "user"]].concat());
         assert_ne!(users, "");
-        assert_eq!(c[0].1, Location::Path(PathBuf::from(r"C:\")));
-        assert_eq!(parse_location("d:"), Some(Location::Path(PathBuf::from(r"d:\"))));
+        assert_eq!(c[0].1, Location::Path(PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" })));
+        // (a drive typed without its backslash)
+        if cfg!(windows) {
+            assert_eq!(parse_location("d:"), Some(Location::Path(PathBuf::from(r"d:\"))));
+        }
     }
 
     #[test]
