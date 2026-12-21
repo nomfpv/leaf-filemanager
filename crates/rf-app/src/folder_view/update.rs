@@ -164,6 +164,27 @@ pub(super) fn row_of_vi(rows: &[Row]) -> Vec<usize> {
     rows.iter().enumerate().filter(|(_, r)| matches!(r, Row::Item(_))).map(|(i, _)| i).collect()
 }
 
+/// Up to this many selected items every selected row carries them all.
+const ALWAYS_CARRIED: usize = 100;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Carried {
+    One,
+    Selection,
+    Nothing,
+}
+
+/// See `FolderView::carried`. `held`: the button is down on this row; `dragging`: a drag already has its value.
+pub(super) fn carried(selected: bool, count: usize, held: bool, dragging: bool) -> Carried {
+    if !selected || count <= 1 {
+        Carried::One
+    } else if count <= ALWAYS_CARRIED || (held && !dragging) {
+        Carried::Selection
+    } else {
+        Carried::Nothing
+    }
+}
+
 /// Ctrl or Shift click on row `vi`. Ctrl toggles it; Shift selects from `anchor` to it, and with Ctrl as well keeps what
 /// was picked before.
 pub(super) fn pick(selected: &mut HashSet<u32>, visible: &[u32], anchor: usize, vi: usize, ctrl: bool, shift: bool) {
@@ -198,7 +219,7 @@ pub(super) fn enter_targets(cursor: Option<usize>, visible: &[u32], selected: &H
 mod tests {
     // (not `use super::super::*`: that brings gpui's `test` attribute macro into scope and #[test] then loops)
     use super::super::{GroupBy, compute_view};
-    use super::{GONE, Patched, Stamp, enter_targets, patch_entries, patch_order, pick, remap_by_name, row_of, starts_with_folded};
+    use super::{Carried, GONE, Patched, Stamp, carried, enter_targets, patch_entries, patch_order, pick, remap_by_name, row_of, starts_with_folded};
     use rf_core::entry::Filter;
     use rf_core::{Entry, EntryKind, SortKey, SortSpec};
     use std::collections::HashSet;
@@ -298,6 +319,14 @@ mod tests {
                 assert_eq!(again[j as usize].name, entries[i].name);
             }
         }
+    }
+
+    #[test]
+    fn a_drag_takes_the_whole_selection_however_big_or_nothing() {
+        assert_eq!(carried(true, 100_000, true, false), Carried::Selection);
+        assert_eq!(carried(true, 100_000, false, false), Carried::Nothing);
+        assert_eq!(carried(false, 100_000, false, false), Carried::One);
+        assert_eq!(carried(true, 3, false, false), Carried::Selection);
     }
 
     #[test]

@@ -1151,8 +1151,8 @@ impl FolderView {
                         cx.listener(move |this, _: &MouseDownEvent, window, cx| this.on_row_right_down(vi, window, cx)),
                     )
                     .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, is_dir, &p))
-                    .when_some(self.drag_out_value(ei), drag_out_row)
-                    .when_some(self.remote_drag_value(ei), |d, val| d.on_drag(val, |d: &crate::remote::RemoteDrag, _, _, cx| cx.new(|_| d.clone())))
+                    .when_some(self.drag_out_value(ei, cx), drag_out_row)
+                    .when_some(self.remote_drag_value(ei, cx), |d, val| d.on_drag(val, |d: &crate::remote::RemoteDrag, _, _, cx| cx.new(|_| d.clone())))
                     // Settings → "Select files and folders on hover"
                     .when(hover_select, |d| d.on_hover(cx.listener(move |this, on: &bool, _, cx| this.hover_row(vi, *on, cx))))
                     .into_any_element(),
@@ -3430,8 +3430,8 @@ impl FolderView {
                         cx.listener(move |this, _: &MouseDownEvent, window, cx| this.on_row_right_down(vi, window, cx)),
                     )
                     .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, e.is_dir(), &p))
-                    .when_some(self.drag_out_value(ei), drag_out_row)
-                    .when_some(self.remote_drag_value(ei), |d, val| d.on_drag(val, |d: &crate::remote::RemoteDrag, _, _, cx| cx.new(|_| d.clone())))
+                    .when_some(self.drag_out_value(ei, cx), drag_out_row)
+                    .when_some(self.remote_drag_value(ei, cx), |d, val| d.on_drag(val, |d: &crate::remote::RemoteDrag, _, _, cx| cx.new(|_| d.clone())))
                     // Settings → "Select files and folders on hover"; in a sliced row also the tile's fill (`grid_hover`)
                     .when(hover_select || part.is_some(), |d| {
                         let sliced = part.is_some();
@@ -3515,7 +3515,7 @@ impl FolderView {
             self.cursor = Some(vi);
         }
         let pick_on_release = waits.then_some((ei, ev.modifiers.control, ev.modifiers.shift));
-        self.drag_origin = Some(RowPress { origin: ev.position, open_on_release: plain && single && ev.click_count == 1, pick_on_release });
+        self.drag_origin = Some(RowPress { ei, origin: ev.position, open_on_release: plain && single && ev.click_count == 1, pick_on_release });
         // Explorer: a click on the name of the item that was already the only one selected
         // renames it, once the double-click time passes without a second click or a drag
         if plain && !single && ev.click_count == 1 && on_name && was_only && had_focus && !was_renaming {
@@ -3958,11 +3958,22 @@ impl FolderView {
     }
 
     /// What a drag started on row `ei` of a folder on a server carries: the selection when the row is in it, else the row.
-    fn remote_drag_value(&self, ei: u32) -> Option<crate::remote::RemoteDrag> {
+    /// What a drag that starts on the row of `ei` takes along. The value is made for every painted row in every frame, so a
+    /// big selection is only listed for the row the button is held on. The other selected rows carry nothing rather than one
+    /// item: a drag too quick for a frame in between then does nothing instead of part of the job.
+    fn carried(&self, ei: u32, cx: &App) -> Carried {
+        carried(self.selected.contains(&ei), self.selected.len(), self.drag_origin.as_ref().is_some_and(|p| p.ei == ei), cx.has_active_drag())
+    }
+
+    fn remote_drag_value(&self, ei: u32, cx: &App) -> Option<crate::remote::RemoteDrag> {
         let Location::Remote(dir) = self.location() else { return None };
-        if self.selected.contains(&ei) {
-            let items = self.selection_remote();
-            return (!items.is_empty()).then_some(crate::remote::RemoteDrag(items));
+        match self.carried(ei, cx) {
+            Carried::Selection => {
+                let items = self.selection_remote();
+                return (!items.is_empty()).then_some(crate::remote::RemoteDrag(items));
+            }
+            Carried::Nothing => return Some(crate::remote::RemoteDrag(Vec::new())),
+            Carried::One => {}
         }
         let e = self.entries.get(ei as usize).filter(|e| !e.link)?;
         Some(crate::remote::RemoteDrag(vec![(dir.join(&e.name), e.is_dir())]))
@@ -5389,8 +5400,8 @@ impl FolderView {
                     cx.listener(move |this, _: &MouseDownEvent, window, cx| this.on_row_right_down(vi, window, cx)),
                 )
                 .when_some(self.path_of(ei), |d, path| file_drop_target(d, path, e.is_dir(), &p))
-                .when_some(self.drag_out_value(ei), drag_out_row)
-                .when_some(self.remote_drag_value(ei), |d, val| d.on_drag(val, |d: &crate::remote::RemoteDrag, _, _, cx| cx.new(|_| d.clone())))
+                .when_some(self.drag_out_value(ei, cx), drag_out_row)
+                .when_some(self.remote_drag_value(ei, cx), |d, val| d.on_drag(val, |d: &crate::remote::RemoteDrag, _, _, cx| cx.new(|_| d.clone())))
                 .on_mouse_down(
                     MouseButton::Middle,
                     cx.listener(move |this, _: &MouseDownEvent, _, cx| {
@@ -6699,6 +6710,8 @@ struct FirstClick {
 }
 
 struct RowPress {
+    /// The entry pressed on.
+    ei: u32,
     origin: Point<Pixels>,
     open_on_release: bool,
     /// A Ctrl or Shift press on a selected item (entry, ctrl, shift): applied on release, unless it became a drag.
@@ -6992,14 +7005,17 @@ impl FolderView {
 /// copied per row: that row drags alone), else the row itself. `None` on Windows, where the OLE drag (`ops::drag_paths_out`) does it.
 impl FolderView {
     #[cfg(not(windows))]
-    fn drag_out_value(&self, ei: u32) -> Option<ExternalPaths> {
-        const MAX_PER_ROW: usize = 2000;
-        let paths = if self.selected.contains(&ei) && self.selected.len() <= MAX_PER_ROW { self.selection_paths() } else { vec![self.path_of(ei)?] };
+    fn drag_out_value(&self, ei: u32, cx: &App) -> Option<ExternalPaths> {
+        let paths = match self.carried(ei, cx) {
+            Carried::One => vec![self.path_of(ei)?],
+            Carried::Selection => self.selection_paths(),
+            Carried::Nothing => Vec::new(),
+        };
         Some(ExternalPaths(paths.into_iter().collect()))
     }
 
     #[cfg(windows)]
-    fn drag_out_value(&self, _ei: u32) -> Option<ExternalPaths> {
+    fn drag_out_value(&self, _ei: u32, _cx: &App) -> Option<ExternalPaths> {
         None
     }
 }
