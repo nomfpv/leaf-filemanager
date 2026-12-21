@@ -5465,10 +5465,12 @@ pub(crate) fn drop_files(paths: &ExternalPaths, dest: PathBuf, cx: &mut App) {
         return;
     }
     let sources: Vec<PathBuf> = paths.paths().to_vec();
-    if sources.is_empty() || leaf_sys::dnd::is_invalid_drop(&sources, &dest) {
+    let (ctrl, shift) = (leaf_sys::input::ctrl_down_now(), leaf_sys::input::shift_down_now());
+    // Ctrl+drag within one folder makes copies there, as in Explorer; without Ctrl there is nothing to do
+    let copy_here = ctrl && sources.iter().all(|p| p.parent() == Some(dest.as_path()));
+    if sources.is_empty() || (!copy_here && leaf_sys::dnd::is_invalid_drop(&sources, &dest)) {
         return;
     }
-    let (ctrl, shift) = (leaf_sys::input::ctrl_down_now(), leaf_sys::input::shift_down_now());
     let sources = hold_archiver_drop(sources, &std::env::temp_dir());
     // NZB files only: asked whether to download what they list (Usenet) or to copy them
     if sources.iter().all(|p| crate::usenet::is_nzb(p))
