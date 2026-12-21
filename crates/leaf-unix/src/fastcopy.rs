@@ -12,8 +12,8 @@
 //!   while its (dev, ino, size, mtime, ctime) still match what was copied; folders go only when empty. Mounts inside the folder are
 //!   not moved. One item seen under two paths (same dev+ino) is never replaced nor removed. A cancelled, failed or partial move never
 //!   costs a source that was not copied.
-//! - Extended attributes (tags, comments, where a download came from, POSIX ACLs) are copied. A move keeps the original of anything
-//!   whose attributes the target would not take, and says so.
+//! - Extended attributes (tags, comments, where a download came from, POSIX ACLs) are copied as far as the target takes them. A
+//!   move keeps the original of anything whose tags, comment or rating the target would not take, and says so.
 //! - Cancel removes the partly written file; what was finished stays.
 //!
 //! Crash-safe (the journal format of `leaf_copy::journal`, as on Windows): every file is written to `.name.<tag>.rfpart` beside its
@@ -517,7 +517,11 @@ fn carry_attrs(src: &Path, dst: &Path) {
     }
 }
 
-/// What of `src`'s extended attributes `dst` does not have: a move asks before it removes an original.
+/// The attributes a person sets by hand: a move keeps the original of one whose copy could not take them. All others (where a
+/// download came from, access lists, what a file system keeps for itself) are logged and lost, as FAT loses the mode.
+const SET_BY_HAND: [&[u8]; 3] = [b"user.xdg.tags", b"user.xdg.comment", b"user.baloo.rating"];
+
+/// What of the attributes in [`SET_BY_HAND`] `src` has and `dst` does not: a move asks before it removes an original.
 fn missing_attrs(src: &Path, dst: &Path) -> Option<String> {
     let names = match attr_names(src) {
         Ok(n) => n,
@@ -525,10 +529,11 @@ fn missing_attrs(src: &Path, dst: &Path) -> Option<String> {
     };
     let lost: Vec<String> = names
         .iter()
+        .filter(|n| SET_BY_HAND.contains(&n.as_bytes()))
         .filter(|n| !matches!((attr(src, n), attr(dst, n)), (Ok(a), Ok(b)) if a == b))
         .map(|n| n.to_string_lossy().into_owned())
         .collect();
-    (!lost.is_empty()).then(|| format!("its extended attributes ({})", lost.join(", ")))
+    (!lost.is_empty()).then(|| format!("its tags, comment or rating ({})", lost.join(", ")))
 }
 
 /// [`missing_attrs`] before a move removes `src`: what is missing is reported and `false` keeps the original.
@@ -1389,6 +1394,24 @@ fn run(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracke
     Ok(true)
 }
 
+/// [`move_across`] failed and the partial copy could not be taken away again: what is at `dst` is not the whole item.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct Partial(String);
+
+/// Gives the owner back the write and search bits of the folders of a copy that is to be removed: a finished folder has its
+/// original's mode, and one without the write bit cannot be emptied.
+fn make_removable(p: &Path) {
+    let Ok(m) = std::fs::symlink_metadata(p) else { return };
+    if !m.is_dir() {
+        return;
+    }
+    let _ = std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(m.mode() & 0o7777 | 0o700));
+    for e in std::fs::read_dir(p).into_iter().flatten().flatten() {
+        make_removable(&e.path());
+    }
+}
+
 /// Moves one item to `dst` (which must not exist) across devices, all or nothing: copied, fsynced and checked; when every part was
 /// copied, the source is removed; otherwise the partial copy is removed and the source stays whole. (The trash's "Move to home
 /// trash" and the restore of such an item.) Progress, pause, cancel and the speed limit are `tracker`'s: `done` of `total` bytes
@@ -1401,10 +1424,18 @@ pub(crate) fn move_across(src: &Path, dst: &Path, tracker: &Tracker, done: u64, 
     if !matches!(r, Ok(true)) || job.failed_count > 0 || !job.skipped.is_empty() {
         let theirs = matches!(&r, Err(e) if e.kind() == io::ErrorKind::AlreadyExists);
         if !theirs && std::fs::symlink_metadata(dst).is_ok() {
+            make_removable(dst);
             let _ = crate::fastdelete::remove_tree(dst);
         }
+        let why = match &r {
+            Err(e) => e.to_string(),
+            Ok(_) => [job.failed.join("; "), job.skipped.join(", ")].join(" "),
+        };
+        if !theirs && std::fs::symlink_metadata(dst).is_ok() {
+            return Err(Partial(format!("{}: not every part could be copied ({why}), and the partial copy is still at {}", src.display(), dst.display())).into());
+        }
         r?;
-        anyhow::bail!("{}: not every part could be copied ({})", src.display(), [job.failed.join("; "), job.skipped.join(", ")].join(" "));
+        anyhow::bail!("{}: not every part could be copied ({why})", src.display());
     }
     remove_copied(&mut job, &copied);
     anyhow::ensure!(job.failed_count == 0, "{}", job.failed.join("; "));
@@ -1707,7 +1738,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("src/d")).unwrap();
         std::fs::create_dir_all(root.join("dest")).unwrap();
-        let name = CString::new("user.leaf-test").unwrap();
+        let name = CString::new("user.xdg.tags").unwrap();
         let tag = |p: &Path| {
             let c = cpath(p).unwrap();
             // SAFETY: both strings are NUL-terminated, the value is 3 bytes long.
@@ -1730,10 +1761,31 @@ mod tests {
         let r = run(Transfer::Move, &[root.join("src/b"), root.join("src/d")], &root.join("dest"), quiet(), true, Start::New(None));
         NO_XATTR.with(|f| f.set(false));
         let e = r.unwrap_err().to_string();
-        assert!(e.contains("user.leaf-test") && e.contains("the original was kept"), "{e}");
+        assert!(e.contains("user.xdg.tags") && e.contains("the original was kept"), "{e}");
         for f in ["src/b", "src/d/c", "dest/b", "dest/d/c"] {
             assert!(root.join(f).is_file(), "{f}");
         }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_download_address_the_target_cannot_take_does_not_keep_the_original() {
+        let root = std::env::temp_dir().join(format!("leaf-unix-fastcopy-origin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("dest")).unwrap();
+        std::fs::write(root.join("a"), b"x").unwrap();
+        let name = CString::new("user.xdg.origin.url").unwrap();
+        let c = cpath(&root.join("a")).unwrap();
+        // SAFETY: both strings are NUL-terminated, the value is 3 bytes long.
+        if unsafe { libc::lsetxattr(c.as_ptr(), name.as_ptr(), b"url".as_ptr().cast(), 3, 0) } != 0 {
+            // (a temp folder on a file system without user attributes: nothing to show here)
+            return std::fs::remove_dir_all(&root).unwrap();
+        }
+        NO_XATTR.with(|f| f.set(true));
+        let r = run(Transfer::Move, &[root.join("a")], &root.join("dest"), quiet(), true, Start::New(None));
+        NO_XATTR.with(|f| f.set(false));
+        assert!(r.unwrap());
+        assert!(!root.join("a").exists() && root.join("dest/a").is_file());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

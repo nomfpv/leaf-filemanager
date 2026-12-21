@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::assets::IconName as L;
 use gpui_kit::component::{Icon, h_flex, v_flex};
@@ -21,6 +21,8 @@ use crate::theme::{self, Palette};
 
 /// Rows drawn in the list; the rest keep both.
 const SHOWN: usize = 200;
+/// A dialog that took over from another one takes no answer for this long: a doubled Enter or click was meant for the one before.
+const SETTLE: Duration = Duration::from_millis(500);
 
 pub type Reply = Sender<Option<Vec<Resolve>>>;
 
@@ -31,6 +33,8 @@ pub struct ConflictView {
     each: bool,
     /// Keyboard highlight among the big answers (0..4).
     hl: usize,
+    /// When it took over from another question's dialog ([`ConflictView::settling`]).
+    from_line: Option<Instant>,
     /// Taken by the first answer (the copy thread waits for exactly one).
     reply: Rc<RefCell<Option<Reply>>>,
     focus: FocusHandle,
@@ -57,6 +61,11 @@ impl Global for Line {}
 /// One dialog at a time: while another operation's question is up this one waits in line, and its turn comes when that one is
 /// answered. Neither answers or cancels the other.
 pub fn show_shared(list: Vec<Conflict>, reply: Rc<RefCell<Option<Reply>>>, window: Option<AnyWindowHandle>, cx: &mut App) {
+    show(list, reply, window, false, cx);
+}
+
+/// [`show_shared`]; `from_line`: this question waited for another one's dialog and takes its place.
+fn show(list: Vec<Conflict>, reply: Rc<RefCell<Option<Reply>>>, window: Option<AnyWindowHandle>, from_line: bool, cx: &mut App) {
     // answered from a strip or a card meanwhile
     if reply.borrow().is_none() {
         return;
@@ -67,6 +76,8 @@ pub fn show_shared(list: Vec<Conflict>, reply: Rc<RefCell<Option<Reply>>>, windo
                 let line = &mut cx.default_global::<Line>().0;
                 if !line.iter().any(|w| Rc::ptr_eq(&w.reply, &reply)) {
                     line.push_back(Waiting { list, reply, window });
+                    // (it says how many wait)
+                    view.update(cx, |_, cx| cx.notify());
                 }
             }
             return;
@@ -85,7 +96,7 @@ pub fn show_shared(list: Vec<Conflict>, reply: Rc<RefCell<Option<Reply>>>, windo
     let shown = target.update(cx, move |_, window, cx| {
         let restore = window.focused(cx);
         let n = list.len();
-        let view = cx.new(|cx| ConflictView { list, choice: vec![Resolve::KeepBoth; n], each: false, hl: 0, reply: r2, focus: cx.focus_handle() });
+        let view = cx.new(|cx| ConflictView { list, choice: vec![Resolve::KeepBoth; n], each: false, hl: 0, from_line: from_line.then(Instant::now), reply: r2, focus: cx.focus_handle() });
         window.focus(&view.read(cx).focus.clone(), cx);
         window.activate_window();
         cx.set_global(Host(Some((window.window_handle(), view, restore))));
@@ -104,9 +115,17 @@ fn show_next(cx: &mut App) {
         if next.reply.borrow().is_some() {
             // (the window it began in may be closed by now: then whichever is in front)
             let window = next.window.filter(|w| cx.windows().contains(w));
-            show_shared(next.list, next.reply, window, cx);
+            show(next.list, next.reply, window, true, cx);
             break;
         }
+    }
+}
+
+/// The window with the dialog was closed. Its view goes with it, which answers "cancel", and the next question gets its turn.
+pub fn window_closed(id: WindowId, cx: &mut App) {
+    if cx.try_global::<Host>().and_then(|h| h.0.as_ref()).is_some_and(|(w, _, _)| w.window_id() == id) {
+        cx.set_global(Host(None));
+        cx.defer(show_next);
     }
 }
 
@@ -159,7 +178,14 @@ impl ConflictView {
         }
     }
 
+    fn settling(&self) -> bool {
+        self.from_line.is_some_and(|t| t.elapsed() < SETTLE)
+    }
+
     fn answer(&mut self, answer: Option<Vec<Resolve>>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settling() {
+            return;
+        }
         self.send(answer);
         close(window, cx);
     }
@@ -193,6 +219,11 @@ impl ConflictView {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // a key held down answers one question, not the next one too
+        if ev.is_held && matches!(ev.keystroke.key.as_str(), "enter" | "escape") {
+            cx.stop_propagation();
+            return;
+        }
         match ev.keystroke.key.as_str() {
             "escape" if self.each => {
                 self.each = false;
@@ -395,6 +426,12 @@ impl Render for ConflictView {
         let place = |c: Option<&Conflict>, dst: bool| {
             c.and_then(|c| if dst { c.dst.parent() } else { c.src.parent() }).map(rf_core::history::display_name).unwrap_or_default()
         };
+        // which job asks: "Choose…" on another job's card only brings this dialog forward
+        let waiting = cx.try_global::<Line>().map_or(0, |l| l.0.iter().filter(|w| w.reply.borrow().is_some()).count());
+        let mut job = crate::status_center::job_asking(&self.reply, cx).unwrap_or_default();
+        if waiting > 0 {
+            job = format!("{job} · {} 1 {} {}", t!("Question"), t!("of"), waiting + 1);
+        }
         let route = format!("{} → {}", place(self.list.first(), false), place(self.list.first(), true));
         let title = if n == 1 { t!("This name already exists here").to_string() } else { format!("{} {}", n, t!("items already exist here")) };
 
@@ -487,13 +524,14 @@ impl Render for ConflictView {
                             .pt_6()
                             .pb_4()
                             .gap_1()
+                            .when(!job.is_empty(), |d| d.child(div().text_xs().text_color(p.text_secondary).overflow_hidden().text_ellipsis().whitespace_nowrap().child(job)))
                             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(title))
                             .child(div().text_sm().text_color(p.text_secondary).overflow_hidden().text_ellipsis().whitespace_nowrap().child(route)),
                     )
                     .children(single)
                     .child(v_flex().min_h_0().flex_1().child(body))
                     .child(div().px_6().py_4().mt_3().bg(p.hover).border_t_1().border_color(p.divider).child(footer))
-                    .with_animation("conflict-in", Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()), |el, t| {
+                    .with_animation("conflict-in", Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()), |el, t| {
                         el.opacity(t).mt(px(10. * (1. - t)))
                     }),
             )

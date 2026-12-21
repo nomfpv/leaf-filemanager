@@ -477,7 +477,10 @@ mod tests {
         let mut keys: Vec<&String> = t.keys().collect();
         keys.sort();
         // report.txt and both.txt (gone.txt has a tag the list does not know)
-        assert_eq!(keys, vec![&k(r"C:\Docs\both.txt"), &k(r"C:\Docs\Report.txt")]);
+        // (in the keys' own order: where case counts, "Report" comes before "both")
+        let mut want = [k(r"C:\Docs\both.txt"), k(r"C:\Docs\Report.txt")];
+        want.sort();
+        assert_eq!(keys, want.iter().collect::<Vec<_>>());
         assert_eq!(t[&k(r"C:\Docs\both.txt")], 0);
         // a trailing separator and a drive root work the same
         assert_eq!(tag_table_in(&s, &osp(r"C:\Docs\")), t);

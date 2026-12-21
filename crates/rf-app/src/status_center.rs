@@ -233,6 +233,12 @@ const HISTORY: usize = 30;
 pub struct OpsGlobal(pub Entity<Ops>);
 impl Global for OpsGlobal {}
 
+/// The title of the job whose question `reply` answers.
+pub(crate) fn job_asking(reply: &std::rc::Rc<std::cell::RefCell<Option<crate::conflict_dialog::Reply>>>, cx: &App) -> Option<String> {
+    let ops = cx.try_global::<OpsGlobal>()?.0.read(cx);
+    ops.ops.iter().find(|o| o.question.as_ref().is_some_and(|q| std::rc::Rc::ptr_eq(&q.reply, reply))).map(|o| o.title.clone())
+}
+
 enum Ev {
     Progress(u32, u32, Option<String>),
     /// The copy thread asks about names that already exist and waits for the reply.
@@ -1115,10 +1121,10 @@ fn transfer_inner(
     after: Option<Box<dyn FnOnce(bool, Vec<std::path::PathBuf>, &mut App)>>,
 ) {
     // to another drive: the selection's size against the target's free space first (asks before starting when it will not fit)
-    if crate::space_check::needed(&sources, &dest) {
+    if crate::space_check::needed(kind, &sources, &dest) {
         let measured = {
             let (s, d) = (sources.clone(), dest.clone());
-            cx.background_spawn(async move { crate::space_check::shortfall(&s, &d) })
+            cx.background_spawn(async move { crate::space_check::shortfall(kind, &s, &d) })
         };
         cx.spawn(async move |cx| {
             let short_by = measured.await;

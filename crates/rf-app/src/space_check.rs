@@ -5,13 +5,14 @@ use gpui_kit::App;
 use std::path::{Path, PathBuf};
 
 use crate::t;
+use leaf_sys::fileops::Transfer;
 
 /// Only where it can matter: a move inside one drive is a rename, archives and servers have no local free space.
-pub fn needed(sources: &[PathBuf], dest: &Path) -> bool {
+pub fn needed(kind: Transfer, sources: &[PathBuf], dest: &Path) -> bool {
     if sources.is_empty() || crate::archive_view::split(dest).is_some() || crate::remote::is_address_path(dest) {
         return false;
     }
-    !(cfg!(windows) && sources.iter().all(|s| same_drive(s, dest)))
+    !(cfg!(windows) && kind == Transfer::Move && sources.iter().all(|s| same_drive(s, dest)))
 }
 
 fn same_drive(a: &Path, b: &Path) -> bool {
@@ -24,13 +25,16 @@ fn same_drive(a: &Path, b: &Path) -> bool {
 }
 
 /// `Some((needed, free))` when the selection is bigger than the room at `dest`; on a worker (it walks the folders).
-pub fn shortfall(sources: &[PathBuf], dest: &Path) -> Option<(u64, u64)> {
+pub fn shortfall(kind: Transfer, sources: &[PathBuf], dest: &Path) -> Option<(u64, u64)> {
     // on one file system a move is a rename: nothing to measure, nothing to warn about (Windows tells by the drive letter, in
     // [`needed`]; here it takes a look at the disk, so it is done on this worker)
     #[cfg(not(windows))]
-    if sources.iter().all(|s| leaf_sys::fileops::same_device(s, dest)) {
+    if kind == Transfer::Move && sources.iter().all(|s| leaf_sys::fileops::same_device(s, dest)) {
         return None;
     }
+    // (Windows tells a move within a drive in [`needed`])
+    #[cfg(windows)]
+    let _ = kind;
     let free = leaf_sys::fileattr::free_space(dest);
     if free == 0 {
         return None;
