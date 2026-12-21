@@ -3620,10 +3620,16 @@ impl FolderView {
         let had_focus = window.is_window_active() && self.focus.is_focused(window);
         let was_only = self.visible.get(vi).is_some_and(|ei| self.selected.len() == 1 && self.selected.contains(ei));
         self.slow_click = None;
-        if self.renaming.is_some() {
-            self.cancel_rename(window, cx);
-        }
+        // (before the name is applied: a question about it opens with the focus, which must stay there)
         window.focus(&self.focus, cx);
+        // a click on another item applies the typed name, as a click anywhere else does
+        if let Some(renamed_ei) = self.renaming.as_ref().map(|r| r.0) {
+            self.commit_rename(window, cx);
+            // (the clicked item stays selected, not the renamed one once it arrives)
+            if self.visible.get(vi) != Some(&renamed_ei) {
+                self.reselect = None;
+            }
+        }
         let Some(&ei) = self.visible.get(vi) else { return };
         let plain = !ev.modifiers.control && !ev.modifiers.shift;
         // Settings → "Open items with a single click"
