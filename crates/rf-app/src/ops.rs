@@ -176,10 +176,11 @@ fn by_parent(paths: Vec<PathBuf>) -> std::collections::BTreeMap<PathBuf, Vec<Pat
 /// nowhere now, and pasting them again failed with "not found". `seq` is the clipboard's number when the files were read.
 fn paste_files(cx: &mut App, kind: Transfer, paths: Vec<PathBuf>, dest: PathBuf, seq: u32, after: impl FnOnce(Vec<PathBuf>, &mut App) + 'static) {
     let cut = (kind == Transfer::Move).then(|| paths.clone());
-    crate::status_center::transfer_then(cx, kind, paths, dest, move |arrived, cx| {
-        if let Some(cut) = cut {
+    crate::status_center::transfer_ended(cx, kind, paths, dest, move |ok, arrived, cx| {
+        // only after a paste that succeeded: after a failed one the cut is still wanted
+        if let Some(cut) = cut.filter(|_| ok) {
             leaf_sys::sta::run(move |owner| {
-                let left = cut.iter().any(|p| p.symlink_metadata().is_ok());
+                let left = !all_gone(&cut);
                 let held = leaf_sys::clipboard::get_files(owner).ok().flatten();
                 if cut_is_spent(&cut, left, seq, leaf_sys::clipboard::sequence(), held.as_ref()) {
                     if let Err(e) = leaf_sys::clipboard::clear(owner) {
@@ -190,6 +191,13 @@ fn paste_files(cx: &mut App, kind: Transfer, paths: Vec<PathBuf>, dest: PathBuf,
         }
         after(arrived, cx);
     });
+}
+
+/// Whether every one of `paths` is known to be gone: an error other than "not found" (a share that does not answer) does not
+/// say so.
+fn all_gone(paths: &[PathBuf]) -> bool {
+    // (verbatim: "a." must not be judged by "a" beside it)
+    paths.iter().all(|p| std::fs::symlink_metadata(fileops::verbatim(p)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
 }
 
 /// Whether the clipboard is to be emptied after pasting the cut files `cut`: none is left where it was, and the clipboard still
@@ -1445,6 +1453,18 @@ mod tests {
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[&root.join("a")], [hits[0].clone(), hits[2].clone()]);
         assert_eq!(groups[&root.join("b").join("deep")], [hits[1].clone()]);
+    }
+
+    #[test]
+    fn only_a_path_that_is_not_found_counts_as_moved() {
+        let dir = std::env::temp_dir().join(format!("rf-cut-gone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("there"), b"x").unwrap();
+        assert!(super::all_gone(&[dir.join("moved")]));
+        assert!(!super::all_gone(&[dir.join("moved"), dir.join("there")]));
+        // a name the system cannot even look up answers with another error
+        assert!(!super::all_gone(&[dir.join("bad\0name")]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

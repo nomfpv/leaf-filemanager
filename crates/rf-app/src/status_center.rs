@@ -1041,6 +1041,11 @@ pub fn transfer(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, 
 /// Like [`transfer`], then `after` on the UI thread with the items that arrived at the top of
 /// `dest` (new copies, merged folders), e.g. to select them.
 pub fn transfer_then(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, after: impl FnOnce(Vec<std::path::PathBuf>, &mut App) + 'static) {
+    transfer_inner(cx, kind, sources, dest, true, Some(Box::new(move |_, arrived, cx| after(arrived, cx))));
+}
+
+/// [`transfer_then`] that also hands `after` whether the job ended successfully.
+pub fn transfer_ended(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, after: impl FnOnce(bool, Vec<std::path::PathBuf>, &mut App) + 'static) {
     transfer_inner(cx, kind, sources, dest, true, Some(Box::new(after)));
 }
 
@@ -1091,7 +1096,7 @@ pub fn paste_virtual(cx: &mut App, dest: std::path::PathBuf, after: impl FnOnce(
 
 /// An undo's move back: not recorded; `after` runs when it has ended, however it ended.
 pub fn transfer_replay(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, after: impl FnOnce(&mut App) + 'static) {
-    transfer_inner(cx, kind, sources, dest, false, Some(Box::new(|_, cx| after(cx))));
+    transfer_inner(cx, kind, sources, dest, false, Some(Box::new(|_, _, cx| after(cx))));
 }
 
 /// `record = false` for undo/redo replays (they must not land on the undo stack again).
@@ -1106,7 +1111,7 @@ fn transfer_inner(
     sources: Vec<std::path::PathBuf>,
     dest: std::path::PathBuf,
     record: bool,
-    after: Option<Box<dyn FnOnce(Vec<std::path::PathBuf>, &mut App)>>,
+    after: Option<Box<dyn FnOnce(bool, Vec<std::path::PathBuf>, &mut App)>>,
 ) {
     // to another drive: the selection's size against the target's free space first (asks before starting when it will not fit)
     if crate::space_check::needed(&sources, &dest) {
@@ -1137,7 +1142,7 @@ fn transfer_run(
     sources: Vec<std::path::PathBuf>,
     dest: std::path::PathBuf,
     record: bool,
-    after: Option<Box<dyn FnOnce(Vec<std::path::PathBuf>, &mut App)>>,
+    after: Option<Box<dyn FnOnce(bool, Vec<std::path::PathBuf>, &mut App)>>,
 ) {
     // into a folder inside an archive: add to the archive (copy semantics; RAR/ISO refuse)
     if let Some((archive, inner)) = crate::archive_view::split(&dest) {
@@ -1167,13 +1172,13 @@ fn transfer_run(
     let own_id = std::rc::Rc::new(std::cell::Cell::new(0u64));
     let own_id_done = own_id.clone();
     let (retry_sources, retry_dest) = (sources.clone(), dest.clone());
-    let on_done: Option<OnDone> = Some(Box::new(move |_, cx: &mut App| {
+    let on_done: Option<OnDone> = Some(Box::new(move |ok, cx: &mut App| {
         if denied_seen.load(Ordering::Relaxed) {
             offer_admin(cx, own_id_done.get(), move |cx| crate::admin::retry_transfer(cx, kind, retry_sources.clone(), retry_dest.clone(), record));
         }
         crate::tags::follow(cx, &std::mem::take(&mut *tag_moves.lock().unwrap()));
         if let Some(f) = after {
-            f(std::mem::take(&mut *arrived.lock().unwrap()), cx);
+            f(ok, std::mem::take(&mut *arrived.lock().unwrap()), cx);
         }
     }));
     // the strip's sentence, what the finished card opens, and the mark that tells its "Geri al" which undo record is its own
