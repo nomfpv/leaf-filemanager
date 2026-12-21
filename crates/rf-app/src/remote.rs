@@ -21,7 +21,7 @@
 //!   any build with `LEAF_VFS_DEMO=1`. Schemes without a backend stay paths as before.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt as _;
@@ -801,9 +801,10 @@ pub fn download(cx: &mut App, items: Vec<(VPath, bool)>, dest: PathBuf, after: O
     });
     let note = crate::xfer_history::Note::new(crate::xfer_history::Kind::Download, what.clone(), items.first().map(|(v, _)| v.to_string()).unwrap_or_default(), dest.to_string_lossy().into_owned());
     let work = move |tr: Arc<leaf_sys::fileops::Tracker>| {
-        let r = download_work(&tr, &items, &dest, &arrived);
-        // (not undone by Ctrl+Z, which must not reach past it to something older)
-        if !matches!(r, Ok(false)) {
+        let began = AtomicBool::new(false);
+        let r = download_work(&tr, &items, &dest, &arrived, &began);
+        // (not undone by Ctrl+Z, which must not reach past it to something older; a cancelled one may have done some)
+        if began.load(Ordering::Relaxed) {
             crate::undo::more::push_final(t!("Download"));
         }
         r
@@ -813,7 +814,7 @@ pub fn download(cx: &mut App, items: Vec<(VPath, bool)>, dest: PathBuf, after: O
     crate::status_center::set_transfer(cx, id, note);
 }
 
-fn download_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest: &Path, arrived: &Mutex<Vec<PathBuf>>) -> anyhow::Result<bool> {
+fn download_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest: &Path, arrived: &Mutex<Vec<PathBuf>>, began: &AtomicBool) -> anyhow::Result<bool> {
     use leaf_sys::fastcopy::{Conflict as Asked, Resolve};
     use leaf_vfs::copy::{Conflict, Copy, Progress};
     let cancelled = || tr.cancel.load(Ordering::Relaxed);
@@ -936,6 +937,7 @@ fn download_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
         // (Windows takes `a.txt` and `A.txt` for one file)
         c.taken = cfg!(windows).then_some(&mut taken);
         c.on_written = Some(&mut mark);
+        began.store(true, Ordering::Relaxed);
         let r = c.run(v, &LocalFs::address(&target));
         match r {
             Err(FsError::Cancelled) if full.load(Ordering::Relaxed) => return Err(no_room()),
@@ -1119,9 +1121,11 @@ pub fn transfer(cx: &mut App, items: Vec<(VPath, bool)>, dest: VPath, mv: bool, 
     );
     let what_done = if mv { t!("Move") } else if items[0].0.scheme() == "file" { t!("Upload") } else { t!("Copy") };
     let work = move |tr: Arc<leaf_sys::fileops::Tracker>| {
-        let r = transfer_work(&tr, &items, &dest, mv, &offer);
-        // nothing on a server is undone by Ctrl+Z, and it must not reach past this to something older
-        if !matches!(r, Ok(false)) {
+        let began = AtomicBool::new(false);
+        let r = transfer_work(&tr, &items, &dest, mv, &offer, &began);
+        // nothing on a server is undone by Ctrl+Z, and it must not reach past this to something older; a cancelled one may
+        // have done some
+        if began.load(Ordering::Relaxed) {
             crate::undo::more::push_final(what_done);
         }
         r
@@ -1131,7 +1135,7 @@ pub fn transfer(cx: &mut App, items: Vec<(VPath, bool)>, dest: VPath, mv: bool, 
     crate::status_center::set_transfer(cx, id, note);
 }
 
-fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest: &VPath, mv: bool, offer: &Mutex<Option<(PathBuf, VPath)>>) -> anyhow::Result<bool> {
+fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest: &VPath, mv: bool, offer: &Mutex<Option<(PathBuf, VPath)>>, began: &AtomicBool) -> anyhow::Result<bool> {
     use leaf_sys::fastcopy::{Conflict as Asked, Resolve};
     use leaf_vfs::copy::{Conflict, Copy, Progress};
     let cancelled = || tr.cancel.load(Ordering::Relaxed);
@@ -1217,7 +1221,7 @@ fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
         if mv {
             (tr.on_progress)(items.len() as u32, i as u32, Some(v.name().to_string()));
             match to_fs.rename(v, &target, answer == Some(Resolve::Replace)) {
-                Ok(()) => {}
+                Ok(()) => began.store(true, Ordering::Relaxed),
                 Err(FsError::Exists) => return Err(anyhow::anyhow!("{}: {}", v.name(), t!("a folder of that name is there; it is not replaced"))),
                 Err(e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
             }
@@ -1230,6 +1234,7 @@ fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
             (tr.on_progress)(total_files.max(1) as u32, base_files.min(u32::MAX as u64) as u32, here);
             let mut on_progress = |n: u64| tr.bytes.set(base_bytes.saturating_add(n.min(bytes)), total_bytes.max(1));
             let paused = || tr.paused.load(Ordering::Relaxed);
+            began.store(true, Ordering::Relaxed);
             match leaf_remote::copy_on_server(v, &target, answer == Some(Resolve::Replace), &cancelled, &paused, &mut on_progress) {
                 Ok(()) => {
                     base_bytes = base_bytes.saturating_add(bytes);
@@ -1253,6 +1258,7 @@ fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
             let cur = (p.file_done == p.file_size || p.file_done <= 256 * 1024).then(|| p.file.name().to_string());
             (tr.on_progress)(total_files.max(1) as u32, done, cur);
         };
+        began.store(true, Ordering::Relaxed);
         let r = Copy::new(&*from_fs, &*to_fs, &cancelled, &mut on_progress, &mut on_conflict).run(v, &target);
         match r {
             Ok(rep) => {
