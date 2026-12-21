@@ -210,6 +210,22 @@ fn ready(d: leaf_sys::look::decode::Decoded) -> Ready {
     Ready { width: d.width, height: d.height, exif: d.exif, has_alpha, delays, frames }
 }
 
+/// Writes a new file beside `target` and only then puts it there: a full disk leaves what was at `target` as it was.
+fn write_whole(target: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let temp = target.with_file_name(format!(".{name}.leaf-save-{}", std::process::id()));
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+    let done = f.write_all(data).and_then(|()| f.sync_all()).and_then(|()| {
+        drop(f);
+        std::fs::rename(&temp, target)
+    });
+    if done.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    done
+}
+
 /// The picture turned by `turns` quarter turns clockwise.
 fn turned(b: Bgra, turns: u8) -> Bgra {
     let (w, h) = (b.width as usize, b.height as usize);
@@ -535,10 +551,16 @@ impl ImageView {
         let dir = self.path.parent().map(Path::to_path_buf).unwrap_or_default();
         let stem = self.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
         let rx = cx.prompt_for_new_path(&dir, Some(&format!("{stem}.png")));
-        cx.spawn(async move |_, _| {
+        cx.spawn(async move |_, cx| {
             if let Ok(Ok(Some(target))) = rx.await {
-                if let Err(e) = std::fs::write(&target, png) {
+                if let Err(e) = write_whole(&target, &png) {
                     log::warn!("look save png: {e}");
+                    let text = format!("{}\n{e}", t!("The picture was not saved:"));
+                    let _ = cx.update(|cx| {
+                        if let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+                            let _ = w.update(cx, |_, window, cx| crate::prompt::notice(t!("Save as PNG"), text, window, cx));
+                        }
+                    });
                 }
             }
         })
@@ -689,5 +711,22 @@ impl Render for ImageView {
         root.when(matches!(self.state, State::Loading) && self.thumb.is_none(), |d| {
             d.child(div().absolute().inset_0().flex().items_center().justify_center().text_color(fg).opacity(0.6).child(t!("Loading…")))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_save_replaces_the_target_whole_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("rf-look-save-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("taken.png")).unwrap();
+        let p = dir.join("a.png");
+        std::fs::write(&p, b"old").unwrap();
+        super::write_whole(&p, b"new").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"new");
+        // (a folder in the way: the write fails and leaves no temp file)
+        assert!(super::write_whole(&dir.join("taken.png"), b"new").is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
