@@ -562,6 +562,8 @@ impl FolderView {
             crate::status_center::transfer_then(cx, Transfer::Copy, paths, dir, move |arrived, cx| {
                 let mut names: Vec<String> = arrived.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
                 let _ = this.update(cx, |v, cx| {
+                    // (search results, tags and libraries are not read again: the copies get their rows)
+                    v.rows_added(&arrived, cx);
                     if !matches!(v.location(), rf_core::Location::Path(p) if *p == here) {
                         return;
                     }
