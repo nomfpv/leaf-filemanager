@@ -490,29 +490,45 @@ type Copies = Mutex<Option<HashMap<(PathBuf, i64, PathBuf), PathBuf>>>;
 /// Members bigger than this are not extracted just because the selection passed over them.
 const LOOK_FOLLOW_MAX: u64 = 64 << 20;
 
+/// The newest request wins: a slow extraction that ends after the selection moved on is dropped.
+static LOOK_LATEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Space asked for the viewer and nothing has been sent to it yet: it has no window a Follow could change.
+static LOOK_OPENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The viewer was closed: what is still being extracted for it opens nothing.
+pub fn look_cancel() {
+    LOOK_LATEST.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    LOOK_OPENING.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Sends a leaf-look message for `path`. An item inside an archive is extracted first (in the
 /// background) and leaf-look gets the real file; `follow` (selection moved) skips big members.
 pub fn look_send(path: PathBuf, size: u64, follow: bool) {
     use std::sync::atomic::Ordering;
     use crate::look::ipc::{Msg, send};
-    let msg = move |p: PathBuf| if follow { Msg::Follow(p) } else { Msg::Toggle(p) };
-    // the newest request wins: a slow extraction that ends after the selection moved on is dropped
-    static LATEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let mine = LATEST.fetch_add(1, Ordering::SeqCst) + 1;
+    if !follow {
+        LOOK_OPENING.store(true, Ordering::SeqCst);
+    }
+    // (until the Toggle has gone out, the newest path goes as one)
+    let deliver = |p: PathBuf| {
+        let open = LOOK_OPENING.swap(false, Ordering::SeqCst);
+        send(if open { Msg::Toggle(p) } else { Msg::Follow(p) }, open);
+    };
+    let mine = LOOK_LATEST.fetch_add(1, Ordering::SeqCst) + 1;
     // (a member too big to extract in passing is sent as it is: the viewer says so)
     if path.exists() || split(&path).is_none() || (follow && size > LOOK_FOLLOW_MAX) {
-        send(msg(path), !follow);
+        deliver(path);
         return;
     }
     std::thread::spawn(move || {
         let real = view_copy(&path);
-        if LATEST.load(Ordering::SeqCst) != mine {
+        if LOOK_LATEST.load(Ordering::SeqCst) != mine {
             return;
         }
         match real {
-            Some(real) => send(msg(real), !follow),
+            Some(real) => deliver(real),
             // nothing was shown: the next Space opens again
-            None if !follow => crate::folder_view::QUICK_LOOK_OPEN.store(false, Ordering::SeqCst),
+            None if LOOK_OPENING.swap(false, Ordering::SeqCst) => crate::folder_view::QUICK_LOOK_OPEN.store(false, Ordering::SeqCst),
             None => {}
         }
     });

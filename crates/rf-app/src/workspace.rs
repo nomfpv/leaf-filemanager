@@ -1940,6 +1940,7 @@ impl Workspace {
         let target = self.active_tab().read(cx).preview_target().map(|(p, e)| (p, e.size));
         match (open, target) {
             (true, _) => {
+                crate::archive_view::look_cancel();
                 crate::look::ipc::send(crate::look::ipc::Msg::Close, false);
                 crate::folder_view::QUICK_LOOK_OPEN.store(false, Ordering::Relaxed);
                 *LOOK_FOLLOWED.lock().unwrap() = None;
