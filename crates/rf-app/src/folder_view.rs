@@ -1667,6 +1667,9 @@ impl FolderView {
             self.selected.clear();
             self.cursor = None;
             self.anchor = None;
+            // (a rubber band or a press under way holds indices and places of the listing that is going)
+            self.marquee = None;
+            self.drag_origin = None;
             self.error = None;
             self.load_ms = None;
             // The list is drawn with no rows for the first frames of a listing, and a list with no rows throws a pending "scroll to the
@@ -2489,6 +2492,10 @@ impl FolderView {
             self.selected.iter().map(|&i| self.entries[i as usize].name.clone()).collect();
         let cursor_name = self.cursor.and_then(|c| self.visible.get(c)).map(|&i| self.entries[i as usize].name.clone());
         let renaming_name = self.renaming.as_ref().map(|(i, _)| self.entries[*i as usize].name.clone());
+        // a rubber band under way keeps what was selected before it, by name
+        if let Some(m) = self.marquee.as_mut() {
+            m.base = carry_by_name(&m.base, &self.entries, &new_entries);
+        }
         // (the rows as they stood: below, the view is built over the new entries, whose indices mean other items)
         let old_cursor = self.cursor;
         let anchor_name = self.anchor.and_then(|c| self.visible.get(c)).map(|&i| self.entries[i as usize].name.clone());

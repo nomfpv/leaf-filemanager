@@ -1,7 +1,18 @@
 //! What stays true when the list under the view changes: the pieces that decide which item a row, the cursor or the
 //! selection means after a sort, a filter, a reload or a watcher patch. Pure, so that they can be tested.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+use rf_core::Entry;
+
+/// The entry indices `held` of the listing `old` as indices of `new`, by name; what is gone is left out.
+pub(super) fn carry_by_name(held: &HashSet<u32>, old: &[Entry], new: &[Entry]) -> HashSet<u32> {
+    if held.is_empty() {
+        return HashSet::new();
+    }
+    let names: HashMap<&str, ()> = held.iter().filter_map(|&i| old.get(i as usize)).map(|e| (&*e.name, ())).collect();
+    new.iter().enumerate().filter(|(_, e)| names.contains_key(&*e.name)).map(|(i, _)| i as u32).collect()
+}
 
 /// The row entry `ei` has in `visible`.
 pub(super) fn row_of(visible: &[u32], ei: Option<u32>) -> Option<usize> {
@@ -22,10 +33,21 @@ pub(super) fn enter_targets(cursor: Option<usize>, visible: &[u32], selected: &H
 mod tests {
     // (not `use super::super::*`: that brings gpui's `test` attribute macro into scope and #[test] then loops)
     use super::super::{GroupBy, compute_view};
-    use super::{enter_targets, row_of};
+    use super::{carry_by_name, enter_targets, row_of};
     use rf_core::entry::Filter;
     use rf_core::{Entry, EntryKind, SortKey, SortSpec};
     use std::collections::HashSet;
+
+    #[test]
+    fn a_rubber_band_across_a_reload_holds_no_index_of_the_old_listing() {
+        let list = |names: &[&str]| -> Vec<Entry> { names.iter().map(|n| Entry::new(n, EntryKind::File, 1, 0, 0, 0)).collect() };
+        let old = list(&["a", "b", "c", "d"]);
+        let new = list(&["d", "b"]);
+        let base: HashSet<u32> = [2, 3].into();
+        // c is gone, d moved from 3 to 0
+        assert_eq!(carry_by_name(&base, &old, &new), HashSet::from([0]));
+        assert!(carry_by_name(&base, &old, &[]).is_empty());
+    }
 
     #[test]
     fn enter_opens_the_selected_file_after_a_sort() {
