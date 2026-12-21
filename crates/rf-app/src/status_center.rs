@@ -233,6 +233,12 @@ const HISTORY: usize = 30;
 pub struct OpsGlobal(pub Entity<Ops>);
 impl Global for OpsGlobal {}
 
+/// The title of the job whose question `reply` answers.
+pub(crate) fn job_asking(reply: &std::rc::Rc<std::cell::RefCell<Option<crate::conflict_dialog::Reply>>>, cx: &App) -> Option<String> {
+    let ops = cx.try_global::<OpsGlobal>()?.0.read(cx);
+    ops.ops.iter().find(|o| o.question.as_ref().is_some_and(|q| std::rc::Rc::ptr_eq(&q.reply, reply))).map(|o| o.title.clone())
+}
+
 enum Ev {
     Progress(u32, u32, Option<String>),
     /// The copy thread asks about names that already exist and waits for the reply.

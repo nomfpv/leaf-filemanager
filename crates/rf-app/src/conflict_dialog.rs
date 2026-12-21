@@ -76,6 +76,8 @@ fn show(list: Vec<Conflict>, reply: Rc<RefCell<Option<Reply>>>, window: Option<A
                 let line = &mut cx.default_global::<Line>().0;
                 if !line.iter().any(|w| Rc::ptr_eq(&w.reply, &reply)) {
                     line.push_back(Waiting { list, reply, window });
+                    // (it says how many wait)
+                    view.update(cx, |_, cx| cx.notify());
                 }
             }
             return;
@@ -424,6 +426,12 @@ impl Render for ConflictView {
         let place = |c: Option<&Conflict>, dst: bool| {
             c.and_then(|c| if dst { c.dst.parent() } else { c.src.parent() }).map(rf_core::history::display_name).unwrap_or_default()
         };
+        // which job asks: "Choose…" on another job's card only brings this dialog forward
+        let waiting = cx.try_global::<Line>().map_or(0, |l| l.0.iter().filter(|w| w.reply.borrow().is_some()).count());
+        let mut job = crate::status_center::job_asking(&self.reply, cx).unwrap_or_default();
+        if waiting > 0 {
+            job = format!("{job} · {} 1 {} {}", t!("Question"), t!("of"), waiting + 1);
+        }
         let route = format!("{} → {}", place(self.list.first(), false), place(self.list.first(), true));
         let title = if n == 1 { t!("This name already exists here").to_string() } else { format!("{} {}", n, t!("items already exist here")) };
 
@@ -516,6 +524,7 @@ impl Render for ConflictView {
                             .pt_6()
                             .pb_4()
                             .gap_1()
+                            .when(!job.is_empty(), |d| d.child(div().text_xs().text_color(p.text_secondary).overflow_hidden().text_ellipsis().whitespace_nowrap().child(job)))
                             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(title))
                             .child(div().text_sm().text_color(p.text_secondary).overflow_hidden().text_ellipsis().whitespace_nowrap().child(route)),
                     )
