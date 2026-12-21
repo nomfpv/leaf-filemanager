@@ -5495,6 +5495,9 @@ impl FolderView {
                                         MouseButton::Left,
                                         cx.listener(move |this, _: &MouseDownEvent, _, cx| {
                                             cx.stop_propagation();
+                                            if this.painted_rows != this.rows_stamp() {
+                                                return;
+                                            }
                                             let Some(&ei) = this.visible.get(vi) else { return };
                                             if !this.selected.remove(&ei) {
                                                 this.selected.insert(ei);
