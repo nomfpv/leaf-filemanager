@@ -2516,13 +2516,8 @@ impl FolderView {
         }
         // measured folder sizes go back into the fresh entries (before the cursor is placed)
         self.resort_for_sizes(cx);
-        self.selected = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| selected_names.contains(&e.name))
-            .map(|(i, _)| i as u32)
-            .collect();
+        // (only what is shown: a selected item that became hidden must not stay selected out of sight, for Del to take along)
+        self.selected = self.visible.iter().copied().filter(|&i| selected_names.contains(&self.entries[i as usize].name)).collect();
         if trace_live() {
             log::info!(
                 "live: update of {} entries, relisted in {} ms, applied in {} ms; selected {} of {}, cursor {:?}",
