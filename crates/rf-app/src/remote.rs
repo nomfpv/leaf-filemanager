@@ -718,6 +718,8 @@ fn tail_step(v: &VPath, _size: u64, local: &mut PathBuf, offset: &mut Option<u64
     };
     let mut src = fs.open_read(v, from)?.take(now.size.saturating_sub(from).min(TAIL_STEP));
     let n = std::io::copy(&mut src, &mut out)?;
+    // read on to the end when it is near: a reader dropped before it cuts an FTP connection, and every look would log in again
+    let _ = std::io::copy(&mut src.into_inner().take(TAIL_STEP), &mut std::io::sink());
     out.flush()?;
     *offset = Some(from + n);
     Ok(())
