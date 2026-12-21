@@ -224,6 +224,22 @@ pub fn restore(items: &[RecycleItem]) -> anyhow::Result<()> {
     }
 }
 
+/// [`restore`], answering also which original paths this call put back: free before it, there after it. (A name that was taken,
+/// or skipped in the shell's question, is not one of them: an undo must never touch it.)
+pub fn restore_reporting(items: &[RecycleItem]) -> (Vec<std::path::PathBuf>, anyhow::Result<()>) {
+    reporting(items, restore)
+}
+
+fn reporting(items: &[RecycleItem], run: impl FnOnce(&[RecycleItem]) -> anyhow::Result<()>) -> (Vec<std::path::PathBuf>, anyhow::Result<()>) {
+    let there = |p: &std::path::Path| std::fs::symlink_metadata(crate::wide::verbatim(p)).is_ok();
+    let mut free: Vec<std::path::PathBuf> = items.iter().map(|i| std::path::Path::new(&i.original_location).join(&i.name)).filter(|p| !there(p)).collect();
+    free.sort();
+    free.dedup();
+    let r = run(items);
+    free.retain(|p| there(p));
+    (free, r)
+}
+
 /// The items of the bin whose key (`rf_core::recycle_bin::key_of` of the parsing path) is in `wanted`. Keeps the matching ID lists
 /// alive for the caller; nothing is changed.
 fn find_by_keys(folder: &IShellFolder2, wanted: &[String]) -> anyhow::Result<Vec<Pidl>> {
@@ -346,6 +362,21 @@ mod tests {
         keys.sort();
         assert_eq!(keys, full);
         println!("bin keys: {}", keys.len());
+    }
+
+    /// A restore onto a taken name records nothing for it (the run is a stand-in; the real bin is not touched).
+    #[test]
+    fn only_what_the_restore_put_back_is_reported() {
+        let d = std::env::temp_dir().join(format!("rf-restored-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("taken.txt"), b"someone else's").unwrap();
+        let item = |n: &str| RecycleItem { name: n.into(), original_location: d.to_string_lossy().into_owned(), deleted_ms: 0, size: 0, parsing_path: n.into(), is_dir: false };
+        let (back, _) = reporting(&[item("taken.txt"), item("free.txt"), item("refused.txt")], |_| {
+            std::fs::write(d.join("free.txt"), b"restored").unwrap();
+            Err(anyhow::anyhow!("one was skipped"))
+        });
+        assert_eq!(back, [d.join("free.txt")]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -1085,6 +1085,11 @@ pub fn paste_virtual(cx: &mut App, dest: std::path::PathBuf, after: impl FnOnce(
     );
 }
 
+/// An undo's move back: not recorded; `after` runs when it has ended, however it ended.
+pub fn transfer_replay(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, after: impl FnOnce(&mut App) + 'static) {
+    transfer_inner(cx, kind, sources, dest, false, Some(Box::new(|_, cx| after(cx))));
+}
+
 /// `record = false` for undo/redo replays (they must not land on the undo stack again).
 pub fn transfer_ex(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, record: bool) {
     transfer_inner(cx, kind, sources, dest, record, None);

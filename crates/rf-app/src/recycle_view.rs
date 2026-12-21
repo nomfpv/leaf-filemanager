@@ -172,14 +172,10 @@ impl RecycleView {
         if !items.is_empty() {
             self.status = None;
             self.run(cx, move || {
-                let r = leaf_sys::recycle::restore(&items);
-                // what is back where it came from can be put back into the bin with Ctrl+Z (before, a restore left no undo record
-                // and Ctrl+Z after it undid something older or nothing: first Linux tester); some may have failed, they stay out
-                let back: Vec<std::path::PathBuf> = items
-                    .iter()
-                    .map(|it| std::path::Path::new(&it.original_location).join(&it.name))
-                    .filter(|p| std::fs::symlink_metadata(p).is_ok())
-                    .collect();
+                // what this restore put back can be moved to the bin again with Ctrl+Z (before, a restore left no undo record and
+                // Ctrl+Z after it undid something older or nothing: first Linux tester); only that: a file that already had the
+                // name of one that could not be restored is not part of it
+                let (back, r) = leaf_sys::recycle::restore_reporting(&items);
                 if !back.is_empty() {
                     crate::undo::push(crate::undo::UndoOp::Restored { paths: back });
                 }
