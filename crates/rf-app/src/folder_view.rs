@@ -657,6 +657,8 @@ pub struct FolderView {
     sel_stats: Option<(u64, Option<Arc<crate::selection_stats::Stats>>)>,
     _fresh_tick: Option<Task<()>>,
     _sel_stats_task: Option<Task<()>>,
+    /// The selected folders whose size the status line still waits for.
+    sel_measuring: Vec<PathBuf>,
     /// Video lengths for the Grid's badge ("1:08"), asked of Windows' property system for the tiles shown; None while asking or
     /// when it has none.
     video_lengths: std::collections::HashMap<PathBuf, Option<SharedString>>,
@@ -884,6 +886,7 @@ impl FolderView {
             sel_stats: None,
             _fresh_tick: None,
             _sel_stats_task: None,
+            sel_measuring: Vec::new(),
             video_lengths: Default::default(),
             adaptive_pending: false,
             layout_seeded: false,
@@ -4064,26 +4067,23 @@ impl FolderView {
     /// Selection details for the status line: what was read for the selected files (None while it is being read) and whether a
     /// selected folder is still being measured (its size is not in the total yet). Starts the reading when the selection changed.
     pub(crate) fn selection_details(&mut self, cx: &mut Context<Self>) -> (Option<Arc<crate::selection_stats::Stats>>, bool) {
-        use std::hash::{Hash, Hasher};
-        let mut ids: Vec<u32> = self.selected.iter().copied().collect();
-        ids.sort_unstable();
-        let mut files = Vec::new();
-        let mut pending = false;
-        for &i in &ids {
-            let Some(e) = self.entries.get(i as usize) else { continue };
-            let (is_dir, size, cat) = (e.is_dir(), e.size, crate::icons::category(e));
-            let Some(path) = self.path_of(i) else { continue };
-            if is_dir {
-                pending |= !matches!(self.folder_size(path.clone(), cx), DirSize::Done(_));
-                files.push(crate::selection_stats::Picked { path, cat, size: 0 });
-            } else {
-                files.push(crate::selection_stats::Picked { path, cat, size });
-            }
-        }
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (ids, self.entries.len()).hash(&mut h);
-        let key = h.finish();
+        // (asked at every redraw: the key is made from the selection alone, without sorting it or building a path)
+        let key = selection_key(self.selected.iter().copied(), (self.load_serial, self.entries_gen, self.entries.len()));
         if self.sel_stats.as_ref().is_none_or(|(k, _)| *k != key) {
+            let mut ids: Vec<u32> = self.selected.iter().copied().collect();
+            ids.sort_unstable();
+            let mut files = Vec::new();
+            let mut dirs = Vec::new();
+            for &i in &ids {
+                let Some(e) = self.entries.get(i as usize) else { continue };
+                let (is_dir, size, cat) = (e.is_dir(), e.size, crate::icons::category(e));
+                let Some(path) = self.path_of(i) else { continue };
+                if is_dir {
+                    dirs.push(path.clone());
+                }
+                files.push(crate::selection_stats::Picked { path, cat, size: if is_dir { 0 } else { size } });
+            }
+            self.sel_measuring = dirs;
             self.sel_stats = Some((key, None));
             self._sel_stats_task = Some(cx.spawn(async move |this, cx| {
                 let st = cx.background_spawn(async move { crate::selection_stats::compute(files) }).await;
@@ -4095,6 +4095,11 @@ impl FolderView {
                 });
             }));
         }
+        // (only the selected folders whose size is still being measured are looked at again)
+        let mut measuring = std::mem::take(&mut self.sel_measuring);
+        measuring.retain(|p| !matches!(self.folder_size(p.clone(), cx), DirSize::Done(_)));
+        let pending = !measuring.is_empty();
+        self.sel_measuring = measuring;
         (self.sel_stats.as_ref().and_then(|(_, s)| s.clone()), pending)
     }
 
@@ -7310,6 +7315,36 @@ fn valid_item_drop(sources: &[PathBuf], target: &std::path::Path, is_dir: bool) 
         !leaf_sys::dnd::is_invalid_drop(sources, target)
     } else {
         !sources.iter().any(|p| rf_core::pathkey::name_eq(&p.to_string_lossy(), &target.to_string_lossy()))
+    }
+}
+
+/// What tells one selection of one listing from another: the items in any order, mixed so that two different sets do not add up
+/// to the same number.
+fn selection_key(ids: impl Iterator<Item = u32>, listing: impl std::hash::Hash) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let (mut n, mut sum, mut xor) = (0u64, 0u64, 0u64);
+    for i in ids {
+        let mut m = (u64::from(i) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        m = (m ^ (m >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        m ^= m >> 27;
+        (n, sum, xor) = (n + 1, sum.wrapping_add(m), xor ^ m.rotate_left(29));
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (n, sum, xor, listing).hash(&mut h);
+    h.finish()
+}
+
+#[cfg(test)]
+mod selection_key_tests {
+    use super::selection_key;
+
+    #[test]
+    fn a_selection_is_the_same_in_any_order_and_another_one_is_not() {
+        let k = |ids: &[u32], gen_: u64| selection_key(ids.iter().copied(), gen_);
+        assert_eq!(k(&[1, 2, 3], 7), k(&[3, 1, 2], 7));
+        assert_ne!(k(&[1, 4], 7), k(&[2, 3], 7));
+        assert_ne!(k(&[0], 7), k(&[], 7));
+        assert_ne!(k(&[1, 2], 7), k(&[1, 2], 8));
     }
 }
 
