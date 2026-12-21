@@ -312,7 +312,8 @@ struct Job {
 fn start(job: Job, cx: &mut App) {
     let name = job.target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let title = format!("{} {name}", t!("Converting to video file:"));
-    crate::status_center::start_with_id(cx, title, move |tracker| run(job, tracker), None);
+    let id = crate::status_center::start_with_id(cx, title, move |tracker| run(job, tracker), None);
+    crate::status_center::set_pausable(cx, id);
 }
 
 /// The free space of the folder's volume.

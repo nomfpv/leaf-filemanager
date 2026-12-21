@@ -37,7 +37,12 @@ fn store() -> std::sync::MutexGuard<'static, Option<(Vec<PathBuf>, Transfer)>> {
 
 pub fn clear(_owner: Owner) -> anyhow::Result<()> {
     *store() = None;
-    OFFERED.store(false, Ordering::Relaxed);
+    // the files we offered to the desktop are taken back too, or a paste would still find them there
+    if OFFERED.swap(false, Ordering::Relaxed) {
+        if let Err(e) = withdraw() {
+            log::info!("clipboard: {e:#}");
+        }
+    }
     bump();
     Ok(())
 }
@@ -101,6 +106,17 @@ fn tools() -> Option<Tools> {
     } else {
         None
     }
+}
+
+/// Empties the desktop's clipboard.
+fn withdraw() -> anyhow::Result<()> {
+    let (args, input): (&[&str], Option<&[u8]>) = match tools().ok_or_else(|| anyhow::anyhow!("no clipboard tool (wl-copy or xclip)"))? {
+        Tools::Wayland => (&["wl-copy", "--clear"], None),
+        Tools::X11 => (&["xclip", "-selection", "clipboard", "-i"], Some(b"")),
+    };
+    let done = run(args, input, Duration::from_secs(2))?;
+    anyhow::ensure!(done.0, "{} failed", args[0]);
+    Ok(())
 }
 
 /// Puts `text` on the clipboard as `text/uri-list`.

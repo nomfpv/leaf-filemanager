@@ -149,6 +149,63 @@ pub(crate) fn reflatten(rec: &Flattened) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+/// What "Copy path" puts on the clipboard: the selected items' paths, one per line, or the folder's when nothing is selected.
+/// `None` when there is neither (Home, the Trash): the clipboard is then left alone.
+fn path_text(mut selected: Vec<String>, folder: Option<String>, quoted: bool) -> Option<String> {
+    if selected.is_empty() {
+        selected.extend(folder);
+    }
+    if quoted {
+        selected.iter_mut().for_each(|s| *s = format!("\"{s}\""));
+    }
+    (!selected.is_empty()).then(|| selected.join("\r\n"))
+}
+
+/// The paths grouped by the folder each lies in (a drive's root has none and is left out).
+fn by_parent(paths: Vec<PathBuf>) -> std::collections::BTreeMap<PathBuf, Vec<PathBuf>> {
+    let mut groups: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> = Default::default();
+    for p in paths {
+        if let Some(dir) = p.parent().map(std::path::Path::to_path_buf) {
+            groups.entry(dir).or_default().push(p);
+        }
+    }
+    groups
+}
+
+/// The clipboard's files into `dest`. After a cut that moved them all the clipboard is emptied, as Explorer does: its paths lead
+/// nowhere now, and pasting them again failed with "not found". `seq` is the clipboard's number when the files were read.
+fn paste_files(cx: &mut App, kind: Transfer, paths: Vec<PathBuf>, dest: PathBuf, seq: u32, after: impl FnOnce(Vec<PathBuf>, &mut App) + 'static) {
+    let cut = (kind == Transfer::Move).then(|| paths.clone());
+    crate::status_center::transfer_ended(cx, kind, paths, dest, move |ok, arrived, cx| {
+        // only after a paste that succeeded: after a failed one the cut is still wanted
+        if let Some(cut) = cut.filter(|_| ok) {
+            leaf_sys::sta::run(move |owner| {
+                let left = !all_gone(&cut);
+                let held = leaf_sys::clipboard::get_files(owner).ok().flatten();
+                if cut_is_spent(&cut, left, seq, leaf_sys::clipboard::sequence(), held.as_ref()) {
+                    if let Err(e) = leaf_sys::clipboard::clear(owner) {
+                        log::warn!("clipboard: {e:#}");
+                    }
+                }
+            });
+        }
+        after(arrived, cx);
+    });
+}
+
+/// Whether every one of `paths` is known to be gone: an error other than "not found" (a share that does not answer) does not
+/// say so.
+fn all_gone(paths: &[PathBuf]) -> bool {
+    // (verbatim: "a." must not be judged by "a" beside it)
+    paths.iter().all(|p| std::fs::symlink_metadata(fileops::verbatim(p)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+}
+
+/// Whether the clipboard is to be emptied after pasting the cut files `cut`: none is left where it was, and the clipboard still
+/// holds that very cut (on Linux another program's copy shows in what it holds, not in the number).
+fn cut_is_spent(cut: &[PathBuf], any_left: bool, then: u32, now: u32, held: Option<&(Vec<PathBuf>, Transfer)>) -> bool {
+    !any_left && then == now && matches!(held, Some((paths, Transfer::Move)) if paths == cut)
+}
+
 fn bg(name: &'static str, f: impl FnOnce() -> anyhow::Result<bool> + Send + 'static) {
     std::thread::Builder::new()
         .name(format!("rf-op-{name}"))
@@ -183,7 +240,7 @@ impl FolderView {
         shell
     }
 
-    pub fn copy_to_clipboard(&mut self, kind: Transfer, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn copy_to_clipboard(&mut self, kind: Transfer, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.location(), rf_core::Location::Shell { .. }) {
             // items of a phone: copied out with the shell's engine; cut becomes copy
             crate::shell_view::copy_items(cx, self.selection_shell());
@@ -205,6 +262,9 @@ impl FolderView {
         if in_archive {
             // items inside an archive: extract them (Status Center), then the copies go on
             // the clipboard; cut becomes copy
+            if kind == Transfer::Move {
+                crate::prompt::notice(t!("Cut"), t!("Items cannot be cut out of an archive. They are copied: the originals stay in the archive.").to_string(), window, cx);
+            }
             crate::archive_view::copy_items(cx, paths);
             return;
         }
@@ -230,14 +290,15 @@ impl FolderView {
     }
 
     pub fn copy_path_with(&mut self, quoted: bool, cx: &mut Context<Self>) {
-        let paths = self.selection_paths();
-        let q = |s: String| if quoted { format!("\"{s}\"") } else { s };
-        let text = if paths.is_empty() {
-            self.current_dir().map(|d| q(d.to_string_lossy().into_owned())).unwrap_or_default()
-        } else {
-            paths.iter().map(|p| q(p.display().to_string())).collect::<Vec<_>>().join("\r\n")
+        // a server's items have an address, not a path
+        let (selected, folder) = match self.location() {
+            rf_core::Location::Remote(dir) => (self.selection_remote_all().iter().map(|(v, _)| v.to_string()).collect(), Some(dir.to_string())),
+            _ => (self.selection_paths().iter().map(|p| p.display().to_string()).collect(), self.current_dir().map(|d| d.to_string_lossy().into_owned())),
         };
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        // (nothing to copy: the clipboard keeps what it holds)
+        if let Some(text) = path_text(selected, folder, quoted) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
     }
 
     /// "Copy as context": the selected files and folders (this folder when nothing is selected) as one text block, after a dialog.
@@ -255,6 +316,9 @@ impl FolderView {
         let mut paths = self.selection_paths();
         if paths.is_empty() {
             paths.extend(self.current_dir());
+        }
+        if paths.is_empty() {
+            return;
         }
         let items: Vec<(String, Option<String>)> = paths
             .iter()
@@ -286,6 +350,10 @@ impl FolderView {
                 if let Err(e) = leaf_sys::rotate::rotate(p, clockwise) {
                     errors.push(format!("{}: {e:#}", p.file_name().unwrap_or_default().to_string_lossy()));
                 }
+            }
+            // (no undo record of its own: Ctrl+Z must not reach past it to something older)
+            if errors.len() < paths.len() {
+                crate::undo::more::push_final(t!("Rotate"));
             }
             errors
         });
@@ -359,23 +427,24 @@ impl FolderView {
         cx.spawn(async move |this, cx| {
             let Ok(Some((paths, _))) = rx.await else { return };
             let work = cx.background_spawn(async move {
+                let mut made = Vec::new();
                 for p in paths {
-                    let stem = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Shortcut".into());
-                    // never overwrite: "x.lnk", "x (2).lnk", …
-                    let ext = if cfg!(windows) { ".lnk" } else { "" };
-                    let mut link = dir.join(format!("{stem}{ext}"));
-                    let mut n = 2;
-                    while link.symlink_metadata().is_ok() {
-                        link = dir.join(format!("{stem} ({n}){ext}"));
-                        n += 1;
-                    }
-                    if let Err(e) = leaf_sys::shortcut::create(&link, &p) {
-                        log::warn!("shortcut {link:?}: {e:#}");
+                    let link = shortcut_path(&dir, &p);
+                    match leaf_sys::shortcut::create(&link, &p) {
+                        Ok(()) => made.push(link),
+                        Err(e) => log::warn!("shortcut {link:?}: {e:#}"),
                     }
                 }
+                if !made.is_empty() {
+                    crate::undo::more::push_made(t!("Paste shortcut"), made.clone());
+                }
+                (dir, made)
             });
-            work.await;
-            let _ = this.update(cx, |v, cx| v.refresh(cx));
+            let (dir, made) = work.await;
+            // the new shortcuts are selected, as pasted files are; the list keeps its place
+            if let Ok(after) = this.update(cx, |v, cx| v.select_arrived(dir, cx)) {
+                cx.update(|cx| after(made, cx));
+            }
         })
         .detach();
     }
@@ -420,14 +489,16 @@ impl FolderView {
         // GetClipboardData can block on a slow source app (delayed rendering).
         let (tx, rx) = oneshot::channel();
         leaf_sys::sta::run(move |owner| {
-            let _ = tx.send(leaf_sys::clipboard::get_files(owner).map_err(|e| log::warn!("paste: {e:#}")).ok().flatten());
+            // (which clipboard this was, to tell later whether it still is the one that was pasted)
+            let seq = leaf_sys::clipboard::sequence();
+            let _ = tx.send((leaf_sys::clipboard::get_files(owner).map_err(|e| log::warn!("paste: {e:#}")).ok().flatten(), seq));
         });
         // (paste onto a server goes through `paste_remote`; an address kept as a path is no folder to paste in)
         if crate::remote::is_address_path(&dir) {
             return;
         }
         cx.spawn(async move |this, cx| {
-            let clip = rx.await.ok().flatten();
+            let (clip, seq) = rx.await.unwrap_or_default();
             // No files with paths: files that live only in the program that copied them (a remote desktop session, a tool that
             // carries the clipboard between PCs) are pasted from that program's own data (`leaf_sys::vfiles`).
             if clip.is_none() && !leaf_sys::vfiles::clipboard_has() {
@@ -464,7 +535,7 @@ impl FolderView {
                     });
                 };
                 match clip {
-                    Some((paths, kind)) => crate::status_center::transfer_then(cx, kind, paths, dir, select),
+                    Some((paths, kind)) => paste_files(cx, kind, paths, dir, seq, select),
                     None => crate::status_center::paste_virtual(cx, dir, select),
                 }
             });
@@ -478,37 +549,48 @@ impl FolderView {
         if self.shell_read_only(cx) {
             return;
         }
-        let Some(dir) = self.current_dir() else { return };
-        if crate::remote::is_address_path(&dir) || crate::archive_view::split(&dir).is_some() {
-            return;
-        }
         let paths = self.selection_paths();
-        if paths.is_empty() {
-            return;
-        }
-        let this = cx.entity().downgrade();
-        let here = dir.clone();
-        crate::status_center::transfer_then(cx, Transfer::Copy, paths, dir, move |arrived, cx| {
-            let mut names: Vec<String> = arrived.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
-            let _ = this.update(cx, |v, cx| {
-                if v.current_dir().as_deref() != Some(here.as_path()) {
-                    return;
-                }
-                if names.len() == 1 {
-                    v.expect_new_item(names.pop(), cx);
-                } else {
-                    v.select_when_listed(names, cx);
-                }
+        let single = paths.len() == 1;
+        // beside each original: in search results, a tag or a library the selected items lie in many folders, and the folder
+        // the view stands for (the search's root, the library's save folder) is not theirs
+        for (dir, paths) in by_parent(paths) {
+            if crate::remote::is_address_path(&dir) || crate::archive_view::split(&dir).is_some() {
+                continue;
+            }
+            let this = cx.entity().downgrade();
+            let here = dir.clone();
+            crate::status_center::transfer_then(cx, Transfer::Copy, paths, dir, move |arrived, cx| {
+                let mut names: Vec<String> = arrived.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
+                let _ = this.update(cx, |v, cx| {
+                    // (search results, tags and libraries are not read again: the copies get their rows)
+                    v.rows_added(&arrived, cx);
+                    if !matches!(v.location(), rf_core::Location::Path(p) if *p == here) {
+                        return;
+                    }
+                    if single && names.len() == 1 {
+                        v.expect_new_item(names.pop(), cx);
+                    } else {
+                        v.select_when_listed(names, cx);
+                    }
+                });
             });
-        });
+        }
     }
 
-    /// The selection into the other pane of a split tab (issue 152); nothing in a tab that is not split or inside an archive.
+    /// The folder on disk that "Copy / Move to other pane" puts files in when this view is the other pane: the folder shown, or a
+    /// library's save folder, as paste uses. A folder on a server is `remote_writable_dir`.
+    pub(crate) fn pane_target(&self) -> Option<PathBuf> {
+        match self.location() {
+            rf_core::Location::Path(p) if !crate::remote::is_address_path(p) && leaf_sys::network::server_root(p).is_none() => Some(p.clone()),
+            rf_core::Location::Library { .. } => self.current_dir(),
+            _ => None,
+        }
+    }
+
+    /// The selection into the other pane of a split tab (issue 152); nothing in a tab that is not split. What cannot be sent is said
+    /// by the workspace.
     pub fn to_other_pane(&mut self, kind: Transfer, cx: &mut Context<Self>) {
         if !self.dual || self.renaming.is_some() {
-            return;
-        }
-        if self.current_dir().is_some_and(|d| crate::archive_view::split(&d).is_some()) {
             return;
         }
         if matches!(self.location(), rf_core::Location::Remote(_)) {
@@ -660,6 +742,8 @@ impl FolderView {
                     crate::undo::push(crate::undo::UndoOp::Created { path: path.clone() });
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
                     let _ = this.update(cx, |v, cx| {
+                        // (search results and libraries are not read again: the new item gets its row)
+                        v.rows_added(std::slice::from_ref(&path), cx);
                         v.expect_new_item(name, cx);
                     });
                 }
@@ -702,12 +786,21 @@ impl FolderView {
         let name = t!("New folder").to_string();
         let task = cx.background_spawn(async move { fileops::new_folder(&dir, &name) });
         cx.spawn(async move |this, cx| {
-            if let Ok(folder) = task.await {
-                let name = folder.file_name().map(|n| n.to_string_lossy().into_owned());
-                let _ = this.update(cx, |v, cx| {
-                    crate::status_center::transfer(cx, Transfer::Move, items, folder.clone());
-                    v.expect_new_item(name, cx);
-                });
+            match task.await {
+                Ok(folder) => {
+                    let name = folder.file_name().map(|n| n.to_string_lossy().into_owned());
+                    let _ = this.update(cx, |v, cx| {
+                        // one undo step with the move (and the folder alone if nothing gets into it)
+                        crate::undo::push(crate::undo::UndoOp::Created { path: folder.clone() });
+                        let made = folder.clone();
+                        crate::status_center::transfer_then(cx, Transfer::Move, items, folder, move |_, _| crate::undo::more::gather(&made));
+                        v.expect_new_item(name, cx);
+                    });
+                }
+                Err(e) => {
+                    log::warn!("new folder: {e:#}");
+                    let _ = cx.update(|cx| crate::status_center::start(cx, t!("New folder").to_string(), move |_| Err(e)));
+                }
             }
         })
         .detach();
@@ -835,9 +928,13 @@ impl FolderView {
             if let Some(dir) = self.parent_of(ei).map(|d| d.to_path_buf()) {
                 let from = dir.join(&old);
                 let to = dir.join(&new_name);
-                self.set_reselect(new_name.clone());
-                // (the row shows the new name at once, not the old one until the watcher has seen the rename)
-                self.show_renamed(&old, &new_name);
+                // (not in search results, a tag or a library: other rows there have these names, and the renamed row is
+                // patched and stays selected by itself)
+                if !self.is_search() {
+                    self.set_reselect(new_name.clone());
+                    // (the row shows the new name at once, not the old one until the watcher has seen the rename)
+                    self.show_renamed(&old, &new_name);
+                }
                 // Explorer-style warning when a file's extension changes.
                 let ext = |n: &str| std::path::Path::new(n).extension().map(|e| e.to_string_lossy().to_lowercase());
                 let warn = cx.global::<crate::settings::Settings>().warn_extension_change;
@@ -984,7 +1081,7 @@ impl FolderView {
         let target_dir = if single_dir { items[0].clone() } else { dir.clone() };
         let tag_items = items.clone();
         let paste_dir_ui = dir.clone();
-        let (tx, rx) = oneshot::channel::<(MenuOutcome, Option<(Vec<PathBuf>, Transfer)>)>();
+        let (tx, rx) = oneshot::channel::<(MenuOutcome, Option<(Vec<PathBuf>, Transfer)>, u32)>();
         // Read Shift here: the shell thread has its own input state.
         let extended = leaf_sys::input::shift_down();
         leaf_sys::sta::run(move |owner| {
@@ -1004,14 +1101,14 @@ impl FolderView {
             } else {
                 None
             };
-            let _ = tx.send((r, clip));
+            let _ = tx.send((r, clip, leaf_sys::clipboard::sequence()));
         });
         cx.spawn(async move |this, cx| {
-            let (outcome, clip) = rx.await.unwrap_or((MenuOutcome::Dismissed, None));
+            let (outcome, clip, seq) = rx.await.unwrap_or((MenuOutcome::Dismissed, None, 0));
             let _ = this.update(cx, |v, cx| match outcome {
                 MenuOutcome::Custom(MENU_PASTE) => {
                     if let Some((paths, kind)) = clip {
-                        crate::status_center::transfer(cx, kind, paths, paste_dir_ui.clone());
+                        paste_files(cx, kind, paths, paste_dir_ui.clone(), seq, |_, _| {});
                     } else if leaf_sys::vfiles::clipboard_has() {
                         crate::status_center::paste_virtual(cx, paste_dir_ui.clone(), |_, _| {});
                     }
@@ -1083,7 +1180,7 @@ impl FolderView {
         // Members of an archive: Windows' own ZIP folder would hand them over as virtual files, which our windows (and many programs)
         // cannot take, so a drop on the sidebar did nothing. Up to a size they are extracted first and dragged as real files, as WinRAR
         // and 7-Zip do; dropping them anywhere then copies them there.
-        if items.iter().any(|p| crate::archive_view::split(p).is_some() && !p.exists()) {
+        if crate::nav_touch::any_inside_archive(&crate::nav_touch::RealDisk, &items) {
             let bytes: u64 = self.selected.iter().filter_map(|&i| self.entries.get(i as usize)).map(|e| e.size).sum();
             if bytes <= DRAG_EXTRACT_MAX {
                 drag_archive_items_out(items, cx);
@@ -1227,6 +1324,13 @@ impl FolderView {
         self.refresh_places(cx);
     }
 
+    pub fn unpin(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let mut list = self.places_pinned_paths(cx);
+        list.retain(|p| *p != dir);
+        crate::settings::update(cx, |s| s.pinned = Some(list));
+        self.refresh_places(cx);
+    }
+
     /// Our Properties window for the selection (or the current folder when nothing is selected).
     pub fn properties(&self, cx: &mut App) {
         // a folder on a server: its own small window (what the server says; the permission grid where it can be changed)
@@ -1288,10 +1392,24 @@ impl FolderView {
     }
 }
 
+/// Where a shortcut to `target` goes in `dir`: "name - Shortcut.lnk", as Explorer names it, numbered when that is taken.
+pub(crate) fn shortcut_path(dir: &std::path::Path, target: &std::path::Path) -> PathBuf {
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let base = format!("{name} - {}", t!("Shortcut"));
+    let ext = if cfg!(windows) { ".lnk" } else { "" };
+    let mut link = dir.join(format!("{base}{ext}"));
+    let mut n = 2;
+    while link.symlink_metadata().is_ok() {
+        link = dir.join(format!("{base} ({n}){ext}"));
+        n += 1;
+    }
+    link
+}
+
 #[cfg(test)]
 mod tests {
     // not `super::*`: gpui's `test` macro would shadow the built-in one
-    use super::{Flattened, fileops, flatten, reflatten, unflatten};
+    use super::{Flattened, PathBuf, Transfer, by_parent, cut_is_spent, fileops, flatten, path_text, reflatten, unflatten};
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
@@ -1321,6 +1439,49 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    #[test]
+    fn copy_path_never_writes_an_empty_text() {
+        assert_eq!(path_text(Vec::new(), None, false), None);
+        assert_eq!(path_text(Vec::new(), None, true), None);
+        assert_eq!(path_text(Vec::new(), Some("sftp://host/a".into()), false), Some("sftp://host/a".into()));
+        assert_eq!(path_text(vec!["a".into(), "b".into()], Some("d".into()), true), Some("\"a\"\r\n\"b\"".into()));
+    }
+
+    #[test]
+    fn duplicate_goes_beside_each_original() {
+        let root = std::path::Path::new("root");
+        let hits = vec![root.join("a").join("x.txt"), root.join("b").join("deep").join("y.txt"), root.join("a").join("z.txt")];
+        let groups = by_parent(hits.clone());
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[&root.join("a")], [hits[0].clone(), hits[2].clone()]);
+        assert_eq!(groups[&root.join("b").join("deep")], [hits[1].clone()]);
+    }
+
+    #[test]
+    fn only_a_path_that_is_not_found_counts_as_moved() {
+        let dir = std::env::temp_dir().join(format!("rf-cut-gone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("there"), b"x").unwrap();
+        assert!(super::all_gone(&[dir.join("moved")]));
+        assert!(!super::all_gone(&[dir.join("moved"), dir.join("there")]));
+        // a name the system cannot even look up answers with another error
+        assert!(!super::all_gone(&[dir.join("bad\0name")]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pasted_cut_empties_the_clipboard_only_when_it_is_still_that_cut() {
+        let cut = vec![PathBuf::from("a"), PathBuf::from("b")];
+        let held = (cut.clone(), Transfer::Move);
+        assert!(cut_is_spent(&cut, false, 7, 7, Some(&held)));
+        // something stayed behind (skipped, failed, cancelled), or someone copied since
+        assert!(!cut_is_spent(&cut, true, 7, 7, Some(&held)));
+        assert!(!cut_is_spent(&cut, false, 7, 8, Some(&held)));
+        assert!(!cut_is_spent(&cut, false, 7, 7, Some(&(vec![PathBuf::from("c")], Transfer::Move))));
+        assert!(!cut_is_spent(&cut, false, 7, 7, Some(&(cut.clone(), Transfer::Copy))));
+        assert!(!cut_is_spent(&cut, false, 7, 7, None));
     }
 
     #[test]

@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DBT_DEVICEARRIVAL, DBT_DEVICEQUERYREMOVE, DBT_DEVICEQUERYREMOVEFAILED, DBT_DEVICEREMOVECOMPLETE,
-    DBT_DEVICEREMOVEPENDING, DBT_DEVTYP_HANDLE, DEV_BROADCAST_HANDLE, DEV_BROADCAST_HDR, DEVICE_NOTIFY_WINDOW_HANDLE,
+    DBT_DEVICEREMOVEPENDING, DBT_DEVNODES_CHANGED, DBT_DEVTYP_HANDLE, DEV_BROADCAST_HANDLE, DEV_BROADCAST_HDR, DEVICE_NOTIFY_WINDOW_HANDLE,
     DefWindowProcW, DispatchMessageW, GetMessageW, HDEVNOTIFY, MSG, RegisterClassW, RegisterDeviceNotificationW,
     SetTimer, TranslateMessage, UnregisterDeviceNotification, WM_DEVICECHANGE, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
     WS_POPUP,
@@ -56,6 +57,13 @@ struct State {
 }
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+static DEVICE_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// Goes up whenever a device is plugged in or taken away, a phone or camera without a drive letter included (the system sends
+/// that to every top-level window, ours among them; only after [`start`]).
+pub fn device_changes() -> u64 {
+    DEVICE_CHANGES.load(Ordering::Relaxed)
+}
 static CALLBACK: OnceLock<Mutex<Option<OnQuery>>> = OnceLock::new();
 
 /// How long the system's removal request waits for the app; the eject proceeds regardless.
@@ -216,6 +224,10 @@ fn on_device_change(hwnd: HWND, event: u32, lp: LPARAM) -> LRESULT {
         Some((h.dbch_handle.0 as isize, h.dbch_hdevnotify.0 as isize))
     };
     match event {
+        DBT_DEVNODES_CHANGED => {
+            DEVICE_CHANGES.fetch_add(1, Ordering::Relaxed);
+            LRESULT(1)
+        }
         DBT_DEVICEQUERYREMOVE => {
             if let Some(letter) = handle_info().and_then(|(h, n)| letter_for(h, n)) {
                 {

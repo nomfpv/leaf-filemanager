@@ -139,15 +139,11 @@ pub fn init(cx: &mut App) {
     .detach();
     // the first press should not wait for "All apps" (about a second cold)
     if cx.global::<Settings>().quick_search {
-        std::thread::Builder::new()
-            .name("quick-search-warm".into())
-            .spawn(|| {
-                std::thread::sleep(Duration::from_secs(8));
-                let _ = apps();
-                // (and Windows' settings catalogue: the first search then has its rows)
-                crate::settings_rows::warm();
-            })
-            .ok();
+        crate::warmup::when_quiet(0, || {
+            let _ = apps();
+            // (and Windows' settings catalogue: the first search then has its rows)
+            crate::settings_rows::warm();
+        });
     }
 }
 

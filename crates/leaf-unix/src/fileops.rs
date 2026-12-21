@@ -14,6 +14,11 @@ use std::sync::Arc;
 
 pub use leaf_common::fileops::{ByteProgress, Tracker, Transfer};
 
+/// The form of `p` for std calls (rf-win: keeps trailing dots and spaces); here a path already means what it says.
+pub fn verbatim(p: &Path) -> PathBuf {
+    p.to_path_buf()
+}
+
 /// A path as a C string (an inner NUL byte cannot be in a real Linux path: it is an error).
 pub(crate) fn cpath(p: &Path) -> io::Result<CString> {
     CString::new(p.as_os_str().as_bytes()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))

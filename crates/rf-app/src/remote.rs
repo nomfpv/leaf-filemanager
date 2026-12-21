@@ -21,7 +21,7 @@
 //!   any build with `LEAF_VFS_DEMO=1`. Schemes without a backend stay paths as before.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt as _;
@@ -800,12 +800,21 @@ pub fn download(cx: &mut App, items: Vec<(VPath, bool)>, dest: PathBuf, after: O
         })
     });
     let note = crate::xfer_history::Note::new(crate::xfer_history::Kind::Download, what.clone(), items.first().map(|(v, _)| v.to_string()).unwrap_or_default(), dest.to_string_lossy().into_owned());
-    let id = crate::status_center::start_with_id(cx, title, move |tr| download_work(&tr, &items, &dest, &arrived), done);
+    let work = move |tr: Arc<leaf_sys::fileops::Tracker>| {
+        let began = AtomicBool::new(false);
+        let r = download_work(&tr, &items, &dest, &arrived, &began);
+        // (not undone by Ctrl+Z, which must not reach past it to something older; a cancelled one may have done some)
+        if began.load(Ordering::Relaxed) {
+            crate::undo::more::push_final(t!("Download"));
+        }
+        r
+    };
+    let id = crate::status_center::start_with_id(cx, title, work, done);
     crate::status_center::set_pausable(cx, id);
     crate::status_center::set_transfer(cx, id, note);
 }
 
-fn download_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest: &Path, arrived: &Mutex<Vec<PathBuf>>) -> anyhow::Result<bool> {
+fn download_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest: &Path, arrived: &Mutex<Vec<PathBuf>>, began: &AtomicBool) -> anyhow::Result<bool> {
     use leaf_sys::fastcopy::{Conflict as Asked, Resolve};
     use leaf_vfs::copy::{Conflict, Copy, Progress};
     let cancelled = || tr.cancel.load(Ordering::Relaxed);
@@ -928,6 +937,7 @@ fn download_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
         // (Windows takes `a.txt` and `A.txt` for one file)
         c.taken = cfg!(windows).then_some(&mut taken);
         c.on_written = Some(&mut mark);
+        began.store(true, Ordering::Relaxed);
         let r = c.run(v, &LocalFs::address(&target));
         match r {
             Err(FsError::Cancelled) if full.load(Ordering::Relaxed) => return Err(no_room()),
@@ -1109,12 +1119,23 @@ pub fn transfer(cx: &mut App, items: Vec<(VPath, bool)>, dest: VPath, mv: bool, 
         items[0].0.to_string(),
         dest.to_string(),
     );
-    let id = crate::status_center::start_with_id(cx, title, move |tr| transfer_work(&tr, &items, &dest, mv, &offer), Some(done));
+    let what_done = if mv { t!("Move") } else if items[0].0.scheme() == "file" { t!("Upload") } else { t!("Copy") };
+    let work = move |tr: Arc<leaf_sys::fileops::Tracker>| {
+        let began = AtomicBool::new(false);
+        let r = transfer_work(&tr, &items, &dest, mv, &offer, &began);
+        // nothing on a server is undone by Ctrl+Z, and it must not reach past this to something older; a cancelled one may
+        // have done some
+        if began.load(Ordering::Relaxed) {
+            crate::undo::more::push_final(what_done);
+        }
+        r
+    };
+    let id = crate::status_center::start_with_id(cx, title, work, Some(done));
     crate::status_center::set_pausable(cx, id);
     crate::status_center::set_transfer(cx, id, note);
 }
 
-fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest: &VPath, mv: bool, offer: &Mutex<Option<(PathBuf, VPath)>>) -> anyhow::Result<bool> {
+fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest: &VPath, mv: bool, offer: &Mutex<Option<(PathBuf, VPath)>>, began: &AtomicBool) -> anyhow::Result<bool> {
     use leaf_sys::fastcopy::{Conflict as Asked, Resolve};
     use leaf_vfs::copy::{Conflict, Copy, Progress};
     let cancelled = || tr.cancel.load(Ordering::Relaxed);
@@ -1200,7 +1221,7 @@ fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
         if mv {
             (tr.on_progress)(items.len() as u32, i as u32, Some(v.name().to_string()));
             match to_fs.rename(v, &target, answer == Some(Resolve::Replace)) {
-                Ok(()) => {}
+                Ok(()) => began.store(true, Ordering::Relaxed),
                 Err(FsError::Exists) => return Err(anyhow::anyhow!("{}: {}", v.name(), t!("a folder of that name is there; it is not replaced"))),
                 Err(e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
             }
@@ -1213,6 +1234,7 @@ fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
             (tr.on_progress)(total_files.max(1) as u32, base_files.min(u32::MAX as u64) as u32, here);
             let mut on_progress = |n: u64| tr.bytes.set(base_bytes.saturating_add(n.min(bytes)), total_bytes.max(1));
             let paused = || tr.paused.load(Ordering::Relaxed);
+            began.store(true, Ordering::Relaxed);
             match leaf_remote::copy_on_server(v, &target, answer == Some(Resolve::Replace), &cancelled, &paused, &mut on_progress) {
                 Ok(()) => {
                     base_bytes = base_bytes.saturating_add(bytes);
@@ -1236,6 +1258,7 @@ fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
             let cur = (p.file_done == p.file_size || p.file_done <= 256 * 1024).then(|| p.file.name().to_string());
             (tr.on_progress)(total_files.max(1) as u32, done, cur);
         };
+        began.store(true, Ordering::Relaxed);
         let r = Copy::new(&*from_fs, &*to_fs, &cancelled, &mut on_progress, &mut on_conflict).run(v, &target);
         match r {
             Ok(rep) => {
@@ -1366,7 +1389,10 @@ pub fn new_item(dir: VPath, folder: bool, view: WeakEntity<crate::folder_view::F
                         let fs = leaf_vfs::fs_for(to.scheme()).map_err(anyhow_of)?;
                         let made = if folder { fs.mkdir(&to) } else { fs.open_write(&to, leaf_vfs::WriteOpts::CREATE_NEW).and_then(|w| w.finish()) };
                         match made {
-                            Ok(()) => Ok(true),
+                            Ok(()) => {
+                                crate::undo::push(crate::undo::UndoOp::RemoteCreated { path: to.clone(), folder });
+                                Ok(true)
+                            }
                             Err(FsError::Exists) => Err(anyhow::anyhow!(t!("An item with this name already exists. Try another name."))),
                             Err(e) => Err(anyhow_of(e)),
                         }
@@ -1395,7 +1421,10 @@ pub fn rename(cx: &mut App, from: VPath, name: String, view: WeakEntity<crate::f
         move |_| {
             let fs = leaf_vfs::fs_for(from.scheme()).map_err(anyhow_of)?;
             match fs.rename(&from, &to, false) {
-                Ok(()) => Ok(true),
+                Ok(()) => {
+                    crate::undo::push(crate::undo::UndoOp::RemoteRenamed { from: from.clone(), to: to.clone() });
+                    Ok(true)
+                }
                 Err(FsError::Exists) => Err(anyhow::anyhow!(t!("An item with this name already exists. Try another name."))),
                 Err(e) => Err(anyhow_of(e)),
             }
@@ -1526,17 +1555,28 @@ fn delete_now(items: Vec<(VPath, bool)>, view: WeakEntity<crate::folder_view::Fo
         title,
         move |tr| {
             let fs = leaf_vfs::fs_for(items[0].0.scheme()).map_err(anyhow_of)?;
-            for (i, (v, _)) in items.iter().enumerate() {
-                if tr.cancel.load(Ordering::Relaxed) {
-                    return Ok(false);
+            // (whether anything was started: a folder that fails part way has lost some of what was in it)
+            let mut began = false;
+            let mut all = || {
+                for (i, (v, _)) in items.iter().enumerate() {
+                    if tr.cancel.load(Ordering::Relaxed) {
+                        return Ok(false);
+                    }
+                    (tr.on_progress)(items.len() as u32, i as u32, Some(v.name().to_string()));
+                    began = true;
+                    match leaf_remote::trash::delete_for_good(&*fs, v) {
+                        Ok(()) => {}
+                        Err(e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
+                    }
                 }
-                (tr.on_progress)(items.len() as u32, i as u32, Some(v.name().to_string()));
-                match leaf_remote::trash::delete_for_good(&*fs, v) {
-                    Ok(()) => {}
-                    Err(e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
-                }
+                Ok(true)
+            };
+            let r = all();
+            // (nothing brings it back: Ctrl+Z must not reach past this to something older)
+            if began {
+                crate::undo::more::push_final(t!("Delete"));
             }
-            Ok(true)
+            r
         },
         Some(refresh_when_done(view)),
     );

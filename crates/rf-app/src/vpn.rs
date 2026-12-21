@@ -49,7 +49,8 @@ struct Ui {
 static UI: Mutex<Option<Ui>> = Mutex::new(None);
 /// When this run signed in (a connect in the minutes after gives the servers time to learn the new key).
 static SIGNED_IN_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-static UI_CHANGES: AtomicU64 = AtomicU64::new(0);
+/// Where a change of what the windows show is told (see `init`).
+static WAKE: Mutex<Option<futures::channel::mpsc::UnboundedSender<()>>> = Mutex::new(None);
 
 fn with_ui<T>(f: impl FnOnce(&mut Ui) -> T) -> T {
     let mut g = UI.lock().unwrap_or_else(|e| e.into_inner());
@@ -57,7 +58,9 @@ fn with_ui<T>(f: impl FnOnce(&mut Ui) -> T) -> T {
 }
 
 fn ui_changed() {
-    UI_CHANGES.fetch_add(1, Ordering::AcqRel);
+    if let Some(tx) = WAKE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = tx.unbounded_send(());
+    }
 }
 
 pub fn account_view() -> AccountView {
@@ -131,7 +134,7 @@ fn forget_sign_in(v: &Vault) -> Result<(), String> {
 
 /// At start: the runtime for the tunnel, the kill switch from the settings, the account's state (in the background), the
 /// windows redrawn when the VPN's state changes, and the tunnel brought up when "Connect when leaf starts" is on.
-/// Whether the VPN's start-up work (account, proxy, the poll that redraws the windows) is running.
+/// Whether the VPN's start-up work (account, proxy, the task that redraws the windows) is running.
 static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn init(cx: &mut App) {
@@ -141,6 +144,20 @@ pub fn init(cx: &mut App) {
     }
     static LIB: std::sync::Once = std::sync::Once::new();
     LIB.call_once(|| leaf_vpn::init(leaf_remote::runtime_handle));
+    // (no poll: the engine and this file say when something changed. Listening from here on, before anything can change)
+    let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+    *WAKE.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    leaf_vpn::on_change(ui_changed);
+    cx.spawn(async move |cx| {
+        use futures::StreamExt;
+        // (ends when a later start puts its own sender in place of this one)
+        while rx.next().await.is_some() {
+            // (several changes at once are one redraw)
+            while rx.try_recv().is_ok() {}
+            cx.update(|cx| cx.refresh_windows());
+        }
+    })
+    .detach();
     let s = cx.global::<Settings>();
     leaf_vpn::set_kill_switch(s.vpn_kill_switch);
     // (the keyring is opened at start only when there is a sign-in in it)
@@ -157,23 +174,6 @@ pub fn init(cx: &mut App) {
     if cx.global::<Settings>().vpn_socks && std::env::var_os("LEAF_MULTI_INSTANCE").is_none() {
         apply_proxy(cx);
     }
-    cx.spawn(async move |cx| {
-        let (mut seen_vpn, mut seen_ui) = (leaf_vpn::changes(), UI_CHANGES.load(Ordering::Acquire));
-        loop {
-            cx.background_executor().timer(Duration::from_millis(400)).await;
-            // (switched off while running: the poll ends)
-            if !cx.update(|cx| crate::modules::enabled(cx, crate::modules::Module::Vpn)) {
-                STARTED.store(false, Ordering::Release);
-                break;
-            }
-            let (v, u) = (leaf_vpn::changes(), UI_CHANGES.load(Ordering::Acquire));
-            if (v, u) != (seen_vpn, seen_ui) {
-                (seen_vpn, seen_ui) = (v, u);
-                cx.update(|cx| cx.refresh_windows());
-            }
-        }
-    })
-    .detach();
 }
 
 /// The settings page is open: the account is read once (when the settings say there is one).
@@ -449,6 +449,8 @@ pub fn settings_changed(before: &Settings, cx: &mut App) {
         if was {
             leaf_vpn::set_kill_switch(false);
             disconnect(cx);
+            // (switched on again, the module starts anew)
+            STARTED.store(false, Ordering::Release);
         }
         return;
     }

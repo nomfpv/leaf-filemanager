@@ -26,6 +26,7 @@ mod compare_mode;
 mod conflict_dialog;
 mod ctx_menu;
 mod md_images;
+mod warmup;
 mod menu_model;
 mod modules;
 mod setup;
@@ -154,12 +155,17 @@ use crate::workspace::Workspace;
 /// Restores the window on its original display, even when displays use different scales.
 fn restored_bounds(cx: &App) -> Option<(WindowBounds, Option<DisplayId>)> {
     let prefs = cx.global::<settings::Settings>();
-    let values @ [x, y, w, h, max] = prefs.window?;
+    saved_bounds(prefs.window?, prefs.window_display.as_ref(), cx)
+}
+
+/// A saved placement (`[x, y, width, height, maximized]` and its display) as it fits the screens there are now.
+fn saved_bounds(values: [f32; 5], display: Option<&(String, [f32; 2])>, cx: &App) -> Option<(WindowBounds, Option<DisplayId>)> {
+    let [x, y, w, h, max] = values;
     if !values.iter().all(|v| v.is_finite()) || w < 500. || h < 350. {
         return None;
     }
     let mut b = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
-    let display = if let Some((key, [dx, dy])) = &prefs.window_display {
+    let display = if let Some((key, [dx, dy])) = display {
         let saved = cx.displays().into_iter().find(|d| d.uuid().is_ok_and(|id| id.to_string() == *key));
         if let Some(d) = saved.as_ref().cloned().or_else(|| cx.primary_display()) {
             let origin = saved.filter(|_| dx.is_finite() && dy.is_finite())
@@ -250,8 +256,23 @@ pub fn open_main_window_made(
     bounds: Option<WindowBounds>,
     cx: &mut App,
 ) -> bool {
-    let (bounds, display_id) = match bounds {
-        Some(bounds) => (bounds, None),
+    open_placed(start, ipc, bounds.map(|b| (b, None)), cx)
+}
+
+/// Opens another window of the saved session where it stood.
+pub(crate) fn open_session_window(values: Option<[f32; 5]>, display: Option<(String, [f32; 2])>, cx: &mut App) {
+    let place = values.filter(|_| !leaf_sys::window::offscreen()).and_then(|v| saved_bounds(v, display.as_ref(), cx));
+    open_placed(None, None, place, cx);
+}
+
+fn open_placed(
+    start: Option<Location>,
+    ipc: Option<futures::channel::mpsc::UnboundedReceiver<String>>,
+    place: Option<(WindowBounds, Option<DisplayId>)>,
+    cx: &mut App,
+) -> bool {
+    let (bounds, display_id) = match place {
+        Some(place) => place,
         None => {
             let restored = if workspace::any_main_window(cx) || leaf_sys::window::offscreen() { None } else { restored_bounds(cx) };
             restored.unwrap_or_else(|| {
@@ -902,7 +923,7 @@ pub fn run_with(ext: ext::Extensions) {
         lanes::init(cx);
         // leaf-look ayrı süreç: önceden başlatılır ki ilk Boşluk beklemesin (testlerde değil)
         if cx.global::<settings::Settings>().look_enabled && std::env::var_os("LEAF_MULTI_INSTANCE").is_none() {
-            look::ipc::send(look::ipc::Msg::Wake, true);
+            warmup::when_quiet(1, || look::ipc::send(look::ipc::Msg::Wake, true));
         }
         // "Safely remove" / eject: let go of a drive when Windows asks (see leaf_sys::removal)
         {

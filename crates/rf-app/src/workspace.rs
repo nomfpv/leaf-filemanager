@@ -125,6 +125,10 @@ pub struct Workspace {
     places: Entity<Places>,
     images: Entity<ImageCache>,
     ops: Entity<crate::status_center::Ops>,
+    /// The next redraw was asked for by the running operations (a progress step): the file lists may be painted as they were.
+    ops_tick: bool,
+    /// When the file lists were last drawn anew (see `reuse_lists`).
+    lists_drawn_at: std::time::Instant,
     preview: Entity<Preview>,
     preview_open: bool,
     /// Space: big preview of the focused item over the file list.
@@ -584,9 +588,43 @@ pub fn save_all_sessions(cx: &mut App) {
     for (handle, ws) in list {
         let Some(ws) = ws.upgrade() else { continue };
         let _ = handle.update(cx, |_, window, cx| {
-            ws.update(cx, |w, cx| w.save_session(window, cx));
+            ws.update(cx, |w, cx| w.save_session(window, false, cx));
         });
     }
+}
+
+/// The session of every open window, the first opened first.
+#[derive(Default)]
+struct OpenSessions(Vec<(WindowId, WeakEntity<Workspace>, crate::settings::SessionWindow)>);
+impl Global for OpenSessions {}
+
+/// The windows' sessions in the settings: the first where the session of one window always was (an older leaf reads that), the
+/// others beside it. The first one's place is the window's saved place, so that the others do not come back on top of it.
+fn write_sessions(windows: &[crate::settings::SessionWindow], s: &mut crate::settings::Settings) {
+    let Some((first, rest)) = windows.split_first() else { return };
+    s.session_tabs = first.tabs.clone();
+    s.session_panes = first.panes.clone();
+    s.session_active = first.active;
+    s.session_windows = rest.to_vec();
+    if !rest.is_empty() && first.window.is_some() {
+        s.window = first.window;
+        s.window_display = first.display.clone();
+    }
+}
+
+/// Takes window `id`'s session into the settings. `leaving`: it is not to come back, unless no other window is open.
+fn keep_session(id: WindowId, ws: WeakEntity<Workspace>, session: crate::settings::SessionWindow, leaving: bool, cx: &mut App) {
+    let list = &mut cx.default_global::<OpenSessions>().0;
+    list.retain(|(i, w, _)| *i == id || w.upgrade().is_some());
+    match list.iter_mut().find(|(i, _, _)| *i == id) {
+        Some(entry) => entry.2 = session,
+        None => list.push((id, ws, session)),
+    }
+    if leaving && list.len() > 1 {
+        list.retain(|(i, _, _)| *i != id);
+    }
+    let all: Vec<_> = list.iter().map(|(_, _, s)| s.clone()).collect();
+    cx.update_global::<crate::settings::Settings, _>(|s, _| write_sessions(&all, s));
 }
 
 /// A saved session waiting for the window that opens it (`open_named_session` -> `Workspace::new`).
@@ -636,6 +674,38 @@ pub(crate) fn select_in_open_folder(file: &std::path::Path, cx: &mut App) -> boo
         }
     }
     false
+}
+
+/// leaf changed files (an operation ended; `moves`: what was renamed or moved): the lists no watcher patches look again.
+pub(crate) fn files_changed(cx: &mut App, moves: &[(PathBuf, PathBuf)]) {
+    let moves = moves.to_vec();
+    // (deferred: the caller may be inside a window's own update)
+    cx.defer(move |cx| {
+        let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
+        for (_, ws) in list {
+            let Some(ws) = ws.upgrade() else { continue };
+            let views: Vec<_> = ws.read(cx).tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
+            for v in views {
+                v.update(cx, |v, cx| v.files_changed(&moves, cx));
+            }
+        }
+    });
+}
+
+/// Selects what was just made (they share one folder) in the newest window showing that folder, as soon as it is listed.
+pub(crate) fn select_made(files: &[PathBuf], cx: &mut App) {
+    let Some(dir) = files.first().and_then(|f| f.parent()) else { return };
+    let names: Vec<String> = files.iter().filter_map(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
+    let want = rf_core::pathkey::path_key_trimmed(dir);
+    let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
+    for (_, ws) in list.into_iter().rev() {
+        let Some(ws) = ws.upgrade() else { continue };
+        let view = ws.read(cx).active_view();
+        if matches!(view.read(cx).location(), Location::Path(p) if rf_core::pathkey::path_key_trimmed(p) == want) {
+            view.update(cx, |v, cx| v.select_when_listed(names, cx));
+            return;
+        }
+    }
 }
 
 /// The `/select,` file of the first launch, picked up by the first window.
@@ -735,6 +805,14 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
     crate::open_main_window_made(start, None, None, cx)
 }
 
+/// The folder "Search in ..." looks through: the one shown, or the one of the search shown. `None`: nothing to walk.
+fn search_root(loc: &Location) -> Option<PathBuf> {
+    match loc {
+        Location::Search { root, .. } => Some(root.clone()),
+        l => l.path().map(Path::to_path_buf),
+    }
+}
+
 /// Puts a search at the front of the remembered ones (once, whatever its case; ten are kept).
 fn remember_search(history: &mut Vec<String>, q: &str) {
     let q = q.trim();
@@ -786,7 +864,11 @@ impl Workspace {
         let images = cx.new(ImageCache::new);
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
         let ops = cx.global::<crate::status_center::OpsGlobal>().0.clone();
-        cx.observe(&ops, |_, _, cx| cx.notify()).detach();
+        cx.observe(&ops, |this, _, cx| {
+            this.ops_tick = true;
+            cx.notify()
+        })
+        .detach();
         let preview = {
             let images = images.clone();
             cx.new(|cx| Preview::new(images, cx))
@@ -929,6 +1011,9 @@ impl Workspace {
                 this.schedule_behind_sample(window, cx);
             }
             let focused = window.is_window_active();
+            if focused {
+                crate::agents::came_to_front(cx);
+            }
             crate::ext::emit(cx, || crate::ext::Event::WindowFocus { focused });
             crate::ext::note_minimized(window, cx);
         })
@@ -936,7 +1021,7 @@ impl Workspace {
         let ws = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             if let Some(ws) = ws.upgrade() {
-                ws.update(cx, |w, cx| w.save_session(window, cx));
+                ws.update(cx, |w, cx| w.save_session(window, true, cx));
             }
             Self::release_preview_host(window);
             true
@@ -960,6 +1045,8 @@ impl Workspace {
             places,
             images,
             ops,
+            ops_tick: false,
+            lists_drawn_at: std::time::Instant::now(),
             preview,
             quick_look: None,
             preview_open: prefs.preview_open,
@@ -1037,7 +1124,8 @@ impl Workspace {
             // a saved session asked for by name (`open_named_session`): its tabs, its split panes, its active tab
             None if PENDING_NAMED.lock().unwrap().is_some() => {
                 let named = PENDING_NAMED.lock().unwrap().take().unwrap_or_default();
-                this.session_name = Some(named.name.clone());
+                // (the windows of the last session come this way too, without a name)
+                this.session_name = Some(named.name.clone()).filter(|n| !n.is_empty());
                 for t in &named.tabs {
                     this.open_tab(session_place(t), window, cx);
                 }
@@ -1060,6 +1148,18 @@ impl Workspace {
                 }
                 let a = prefs.session_active.min(this.tabs.len() - 1);
                 this.activate(a, window, cx);
+                // the other windows of that session, when this is the first window to open
+                let me = window.window_handle();
+                let alone = cx.default_global::<OpenWorkspaces>().0.iter().all(|(h, w)| *h == me || w.upgrade().is_none());
+                if alone {
+                    for w in prefs.session_windows.clone().into_iter().filter(|w| !w.tabs.is_empty()) {
+                        cx.defer(move |cx| {
+                            *PENDING_NAMED.lock().unwrap() = Some(crate::settings::NamedSession { name: String::new(), tabs: w.tabs, panes: w.panes, active: w.active });
+                            crate::open_session_window(w.window, w.display, cx);
+                            PENDING_NAMED.lock().unwrap().take();
+                        });
+                    }
+                }
             }
             None if prefs.startup == crate::settings::StartupPref::Pages && !prefs.startup_pages.is_empty() => {
                 for t in &prefs.startup_pages {
@@ -1088,23 +1188,28 @@ impl Workspace {
         self.active_tab().clone()
     }
 
-    fn save_session(&mut self, window: &Window, cx: &mut Context<Self>) {
+    /// Writes this window's session into the settings, beside the other windows'; `closing`: the window is going, so it leaves
+    /// the session unless it is the last one.
+    fn save_session(&mut self, window: &Window, closing: bool, cx: &mut Context<Self>) {
         let placement = MainPlacement::capture(window, cx);
         if let Some(placement) = &placement {
             cx.default_global::<MainPlacements>().0.insert(window.window_handle().window_id(), placement.clone());
+            let placement = placement.clone();
+            cx.update_global::<crate::settings::Settings, _>(|s, _| placement.apply(s));
         }
-        let (tabs, panes) = self.session_now(cx);
-        let active = self.active;
-        cx.update_global::<crate::settings::Settings, _>(|s, _| {
-            s.session_tabs = tabs;
-            s.session_panes = panes;
-            s.session_active = active;
-            if let Some(placement) = placement {
-                placement.apply(s);
-            }
-        });
+        let record = self.session_window(window, cx);
+        // (a window that only shows Settings, as the tray opens one, is not one to bring back)
+        let closing = closing || self.tabs.iter().all(|t| matches!(t.view().read(cx).location(), Location::Settings));
+        keep_session(window.window_handle().window_id(), cx.entity().downgrade(), record, closing, cx);
         // synchronous: the process is about to exit
         cx.global::<crate::settings::Settings>().save();
+    }
+
+    /// This window as the session keeps it, now.
+    fn session_window(&self, window: &Window, cx: &mut Context<Self>) -> crate::settings::SessionWindow {
+        let (tabs, panes) = self.session_now(cx);
+        let placement = cx.default_global::<MainPlacements>().0.get(&window.window_handle().window_id()).cloned();
+        crate::settings::SessionWindow { tabs, panes, active: self.active, window: placement.as_ref().map(|p| p.bounds), display: placement.and_then(|p| p.display) }
     }
 
     /// The tabs as the session keeps them, now ([`session_record`]).
@@ -1212,10 +1317,12 @@ impl Workspace {
         let sub = cx.subscribe_in(&tab, window, |this, emitter, ev: &FolderEvent, window, cx| match ev {
             FolderEvent::ToOtherPane(kind, paths) => {
                 if let Some(other) = this.other_pane(emitter) {
-                    let dest = match other.read(cx).location() {
-                        Location::Path(p) if !crate::remote::is_address_path(p) && leaf_sys::network::server_root(p).is_none() => Some(p.clone()),
-                        _ => None,
-                    };
+                    let title = if *kind == leaf_sys::fileops::Transfer::Move { t!("Move to other pane") } else { t!("Copy to other pane") };
+                    if paths.iter().any(|p| crate::archive_view::split_inside(p).is_some() && !p.exists()) {
+                        crate::prompt::notice(title, t!("Items inside an archive cannot be sent to the other pane. Copy them and paste them there.").to_string(), window, cx);
+                        return;
+                    }
+                    let dest = other.read(cx).pane_target();
                     if let Some(dest) = dest {
                         crate::status_center::transfer(cx, *kind, paths.clone(), dest);
                     } else if let Some(dir) = other.read(cx).remote_writable_dir() {
@@ -1226,6 +1333,8 @@ impl Workspace {
                             let after = crate::remote::refresh_when_done(other.downgrade());
                             crate::remote::upload(cx, paths.clone(), dir, Some(after));
                         }
+                    } else {
+                        crate::prompt::notice(title, t!("The other pane shows no folder leaf can copy into.").to_string(), window, cx);
                     }
                 }
             }
@@ -1295,6 +1404,9 @@ impl Workspace {
                 });
             }
             FolderEvent::BulkRename(paths) => this.open_bulk_rename(paths.clone(), window, cx),
+            // a folder or drive has the sidebar's menu; a recent file a short one of its own
+            FolderEvent::HomeMenu(path, true) => this.sidebar_menu(path.clone(), window, cx),
+            FolderEvent::HomeMenu(path, false) => this.home_file_menu(path.clone(), window, cx),
             FolderEvent::AddToShelf(paths) => {
                 let paths = paths.clone();
                 this.shelf.update(cx, |s, cx| {
@@ -1447,8 +1559,14 @@ impl Workspace {
     fn toggle_dual_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ix = self.active;
         if self.tabs[ix].right.is_some() {
-            self.tabs[ix].right = None;
-            self.tabs[ix].right_active = false;
+            // the pane in use is the one that stays
+            let t = &mut self.tabs[ix];
+            let right = t.right.take();
+            if std::mem::take(&mut t.right_active)
+                && let Some(right) = right
+            {
+                t.left = right;
+            }
             self.tabs[ix].left.update(cx, |v, _| v.dual = false);
         } else {
             let loc = self.tabs[ix].left.read(cx).location().clone();
@@ -1459,6 +1577,7 @@ impl Workspace {
             self.tabs[ix].right_active = true;
         }
         self.sync_shown(cx);
+        self.sync_filter_boxes(window, cx);
         self.focus_active(window, cx);
         cx.notify();
     }
@@ -1484,12 +1603,22 @@ impl Workspace {
         })
     }
 
-    fn set_active_pane(&mut self, right: bool, cx: &mut Context<Self>) {
+    fn set_active_pane(&mut self, right: bool, window: &mut Window, cx: &mut Context<Self>) {
         let t = &mut self.tabs[self.active];
         if t.right.is_some() && t.right_active != right {
             t.right_active = right;
+            self.sync_filter_boxes(window, cx);
             cx.notify();
         }
+    }
+
+    /// The search box and the filter bar show what filters the focused pane, so typing does not add to the other pane's text.
+    fn sync_filter_boxes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let q = self.active_tab().read(cx).filter.query.clone();
+        if self.filter_bar {
+            self.filter_input.update(cx, |s, cx| s.set_value(q.clone(), window, cx));
+        }
+        self.search.update(cx, |s, cx| s.set_value(q, window, cx));
     }
 
     /// Tells every folder view whether it is on screen (the panes of the active tab): the others do not run git for file changes.
@@ -1510,8 +1639,7 @@ impl Workspace {
         }
         self.active = ix;
         self.sync_shown(cx);
-        let q = self.active_tab().read(cx).filter.query.clone();
-        self.search.update(cx, |s, cx| s.set_value(q, window, cx));
+        self.sync_filter_boxes(window, cx);
         self.editing_address = false;
         self.focus_active(window, cx);
         cx.notify();
@@ -1521,7 +1649,7 @@ impl Workspace {
         // the active index may stay the same while the tab under it changes: re-scroll
         self.tab_scrolled_to = None;
         if self.tabs.len() <= 1 {
-            self.save_session(window, cx);
+            self.save_session(window, true, cx);
             Self::release_preview_host(window);
             window.remove_window();
             return;
@@ -2127,6 +2255,7 @@ impl Workspace {
         t.right_active = false;
         t.left.update(cx, |v, _| v.dual = false);
         self.sync_shown(cx);
+        self.sync_filter_boxes(window, cx);
         self.focus_active(window, cx);
         cx.notify();
     }
@@ -2299,10 +2428,7 @@ impl Workspace {
 
     /// Searches the active tab's folder and its subfolders for `q`, and remembers the search.
     fn run_search(&mut self, q: String, window: &mut Window, cx: &mut Context<Self>) {
-        let root = match self.active_tab().read(cx).location() {
-            Location::Search { root, .. } => Some(root.clone()),
-            l => l.path().map(Path::to_path_buf),
-        };
+        let root = search_root(self.active_tab().read(cx).location());
         let (false, Some(root)) = (q.is_empty(), root) else { return };
         crate::settings::update(cx, |s| remember_search(&mut s.search_history, &q));
         self.active_tab().clone().update(cx, |v, cx| v.navigate(Location::Search { root, query: q }, cx));
@@ -2313,6 +2439,35 @@ impl Workspace {
     fn render_search_history(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.search_mode {
             return None;
+        }
+        // where Enter cannot search, the box says so instead of offering chips and earlier searches that do nothing
+        let loc = self.active_tab().read(cx).location();
+        if search_root(loc).is_none() {
+            let filters = matches!(loc, Location::Remote(_) | Location::Library { .. } | Location::Tag(_) | Location::Shell { .. });
+            let text = if filters { t!("Subfolders cannot be searched here. Typing filters this list.") } else { t!("This page cannot be searched.") };
+            let note = v_flex().absolute().top(px(38.)).left_0().right_0().py_1().rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(p.border).shadow_lg();
+            let note = note.child(div().px_3().py_1().text_sm().text_color(p.text_secondary).child(text)).when(!filters, |d| {
+                d.child(
+                    h_flex()
+                        .id("search-everywhere")
+                        .mx_1()
+                        .px_2()
+                        .h(px(28.))
+                        .gap_2()
+                        .items_center()
+                        .rounded(theme::RADIUS_SM)
+                        .text_sm()
+                        .hover(|s| s.bg(p.hover))
+                        .cursor_pointer()
+                        .child(Icon::new(L::Search).size(px(14.)).text_color(p.text_secondary))
+                        .child(t!("Search everywhere"))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                            crate::quick_search::toggle(cx);
+                        }),
+                )
+            });
+            return Some(deferred(note).with_priority(2).into_any_element());
         }
         let value = self.search.read(cx).value().to_string();
         let history = if value.trim().is_empty() { cx.global::<crate::settings::Settings>().search_history.clone() } else { Vec::new() };
@@ -3181,6 +3336,36 @@ impl Workspace {
         crate::ctx_menu::load_shell_more(menu.downgrade(), leaf_sys::ctxmenu::ShellTarget::One(path), view, cx);
     }
 
+    /// The menu of a recent file on the Home page.
+    fn home_file_menu(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::fluent_menu::{Item, Menu, MenuIcon};
+        let me = cx.entity().downgrade();
+        let open = path.clone();
+        let locate = path.clone();
+        let copy = path.clone();
+        let properties = path.clone();
+        let items = vec![
+            Item::action(t!("Open"), MenuIcon::Lucide(L::ExternalLink), move |_, cx| crate::folder_view::open_in_background(open.clone(), cx)),
+            Item::action(t!("Open file location"), MenuIcon::Lucide(L::FolderOpen), {
+                let me = me.clone();
+                move |window: &mut Window, cx: &mut App| {
+                    let (Some(dir), Some(name)) = (locate.parent(), locate.file_name()) else { return };
+                    let (dir, name) = (dir.to_path_buf(), name.to_string_lossy().into_owned());
+                    let _ = me.update(cx, |ws, cx| {
+                        ws.navigate(Location::Path(dir), window, cx);
+                        ws.with_tab(cx, |v, cx| v.select_when_listed(vec![name], cx));
+                    });
+                }
+            }),
+            Item::action(t!("Copy path"), MenuIcon::Lucide(L::ClipboardCopy), move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.display().to_string()))),
+            Item::action(t!("Properties"), MenuIcon::Lucide(L::Wrench), move |_, cx| {
+                let p = properties.clone();
+                let _ = me.update(cx, |ws, cx| crate::properties_view::open(vec![p], ws.images.clone(), cx));
+            }),
+        ];
+        crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
+    }
+
     /// Renames a folder of the sidebar or the folder tree (its menu's Rename, issue 53): asks the new name, renames it off the
     /// interface's thread, and keeps what pointed at it (a pin, its tags, a tab inside it) pointing at it.
     fn rename_place(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -3191,7 +3376,7 @@ impl Workspace {
             None,
             Some((old.clone(), String::new())),
             vec![
-                crate::prompt::Button::new(t!("Rename"), crate::prompt::Kind::Primary, move |text, _, cx| {
+                crate::prompt::Button::new(t!("Rename"), crate::prompt::Kind::Primary, move |text, window, cx| {
                     let name = text.unwrap_or_default().trim().to_string();
                     const INVALID: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
                     if name.is_empty() || name.contains(INVALID) || name.ends_with('.') {
@@ -3202,23 +3387,31 @@ impl Workspace {
                     }
                     let to = path.with_file_name(&name);
                     let case_only = name.to_lowercase() == old.to_lowercase();
-                    if !case_only && std::fs::symlink_metadata(&to).is_ok() {
-                        return Err(t!("An item with this name already exists. Try another name.").to_string());
-                    }
                     let (from, me) = (path.clone(), me.clone());
+                    // (both questions to the disk off the UI thread: the folder may be on a drive that has to wake up first;
+                    // `None`: the name is taken)
                     let done = cx.background_spawn({
-                        let (from, name) = (from.clone(), name.clone());
-                        async move { leaf_sys::fileops::rename(&from, &name) }
+                        let (from, name, to) = (from.clone(), name.clone(), to.clone());
+                        async move {
+                            if !case_only && std::fs::symlink_metadata(&to).is_ok() {
+                                return Ok(None);
+                            }
+                            leaf_sys::fileops::rename(&from, &name).map(Some)
+                        }
                     });
+                    let window = window.window_handle();
                     cx.spawn(async move |cx| match done.await {
-                        Ok(true) => {
+                        Ok(Some(true)) => {
                             let _ = cx.update(|cx| {
                                 crate::undo::push(crate::undo::UndoOp::Renamed { from: from.clone(), to: to.clone() });
                                 crate::tags::follow(cx, &[(from.clone(), to.clone())]);
                                 let _ = me.update(cx, |ws, cx| ws.place_renamed(&from, &to, cx));
                             });
                         }
-                        Ok(false) => {}
+                        Ok(Some(false)) => {}
+                        Ok(None) => {
+                            let _ = window.update(cx, |_, window, cx| crate::prompt::notice(t!("Rename"), t!("An item with this name already exists. Try another name.").to_string(), window, cx));
+                        }
                         Err(e) => log::warn!("rename: {e:#}"),
                     })
                     .detach();
@@ -3254,18 +3447,35 @@ impl Workspace {
     /// Folders dropped on the sidebar's pin area get pinned (files are ignored, as in Explorer).
     fn pin_dropped(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
         self.sidebar_ext_drag = false;
-        let dirs: Vec<PathBuf> = paths.paths().iter().filter(|p| p.is_dir()).cloned().collect();
-        if dirs.is_empty() {
-            return;
-        }
-        let mut list = self.current_pins(cx);
-        for d in dirs {
-            if !list.contains(&d) {
-                list.push(d);
-            }
-        }
-        crate::settings::update(cx, |s| s.pinned = Some(list));
-        self.places.update(cx, |p, cx| p.refresh(cx));
+        let dropped = paths.paths().to_vec();
+        let look = cx.background_spawn(async move { dropped.into_iter().filter(|p| p.is_dir()).collect::<Vec<PathBuf>>() });
+        cx.spawn(async move |this, cx| {
+            let dirs = look.await;
+            let _ = this.update(cx, |this, cx| {
+                if dirs.is_empty() {
+                    return;
+                }
+                let mut list = this.current_pins(cx);
+                for d in dirs {
+                    if !list.contains(&d) {
+                        list.push(d);
+                    }
+                }
+                crate::settings::update(cx, |s| s.pinned = Some(list));
+                this.places.update(cx, |p, cx| p.refresh(cx));
+            });
+        })
+        .detach();
+    }
+
+    /// Asks off the UI thread whether `dir` lies in a git repository (it may be on a drive that has to wake up first), then goes on.
+    fn ask_repo(dir: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>, then: impl FnOnce(&mut Self, bool, &mut Window, &mut Context<Self>) + 'static) {
+        let look = cx.background_spawn(async move { dir.is_some_and(|d| leaf_dev::gitignore::repo_root(&d).is_some()) });
+        cx.spawn_in(window, async move |this, cx| {
+            let repo = look.await;
+            let _ = this.update_in(cx, |this, window, cx| then(this, repo, window, cx));
+        })
+        .detach();
     }
 
     fn set_pinned(&mut self, path: PathBuf, pin: bool, cx: &mut Context<Self>) {
@@ -3624,6 +3834,15 @@ impl Workspace {
     }
 
     fn enter_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // the Trash page has a search box of its own, which is what filters it
+        let bin = {
+            let v = self.active_tab().read(cx);
+            matches!(v.location(), Location::RecycleBin).then(|| v.recycle_view()).flatten()
+        };
+        if let Some(bin) = bin {
+            bin.update(cx, |b, cx| b.focus_search(window, cx));
+            return;
+        }
         self.search_mode = true;
         self.editing_address = false;
         self.clear_suggestions();
@@ -3653,15 +3872,29 @@ impl Workspace {
         use crate::fluent_menu::{Item, Menu, MenuIcon};
 
         let tab = self.active_tab().read(cx);
-        let in_folder = tab.location().path().is_some();
+        let local = tab.location().path().is_some();
+        // a folder on a server: what its right-click menu and its keys do there, the bar offers too
+        let remote = matches!(tab.location(), Location::Remote(_));
+        let server_writable = tab.remote_writable_dir().is_some();
+        let server_shell = matches!(tab.location(), Location::Remote(v) if v.scheme() == "sftp");
+        let in_folder = local || remote;
+        let can_create = local || server_writable;
         // a tag's or a library's list: real paths from many folders, no folder of its own (no New, Paste, terminal or hidden-files here, as in
         // its right-click menu), but sort, view, filter and every item command work
         let listed = matches!(tab.location(), Location::Tag(_) | Location::Library { .. });
         let (sel, _, _) = tab.selection_summary();
         let has_sel = sel > 0;
         // a phone's folder is read-only here: changing commands are greyed out, not refused later
-        let writable_sel = has_sel && !matches!(tab.location(), Location::Shell { .. });
+        let writable_sel = has_sel && !matches!(tab.location(), Location::Shell { .. }) && (!remote || server_writable);
         let split = self.tabs.get(self.active).is_some_and(|t| t.right.is_some());
+        // "To other pane" is off when the other pane takes nothing, or the items are inside an archive (the disk is only asked for
+        // a name that looks like one)
+        let can_send = split
+            && self.other_pane(self.active_tab()).is_some_and(|o| {
+                let o = o.read(cx);
+                o.pane_target().is_some() || o.remote_writable_dir().is_some()
+            })
+            && !tab.current_dir().is_some_and(|d| crate::nav_touch::may_hold_archive(&d) && crate::archive_view::split(&d).is_some());
         let mode = tab.view_mode;
         let sort_asc = tab.sort.dir == rf_core::SortDir::Asc;
         let sort_label: &'static str = match tab.sort.key {
@@ -3829,7 +4062,7 @@ impl Workspace {
             .text_size(px(p.fs))
             // New folder, with the other new items (file types, shortcut, ...) under the arrow beside it
             .children((on("new") && !listed).then(|| {
-                cmd("cb-newfolder", L::FolderPlus, Some("New folder"), "New folder  (Ctrl+Shift+N)", in_folder, cx, |_, w, cx| w.dispatch_action(Box::new(NewFolder), cx))
+                cmd("cb-newfolder", L::FolderPlus, Some("New folder"), "New folder  (Ctrl+Shift+N)", can_create, cx, |_, w, cx| w.dispatch_action(Box::new(NewFolder), cx))
             }))
             .children((on("new") && !listed).then(|| {
                 div()
@@ -3842,10 +4075,10 @@ impl Workspace {
                     .items_center()
                     .justify_center()
                     .rounded(px(p.control_radius))
-                    .text_color(if in_folder { p.text_tertiary } else { p.text_disabled })
+                    .text_color(if can_create { p.text_tertiary } else { p.text_disabled })
                     .when(!popups_open, |d| d.tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("New item")).build(w, cx)))
                     .child(Icon::new(L::ChevronDown).size(px(12.)))
-                    .when(in_folder, |d| {
+                    .when(can_create, |d| {
                         d.hover(|s| s.bg(p.hover).text_color(p.text)).on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
                             let pos = point(ev.position().x - px(14.), ev.position().y + px(18.));
                             this.active_tab().clone().update(cx, |v, cx| v.show_bar_menu(crate::ctx_menu::BarMenu::New, pos, window, cx));
@@ -3859,7 +4092,7 @@ impl Workspace {
             }))
             // Move (the mockups' name for cut): the items wait greyed until they are pasted where they go; Paste is under "More"
             .children(on("cut").then(|| {
-                cmd("cb-cut", L::Scissors, Some("Move"), "Move: cut, then paste where it goes  (Ctrl+X)", writable_sel, cx, |this, w, cx| {
+                cmd("cb-cut", L::Scissors, Some("Cut"), "Cut  (Ctrl+X)", writable_sel, cx, |this, w, cx| {
                     this.with_tab(cx, |v, cx| v.copy_to_clipboard(leaf_sys::fileops::Transfer::Move, w, cx))
                 })
             }))
@@ -3867,7 +4100,7 @@ impl Workspace {
             .children((on("cut") && split).then(|| {
                 // (its name from 1400 px on: in a narrower window the bar keeps the search field whole, the mockups', and this button
                 // its arrow and tooltip)
-                cmd("cb-to-pane", L::MoveRight, (self.viewport_w >= 1400.).then_some("To other pane"), "Move to other pane  (Shift+F6)", writable_sel, cx, |_, w, cx| {
+                cmd("cb-to-pane", L::MoveRight, (self.viewport_w >= 1400.).then_some("To other pane"), "Move to other pane  (Shift+F6)", writable_sel && can_send, cx, |_, w, cx| {
                     w.dispatch_action(Box::new(crate::actions::MoveToOtherPane), cx)
                 })
             }))
@@ -3877,13 +4110,13 @@ impl Workspace {
             .children(on("delete").then(|| {
                 cmd("cb-delete", L::Trash, Some("Delete"), "Delete  (Del)", writable_sel, cx, |this, w, cx| this.with_tab(cx, |v, cx| v.delete_selected(false, w, cx)))
             }))
-            .children(on("share").then(|| cmd("cb-share", L::Share2, None, "Share", writable_sel, cx, |this, w, cx| this.with_tab(cx, |v, cx| v.share(w, cx)))))
+            .children(on("share").then(|| cmd("cb-share", L::Share2, None, "Share", writable_sel && !remote, cx, |this, w, cx| this.with_tab(cx, |v, cx| v.share(w, cx)))))
             .children(on("props").then(|| {
                 cmd("cb-props", L::Wrench, None, "Properties  (Alt+Enter)", in_folder || (listed && has_sel), cx, |this, _, cx| {
                     this.with_tab(cx, |v, cx| if v.selection_paths().is_empty() { v.folder_properties(cx) } else { v.properties(cx) })
                 })
             }))
-            .children((extra("terminal") && !listed).then(|| cmd("cb-terminal", L::SquareTerminal, None, "Open in Terminal  (Ctrl+Shift+`)", in_folder, cx, |_, w, cx| w.dispatch_action(Box::new(OpenTerminal), cx))))
+            .children((extra("terminal") && !listed).then(|| cmd("cb-terminal", L::SquareTerminal, None, "Open in Terminal  (Ctrl+Shift+`)", local || server_shell, cx, |_, w, cx| w.dispatch_action(Box::new(OpenTerminal), cx))))
             .children((extra("hidden") && !listed).then(|| cmd("cb-hidden", L::Eye, None, "Show/hide hidden items  (Ctrl+H)", in_folder, cx, |_, w, cx| w.dispatch_action(Box::new(ToggleHidden), cx))))
             .children(extra("refresh").then(|| cmd("cb-refresh", L::RotateCw, None, "Refresh  (F5)", true, cx, |_, w, cx| w.dispatch_action(Box::new(Refresh), cx))))
             // undo, the selection commands, properties, Settings (issue 55, Explorer's "See more")
@@ -5364,10 +5597,12 @@ pub(crate) fn drop_files(paths: &ExternalPaths, dest: PathBuf, cx: &mut App) {
         return;
     }
     let sources: Vec<PathBuf> = paths.paths().to_vec();
-    if sources.is_empty() || leaf_sys::dnd::is_invalid_drop(&sources, &dest) {
+    let (ctrl, shift) = (leaf_sys::input::ctrl_down_now(), leaf_sys::input::shift_down_now());
+    // Ctrl+drag within one folder makes copies there, as in Explorer; without Ctrl there is nothing to do
+    let copy_here = ctrl && sources.iter().all(|p| p.parent() == Some(dest.as_path()));
+    if sources.is_empty() || (!copy_here && leaf_sys::dnd::is_invalid_drop(&sources, &dest)) {
         return;
     }
-    let (ctrl, shift) = (leaf_sys::input::ctrl_down_now(), leaf_sys::input::shift_down_now());
     let sources = hold_archiver_drop(sources, &std::env::temp_dir());
     // NZB files only: asked whether to download what they list (Usenet) or to copy them
     if sources.iter().all(|p| crate::usenet::is_nzb(p))
@@ -5409,14 +5644,17 @@ fn hold_archiver_drop(sources: Vec<PathBuf>, temp: &Path) -> Vec<PathBuf> {
         return sources;
     }
     let base = temp.join("leaf-drops");
-    // (the drops of earlier days: whatever a transfer left there, links that cost no room, or copies)
-    if let Ok(old) = std::fs::read_dir(&base) {
+    // (the drops of earlier days: whatever a transfer left there, links that cost no room, or copies. On a thread of their own:
+    // this drop does not wait for them. Keeping what was just dropped cannot move off: the archiver deletes it when we return.)
+    let old_drops = base.clone();
+    std::thread::spawn(move || {
+        let Ok(old) = std::fs::read_dir(&old_drops) else { return };
         for e in old.flatten() {
             if e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a > std::time::Duration::from_secs(24 * 3600))) {
                 let _ = std::fs::remove_dir_all(e.path());
             }
         }
-    }
+    });
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let here = base.join(stamp.to_string());
     let mut held = Vec::with_capacity(sources.len());
@@ -5533,6 +5771,23 @@ fn pane_header(view: &Entity<FolderView>, marked: bool, dual: bool, p: &Palette,
             .when(marked && p.pane_marker == "band", |d| d.child(div().absolute().top_0().left_0().right_0().h(px(p.focus_width)).bg(p.accent)))
             .into_any_element(),
     )
+}
+
+/// Whether a redraw asked for by the running operations may paint the folder lists as they were last drawn: only for a while, so
+/// that something changed without telling its list is at most this old.
+fn reuse_lists(ops_tick: bool, drawn: std::time::Duration) -> bool {
+    ops_tick && drawn < std::time::Duration::from_secs(1)
+}
+
+#[cfg(test)]
+mod reuse_lists_tests {
+    #[test]
+    fn only_a_progress_step_reuses_the_lists_and_not_for_long() {
+        use std::time::Duration;
+        assert!(super::reuse_lists(true, Duration::from_millis(50)));
+        assert!(!super::reuse_lists(false, Duration::from_millis(50)));
+        assert!(!super::reuse_lists(true, Duration::from_secs(1)));
+    }
 }
 
 /// Shows which device draws the window (hybrid renderer) and cycles Auto → GPU → CPU on click.
@@ -5830,6 +6085,7 @@ impl Render for Workspace {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| crate::start_mark("first render"));
         }
+        crate::warmup::frame_drawn();
         // the text size (Settings > Appearance, issue 89): the window's base size, which the texts are given in
         let rem = crate::settings::rem_for(cx.global::<crate::settings::Settings>().text_percent);
         if f32::from(window.rem_size()) != rem {
@@ -6141,13 +6397,11 @@ impl Render for Workspace {
         let key = session_key(&session, &panes);
         if key != self.last_session {
             self.last_session = key;
-            let active = self.active;
+            let record = self.session_window(window, cx);
+            let settings_only = self.tabs.iter().all(|t| matches!(t.view().read(cx).location(), Location::Settings));
+            let (id, me) = (window.window_handle().window_id(), cx.entity().downgrade());
             cx.defer(move |cx| {
-                cx.update_global::<crate::settings::Settings, _>(|s, _| {
-                    s.session_tabs = session;
-                    s.session_panes = panes;
-                    s.session_active = active;
-                });
+                keep_session(id, me, record, settings_only, cx);
                 let snapshot = cx.global::<crate::settings::Settings>().clone();
                 std::thread::spawn(move || snapshot.save());
             });
@@ -6168,9 +6422,16 @@ impl Render for Workspace {
                 });
             }
         }
+        // A copy's progress steps redraw the window up to 20 times a second: the folder listings, which did not change, are not
+        // built anew for them. A list that did change has told the window itself and is drawn again all the same.
+        let reuse = reuse_lists(std::mem::take(&mut self.ops_tick), self.lists_drawn_at.elapsed()) && !cx.has_active_drag() && !crate::ext::active();
+        if !reuse {
+            self.lists_drawn_at = std::time::Instant::now();
+        }
         let pane = |view: Entity<FolderView>, is_right: bool, active: bool, cx: &mut Context<Self>| {
             let marked = dual && active;
             let header = pane_header(&view, marked, dual, &p, cx);
+            let pane_focus = view.read(cx).focus.clone();
             theme::sheet(&p, p.content_bg)
                 .flex_1()
                 .min_w_0()
@@ -6183,13 +6444,22 @@ impl Render for Workspace {
                 .relative()
                 .when(marked && p.pane_marker == "rim", |d| d.shadow(p.focus_rim()))
                 .when(crate::ext::active(), |d| d.child(crate::ext::probe(crate::ext::Spot::Pane(usize::from(is_right)))))
-                .capture_any_mouse_down(cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                .capture_any_mouse_down(cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                     if dual {
-                        this.set_active_pane(is_right, cx)
+                        this.set_active_pane(is_right, window, cx);
+                        // the keyboard goes with the mark, also on a click the list does not see (the header): Del, F2 and
+                        // Ctrl+X act on the pane that is marked
+                        if !pane_focus.contains_focused(window, cx) {
+                            window.focus(&pane_focus, cx);
+                        }
                     }
                 }))
                 .children(header)
-                .child(div().flex_1().min_h_0().child(view))
+                .child(div().flex_1().min_h_0().child(if reuse && matches!(view.read(cx).location(), Location::Path(_)) {
+                    view.cached(StyleRefinement::default().size_full()).into_any_element()
+                } else {
+                    view.into_any_element()
+                }))
         };
         let content: AnyElement = match &tab_state.right {
             None => pane(tab_state.left.clone(), false, true, cx).into_any_element(),
@@ -6542,7 +6812,7 @@ impl Render for Workspace {
                 // the folder shown, else the folder of the selected item; it must be inside a git repository
                 let v = this.active_tab().clone();
                 let dir = v.read(cx).current_dir();
-                match dir.filter(|d| leaf_dev::gitignore::repo_root(d).is_some()) {
+                Self::ask_repo(dir.clone(), window, cx, move |_, repo, window, cx| match dir.filter(|_| repo) {
                     Some(d) => v.update(cx, |_, cx| cx.emit(crate::folder_view::FolderEvent::OpenInNewTab(Location::Changes(d)))),
                     None => crate::prompt::notice(
                         t!("Not in a git repository"),
@@ -6550,7 +6820,7 @@ impl Render for Workspace {
                         window,
                         cx,
                     ),
-                }
+                });
             }))
             .on_action(cx.listener(|this, _: &FollowRemoteFile, _, cx| {
                 this.active_tab().clone().update(cx, |v, _| {
@@ -6578,11 +6848,11 @@ impl Render for Workspace {
                 }
                 let v = this.active_tab().clone();
                 // a folder of a repository, or any folder on this computer (compared with its checkpoints)
-                let dir = { let r = v.read(cx); r.current_dir().filter(|d| leaf_dev::gitignore::repo_root(d).is_some()).or_else(|| r.checkpoint_dir()) };
-                match dir {
+                let (shown, saved) = { let r = v.read(cx); (r.current_dir(), r.checkpoint_dir()) };
+                Self::ask_repo(shown.clone(), window, cx, move |_, repo, window, cx| match shown.filter(|_| repo).or(saved) {
                     Some(d) => crate::review_view::show(d, v.downgrade(), cx),
                     None => crate::prompt::notice(t!("Review changes"), t!("Review changes looks at a folder on this computer. Open one first.").to_string(), window, cx),
-                }
+                });
             }))
             .on_action(cx.listener(|this, _: &ShowAgents, _, cx| {
                 this.active_view().update(cx, |_, cx| cx.emit(FolderEvent::OpenInNewTab(Location::Agents)));
@@ -6632,16 +6902,22 @@ impl Render for Workspace {
                 let on = cx.global::<crate::settings::Settings>().hide_ignored;
                 let dir = this.active_tab().read(cx).location().path().map(Path::to_path_buf);
                 // outside a git repository the switch has nothing to hide: it stays off and says so
-                if !on && !dir.as_deref().is_some_and(|d| leaf_dev::gitignore::repo_root(d).is_some()) {
-                    crate::prompt::notice(
-                        t!("Not in a git repository"),
-                        t!("Hide git-ignored files works inside a git repository. This folder is not in one, so nothing changes.").to_string(),
-                        window,
-                        cx,
-                    );
+                if on {
+                    crate::settings::update(cx, |s| s.hide_ignored = false);
                     return;
                 }
-                crate::settings::update(cx, |s| s.hide_ignored = !on);
+                Self::ask_repo(dir, window, cx, |_, repo, window, cx| {
+                    if !repo {
+                        crate::prompt::notice(
+                            t!("Not in a git repository"),
+                            t!("Hide git-ignored files works inside a git repository. This folder is not in one, so nothing changes.").to_string(),
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                    crate::settings::update(cx, |s| s.hide_ignored = true);
+                });
             }))
             .on_action(cx.listener(|this, _: &OrganizeFolder, window, cx| {
                 match this.active_tab().read(cx).location().path().map(Path::to_path_buf) {
@@ -6684,7 +6960,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &GoRecycleBin, window, cx| this.navigate(Location::RecycleBin, window, cx)))
             .on_action(cx.listener(|this, _: &SwitchPane, window, cx| {
                 let r = !this.tabs[this.active].right_active;
-                this.set_active_pane(r, cx);
+                this.set_active_pane(r, window, cx);
                 this.focus_active(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ViewDetails, _, cx| this.with_tab(cx, |v, cx| v.set_view_mode(ViewMode::Details, cx))))
@@ -6943,6 +7219,25 @@ mod launch_tests {
         assert_ne!(session_key(&one.0, &one.1), session_key(&moved.0, &moved.1));
         assert_ne!(session_key(&one.0, &one.1), session_key(&closed.0, &closed.1));
         assert_eq!(session_key(&one.0, &one.1), session_key(&focus.0, &focus.1));
+    }
+
+    #[test]
+    fn two_windows_are_written_and_read_back_and_an_old_session_still_loads() {
+        use crate::settings::{SessionWindow, Settings};
+        let first = SessionWindow { tabs: vec!["one".into()], window: Some([10., 20., 800., 600., 0.]), ..Default::default() };
+        let second = SessionWindow { tabs: vec!["two".into(), String::new()], active: 1, window: Some([900., 20., 800., 600., 0.]), ..Default::default() };
+        let mut s = Settings::default();
+        super::write_sessions(&[first.clone(), second.clone()], &mut s);
+        let back: Settings = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.session_tabs, first.tabs);
+        assert_eq!(back.window, first.window);
+        assert_eq!(back.session_windows, [second]);
+        // one window left: the other one is gone from the file
+        super::write_sessions(&[first], &mut s);
+        assert!(s.session_windows.is_empty());
+        let old: Settings = toml::from_str("session_tabs = [\"a\"]\nsession_active = 0").unwrap();
+        assert_eq!(old.session_tabs, ["a"]);
+        assert!(old.session_windows.is_empty());
     }
 
     #[test]

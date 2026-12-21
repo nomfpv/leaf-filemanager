@@ -16,7 +16,7 @@ use gpui_kit::*;
 use rf_core::format;
 use leaf_sys::recycle::RecycleItem;
 
-use crate::actions::{DeleteItems, DeletePermanently, InvertSelection, SelectAll};
+use crate::actions::{ClearSelection, DeleteItems, DeletePermanently, ExtendNext, ExtendPrev, InvertSelection, OpenSelected, Properties, SelectAll, SelectFirst, SelectLast, SelectNext, SelectPrev, ShowContextMenu};
 use crate::fluent_menu::{self, Item, Menu, MenuIcon};
 use crate::menu_model::{Entry, MenuContext, Slot, Target, plan};
 use crate::image_cache::ImageCache;
@@ -47,9 +47,14 @@ pub struct RecycleView {
     loading: bool,
     busy: bool,
     _task: Option<Task<()>>,
-    /// The view takes the keyboard once, so Delete and Shift+Delete reach it (and not the folder list behind it).
+    /// The view takes the keyboard when it shows and whenever the folder list behind it would have it (see `take_keyboard`).
     focus: FocusHandle,
     took_focus: bool,
+    /// The row the arrows are on: an index into `items`.
+    cursor: Option<usize>,
+    scroll: UniformListScrollHandle,
+    /// The bin's epoch as of the listing shown (see [`bin_epoch`]).
+    seen: u64,
     /// What the last command did, under the title; `true` = it is a problem.
     status: Option<(String, bool)>,
     /// The bin's settings dialog, while it is open.
@@ -101,6 +106,9 @@ impl RecycleView {
             _task: None,
             focus: cx.focus_handle(),
             took_focus: false,
+            cursor: None,
+            scroll: UniformListScrollHandle::new(),
+            seen: 0,
             status: None,
             settings: None,
             _settings_sub: None,
@@ -114,6 +122,13 @@ impl RecycleView {
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         bin_changed();
+        self.read(cx);
+    }
+
+    /// Reads the bin again, keeping what is selected. It tells nobody: the page does this when somebody else changed the bin,
+    /// and two Trash pages side by side would otherwise set each other off for ever.
+    fn read(&mut self, cx: &mut Context<Self>) {
+        self.seen = bin_epoch();
         self.loading = true;
         let work = cx.background_spawn(async move {
             leaf_sys::shell::ensure_com();
@@ -122,10 +137,15 @@ impl RecycleView {
         self._task = Some(cx.spawn(async move |this, cx| {
             let items = work.await;
             let _ = this.update(cx, |v, cx| {
+                let key = |it: &RecycleItem| it.parsing_path.clone();
+                let selected: HashSet<String> = v.selected.iter().filter_map(|&i| v.items.get(i)).map(key).collect();
+                let cursor = v.cursor.and_then(|i| v.items.get(i)).map(key);
                 v.items = items;
-                bin_changed();
+                // (a read tells nobody: two Trash pages would make each other read for ever; `reload` and `ended_one` tell)
+                v.selected = (0..v.items.len()).filter(|&i| selected.contains(&v.items[i].parsing_path)).collect();
+                v.cursor = cursor.and_then(|c| v.items.iter().position(|it| it.parsing_path == c));
+                v.anchor = v.cursor;
                 v.rearrange(cx);
-                v.selected.clear();
                 v.loading = false;
                 v.busy = false;
                 cx.notify();
@@ -166,20 +186,60 @@ impl RecycleView {
         cx.notify();
     }
 
+    /// The keyboard of the pane comes to this page: its arrows, Enter, Escape and Ctrl+A are then the page's own.
+    pub(crate) fn keyboard(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    /// Up, Down, Home and End; `extend` with Shift.
+    fn step(&mut self, by: isize, extend: bool, cx: &mut Context<Self>) {
+        let at = self.cursor.and_then(|c| self.order.iter().position(|&i| i == c));
+        let Some(last) = self.order.len().checked_sub(1) else { return };
+        let row = match at {
+            Some(at) => at.saturating_add_signed(by).min(last),
+            None if by > 0 => 0,
+            None => last,
+        };
+        let i = self.order[row];
+        (self.selected, self.anchor) = rf_core::recycle_bin::click_selection(&self.order, &self.selected, self.anchor, i, false, extend);
+        self.cursor = Some(i);
+        self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    /// Enter and Alt+Enter: what is known of the deleted item (Explorer shows its properties).
+    fn details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = rf_core::recycle_bin::command_targets(&self.order, &self.selected);
+        let Some(it) = rows.first().and_then(|&i| self.items.get(i)) else { return };
+        let text = format!(
+            "{}: {}\n{}: {}\n{}: {}",
+            t!("Original location"),
+            it.original_location,
+            t!("Date deleted"),
+            format::datetime(it.deleted_ms),
+            t!("Size"),
+            format::size(it.size)
+        );
+        crate::prompt::notice(it.name.clone(), text, window, cx);
+    }
+
+    /// Ctrl+F on the Trash page.
+    pub(crate) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(s) = &self.search {
+            s.update(cx, |s, cx| s.focus(window, cx));
+        }
+    }
+
     pub(crate) fn restore_selected(&mut self, cx: &mut Context<Self>) {
         // (only rows that are shown: the same rule as the deletion's)
         let items: Vec<RecycleItem> = rf_core::recycle_bin::command_targets(&self.order, &self.selected).into_iter().filter_map(|i| self.items.get(i).cloned()).collect();
         if !items.is_empty() {
             self.status = None;
             self.run(cx, move || {
-                let r = leaf_sys::recycle::restore(&items);
-                // what is back where it came from can be put back into the bin with Ctrl+Z (before, a restore left no undo record
-                // and Ctrl+Z after it undid something older or nothing: first Linux tester); some may have failed, they stay out
-                let back: Vec<std::path::PathBuf> = items
-                    .iter()
-                    .map(|it| std::path::Path::new(&it.original_location).join(&it.name))
-                    .filter(|p| std::fs::symlink_metadata(p).is_ok())
-                    .collect();
+                // what this restore put back can be moved to the bin again with Ctrl+Z (before, a restore left no undo record and
+                // Ctrl+Z after it undid something older or nothing: first Linux tester); only that: a file that already had the
+                // name of one that could not be restored is not part of it
+                let (back, r) = leaf_sys::recycle::restore_reporting(&items);
                 if !back.is_empty() {
                     crate::undo::push(crate::undo::UndoOp::Restored { paths: back });
                 }
@@ -194,7 +254,7 @@ impl RecycleView {
         #[cfg(windows)]
         {
             let _ = window;
-            self.run(cx, || leaf_sys::recycle::empty(true));
+            self.run(cx, || emptied(leaf_sys::recycle::empty(true)));
         }
         // Linux has no system dialog: our own, then the call that does not ask
         #[cfg(not(windows))]
@@ -206,7 +266,7 @@ impl RecycleView {
                 None,
                 vec![
                     crate::prompt::Button::new(t!("Empty Trash"), crate::prompt::Kind::Danger, move |_, _, cx| {
-                        let _ = me.update(cx, |v, cx| v.run(cx, || leaf_sys::recycle::empty(false)));
+                        let _ = me.update(cx, |v, cx| v.run(cx, || emptied(leaf_sys::recycle::empty(false))));
                         Ok(())
                     }),
                     crate::prompt::Button::cancel(),
@@ -265,6 +325,10 @@ impl RecycleView {
         let work = cx.background_spawn(async move { rf_core::recycle_bin::delete_through(&leaf_sys::recycle::ShellBin, &keys) });
         cx.spawn(async move |this, cx| {
             let report = work.await;
+            // (nothing brings it back: Ctrl+Z must not reach past this to something older)
+            if report.deleted > 0 {
+                crate::undo::more::push_final(t!("Delete"));
+            }
             if report.error.is_some() || report.collateral > 0 {
                 log::warn!("recycle delete: requested {}, deleted {}, left {}, collateral {}, error {:?}", report.requested, report.deleted, report.left, report.collateral, report.error);
             }
@@ -596,6 +660,7 @@ impl Render for RecycleView {
                                         // plain, Ctrl (one more or one less) and Shift (the run from the last clicked row), as in the folder list
                                         let (selected, anchor) = rf_core::recycle_bin::click_selection(&this.order, &this.selected, this.anchor, i, ev.modifiers.control, ev.modifiers.shift);
                                         (this.selected, this.anchor) = (selected, anchor);
+                                        this.cursor = Some(i);
                                         cx.notify();
                                     }),
                                 )
@@ -604,6 +669,7 @@ impl Render for RecycleView {
                         .collect::<Vec<_>>()
                 }),
             )
+            .track_scroll(&self.scroll)
             .flex_1()
             .p_1p5()
             .into_any_element()
@@ -612,6 +678,10 @@ impl Render for RecycleView {
             // once, when the view first shows: the keys of this page are its own
             self.took_focus = true;
             window.focus(&self.focus, cx);
+        }
+        // deleted or restored somewhere else (Undo, the other pane): read again
+        if !self.loading && !self.busy && self.seen != bin_epoch() {
+            self.read(cx);
         }
         v_flex()
             .id("recycle-view")
@@ -630,6 +700,19 @@ impl Render for RecycleView {
                 this.selected = rf_core::recycle_bin::inverted(&this.order, &this.selected);
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.step(1, false, cx)))
+            .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.step(-1, false, cx)))
+            .on_action(cx.listener(|this, _: &ExtendNext, _, cx| this.step(1, true, cx)))
+            .on_action(cx.listener(|this, _: &ExtendPrev, _, cx| this.step(-1, true, cx)))
+            .on_action(cx.listener(|this, _: &SelectFirst, _, cx| this.step(isize::MIN, false, cx)))
+            .on_action(cx.listener(|this, _: &SelectLast, _, cx| this.step(isize::MAX, false, cx)))
+            .on_action(cx.listener(|this, _: &ClearSelection, _, cx| {
+                this.selected.clear();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &OpenSelected, window, cx| this.details(window, cx)))
+            .on_action(cx.listener(|this, _: &Properties, window, cx| this.details(window, cx)))
+            .on_action(cx.listener(|this, _: &ShowContextMenu, window, cx| this.context_menu(None, window, cx)))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _: &MouseDownEvent, window, cx| {
@@ -687,6 +770,14 @@ mod tests {
 /// Bumped whenever leaf's own work may have changed the Recycle Bin (an operation ended, the page re-read the bin); the
 /// sidebar's count re-asks at once when it sees a new value, the 15-second timer stays for changes from outside.
 static BIN_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The end of an "Empty Trash": nothing brings it back, so Ctrl+Z must not reach past it to something older.
+fn emptied<T, E>(r: Result<T, E>) -> Result<T, E> {
+    if r.is_ok() {
+        crate::undo::more::push_final(t!("Empty Trash"));
+    }
+    r
+}
 
 pub fn bin_changed() {
     BIN_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
