@@ -1216,8 +1216,10 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
             continue;
         }
         if let Some(d) = &there {
+            // the very file the user chose to replace, still there: not the copy, whatever its size and time
+            let answered = j.replace && !d.is_dir() && j.old == Some(stamp_of(d));
             // an unrecorded match is taken for the copy; before an original goes, byte for byte
-            if j.op == Op::Copy && (done || (same_meta(&j.src, &j.dst) && (kind != Transfer::Move || same_bytes(&verbatim(&j.src), &verbatim(&j.dst)).unwrap_or(false)))) {
+            if j.op == Op::Copy && (done || (!answered && same_meta(&j.src, &j.dst) && (kind != Transfer::Move || same_bytes(&verbatim(&j.src), &verbatim(&j.dst)).unwrap_or(false)))) {
                 let _ = crate::fastdelete::remove_file(&tmp);
                 if !done {
                     jr.done(i);
@@ -1225,7 +1227,7 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
                 already.push((j.src.clone(), j.dst.clone()));
                 continue;
             }
-            if !(j.replace && !d.is_dir() && j.old == Some(stamp_of(d))) {
+            if !answered {
                 let _ = crate::fastdelete::remove_file(&tmp);
                 j.dst = p.free_name(&j.dst, lstat(&j.src).is_some_and(|m| m.is_dir()));
                 p.taken.insert(key(&j.dst));
@@ -2014,6 +2016,30 @@ mod tests {
         std::fs::write(src.join("f"), b"new, never selected").unwrap();
         assert!(resume(&journal, Arc::new(tracker())).unwrap());
         assert_eq!(std::fs::read(src.join("f")).unwrap(), b"new, never selected");
+        assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// "Replace" on a file with the source's size and time but other bytes: the resume still copies it.
+    #[test]
+    fn a_resumed_replace_of_a_look_alike_is_still_copied() {
+        let b = base("resume-lookalike");
+        let (src, dst) = (b.join("s"), b.join("d"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("f"), b"new").unwrap();
+        std::fs::write(dst.join("f"), b"old").unwrap();
+        let time = std::fs::metadata(src.join("f")).unwrap().modified().unwrap();
+        std::fs::File::options().write(true).open(dst.join("f")).unwrap().set_modified(time).unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let sources = [src.join("f")];
+        let mut p = plan(&sources, &dst, false);
+        p.resolve(&[Resolve::Replace]);
+        let jr = journal_start(Transfer::Copy, false, Verify::Off, &sources, &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        drop(jr);
+        assert!(resume(&journal, Arc::new(tracker())).unwrap());
+        assert_eq!(std::fs::read(dst.join("f")).unwrap(), b"new");
         assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&b);
     }
