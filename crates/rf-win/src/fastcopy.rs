@@ -215,8 +215,9 @@ impl Plan {
                 self.taken.insert(key(dst));
                 self.jobs.push(Job { src: src.into(), dst: dst.into(), size: meta.len(), op: Op::Copy, replace: false, resume: false, meta: Some(stamp_of(meta)), old: None });
             }
-            // folder onto folder: merge, item by item
-            Some(d) if meta.is_dir() && d.is_dir() && !is_reparse(&d) => {
+            // folder onto folder: merge, item by item. (`is_dir` is false for a link or junction, never merged into; a OneDrive
+            // folder is a reparse point too but a real folder, and was put to the user as a clash whose "Keep both" doubled it.)
+            Some(d) if meta.is_dir() && d.is_dir() => {
                 self.src_dirs.push(src.into());
                 let rd = std::fs::read_dir(verbatim(src)).map_err(|_| HasLink)?;
                 for e in rd.flatten() {
