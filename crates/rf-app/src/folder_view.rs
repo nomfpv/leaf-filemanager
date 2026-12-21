@@ -566,7 +566,8 @@ pub struct FolderView {
     rename_after_load: bool,
     /// Items that just arrived (a paste): selected as they show up in the list, until all are
     /// there or the deadline passes (the watcher can lag behind the copy).
-    reselect_many: Option<(Vec<String>, Instant)>,
+    /// (names to select, until when, what was selected when last looked: a selection made since is the user's and ends it)
+    reselect_many: Option<(Vec<String>, Instant, Vec<Arc<str>>)>,
     /// Begin inline rename on the next render (needs a Window).
     pending_rename: bool,
     /// A recent item of the Home page pressed with the left button, and where: moved far enough, it is dragged out (`drag_paths_out`).
@@ -2309,8 +2310,17 @@ impl FolderView {
         cx.notify();
     }
 
+    /// The selected names, sorted: what stays the same when the listing is read again.
+    fn selected_names(&self) -> Vec<Arc<str>> {
+        let mut names: Vec<Arc<str>> = self.selected.iter().filter_map(|&i| self.entries.get(i as usize)).map(|e| e.name.clone()).collect();
+        names.sort_unstable();
+        names
+    }
+
     fn apply_reselect(&mut self, cx: &mut Context<Self>) {
-        if let Some((names, until)) = self.reselect_many.take() {
+        if let Some((names, until, seen)) = self.reselect_many.take()
+            && seen == self.selected_names()
+        {
             let want: HashSet<&str> = names.iter().map(String::as_str).collect();
             let found: Vec<usize> = self.visible.iter().enumerate().filter(|&(_, &i)| want.contains(&*self.entries[i as usize].name)).map(|(vi, _)| vi).collect();
             if !found.is_empty() {
@@ -2325,7 +2335,7 @@ impl FolderView {
             }
             // keep waiting for the rest while the watcher catches up
             if found.len() < want.len() && Instant::now() < until {
-                self.reselect_many = Some((names, until));
+                self.reselect_many = Some((names, until, self.selected_names()));
             }
         }
         // (the listing no longer holds the old name of a rename that was under way: it landed, and the rows show their own names)
@@ -4510,7 +4520,7 @@ impl FolderView {
         if names.is_empty() {
             return;
         }
-        self.reselect_many = Some((names, Instant::now() + std::time::Duration::from_secs(6)));
+        self.reselect_many = Some((names, Instant::now() + std::time::Duration::from_secs(6), self.selected_names()));
         self.soft_reload(cx);
     }
 
@@ -6904,13 +6914,13 @@ fn rtl_grid_lines(name: &str, avail: Pixels, window: &Window) -> Vec<String> {
 /// `text` as it is when it fits in `avail`, else shortened at its end (in reading order) to what fits with "…" after it.
 /// For off-screen checks (tools/TESTING.md): `LEAF_CHECK_SELECT="a|b|c"` selects these names in the first list the process makes,
 /// so a capture shows a selection without a click. Read once; every later list starts with nothing selected.
-fn check_select() -> Option<(Vec<String>, Instant)> {
+fn check_select() -> Option<(Vec<String>, Instant, Vec<Arc<str>>)> {
     static TAKEN: AtomicBool = AtomicBool::new(false);
     if TAKEN.swap(true, Ordering::Relaxed) {
         return None;
     }
     let names: Vec<String> = std::env::var("LEAF_CHECK_SELECT").ok()?.split('|').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
-    (!names.is_empty()).then(|| (names, Instant::now() + Duration::from_secs(20)))
+    (!names.is_empty()).then(|| (names, Instant::now() + Duration::from_secs(20), Vec::new()))
 }
 
 /// Windows' "00:01:08" as the badge's "1:08" (hours only when there are any: "1:02:03").
