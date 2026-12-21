@@ -3960,7 +3960,7 @@ impl Workspace {
             }))
             // Move (the mockups' name for cut): the items wait greyed until they are pasted where they go; Paste is under "More"
             .children(on("cut").then(|| {
-                cmd("cb-cut", L::Scissors, Some("Move"), "Move: cut, then paste where it goes  (Ctrl+X)", writable_sel, cx, |this, w, cx| {
+                cmd("cb-cut", L::Scissors, Some("Cut"), "Cut  (Ctrl+X)", writable_sel, cx, |this, w, cx| {
                     this.with_tab(cx, |v, cx| v.copy_to_clipboard(leaf_sys::fileops::Transfer::Move, w, cx))
                 })
             }))
