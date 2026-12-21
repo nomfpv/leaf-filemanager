@@ -1078,7 +1078,7 @@ impl FolderView {
     }
 
     /// Starts an OLE drag of the selection (to Explorer, the desktop, another tab…).
-    pub fn start_drag_out(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+    pub fn start_drag_out(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let items = self.selection_paths();
         // Members of an archive: Windows' own ZIP folder would hand them over as virtual files, which our windows (and many programs)
         // cannot take, so a drop on the sidebar did nothing. Up to a size they are extracted first and dragged as real files, as WinRAR
@@ -1086,7 +1086,7 @@ impl FolderView {
         if items.iter().any(|p| crate::archive_view::split(p).is_some() && !p.exists()) {
             let bytes: u64 = self.selected.iter().filter_map(|&i| self.entries.get(i as usize)).map(|e| e.size).sum();
             if bytes <= DRAG_EXTRACT_MAX {
-                drag_archive_items_out(items);
+                drag_archive_items_out(items, cx);
                 return;
             }
         }
@@ -1144,23 +1144,25 @@ fn paste_as_file(what: Pasted, dir: PathBuf, view: WeakEntity<FolderView>, cx: &
     .detach();
 }
 
-pub(crate) fn drag_archive_items_out(items: Vec<PathBuf>) {
+pub(crate) fn drag_archive_items_out(items: Vec<PathBuf>, cx: &mut App) {
     let ui_thread = leaf_sys::input::current_thread_id();
     leaf_sys::input::release_capture();
-    std::thread::spawn(move || {
-        let real = match crate::archive_view::extract_items(&items, &|| false, &mut |_| {}) {
-            Ok(r) => r,
-            Err(e) => {
-                log::warn!("drag: could not extract from the archive: {e:#}");
-                return;
-            }
-        };
+    let work = cx.background_spawn(async move {
+        let real = crate::archive_view::extract_items(&items, &|| false, &mut |_| {})?;
         leaf_sys::sta::run(move |owner| {
             if let Err(e) = leaf_sys::dnd::drag_out_copy_only(owner, ui_thread, &real) {
                 log::warn!("drag: {e:#}");
             }
         });
+        anyhow::Ok(())
     });
+    cx.spawn(async move |cx| {
+        // a damaged member, a wrong password, a full disk: said in the Status Center, as "Open" does
+        if let Err(e) = work.await {
+            let _ = cx.update(|cx| crate::status_center::start(cx, t!("Dragging from the archive").to_string(), move |_| Err(e)));
+        }
+    })
+    .detach();
 }
 
 /// An OLE drag of `items` out of the window (the selection, or a recent item of the Home page).
