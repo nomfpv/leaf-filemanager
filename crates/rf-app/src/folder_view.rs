@@ -1015,13 +1015,22 @@ impl FolderView {
             _ => {}
         }
         self.history.navigate(to);
+        self.forget_pending_selection();
         self.filter.query.clear();
         self.load(cx);
+    }
+
+    /// Leaving a folder: a rename box that waits for its new item, and pasted files still to be selected, stay behind.
+    fn forget_pending_selection(&mut self) {
+        self.rename_after_load = false;
+        self.pending_rename = false;
+        self.reselect_many = None;
     }
 
     pub fn back(&mut self, cx: &mut Context<Self>) {
         let from = self.location().clone();
         if self.history.back().is_some() {
+            self.forget_pending_selection();
             self.select_where_i_came_from(&from, cx);
             self.filter.query.clear();
             self.load(cx);
@@ -1041,6 +1050,7 @@ impl FolderView {
 
     pub fn forward(&mut self, cx: &mut Context<Self>) {
         if self.history.forward().is_some() {
+            self.forget_pending_selection();
             self.filter.query.clear();
             self.load(cx);
         }
@@ -1051,6 +1061,7 @@ impl FolderView {
         let from = self.location().clone();
         let moved = if back { self.history.back_n(n) } else { self.history.forward_n(n) };
         if moved {
+            self.forget_pending_selection();
             if back {
                 self.select_where_i_came_from(&from, cx);
             }
