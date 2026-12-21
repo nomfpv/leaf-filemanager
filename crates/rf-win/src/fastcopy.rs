@@ -787,14 +787,18 @@ pub fn copy(sources: &[PathBuf], dest_dir: &Path, tracker: &Tracker, threads: us
     out
 }
 
+/// Whether [`transfer`] does this with our engine, which waits while paused (the shell's does not).
+pub fn own_engine(sources: &[PathBuf], dest_dir: &Path) -> bool {
+    // pasting where the items already are ("x - Copy"), and anything not on a plain file system
+    // path: the shell's way
+    !sources.iter().all(|s| s.parent() == Some(dest_dir)) && local_fs(dest_dir) && sources.iter().all(|s| local_fs(s))
+}
+
 /// Copy or move with our engine where it can, the shell engine for the rest. Returns like
 /// `fileops::transfer_tracked`; undo pairs land in `tracker.results`. A verification failure
 /// is an `Err` (the copies stay).
 pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
-    // pasting where the items already are ("x - Copy"), and anything not on a plain file
-    // system path: the shell's way
-    let same_dir = sources.iter().all(|s| s.parent() == Some(dest_dir));
-    if same_dir || !local_fs(dest_dir) || !sources.iter().all(|s| local_fs(s)) {
+    if !own_engine(sources, dest_dir) {
         if tracker.own_engine_only {
             anyhow::bail!("{}", OWN_ONLY);
         }

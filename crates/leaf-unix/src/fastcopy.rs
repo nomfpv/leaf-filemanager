@@ -1086,6 +1086,11 @@ fn copy_new(job: &mut Job, kind_of_job: Transfer, src: &Path, sm: &std::fs::Meta
     Ok(())
 }
 
+/// Whether [`transfer`] does this with our engine, which waits while paused: here it always does (rf-win may hand it to the shell).
+pub fn own_engine(_sources: &[PathBuf], _dest_dir: &Path) -> bool {
+    true
+}
+
 /// Copy or move with our own engine. Conflicts are asked once, as one list, through `Tracker.ask` (`None` from it cancels before
 /// anything is changed; without it, both are kept). `Ok(true)` when everything was done, `Ok(false)` after a cancel, an error naming
 /// what failed or was skipped (the rest is done).
