@@ -279,6 +279,7 @@ pub fn open_main_window_made(
         leaf_sys::handover::trace("open window: failed");
         return false;
     }
+    settings::show_problems(cx);
     true
 }
 
@@ -804,7 +805,11 @@ pub fn run_with(ext: ext::Extensions) {
         // the questions of server connections (host key, passphrase, password) become dialogs
         remote::init_ui(cx);
         actions::bind(cx);
-        actions::bind_user(cx);
+        // (a shortcut of the file that cannot be bound stays in the file and is named)
+        let unused = actions::bind_user(cx);
+        if !unused.is_empty() {
+            settings::tell(format!("{}\n\n{}", crate::t!("These shortcuts in the settings file could not be used:"), unused.join("\n")));
+        }
         features_page::init(cx);
         guide_page::init(cx);
         setup::init(cx);

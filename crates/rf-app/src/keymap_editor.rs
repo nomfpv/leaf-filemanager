@@ -2,17 +2,62 @@
 //!
 //! Capturing uses a keystroke interceptor, so the pressed keys never reach their current action
 //! (pressing Ctrl+N while recording does not open a window). Escape cancels. The new binding is
-//! stored in `settings.toml` → `[keybindings]` and bound immediately; bindings are additive, so
-//! the previous keys keep working until restart after a reset.
+//! stored in `settings.toml` → `[keybindings]`, and the user's bindings are made anew at once
+//! (`actions::rebind_user`). Recording ends when the page, the window or the focus is left.
 
 use gpui_kit::*;
 
 /// The command (short action name, e.g. "NewFolder") waiting for keys and when recording started (a forgotten capture expires).
 #[derive(Default)]
-pub struct KeyCapture(pub Option<(String, std::time::Instant)>);
+pub struct KeyCapture(pub Option<(String, std::time::Instant)>, Option<Place>, bool);
 impl Global for KeyCapture {}
 
+/// Where recording was started: the window and the settings page.
+#[derive(Clone, Copy, PartialEq)]
+struct Place {
+    window: AnyWindowHandle,
+    page: crate::settings_view::Page,
+}
+
+/// Whether the recording goes on: only where it was started, with that window in front.
+fn goes_on<P: PartialEq>(started_at: &P, now: Option<P>, age: std::time::Duration) -> bool {
+    age <= std::time::Duration::from_secs(15) && now.as_ref() == Some(started_at)
+}
+
+/// Where the user is now, as far as recording cares; `None`: not on a settings page of an active window.
+fn place_now(window: AnyWindowHandle, active: bool, cx: &App) -> Option<Place> {
+    let shown = active && crate::workspace::shows_settings(window, cx);
+    shown.then(|| Place { window, page: crate::settings_view::current_page(cx) })
+}
+
+/// Whether the last key pressed while recording was refused (a key that needs a modifier).
+pub fn refused(cx: &App) -> bool {
+    cx.try_global::<KeyCapture>().is_some_and(|c| c.0.is_some() && c.2)
+}
+
+/// Why a key was refused.
+pub fn refusal() -> &'static str {
+    crate::t!("That key alone would be taken away from typing. Hold Ctrl, Alt or Win with it, or use a function key (F1 to F24).")
+}
+
+/// Ends a recording without a new shortcut; the quick search's own shortcut comes back.
+pub fn cancel(cx: &mut App) {
+    let Some((action, _)) = cx.try_global::<KeyCapture>().and_then(|c| c.0.clone()) else { return };
+    cx.set_global(KeyCapture::default());
+    if action == crate::quick_search::CAPTURE_ACTION {
+        crate::quick_search::resync(cx);
+    }
+    cx.refresh_windows();
+}
+
 const MODIFIER_KEYS: [&str; 6] = ["control", "shift", "alt", "platform", "function", ""];
+
+/// A global shortcut needs a modifier (Shift alone only makes a capital) or a function key: a bare letter would be taken from
+/// text boxes and from type-to-find.
+fn may_be_global(k: &Keystroke) -> bool {
+    let m = &k.modifiers;
+    m.control || m.alt || m.platform || k.key.strip_prefix('f').is_some_and(|n| n.parse::<u8>().is_ok())
+}
 
 /// GPUI keystroke string (`ctrl-shift-k`) from a keystroke, or `None` for a modifier-only press.
 fn keys_of(k: &Keystroke) -> Option<String> {
@@ -64,98 +109,75 @@ pub fn pretty(keys: &str) -> String {
 pub fn init(cx: &mut App) {
     cx.set_global(KeyCapture::default());
     cx.intercept_keystrokes(|ev, window, cx| {
-        let Some((action, started)) = cx.global::<KeyCapture>().0.clone() else { return };
-        let quick_search = action == crate::quick_search::CAPTURE_ACTION;
-        if started.elapsed() > std::time::Duration::from_secs(15) {
-            // left Settings without pressing anything: give the keyboard back
-            cx.global_mut::<KeyCapture>().0 = None;
-            if quick_search {
-                crate::quick_search::resync(cx);
-            }
+        let c = cx.global::<KeyCapture>();
+        let (Some((action, started)), Some(at)) = (c.0.clone(), c.1) else { return };
+        // left the page or the window since: the key is for what is on screen now
+        if !goes_on(&at, place_now(window.window_handle(), window.is_window_active(), cx), started.elapsed()) {
+            cancel(cx);
             return;
         }
         cx.stop_propagation();
         if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
-            cx.global_mut::<KeyCapture>().0 = None;
-            if quick_search {
-                crate::quick_search::resync(cx);
-            }
-            window.refresh();
+            cancel(cx);
             return;
         }
         let Some(keys) = keys_of(&ev.keystroke) else { return };
-        cx.global_mut::<KeyCapture>().0 = None;
-        if quick_search {
+        if !may_be_global(&ev.keystroke) {
+            cx.global_mut::<KeyCapture>().2 = true;
+            window.refresh();
+            return;
+        }
+        cx.set_global(KeyCapture::default());
+        if action == crate::quick_search::CAPTURE_ACTION {
             // the quick search's global shortcut: a setting, not an action binding
             crate::settings::update(cx, |s| s.quick_search_keys = keys.clone());
             crate::quick_search::resync(cx);
             window.refresh();
             return;
         }
-        // the keys the command had until now stop working at once: its defaults and an earlier custom key of this session
-        let mut off: Vec<KeyBinding> = crate::registry::unbind_defaults(&action, &keys);
-        let earlier: Vec<String> =
-            cx.global::<crate::settings::Settings>().keybindings.iter().filter(|(k, a)| **a == action && !k.eq_ignore_ascii_case(&keys)).map(|(k, _)| k.clone()).collect();
-        if !action.starts_with(crate::custom_actions::ID_PREFIX) {
-            for k in &earlier {
-                if let Ok(b) = KeyBinding::load(k, Box::new(NoAction), None, false, None, cx) {
-                    off.push(b);
-                }
-            }
-            cx.bind_keys(off);
-        }
         crate::settings::update(cx, |s| {
             // one custom shortcut per command: replace an earlier one
             s.keybindings.retain(|_, a| *a != action);
             s.keybindings.insert(keys.clone(), action.clone());
         });
-        // bind just the new key (re-binding the whole map would stack duplicates)
-        if let Some(name) = action.strip_prefix(crate::custom_actions::ID_PREFIX) {
-            // one of the user's own actions (actions.toml): its earlier keys stop working at once (see RunCustomAction::keys)
-            match crate::custom_actions::binding(name, &keys) {
-                Some(b) => cx.bind_keys([b]),
-                None => log::warn!("keybinding {keys:?}: not a key"),
-            }
-        } else {
-            match cx.build_action(&format!("leaf::{action}"), None) {
-                Ok(a) => match KeyBinding::load(&keys, a, None, false, None, cx) {
-                    Ok(b) => cx.bind_keys([b]),
-                    Err(e) => log::warn!("keybinding {keys:?}: {e}"),
-                },
-                Err(e) => log::warn!("keybinding action {action:?}: {e}"),
-            }
-        }
+        crate::actions::rebind_user(cx);
         window.refresh();
     })
     .detach();
 }
 
-pub fn start(action: String, cx: &mut App) {
-    let quick_search = action == crate::quick_search::CAPTURE_ACTION;
+pub fn start(action: String, window: &Window, cx: &mut App) {
     // recording the quick search's shortcut was given up for another command: it comes back
-    if !quick_search && capturing(cx).as_deref() == Some(crate::quick_search::CAPTURE_ACTION) {
-        crate::quick_search::resync(cx);
-    }
+    cancel(cx);
+    let quick_search = action == crate::quick_search::CAPTURE_ACTION;
     let started = std::time::Instant::now();
     if quick_search {
         // the current global shortcut would swallow the keys being recorded
         crate::quick_search::release_for_capture();
-        // left without pressing anything (the window closed, another app came up): the
-        // shortcut comes back by itself, it would otherwise stay off until a key reaches us
-        cx.spawn(async move |cx| {
-            cx.background_executor().timer(std::time::Duration::from_secs(16)).await;
-            cx.update(|cx| {
-                let still = cx.global::<KeyCapture>().0.as_ref().is_some_and(|(a, t)| a == crate::quick_search::CAPTURE_ACTION && *t == started);
-                if still {
-                    cx.global_mut::<KeyCapture>().0 = None;
-                    crate::quick_search::resync(cx);
-                    cx.refresh_windows();
-                }
-            });
-        })
-        .detach();
     }
-    cx.global_mut::<KeyCapture>().0 = Some((action, started));
+    let at = Place { window: window.window_handle(), page: crate::settings_view::current_page(cx) };
+    cx.set_global(KeyCapture(Some((action, started)), Some(at), false));
+    // while it records, look whether the user is still there: leaving ends it even when no key follows
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
+            let ours = cx.update(|cx| {
+                if cx.global::<KeyCapture>().0.as_ref().is_none_or(|(_, t)| *t != started) {
+                    return false;
+                }
+                let active = at.window.update(cx, |_, window, _| window.is_window_active()).unwrap_or(false);
+                let on = goes_on(&at, place_now(at.window, active, cx), started.elapsed());
+                if !on {
+                    cancel(cx);
+                }
+                on
+            });
+            if !ours {
+                break;
+            }
+        }
+    })
+    .detach();
 }
 
 pub fn capturing(cx: &App) -> Option<String> {
@@ -218,6 +240,19 @@ pub fn reset(action: &str, cx: &mut App) {
     crate::settings::update(cx, |s| {
         s.keybindings.retain(|_, a| *a != action && a.strip_prefix("leaf::") != Some(action.as_str()))
     });
+    crate::actions::rebind_user(cx);
+}
+
+/// The user's shortcuts as the menus and the palette read them, where there is no `App` at hand (kept by
+/// `Settings::apply_side_effects`).
+static USER_KEYS: std::sync::RwLock<std::collections::BTreeMap<String, String>> = std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+pub fn set_user_keys(map: &std::collections::BTreeMap<String, String>) {
+    *USER_KEYS.write().unwrap_or_else(|e| e.into_inner()) = map.clone();
+}
+
+pub fn user_keys() -> std::sync::RwLockReadGuard<'static, std::collections::BTreeMap<String, String>> {
+    USER_KEYS.read().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -245,6 +280,24 @@ mod tests {
             _ => None,
         };
         assert!(super::conflicts(&entries, &moved).is_empty());
+    }
+
+    #[test]
+    fn recording_ends_when_the_user_leaves_and_a_bare_letter_is_no_shortcut() {
+        use std::time::Duration;
+        let a = Duration::from_secs(1);
+        assert!(super::goes_on(&(1, "shortcuts"), Some((1, "shortcuts")), a));
+        for now in [None, Some((2, "shortcuts")), Some((1, "look"))] {
+            assert!(!super::goes_on(&(1, "shortcuts"), now, a), "{now:?}");
+        }
+        assert!(!super::goes_on(&1, Some(1), Duration::from_secs(16)));
+        let k = |s: &'static str| super::may_be_global(&gpui_kit::Keystroke::parse(s).unwrap());
+        for ok in ["ctrl-j", "alt-a", "win-e", "f2", "shift-f6"] {
+            assert!(k(ok), "{ok}");
+        }
+        for no in ["a", "f", "shift-a", "space", "delete", "enter"] {
+            assert!(!k(no), "{no}");
+        }
     }
 
     #[test]

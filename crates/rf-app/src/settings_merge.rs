@@ -18,16 +18,16 @@
 //! TWO WRITERS: different keys, both survive. The same key: the one that saves last wins, as it must. A key in a nested table
 //! (`[columns]`, `[keybindings]` ...): the same, per key of the nested table.
 //!
-//! A FILE THAT CANNOT BE UNDERSTOOD when this process has changes to save: it is set aside (`settings.toml.bozuk-<time>`, the same as
-//! at start-up) and the whole of this process's settings are written, so the user's changes are not lost and the broken file is kept
-//! for repair. A file that cannot be READ right now (locked by another program): nothing is written and the baseline stays, so that the
+//! A FILE THAT CANNOT BE UNDERSTOOD (an empty one included) when this process has changes to save: a copy of it is kept beside it
+//! (`settings.toml.corrupt-<time>`, the same as at start-up) and only then is it replaced by the whole of this process's settings, so
+//! the user's changes are not lost and the broken file is kept for repair. When the copy cannot be made, nothing is written. A file that cannot be READ right now (locked by another program): nothing is written and the baseline stays, so that the
 //! next save of this process carries the same changes; a save at exit has no next one, which is the price of not overwriting a file
 //! that could not be looked at. A file that is missing: the whole of this process's settings are written.
 //!
 //! This file is the pure rule ([`plan`], tested on tables) and the small amount of file work around it ([`save_with`], tested on temp
 //! files with several threads).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use toml::{Table, Value};
 
@@ -156,6 +156,8 @@ pub enum Saved {
 /// Reads the file at `path`.
 pub fn read_state(path: &Path) -> FileState {
     match rf_core::read_config(path) {
+        // (a save never leaves an empty file: one is a write cut off, not "all defaults")
+        Ok(text) if text.trim_start_matches('\u{feff}').trim().is_empty() => FileState::Broken,
         Ok(text) => match toml::from_str::<Table>(text.trim_start_matches('\u{feff}')) {
             Ok(t) => FileState::Table(t),
             Err(e) => {
@@ -171,6 +173,26 @@ pub fn read_state(path: &Path) -> FileState {
             FileState::Unreadable
         }
     }
+}
+
+/// Keeps the file as it is now beside it, as `<name>.corrupt-<time>`, and leaves it where it is. The same content kept before is not
+/// kept twice (every start until the user repairs it comes by here).
+pub fn keep_copy(path: &Path) -> std::io::Result<PathBuf> {
+    let now = std::fs::read(path)?;
+    let mut prefix = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    prefix.push(".corrupt-");
+    let prefix = prefix.to_string_lossy().into_owned();
+    if let Some(dir) = path.parent() {
+        for e in std::fs::read_dir(dir)?.flatten() {
+            if e.file_name().to_string_lossy().starts_with(&prefix) && std::fs::read(e.path()).is_ok_and(|b| b == now) {
+                return Ok(e.path());
+            }
+        }
+    }
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let copy = path.with_file_name(format!("{prefix}{ms}"));
+    std::fs::write(&copy, now)?;
+    Ok(copy)
 }
 
 /// Saves `mine` into the file at `path` by the rule above. Under a lock that all processes of the session share.
@@ -195,8 +217,11 @@ pub fn save_with(path: &Path, baseline: &Table, mine: &Table) -> Saved {
         }
     };
     if replaced {
-        log::warn!("settings: the file cannot be understood; it is set aside and this process's settings are written");
-        rf_core::backup_corrupt(path);
+        log::warn!("settings: the file cannot be understood; a copy is kept and this process's settings are written");
+        if let Err(e) = keep_copy(path) {
+            log::warn!("settings save: the broken file could not be kept ({e}); nothing was written");
+            return Saved::Failed;
+        }
     }
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -429,5 +454,20 @@ mod tests {
             assert_eq!(end.get(&format!("k{i}")), Some(&Value::Integer(25)), "writer {i}'s last value");
         }
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn an_empty_or_half_written_file_is_broken_and_copied_before_anything_is_written() {
+        for (name, text) in [("empty", ""), ("half", "a = 1\nb = \"hal")] {
+            let p = scratch(name);
+            std::fs::write(&p, text).unwrap();
+            assert!(matches!(read_state(&p), FileState::Broken), "{name}");
+            // the copy of the start-up and the one of a later save are the same file
+            let copy = keep_copy(&p).unwrap();
+            assert_eq!(save_with(&p, &table("a = 1\n"), &table("a = 2\n")), Saved::ReplacedBroken);
+            assert_eq!(std::fs::read_to_string(&copy).unwrap(), text, "{name}: what the user had is kept");
+            assert_eq!(std::fs::read_dir(p.parent().unwrap()).unwrap().count(), 2, "{name}: one copy, one file");
+            let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        }
     }
 }

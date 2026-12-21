@@ -244,10 +244,9 @@ fn build_page(page: Page, p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyEle
         Page::Advanced => {
             let mut v = advanced(p, s, cx);
             v.push(section(p, t!("Developer tools")));
-            // (the developer-tools module off: one line with a "Turn on" button)
-            if crate::modules::enabled_in(s, crate::modules::Module::Dev) {
-                v.extend(dev(p, s, cx));
-            } else {
+            v.extend(dev(p, s, cx));
+            // (the developer-tools module off: its own cards are left out above, and one line has the "Turn on" button)
+            if !crate::modules::enabled_in(s, crate::modules::Module::Dev) {
                 v.push(crate::setup::off_card(p, crate::modules::Module::Dev));
             }
             v
@@ -288,9 +287,19 @@ fn agents_only(s: &Settings, card: AnyElement) -> AnyElement {
     if crate::modules::enabled_in(s, crate::modules::Module::Agents) { card } else { div().h_0().mt(px(-8.)).into_any_element() }
 }
 
+/// A card of the developer-tools module: gone while it is off (the one "Turn on" line is under the section).
+fn dev_only(s: &Settings, card: AnyElement) -> AnyElement {
+    if crate::modules::enabled_in(s, crate::modules::Module::Dev) { card } else { div().h_0().mt(px(-8.)).into_any_element() }
+}
+
 /// A card of a module: itself when the module is on, else its one line with the "Turn on" button.
 fn gated(p: &Palette, s: &Settings, m: crate::modules::Module, card: AnyElement) -> AnyElement {
     if crate::modules::enabled_in(s, m) { card } else { crate::setup::off_card(p, m) }
+}
+
+/// The page Settings shows.
+pub(crate) fn current_page(cx: &App) -> Page {
+    cx.try_global::<Ui>().map_or(Page::General, |u| u.page)
 }
 
 pub fn open_page(page: Page, cx: &mut App) {
@@ -704,6 +713,8 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     h_flex()
         .size_full()
         .relative()
+        // a click anywhere ends a shortcut recording (a click on a shortcut then starts its own)
+        .capture_any_mouse_down(|_, _, cx| crate::keymap_editor::cancel(cx))
         // (the pane's own width, measured at paint: when it crosses the limit the pane is drawn again with the other form of the list)
         .child(
             canvas(
@@ -763,6 +774,7 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
     let waiting = crate::keymap_editor::capturing(cx).as_deref() == Some(capture);
     let shown: SharedString = if waiting { t!("Press keys…").into() } else { crate::keymap_editor::pretty(&s.quick_search_keys).into() };
     let keys_desc = match crate::quick_search::problem() {
+        _ if waiting && crate::keymap_editor::refused(cx) => crate::keymap_editor::refusal(),
         _ if !cfg!(any(windows, target_os = "linux")) => t!("A shortcut from anywhere is not available on this system"),
         Some(leaf_sys::hotkey::HotkeyError::Unavailable) if s.quick_search => t!("This desktop offers no global shortcuts to apps (the GlobalShortcuts portal is missing)"),
         Some(leaf_sys::hotkey::HotkeyError::Taken) if s.quick_search => t!("Another app uses this shortcut (a launcher, an assistant…): choose another one"),
@@ -784,7 +796,7 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
         .when(waiting, |d| d.bg(p.selection))
         .child(shown)
         .on_click(move |_, window, cx| {
-            crate::keymap_editor::start(capture.to_string(), cx);
+            crate::keymap_editor::start(capture.to_string(), window, cx);
             window.refresh();
         })
         .into_any_element();
@@ -898,11 +910,15 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 &pp,
                 t!("Specific pages"),
                 Some(t!("Opens when \"Open specific pages\" is selected.")),
-                button("sp-use", &pp, t!("Use currently open tabs"), |_, cx| {
-                    settings::update(cx, |s| {
-                        s.startup_pages = s.session_tabs.clone();
-                        s.startup = StartupPref::Pages;
-                    })
+                button("sp-use", &pp, t!("Use currently open tabs"), |window, cx| {
+                    // (not the session as saved: it has this settings page, as Home, where the folder was)
+                    let tabs = crate::workspace::open_folders(window.window_handle(), cx);
+                    if !tabs.is_empty() {
+                        settings::update(cx, |s| {
+                            s.startup_pages = tabs;
+                            s.startup = StartupPref::Pages;
+                        })
+                    }
                 }),
             ));
             rows
@@ -1209,6 +1225,11 @@ fn themes_folder_card(p: &Palette) -> AnyElement {
     let dir = theme::data::user_dir();
     let shown = dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
     let desc = format!("Your own themes are .toml files in {shown}. A theme lists only what it changes; the rest comes from its base theme (see docs/themes.md).");
+    // a file that could not be used, or a part of one: said here, where the theme is missed
+    let problems = theme::data::problems();
+    let list = v_flex().pl(px(56.)).pr_4().pb_3().gap_2().children(
+        problems.iter().map(|(file, why)| div().text_xs().text_color(p.danger).child(format!("{file}: {why}"))),
+    );
     shell(p)
         .child(card_body(
             p,
@@ -1229,6 +1250,7 @@ fn themes_folder_card(p: &Palette) -> AnyElement {
                 }
             })),
         ))
+        .when(!problems.is_empty(), |d| d.child(list))
         .into_any_element()
 }
 
@@ -1353,6 +1375,7 @@ fn backdrop_card(p: &Palette, s: &Settings) -> AnyElement {
     };
     // (with materials the list shows the setting itself, "Theme default" included; without, the one material in use)
     let shown = if materials { s.backdrop } else { s.backdrop_in_use() };
+    let choices: Vec<_> = choices.into_iter().filter(|(v, _)| *v != BackdropPref::Glass || crate::settings::glass_available()).collect();
     let control = dropdown("backdrop", p, shown, choices, |s, v| s.backdrop = v);
     let mut notes: Vec<String> = Vec::new();
     if !crate::settings::materials_available() && s.backdrop_in_use() != BackdropPref::Solid {
@@ -2053,7 +2076,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     sub(&pp, crate::i18n::t(w.title), None, switch(SharedString::from(format!("hm-{id}")), &pp, on, move |_, cx| settings::update(cx, |s| crate::home::set_shown(s, id, !on))))
                 })
                 .collect();
-            rows.push(sub(&pp, t!("Default widgets"), None, button("home-reset-settings", &pp, t!("Reset"), |_, cx| settings::update(cx, crate::home::reset))));
+            rows.push(sub(&pp, t!("Default widgets"), None, button("home-reset-settings", &pp, t!("Reset"), |_, cx| crate::home::ask_reset(cx))));
             rows
         },
         cx,
@@ -2510,7 +2533,7 @@ fn actions(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 .hover(|s| s.bg(p.pressed))
                 .when(waiting, |d| d.bg(p.selection))
                 .on_click(move |_, window, cx| {
-                    crate::keymap_editor::start(act.clone(), cx);
+                    crate::keymap_editor::start(act.clone(), window, cx);
                     window.refresh();
                 })
                 .child(crate::i18n::t(label))
@@ -2574,7 +2597,14 @@ fn actions(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 p,
                 L::Keyboard,
                 t!("Keyboard shortcuts").into(),
-                Some(t!("To change a shortcut, click a command and press the new keys (Esc: cancel). ↺ restores the default.").into()),
+                Some(
+                    if crate::keymap_editor::refused(cx) {
+                        crate::keymap_editor::refusal()
+                    } else {
+                        t!("To change a shortcut, click a command and press the new keys (Esc: cancel). A shortcut needs Ctrl, Alt or Win, or is a function key. ↺ restores the default.")
+                    }
+                    .into(),
+                ),
                 None,
             ))
             .child(div().h(px(1.)).bg(p.divider))
@@ -2807,13 +2837,13 @@ fn dev(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             Some(t!("A small lock after the name of a file that looks like it holds a secret: .env, private keys, credentials, password stores. Copy as context never takes these in.")),
             sw("secret-marks", p, s.secret_marks, |s, v| s.secret_marks = v),
         ),
-        card(
+        dev_only(s, card(
             p,
             L::GitCompare,
             t!("Git marks after names"),
             Some(t!("Inside a git repository, a small letter after the name of what changed: M changed, A added, ? new and not tracked, U in conflict, D deleted, R renamed. Folders show it when something inside changed.")),
             sw("git-marks", p, s.git_marks, |s, v| s.git_marks = v),
-        ),
+        )),
         card(
             p,
             L::Hash,
@@ -2897,7 +2927,7 @@ fn dev(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             Some(t!("The status line adds the lines of the selected text files, the play time of audio and video and the pixels of pictures; a click on it shows the breakdown by type. Read in the background, with a limit for big selections.")),
             sw("selection-details", p, s.selection_details, |s, v| s.selection_details = v),
         ),
-        card(
+        dev_only(s, card(
             p,
             L::FileText,
             t!("Copy as context: biggest file"),
@@ -2909,8 +2939,8 @@ fn dev(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 [64u32, 128, 256, 512, 1024].into_iter().map(|k| (k, kb_text(k))).collect(),
                 |s, v| s.context_max_file_kb = v,
             ),
-        ),
-        card(
+        )),
+        dev_only(s, card(
             p,
             L::FileText,
             t!("Copy as context: most text"),
@@ -2922,8 +2952,8 @@ fn dev(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 [512u32, 1024, 2048, 4096, 8192].into_iter().map(|k| (k, kb_text(k))).collect(),
                 |s, v| s.context_max_total_kb = v,
             ),
-        ),
-        card(
+        )),
+        dev_only(s, card(
             p,
             L::FolderClock,
             t!("Checkpoints to keep"),
@@ -2935,8 +2965,8 @@ fn dev(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 [5u32, 10, 20, 50, 100].into_iter().map(|n| (n, n.to_string())).collect(),
                 |s, v| s.checkpoint_keep = v,
             ),
-        ),
-        card(
+        )),
+        dev_only(s, card(
             p,
             L::FolderClock,
             t!("Checkpoint size limit"),
@@ -2948,7 +2978,7 @@ fn dev(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 [256u32, 512, 1024, 2048, 4096, 8192, 16384].into_iter().map(|m| (m, if m >= 1024 { format!("{} GB", m / 1024) } else { format!("{m} MB") })).collect(),
                 |s, v| s.checkpoint_cap_mb = v,
             ),
-        ),
+        )),
     ]);
     cards
 }
@@ -3025,6 +3055,7 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 if let Some(exe) = crate::look::ipc::exe() {
                     if let Err(e) = leaf_sys::dialogs::set_start_with_windows_as("leaf-look", &exe, &["--background"], !on) {
                         log::warn!("Preview start with Windows: {e}");
+                        settings::tell(format!("{}\n\n{e}", t!("Opening at sign-in could not be changed.")));
                     }
                 }
                 crate::look::ipc::send(crate::look::ipc::Msg::Wake, true);
@@ -3089,7 +3120,7 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 "look-imgtheme",
                 p,
                 l.look_image_theme,
-                vec![(LookImageTheme::Dark, t!("Dark").into()), (LookImageTheme::Light, t!("On").into())],
+                vec![(LookImageTheme::Dark, t!("Dark").into()), (LookImageTheme::Light, t!("Light").into())],
                 |s, v| s.look_image_theme = v,
             ),
         ),
@@ -3223,6 +3254,7 @@ pub(crate) fn set_default_file_manager(on: bool, refused: bool) {
     std::thread::spawn(move || {
         if let Err(e) = apply_default_file_manager(on) {
             log::warn!("default file manager: {e:#}");
+            settings::tell(format!("{}\n\n{e:#}", t!("The default file manager could not be changed.")));
         }
     });
 }
@@ -3318,7 +3350,8 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
     let mut out = vec![
         link_row(p, "export", L::Upload, t!("Export settings"), None, |window, cx| pick_into(window, cx, t!("Export settings"), PickTarget::Export)),
         link_row(p, "import", L::Download, t!("Import settings"), None, |window, cx| pick_into(window, cx, t!("Import settings"), PickTarget::Import)),
-        link_row(p, "edit-file", L::FilePen, t!("Edit settings file"), Some(t!("settings.toml opens in a text editor")), |_, _| {
+        link_row(p, "edit-file", L::FilePen, t!("Edit settings file"), Some(t!("settings.toml opens in a text editor. What you save there is taken over at once; a few things need a restart.")), |_, cx| {
+            settings::watch_file(cx);
             if let Some(path) = settings::path() {
                 std::thread::spawn(move || {
                     #[cfg(windows)]
@@ -3338,6 +3371,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
                 if let Ok(exe) = std::env::current_exe() {
                     if let Err(e) = leaf_sys::dialogs::set_start_with_windows(&exe, !start_on) {
                         log::warn!("start with Windows: {e}");
+                        settings::tell(format!("{}\n\n{e}", t!("Opening at sign-in could not be changed.")));
                     }
                 }
                 window.refresh();
@@ -3807,8 +3841,13 @@ fn about_base(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             if let Some(d) = settings::app_dir() {
                 std::thread::spawn(move || {
                     // the real Explorer, past our own folder verb (which would open it here again)
+                    #[cfg(windows)]
                     if !leaf_sys::default_fm::open_in_explorer(&d.to_string_lossy()) {
                         let _ = std::process::Command::new("explorer.exe").arg(d).spawn();
+                    }
+                    #[cfg(not(windows))]
+                    if let Err(e) = leaf_sys::shell::open(&d) {
+                        log::warn!("settings folder: {e:#}");
                     }
                 });
             }
@@ -3867,6 +3906,7 @@ enum PickTarget {
     Ide,
     Export,
     Import,
+    IndexExclude,
 }
 
 /// Runs a Windows file dialog on the shell thread and applies the result.
@@ -3887,6 +3927,7 @@ fn pick_into(window: &mut Window, cx: &mut App, title: &str, target: PickTarget)
         PickTarget::Ide => 1,
         PickTarget::Export => 2,
         PickTarget::Import => 3,
+        PickTarget::IndexExclude => 4,
     };
     leaf_sys::sta::run(move |owner| {
         use leaf_sys::dialogs::{Pick, pick};
@@ -3897,6 +3938,7 @@ fn pick_into(window: &mut Window, cx: &mut App, title: &str, target: PickTarget)
             0 => pick(owner, &title, Pick::File { filters: &f(&images) }),
             1 => pick(owner, &title, Pick::File { filters: &f(&exe) }),
             2 => pick(owner, &title, Pick::Save { filters: &f(&toml), default_name: "leaf-settings.toml" }),
+            4 => pick(owner, &title, Pick::Folder),
             _ => pick(owner, &title, Pick::File { filters: &f(&toml) }),
         };
         let _ = tx.send(r);
@@ -3906,6 +3948,14 @@ fn pick_into(window: &mut Window, cx: &mut App, title: &str, target: PickTarget)
         let _ = cx.update(|cx| match kind {
             0 => settings::update(cx, |s| s.background_image = Some(path)),
             1 => settings::update(cx, |s| s.ide_path = path.display().to_string()),
+            4 => {
+                let d = path.to_string_lossy().trim_end_matches('\\').to_string();
+                settings::update(cx, |s| {
+                    if !s.index_excluded.iter().any(|e| rf_core::pathkey::name_eq(e, &d)) {
+                        s.index_excluded.push(d);
+                    }
+                });
+            }
             2 => {
                 let live = toml::to_string_pretty(cx.global::<Settings>()).unwrap_or_default();
                 let _ = handle.update(cx, |_, window, cx| {
@@ -3914,10 +3964,10 @@ fn pick_into(window: &mut Window, cx: &mut App, title: &str, target: PickTarget)
                         let with_tags = rx.await.unwrap_or(false);
                         std::thread::spawn(move || {
                             let Some(dir) = settings::app_dir() else { return };
-                            let b = crate::settings_bundle::build(&dir, live, with_tags);
-                            if let Ok(text) = crate::settings_bundle::to_text(&b) {
-                                let _ = std::fs::write(&path, text);
-                            }
+                            settings::tell(match crate::settings_bundle::export(&dir, live, with_tags, &path) {
+                                Ok(()) => format!("{}\n\n{}", t!("Settings saved to:"), path.display()),
+                                Err(e) => format!("{}\n\n{}\n{e}", t!("The settings could not be exported."), path.display()),
+                            });
                         });
                     })
                     .detach();
@@ -3946,6 +3996,7 @@ fn pick_into(window: &mut Window, cx: &mut App, title: &str, target: PickTarget)
                                 let new = std::fs::read_to_string(dir.join("settings.toml")).ok().and_then(|t| Settings::parse_lenient_pub(t.trim_start_matches('\u{feff}')).ok());
                                 if let Some(new) = new {
                                     settings::update(cx, |s| *s = new);
+                                    crate::actions::rebind_user(cx);
                                 }
                                 crate::prompt::notice(t!("Import settings"), format!("{} {}", t!("Done. Old files:"), backup.display()), window, cx);
                             }
@@ -4034,15 +4085,7 @@ fn index_exclusions(p: &Palette, s: &Settings) -> AnyElement {
                         ))),
                 )
                 .child(button("idx-excl-add", p, t!("Add folder…"), |window, cx| {
-                    let owner = crate::platform::owner_of(window);
-                    if let Some(dir) = leaf_sys::dialogs::pick(owner, t!("Folder to leave out of the index"), leaf_sys::dialogs::Pick::Folder) {
-                        let d = dir.to_string_lossy().trim_end_matches('\\').to_string();
-                        settings::update(cx, |s| {
-                            if !s.index_excluded.iter().any(|e| rf_core::pathkey::name_eq(e, &d)) {
-                                s.index_excluded.push(d);
-                            }
-                        });
-                    }
+                    pick_into(window, cx, t!("Folder to leave out of the index"), PickTarget::IndexExclude)
                 })),
         )
         .when(!s.index_excluded.is_empty(), |d| d.child(div().h(px(1.)).bg(p.divider)).child(list))

@@ -1,6 +1,8 @@
 //! Persistent user settings (%APPDATA%\leaf\settings.toml) as a GPUI global.
 
 use std::path::PathBuf;
+
+use crate::t;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use gpui_kit::*;
@@ -1244,6 +1246,11 @@ pub fn main_window_only(b: BackdropPref) -> bool {
     matches!(b, BackdropPref::Acrylic | BackdropPref::Glass)
 }
 
+/// HyperGlass is drawn by the Windows engine only: elsewhere it is not offered, and a settings file that names it gets "Solid".
+pub fn glass_available() -> bool {
+    cfg!(windows)
+}
+
 /// Whether Windows gives windows a material (Mica, Mica Alt, Acrylic): from Windows 11 22H2 on (`leaf_sys::osver`, issue 24). Where it
 /// does not, every window is the "Solid" look and every popup paints itself: see `theme::window_material` and `theme::popup_fill`.
 /// `LEAF_NO_BACKDROP=1` answers "no" on any Windows, to look at that state on a developer's PC. Read once.
@@ -1275,53 +1282,85 @@ pub fn path() -> Option<PathBuf> {
 enum FileRead {
     /// There is no file (or no folder to keep one in): the defaults apply.
     Missing,
-    /// The file could not be read or understood.
-    Bad,
+    /// It is there and cannot be read now (locked, no permission).
+    Unreadable(String),
+    /// It was read and cannot be understood: empty, not UTF-8 or not TOML. `line` where the TOML parser stopped.
+    Broken { line: Option<usize> },
     Read(Box<Settings>),
 }
 
 impl Settings {
-    /// Reads the file. With `set_aside_bad` an unreadable or broken file is moved aside (so the next save does not overwrite what
-    /// the user may want to repair); a reader that is not the owner of the file leaves it where it is.
-    fn read_file(set_aside_bad: bool) -> FileRead {
-        let Some(p) = path() else { return FileRead::Missing };
-        let text = match rf_core::read_config(&p) {
+    /// Reads the file. It is never moved or written here: see `settings_merge.rs` for what a save does with a broken one.
+    fn read_file(p: &std::path::Path) -> FileRead {
+        let text = match rf_core::read_config(p) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FileRead::Missing,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return FileRead::Broken { line: None },
             Err(e) => {
-                // unreadable (not UTF-8, locked): keep it aside rather than overwrite it
                 log::warn!("settings: {e}");
-                if set_aside_bad {
-                    rf_core::backup_corrupt(&p);
-                }
-                return FileRead::Bad;
+                return FileRead::Unreadable(e.to_string());
             }
         };
-        match Self::parse_lenient(text.trim_start_matches('\u{feff}')) {
+        let text = text.trim_start_matches('\u{feff}');
+        if text.trim().is_empty() {
+            return FileRead::Broken { line: None };
+        }
+        match Self::parse_lenient(text) {
             Ok(s) => FileRead::Read(Box::new(s)),
             Err(e) => {
-                // a typo while hand-editing must not cost the user every setting:
-                // keep the file aside, start with defaults
                 log::warn!("settings: {e}");
-                if set_aside_bad {
-                    rf_core::backup_corrupt(&p);
-                }
-                FileRead::Bad
+                let line = e.span().map(|r| text.as_bytes()[..r.start.min(text.len())].iter().filter(|b| **b == b'\n').count() + 1);
+                FileRead::Broken { line }
             }
         }
     }
 
     pub fn load() -> Self {
-        let mut s = match Self::read_file(true) {
-            FileRead::Read(s) => *s,
-            FileRead::Missing | FileRead::Bad => Settings::default(),
-        };
+        let Loaded { settings: mut s, problem, hold } = path().map_or_else(Loaded::default, |p| Self::load_from(&p, std::time::Duration::from_secs(2)));
+        HOLD_SAVES.store(hold, Ordering::Relaxed);
+        if let Some(message) = problem {
+            tell(message);
+        }
         // what the file held, as a save would write it: the base of every later save's "what did THIS process change" (settings_merge.rs).
         // Taken before the migration, so a migrated value counts as this process's change and is written.
         *BASELINE.lock() = toml::Table::try_from(&s).ok();
         s.migrate();
         s.apply_side_effects();
         s
+    }
+
+    /// [`Settings::load`]'s reading of the file at `p`: what to run with, what to tell the user, and whether saving has to stop. A file
+    /// that cannot be read is tried again for `wait`. With a file that is there but gives nothing, the first-run setup stays away.
+    fn load_from(p: &std::path::Path, wait: std::time::Duration) -> Loaded {
+        let start = std::time::Instant::now();
+        let mut read = Self::read_file(p);
+        while matches!(read, FileRead::Unreadable(_)) && start.elapsed() < wait {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            read = Self::read_file(p);
+        }
+        let defaults = || Settings { setup_done: true, ..Settings::default() };
+        let file = p.display().to_string();
+        match read {
+            FileRead::Missing => Loaded::default(),
+            FileRead::Read(s) => Loaded { settings: *s, problem: None, hold: false },
+            FileRead::Unreadable(why) => Loaded {
+                settings: defaults(),
+                problem: Some(format!(
+                    "{}\n\n{file}\n{why}",
+                    t!("The settings file could not be read. leaf runs with its normal settings and saves nothing until it is started again.")
+                )),
+                hold: true,
+            },
+            FileRead::Broken { line } => {
+                let at = line.map(|n| format!("\n{}", t!("The mistake is in line {n}.").replace("{n}", &n.to_string()))).unwrap_or_default();
+                let head = t!("The settings file is damaged. leaf runs with its normal settings.");
+                let (message, hold) = match crate::settings_merge::keep_copy(p) {
+                    Ok(copy) => (format!("{head}{at}\n\n{}\n{}", t!("A copy of your file is kept here:"), copy.display()), false),
+                    Err(e) => (format!("{head}{at}\n\n{}\n{file}\n{e}", t!("No copy could be made, so leaf saves nothing until it is started again.")), true),
+                };
+                Loaded { settings: defaults(), problem: Some(message), hold }
+            }
+        }
     }
 
     /// For a process that only follows the file (the dock): the settings as the file has them now, brought up to date but with no
@@ -1335,10 +1374,10 @@ impl Settings {
     /// [`Settings::load_readonly`] and the file as it was read (in the table form a save produces, before the migration): for a process
     /// that REPLACES its settings with the reload and so also has to move its baseline to this table ([`Settings::follow_file`]).
     pub fn load_followed() -> Option<(Self, toml::Table)> {
-        let mut s = match Self::read_file(false) {
+        let mut s = match path().map_or(FileRead::Missing, |p| Self::read_file(&p)) {
             FileRead::Read(s) => *s,
             FileRead::Missing => Settings::default(),
-            FileRead::Bad => return None,
+            FileRead::Unreadable(_) | FileRead::Broken { .. } => return None,
         };
         let file = toml::Table::try_from(&s).unwrap_or_default();
         s.migrate();
@@ -1358,6 +1397,7 @@ impl Settings {
         match self.backdrop {
             BackdropPref::Theme if materials_available() => crate::theme::material_pref(),
             BackdropPref::Theme => BackdropPref::Solid,
+            BackdropPref::Glass if !glass_available() => BackdropPref::Solid,
             b => b,
         }
     }
@@ -1404,7 +1444,16 @@ impl Settings {
     /// TOML syntax error fails. Keys this build does not know (the cut dock / desktop / snip settings of older files) are ignored here
     /// and kept in the file by the save (see `settings_merge.rs`).
     fn parse_lenient(text: &str) -> Result<Settings, toml::de::Error> {
-        let table: toml::Table = toml::from_str(text)?;
+        let mut table: toml::Table = toml::from_str(text)?;
+        // one mistyped shortcut costs that shortcut, not all of them
+        if let Some(toml::Value::Table(keys)) = table.get_mut("keybindings") {
+            keys.retain(|k, v| {
+                if !v.is_str() {
+                    log::warn!("settings: ignoring the shortcut '{k}'");
+                }
+                v.is_str()
+            });
+        }
         let mut base = toml::Table::try_from(Settings::default()).unwrap_or_default();
         // a file that has no `setup_done` is older than the setup (or the user never finished it, which comes to the same): its owner
         // has no need of the first-run guide; only a start with no file at all (the defaults) shows it
@@ -1465,6 +1514,7 @@ impl Settings {
         crate::usage::set_enabled(self.count_usage);
         crate::xfer_history::set_enabled(self.record_transfers);
         crate::aliases::set(self.folder_aliases.clone());
+        crate::keymap_editor::set_user_keys(&self.keybindings);
         leaf_sys::openrules::set(self.open_rules.clone());
         leaf_sys::drives::set_hidden(leaf_sys::drives::mask_of_letters(&self.hidden_drives));
         // (a text that is no colour is no colour: Windows' accent)
@@ -1514,6 +1564,10 @@ impl Settings {
         // One writer at a time inside this process (saves come from several threads); other processes are kept apart by the file lock.
         static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
         let _one = LOCK.lock();
+        // (the file could not be read at start: what runs now is the defaults, and they must not replace it)
+        if HOLD_SAVES.load(Ordering::Relaxed) {
+            return;
+        }
         let Some(p) = path() else { return };
         let mine = match toml::Table::try_from(self) {
             Ok(t) => t,
@@ -1524,8 +1578,143 @@ impl Settings {
         };
         // (the baseline moves to what we hold once the save went through or needed no write; a save that did not happen keeps it, so the
         // next one carries the same changes again)
-        crate::settings_merge::save_tracked(&BASELINE, &p, mine, || toml::Table::try_from(Settings::default()).unwrap_or_default());
+        let saved = crate::settings_merge::save_tracked(&BASELINE, &p, mine, || toml::Table::try_from(Settings::default()).unwrap_or_default());
+        tell_of_save(saved, &p);
     }
+}
+
+/// What [`Settings::load_from`] gave. The default: no file, the first start.
+#[derive(Default)]
+struct Loaded {
+    settings: Settings,
+    problem: Option<String>,
+    hold: bool,
+}
+
+/// Set when the settings file could not be read (or a broken one not be kept) at start: nothing is written over it.
+static HOLD_SAVES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A save that did not go through, or that replaced a broken file, is said once per run.
+fn tell_of_save(saved: crate::settings_merge::Saved, p: &std::path::Path) {
+    use crate::settings_merge::Saved;
+    static SAID: [std::sync::atomic::AtomicBool; 2] = [std::sync::atomic::AtomicBool::new(false), std::sync::atomic::AtomicBool::new(false)];
+    let (which, text) = match saved {
+        Saved::Failed | Saved::Unreadable => (0, t!("Your settings could not be saved. Changes are lost when leaf closes. Check that this file can be written:")),
+        Saved::ReplacedBroken => (1, t!("The settings file was damaged. leaf kept a copy beside it and wrote a new one:")),
+        Saved::Wrote | Saved::Nothing => return,
+    };
+    if !SAID[which].swap(true, Ordering::Relaxed) {
+        tell(format!("{text}\n\n{}", p.display()));
+    }
+}
+
+type Told = (futures::channel::mpsc::UnboundedSender<String>, parking_lot::Mutex<Option<futures::channel::mpsc::UnboundedReceiver<String>>>);
+
+/// Messages about the settings file, from any thread, until a window is there to show them.
+fn told() -> &'static Told {
+    static T: std::sync::OnceLock<Told> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        (tx, parking_lot::Mutex::new(Some(rx)))
+    })
+}
+
+/// Has `message` shown to the user in a dialog, as soon as there is a window.
+pub(crate) fn tell(message: String) {
+    let _ = told().0.unbounded_send(message);
+}
+
+/// Shows what [`tell`] was given, now and later. The first main window starts it.
+pub(crate) fn show_problems(cx: &mut App) {
+    use futures::StreamExt;
+    let Some(mut rx) = told().1.lock().take() else { return };
+    cx.spawn(async move |cx| {
+        while let Some(mut message) = rx.next().await {
+            // (one dialog at a time: what waits goes into the same one)
+            while let Ok(more) = rx.try_recv() {
+                message = format!("{message}\n\n{more}");
+            }
+            cx.update(|cx| {
+                if let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+                    let _ = w.update(cx, |_, window, cx| crate::prompt::notice(t!("Settings"), message, window, cx));
+                }
+            });
+        }
+    })
+    .detach();
+}
+
+/// The theme button and Ctrl+Alt+T: light or dark, and from "Use system setting" or "Black" the second press goes back there
+/// (`memory`: the mode left, and what was set instead).
+pub(crate) fn toggled_theme(current: ThemePref, dark_now: bool, memory: &mut Option<(ThemePref, ThemePref)>) -> ThemePref {
+    if let Some((before, set)) = *memory
+        && set == current
+    {
+        *memory = None;
+        return before;
+    }
+    let set = if dark_now { ThemePref::Light } else { ThemePref::Dark };
+    *memory = matches!(current, ThemePref::System | ThemePref::Black).then_some((current, set));
+    set
+}
+
+/// After "Edit settings file": the file is looked at every second while leaf runs, and what was saved in it from outside is taken
+/// over at once, on top of what leaf holds.
+pub(crate) fn watch_file(cx: &mut App) {
+    static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(p) = path() else { return };
+    if ON.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let stamp = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
+    let mut taken = stamp(&p);
+    let mut last = taken;
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+            let now = stamp(&p);
+            // (acted on once it has stood still for a second: an editor may write in steps)
+            if std::mem::replace(&mut last, now) != now || now == taken {
+                continue;
+            }
+            taken = now;
+            cx.update(|cx| take_outside_edit(&p, cx));
+        }
+    })
+    .detach();
+}
+
+/// The settings as `mine` holds them with what `file` changed since `baseline` on top; `None` when it changed nothing.
+fn with_outside_edit(mine: &Settings, baseline: &toml::Table, file: &toml::Table) -> Option<Settings> {
+    let changes = crate::settings_merge::changes(baseline, file);
+    if changes.is_empty() {
+        return None;
+    }
+    let table = crate::settings_merge::apply(toml::Table::try_from(mine).ok()?, &changes);
+    let mut s = Settings::deserialize(toml::Value::Table(table)).ok()?;
+    s.migrate();
+    Some(s)
+}
+
+fn take_outside_edit(p: &std::path::Path, cx: &mut App) {
+    if HOLD_SAVES.load(Ordering::Relaxed) {
+        return;
+    }
+    let file = match Settings::read_file(p) {
+        FileRead::Read(s) => toml::Table::try_from(&*s).ok(),
+        FileRead::Broken { line } => {
+            let at = line.map(|n| format!(" {}", t!("The mistake is in line {n}.").replace("{n}", &n.to_string()))).unwrap_or_default();
+            tell(format!("{}{at}", t!("What you saved in the settings file was not taken over. Correct it and save again.")));
+            None
+        }
+        FileRead::Missing | FileRead::Unreadable(_) => None,
+    };
+    let Some(file) = file else { return };
+    let base = BASELINE.lock().clone().unwrap_or_default();
+    let Some(new) = with_outside_edit(cx.global::<Settings>(), &base, &file) else { return };
+    *BASELINE.lock() = Some(file);
+    update(cx, |s| *s = new);
+    crate::actions::rebind_user(cx);
 }
 
 /// What this process last knew the settings file to hold (see [`Settings::save`]); `None` before the first `load`.
@@ -1741,6 +1930,91 @@ pub fn app_dir() -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod lenient_tests {
     use super::Settings;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("rf-load-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d.join("settings.toml")
+    }
+
+    /// A broken, empty or half-written file is left as it is, copied beside itself, said, and no first-run setup follows.
+    #[test]
+    fn a_broken_file_is_kept_said_and_brings_no_first_run_setup() {
+        for (name, text) in [("typo", "show_hidden = true\nsidebar_width = = 3\n"), ("empty", ""), ("half", "show_hidden = tr")] {
+            let p = scratch(name);
+            std::fs::write(&p, text).unwrap();
+            let got = Settings::load_from(&p, std::time::Duration::ZERO);
+            assert!(got.settings.setup_done && !got.hold, "{name}");
+            let said = got.problem.expect("said");
+            assert_eq!(said.contains("line 2"), name == "typo", "{name}: {said}");
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), text, "{name}: not touched by reading");
+            let kept: Vec<_> = std::fs::read_dir(p.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".corrupt-")).collect();
+            assert_eq!(kept.len(), 1, "{name}");
+            assert_eq!(std::fs::read_to_string(kept[0].path()).unwrap(), text, "{name}");
+            let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        }
+        // no file at all is the first start, and nothing to say
+        let p = scratch("none");
+        let got = Settings::load_from(&p, std::time::Duration::ZERO);
+        assert!(!got.settings.setup_done && !got.hold && got.problem.is_none());
+    }
+
+    /// What an editor saved is taken over key by key; what leaf changed meanwhile and the file did not stays.
+    #[test]
+    fn an_outside_edit_is_taken_over_on_top_of_what_leaf_holds() {
+        let base = toml::Table::try_from(Settings::default()).unwrap();
+        let file = toml::Table::try_from(Settings { show_hidden: true, ..Settings::default() }).unwrap();
+        let mine = Settings { show_dot_files: false, ..Settings::default() };
+        let got = super::with_outside_edit(&mine, &base, &file).unwrap();
+        assert!(got.show_hidden && !got.show_dot_files);
+        assert!(super::with_outside_edit(&mine, &base, &base).is_none());
+    }
+
+    #[test]
+    fn the_theme_button_gives_system_and_black_back() {
+        use super::{ThemePref as T, toggled_theme};
+        let mut memory = None;
+        for start in [T::System, T::Black] {
+            let set = toggled_theme(start, true, &mut memory);
+            assert_eq!(set, T::Light);
+            assert_eq!(toggled_theme(set, false, &mut memory), start);
+        }
+        // a mode picked in Settings in between is not undone by the button
+        assert_eq!(toggled_theme(T::System, true, &mut memory), T::Light);
+        assert_eq!(toggled_theme(T::Dark, true, &mut memory), T::Light);
+        assert_eq!(toggled_theme(T::Light, false, &mut memory), T::Dark);
+    }
+
+    /// A file that another program holds: nothing may be written over it in this run.
+    #[test]
+    fn a_locked_file_holds_every_save_back() {
+        let p = scratch("locked");
+        std::fs::write(&p, "show_hidden = true\n").unwrap();
+        #[cfg(windows)]
+        let lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap()
+        };
+        // (elsewhere: a folder in its place, which cannot be read as a file either)
+        #[cfg(not(windows))]
+        {
+            std::fs::remove_file(&p).unwrap();
+            std::fs::create_dir(&p).unwrap();
+        }
+        let got = Settings::load_from(&p, std::time::Duration::from_millis(100));
+        assert!(got.hold && got.settings.setup_done && got.problem.is_some());
+        #[cfg(windows)]
+        drop(lock);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn one_mistyped_shortcut_does_not_drop_the_others() {
+        let s = Settings::parse_lenient("[keybindings]\nctrl-j = \"NewTab\"\nctrl-u = 5\n").unwrap();
+        assert_eq!(s.keybindings.len(), 1);
+        assert_eq!(s.keybindings.get("ctrl-j").map(String::as_str), Some("NewTab"));
+    }
 
     #[test]
     fn unknown_values_fall_back_per_field() {

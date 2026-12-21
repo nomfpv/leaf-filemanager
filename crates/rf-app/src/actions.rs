@@ -198,30 +198,55 @@ pub const TREE_CTX: &str = "FolderTree";
 /// tree's Tab: the root's Tab binding would take the key first).
 pub const DIALOG_CTX: &str = "Dialog";
 
-/// User overrides from settings.toml `[keybindings]`. Invalid entries are logged and skipped.
-pub fn bind_user(cx: &mut App) {
+/// User overrides from settings.toml `[keybindings]`. Invalid entries are skipped and returned (as "keys = command").
+pub fn bind_user(cx: &mut App) -> Vec<String> {
     let map = cx.global::<crate::settings::Settings>().keybindings.clone();
+    // the default keys the user's choices switch off go first, all of them: a `NoAction` silences every earlier binding of its keys,
+    // so one made after another command's new shortcut on those keys would silence that too
+    let mut off = Vec::new();
     let mut bindings = Vec::new();
+    let mut unused = Vec::new();
     for (keys, action) in map {
         if let Some(n) = action.strip_prefix(crate::custom_actions::ID_PREFIX) {
             match crate::custom_actions::binding(n, &keys) {
                 Some(b) => bindings.push(b),
-                None => log::warn!("keybinding {keys:?}: not a key"),
+                None => unused.push(format!("{keys} = {action}")),
             }
             continue;
         }
         let name = if action.contains("::") { action.clone() } else { format!("leaf::{action}") };
-        // the command's own default keys stop working once the user gave it another shortcut
-        bindings.extend(crate::registry::unbind_defaults(&action, &keys));
-        match cx.build_action(&name, None) {
-            Ok(a) => match KeyBinding::load(&keys, a, None, false, None, cx) {
-                Ok(b) => bindings.push(b),
-                Err(e) => log::warn!("keybinding {keys:?}: {e}"),
-            },
-            Err(e) => log::warn!("keybinding {keys:?} -> {action:?}: {e}"),
+        let loaded = cx.build_action(&name, None).ok().and_then(|a| KeyBinding::load(&keys, a, None, false, None, cx).ok());
+        match loaded {
+            Some(b) => {
+                // the command's own default keys stop working once the user gave it another shortcut
+                off.extend(crate::registry::unbind_defaults(action.strip_prefix("leaf::").unwrap_or(&action), &keys));
+                bindings.push(b);
+            }
+            None => {
+                log::warn!("keybinding {keys:?} -> {action:?}: not usable");
+                unused.push(format!("{keys} = {action}"));
+            }
         }
     }
-    cx.bind_keys(bindings);
+    off.extend(bindings);
+    // marked as the user's, so that `rebind_user` can take them out again
+    for b in &mut off {
+        b.set_meta(USER_KEYS_META);
+    }
+    cx.bind_keys(off);
+    unused
+}
+
+/// What marks a binding made by [`bind_user`] (GPUI's own number for "the user's keymap").
+const USER_KEYS_META: KeyBindingMetaIndex = KeyBindingMetaIndex(0);
+
+/// The user's shortcuts changed (recorded, reset, imported): takes the earlier ones out and binds what the settings hold now, so
+/// that nothing waits for a restart.
+pub fn rebind_user(cx: &mut App) {
+    let keep: Vec<KeyBinding> = cx.key_bindings().borrow().bindings().filter(|b| b.meta() != Some(USER_KEYS_META)).cloned().collect();
+    cx.clear_key_bindings();
+    cx.bind_keys(keep);
+    bind_user(cx);
 }
 
 /// The default key bindings: every registry row's `default_keys` (`registry.rs`). Tab is bound in the tree's, the list's and the
