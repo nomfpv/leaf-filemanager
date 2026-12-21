@@ -1246,12 +1246,12 @@ fn lstat_on(l: &mut Lease, path: &str) -> Result<Option<Item>, Fail> {
     let listed = match list_items(l, dir, true) {
         Ok(items) => items.into_iter().find(|i| i.name == name),
         // (a parent the user cannot list: what MLST said, and nothing says it is no link)
-        Err(Fail::Fs(FsError::NotFound | FsError::Denied)) => return Ok(it.map(|i| Item { unlisted: true, ..i })),
+        Err(Fail::Fs(FsError::NotFound | FsError::Denied)) => return Ok(it.map(|i| Item { unlisted: i.kind == Kind::Dir, ..i })),
         Err(e) => return Err(e),
     };
     Ok(match (it, listed) {
-        // (only MLST knows it: it may be a link)
-        (Some(mut it), None) => {
+        // (a folder only MLST knows: it may be a link; a file is unlinked either way, and our part files are resumed)
+        (Some(mut it), None) if it.kind == Kind::Dir => {
             it.unlisted = true;
             Some(it)
         }
