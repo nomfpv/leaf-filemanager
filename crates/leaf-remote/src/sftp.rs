@@ -339,6 +339,26 @@ fn plain_rename(c: &Conn, from: &str, to: &str, limit: std::time::Duration) -> R
     run(c, limit, c.sftp.rename(from.to_string(), to.to_string())).map(|_| ())
 }
 
+/// `a` to `A` through a temporary name, with plain renames only (they never replace): when `A` is still there once `a` has
+/// moved away, it was another item, and the source goes back.
+fn rename_case(c: &Conn, from: &str, to: &str, limit: std::time::Duration) -> Result<(), FsError> {
+    let (dir, name) = from.rsplit_once('/').ok_or(FsError::Denied)?;
+    let temp = format!("{dir}/{}", side_name(name, "leaf-old"));
+    plain_rename(c, from, &temp, limit)?;
+    let done = match lstat_on(c, to, limit) {
+        Ok(None) => plain_rename(c, &temp, to, limit),
+        Ok(Some(_)) => Err(FsError::Exists),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = done {
+        if let Err(back) = plain_rename(c, &temp, from, limit) {
+            return Err(FsError::Other(format!("The rename failed ({e}) and the item could not get its name back ({back}). It is kept on the server as {temp}")));
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Moves `from` to `to` (server paths). Nothing at `to`: a plain rename. A file at `to`: `Exists` unless `replace`; then
 /// replaced in one step (posix-rename), or by moving the old one aside first (moved back when the new one cannot take the
 /// name). With `backup`, the old one becomes that name instead (an older backup there is replaced). A folder at `to` is
@@ -630,6 +650,13 @@ impl Fs for SftpFs {
         let c = self.conn_of(from)?;
         let (a, b) = (spath(&c, from), spath(&c, to));
         let src = lstat_on(&c, &a, self.cfg.op_timeout)?.ok_or(FsError::NotFound)?;
+        // only the letter case changes: on a server that ignores case the new name "is there" (it is the item itself)
+        if from.parent() == to.parent()
+            && from.name().to_lowercase() == to.name().to_lowercase()
+            && lstat_on(&c, &b, self.cfg.op_timeout)?.is_some_and(|m| m == src)
+        {
+            return rename_case(&c, &a, &b, self.cfg.op_timeout);
+        }
         // a folder never replaces anything
         if src.kind == Kind::Dir && lstat_on(&c, &b, self.cfg.op_timeout)?.is_some() {
             return Err(FsError::Exists);

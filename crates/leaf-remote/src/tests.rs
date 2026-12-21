@@ -1200,3 +1200,19 @@ fn edit_again_fetches_a_changed_file_and_keeps_the_unsent_copy() {
     assert_eq!(std::fs::read(r.aside.unwrap()).unwrap(), b"mine, unsent");
     assert_eq!(std::fs::read(&local).unwrap(), b"two!");
 }
+
+/// REM-22: only the letter case of a name changes, on a server that ignores case.
+#[test]
+fn sftp_rename_that_changes_only_the_case() {
+    if !cfg!(windows) {
+        return;
+    }
+    let tmp = Temp::new("case");
+    let served = Temp::new("case-served");
+    let server = TestServer::start(&served.0, "pw", new_key().public_key().clone(), new_key());
+    let (fs, _) = trusted_fs(&tmp.0, &server, "pw");
+    std::fs::write(served.0.join("a.txt"), b"x").unwrap();
+    let root = server.addr("/");
+    fs.rename(&root.join("a.txt"), &root.join("A.txt"), false).unwrap();
+    assert_eq!(names_in(&served.0), ["A.txt"]);
+}
