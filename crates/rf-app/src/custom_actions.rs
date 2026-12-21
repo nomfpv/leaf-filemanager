@@ -235,7 +235,7 @@ pub fn menu_section(items: &[(PathBuf, bool)], dir: &Path, background: bool, cx:
             let shown = crate::keymap_editor::custom_keys(&format!("{ID_PREFIX}{}", a.name), cx).or_else(|| a.shortcut.clone());
             let item = Item::action(a.name.clone(), MenuIcon::Lucide(icon_of(&a)), move |w, cx| run(a.clone(), files.clone(), Some(dir.clone()), w, cx));
             match shown {
-                Some(k) => item.hint(crate::registry::shown(&k)),
+                Some(k) => item.hint_exact(crate::registry::shown(&k)),
                 None => item,
             }
         })

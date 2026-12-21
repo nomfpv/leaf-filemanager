@@ -293,6 +293,11 @@ fn gated(p: &Palette, s: &Settings, m: crate::modules::Module, card: AnyElement)
     if crate::modules::enabled_in(s, m) { card } else { crate::setup::off_card(p, m) }
 }
 
+/// The page Settings shows.
+pub(crate) fn current_page(cx: &App) -> Page {
+    cx.try_global::<Ui>().map_or(Page::General, |u| u.page)
+}
+
 pub fn open_page(page: Page, cx: &mut App) {
     if page != Page::Setup {
         crate::setup::revert_preview(cx);
@@ -704,6 +709,8 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     h_flex()
         .size_full()
         .relative()
+        // a click anywhere ends a shortcut recording (a click on a shortcut then starts its own)
+        .capture_any_mouse_down(|_, _, cx| crate::keymap_editor::cancel(cx))
         // (the pane's own width, measured at paint: when it crosses the limit the pane is drawn again with the other form of the list)
         .child(
             canvas(
@@ -763,6 +770,7 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
     let waiting = crate::keymap_editor::capturing(cx).as_deref() == Some(capture);
     let shown: SharedString = if waiting { t!("Press keys…").into() } else { crate::keymap_editor::pretty(&s.quick_search_keys).into() };
     let keys_desc = match crate::quick_search::problem() {
+        _ if waiting && crate::keymap_editor::refused(cx) => crate::keymap_editor::refusal(),
         _ if !cfg!(any(windows, target_os = "linux")) => t!("A shortcut from anywhere is not available on this system"),
         Some(leaf_sys::hotkey::HotkeyError::Unavailable) if s.quick_search => t!("This desktop offers no global shortcuts to apps (the GlobalShortcuts portal is missing)"),
         Some(leaf_sys::hotkey::HotkeyError::Taken) if s.quick_search => t!("Another app uses this shortcut (a launcher, an assistant…): choose another one"),
@@ -784,7 +792,7 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
         .when(waiting, |d| d.bg(p.selection))
         .child(shown)
         .on_click(move |_, window, cx| {
-            crate::keymap_editor::start(capture.to_string(), cx);
+            crate::keymap_editor::start(capture.to_string(), window, cx);
             window.refresh();
         })
         .into_any_element();
@@ -2516,7 +2524,7 @@ fn actions(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 .hover(|s| s.bg(p.pressed))
                 .when(waiting, |d| d.bg(p.selection))
                 .on_click(move |_, window, cx| {
-                    crate::keymap_editor::start(act.clone(), cx);
+                    crate::keymap_editor::start(act.clone(), window, cx);
                     window.refresh();
                 })
                 .child(crate::i18n::t(label))
@@ -2580,7 +2588,14 @@ fn actions(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 p,
                 L::Keyboard,
                 t!("Keyboard shortcuts").into(),
-                Some(t!("To change a shortcut, click a command and press the new keys (Esc: cancel). ↺ restores the default.").into()),
+                Some(
+                    if crate::keymap_editor::refused(cx) {
+                        crate::keymap_editor::refusal()
+                    } else {
+                        t!("To change a shortcut, click a command and press the new keys (Esc: cancel). A shortcut needs Ctrl, Alt or Win, or is a function key. ↺ restores the default.")
+                    }
+                    .into(),
+                ),
                 None,
             ))
             .child(div().h(px(1.)).bg(p.divider))
@@ -3952,6 +3967,7 @@ fn pick_into(window: &mut Window, cx: &mut App, title: &str, target: PickTarget)
                                 let new = std::fs::read_to_string(dir.join("settings.toml")).ok().and_then(|t| Settings::parse_lenient_pub(t.trim_start_matches('\u{feff}')).ok());
                                 if let Some(new) = new {
                                     settings::update(cx, |s| *s = new);
+                                    crate::actions::rebind_user(cx);
                                 }
                                 crate::prompt::notice(t!("Import settings"), format!("{} {}", t!("Done. Old files:"), backup.display()), window, cx);
                             }

@@ -252,7 +252,7 @@ fn command_groups(cx: &App) -> Vec<Item> {
             }
             let item = Item::action(crate::i18n::t(c.title), MenuIcon::Lucide(c.icon.clone()), move |w: &mut Window, cx: &mut App| w.dispatch_action(c.make_action(), cx));
             let keys = c.shown_keys();
-            items.push(if keys.is_empty() { item } else { item.hint(keys) });
+            items.push(if keys.is_empty() { item } else { item.hint_exact(keys) });
         }
         let icon = match cat {
             Category::Tabs => L::PanelTop,

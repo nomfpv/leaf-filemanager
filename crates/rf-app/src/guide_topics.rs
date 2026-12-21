@@ -495,7 +495,7 @@ pub static TOPICS: &[Topic] = &[
         &[
             "Open Settings > Actions.",
             "Under \"Keyboard shortcuts\", click the command.",
-            "Press the new keys. Escape cancels.",
+            "Press the new keys: with Ctrl, Alt or Win, or a function key. Escape cancels.",
             "The arrow next to a changed shortcut puts the default back.",
         ],
         &["If another command has the same shortcut, the page lists it under \"Same shortcut:\"."],

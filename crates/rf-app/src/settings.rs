@@ -1508,6 +1508,7 @@ impl Settings {
         crate::usage::set_enabled(self.count_usage);
         crate::xfer_history::set_enabled(self.record_transfers);
         crate::aliases::set(self.folder_aliases.clone());
+        crate::keymap_editor::set_user_keys(&self.keybindings);
         leaf_sys::openrules::set(self.open_rules.clone());
         leaf_sys::drives::set_hidden(leaf_sys::drives::mask_of_letters(&self.hidden_drives));
         // (a text that is no colour is no colour: Windows' accent)

@@ -1410,7 +1410,7 @@ fn to_items(me: &Me, session: u64, items: &[ShellItem], cx: &mut App) -> Vec<Ite
             let (id, me) = (it.id, me.clone());
             let mut item = Item::action(it.label.clone(), icon, move |_, cx| invoke_shell(&me, session, id, cx)).enabled(it.enabled);
             if let Some(h) = &it.hint {
-                item = item.hint(h.clone());
+                item = item.hint_exact(h.clone());
             }
             item
         })
