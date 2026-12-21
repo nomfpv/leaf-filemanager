@@ -274,7 +274,8 @@ pub fn list_inside(archive: &Path, inner: &Path) -> anyhow::Result<Vec<Entry>> {
     let prefix: String = inner.to_string_lossy().replace('\\', "/").trim_matches('/').to_string();
     let mut out: BTreeMap<String, Entry> = BTreeMap::new();
     for e in l.iter() {
-        let p = e.path.replace('\\', "/");
+        // (rf-archive hands out `/`; a backslash left in a tar's name is part of the name, except on Windows)
+        let p = if cfg!(windows) { e.path.replace('\\', "/") } else { e.path.clone() };
         let p = p.trim_matches('/');
         let rest = if prefix.is_empty() {
             p
@@ -289,13 +290,13 @@ pub fn list_inside(archive: &Path, inner: &Path) -> anyhow::Result<Vec<Entry>> {
         match rest.split_once('/') {
             // a deeper entry: its first component is a folder here
             Some((dir, _)) => {
-                out.entry(dir.to_lowercase()).or_insert_with(|| Entry::new(dir, EntryKind::Dir, 0, e.modified_ms, 0, 0x10));
+                out.entry(dir.to_string()).or_insert_with(|| Entry::new(dir, EntryKind::Dir, 0, e.modified_ms, 0, 0x10));
             }
             None => {
                 let kind = if e.is_dir { EntryKind::Dir } else { EntryKind::File };
                 // read-only; encrypted members carry the Windows "encrypted" bit (a lock in the list)
                 let attrs = if e.is_dir { 0x10 } else { 0x01 | if e.encrypted { rf_core::attrs::ENCRYPTED } else { 0 } };
-                out.insert(rest.to_lowercase(), Entry::new(rest, kind, e.size, e.modified_ms, 0, attrs));
+                out.insert(rest.to_string(), Entry::new(rest, kind, e.size, e.modified_ms, 0, attrs));
             }
         }
     }
@@ -329,7 +330,9 @@ pub fn extract_items(paths: &[PathBuf], cancelled: &dyn Fn() -> bool, progress: 
             continue;
         }
         let Some((a, inner)) = split(p) else { continue };
-        match groups.iter_mut().find(|g| g.0 == a) {
+        // (`Makefile` and `makefile` would land on each other where the case doesn't count: one folder each)
+        let low = inner.to_string_lossy().to_lowercase();
+        match groups.iter_mut().find(|g| g.0 == a && g.2.iter().all(|x| x.to_string_lossy().to_lowercase() != low)) {
             Some(g) => {
                 g.1.push(i);
                 g.2.push(inner);
@@ -345,16 +348,20 @@ pub fn extract_items(paths: &[PathBuf], cancelled: &dyn Fn() -> bool, progress: 
         let dir = temp_root().join(format!("{stem}-{stamp:x}{n}"));
         let mut opts = options(&archive);
         opts.only = inners.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
-        if let Err(e) = rf_archive::extract_with(&archive, &dir, &opts, progress, cancelled) {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(e);
-        }
-        for (i, inner) in idx.into_iter().zip(inners) {
-            let p = dir.join(&inner);
-            if !p.exists() {
+        let stats = match rf_archive::extract_with(&archive, &dir, &opts, progress, cancelled) {
+            Ok(s) => s,
+            Err(e) => {
                 let _ = std::fs::remove_dir_all(&dir);
-                anyhow::bail!("{}: {}", t!("Not found in the archive"), inner.display());
+                return Err(e);
             }
+        };
+        for (i, inner) in idx.into_iter().zip(inners) {
+            // the name it was written under (a device name gets a `_` on Windows)
+            let Some(p) = rf_archive::safe_rel(&inner.to_string_lossy()).map(|r| dir.join(r)).filter(|p| p.exists()) else {
+                let _ = std::fs::remove_dir_all(&dir);
+                let why = if stats.rejected.is_empty() { t!("Not found in the archive") } else { t!("This name can't be used on this system") };
+                anyhow::bail!("{why}: {}", inner.display());
+            };
             out[i] = p;
         }
     }

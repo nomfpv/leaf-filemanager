@@ -22,7 +22,7 @@ use hadris_storage::ReadOnly;
 use hadris_storage::sync::StreamDevice;
 
 use super::volume::{ReadSeek, open_source};
-use super::{ArchiveEntry, ExtractStats, Extractor, Options, Progress, sanitize};
+use super::{ArchiveEntry, ExtractStats, Extractor, Options, Progress};
 
 const MAX_DEPTH: usize = 64;
 const MAX_ENTRIES: usize = 2_000_000;
@@ -144,9 +144,9 @@ pub fn extract(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
     if let Ok(mut udf) = open_udf(path) {
-        return extract_fs(&mut udf, dest, &crate::Only::new(&opts.only), progress, cancelled);
+        return extract_fs(&mut udf, dest, &crate::Only::new(opts), progress, cancelled);
     }
-    extract_fs(&mut open_iso(path)?, dest, &crate::Only::new(&opts.only), progress, cancelled)
+    extract_fs(&mut open_iso(path)?, dest, &crate::Only::new(opts), progress, cancelled)
 }
 
 fn extract_fs<F: FileSystem>(
@@ -159,12 +159,11 @@ fn extract_fs<F: FileSystem>(
     let nodes = walk(fs)?;
     let mut total = 0u64;
     for n in &nodes {
-        sanitize(&n.path)?;
         total += n.size;
     }
     let mut ex = Extractor::new(dest, total, None, progress, cancelled).only(only.clone());
     for n in &nodes {
-        let Some(rel) = sanitize(&n.path)? else { continue };
+        let Some(rel) = only.rel(&n.path, &mut ex.stats.rejected) else { continue };
         if n.is_dir {
             ex.dir(&rel, &n.path)?;
             continue;

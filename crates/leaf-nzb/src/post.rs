@@ -117,7 +117,8 @@ pub fn unpack(archive: &Path, job_dir: &Path, password: Option<&str>, progress: 
     let out = job_dir.join(UNPACK_DIR);
     let opts = rf_archive::Options { password: password.map(str::to_string), ..Default::default() };
     match rf_archive::extract_with(archive, &out, &opts, &mut |p: rf_archive::Progress| progress(p.done_bytes, p.total_bytes), cancelled) {
-        Ok(_) => Ok(out),
+        Ok(s) if s.rejected.is_empty() => Ok(out),
+        Ok(s) => Err(UnpackError::Failed(format!("The archive holds names that can't be used or lead out of the folder: {}", s.rejected.join(", ")))),
         Err(e) => {
             if let Some(pe) = e.downcast_ref::<rf_archive::PasswordError>() {
                 return Err(UnpackError::Password { wrong: *pe == rf_archive::PasswordError::Wrong });

@@ -1560,28 +1560,34 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
     // what the extensions are told: known once the worker has the destination, read back when the job ends
     let told: Arc<parking_lot::Mutex<Option<crate::ext::ExtractInfo>>> = Arc::default();
     let told_w = told.clone();
+    // what was left out, said when the job ends
+    let left: Arc<parking_lot::Mutex<Option<rf_archive::ExtractStats>>> = Arc::default();
+    let left_w = left.clone();
+    let id = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let id_done = id.clone();
+    let done_title = title.clone();
     let work = move |t: Arc<Tracker>| {
         let opts = crate::archive_view::options(&archive);
         let parent = archive.parent().map(|p| p.to_path_buf()).unwrap_or_default();
         let smart = |into: &std::path::Path| match rf_archive::list_with(&archive, &opts) {
             Ok(entries) => {
-                let (d, r) = rf_archive::smart_dest(&archive, into, &entries);
+                let (d, r, strip_root) = rf_archive::smart_dest(&archive, into, &entries);
                 let r = (r != parent).then_some(r);
-                (d, r)
+                (d, r, strip_root)
             }
             // (a wrong password and the like: the extraction below reports it)
             Err(_) => {
                 let d = rf_archive::named_dir(&archive, into);
-                (d.clone(), Some(d))
+                (d.clone(), Some(d), false)
             }
         };
-        let (dest, result) = match &to {
-            ExtractTo::Here => (parent.clone(), None),
+        let (dest, result, strip_root) = match &to {
+            ExtractTo::Here => (parent.clone(), None, false),
             ExtractTo::Named => {
                 let d = rf_archive::smart_extract_dir(&archive);
-                (d.clone(), Some(d))
+                (d.clone(), Some(d), false)
             }
-            ExtractTo::Into(d) => (d.clone(), Some(d.clone())),
+            ExtractTo::Into(d) => (d.clone(), Some(d.clone()), false),
             ExtractTo::Smart => smart(&parent),
             ExtractTo::SmartInto(d) => smart(d),
         };
@@ -1599,8 +1605,10 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
         }
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
+        let opts = rf_archive::Options { strip_root, ..opts.clone() };
         match rf_archive::extract_with(&archive, &dest, &opts, &mut prog, &|| cancel.load(Ordering::Relaxed)) {
-            Ok(_) => {
+            Ok(stats) => {
+                *left_w.lock() = Some(stats);
                 crate::usage::bump(crate::usage::Counter::ArchivesExtracted, 1);
                 *made2.lock() = result;
                 Ok(true)
@@ -1619,6 +1627,12 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
         if let Some(info) = told.lock().take() {
             crate::ext::emit(cx, || crate::ext::Event::ArchiveExtracted { info, result: if ok { crate::ext::OpResult::Done } else { crate::ext::OpResult::Failed(String::new()) } });
         }
+        if let Some(msg) = left.lock().take().filter(|_| ok).and_then(|s| left_out_message(&s)) {
+            set_result(cx, id_done.load(Ordering::Relaxed), Some(format!("{done_title} · {}", t!("not everything was extracted"))), None);
+            if let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+                let _ = w.update(cx, |_, window, cx| crate::prompt::notice(t!("Not everything was extracted"), msg, window, cx));
+            }
+        }
         let dir = made.lock().take();
         if let (true, Some(dir), true) = (ok, dir, cx.global::<crate::settings::Settings>().open_after_extract) {
             if dir.is_dir() {
@@ -1626,7 +1640,23 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
             }
         }
     });
-    start_with(cx, title, work, Some(done));
+    id.store(start_with_id(cx, title, work, Some(done)), Ordering::Relaxed);
+}
+
+/// Links and names an extraction left out, in words; None when everything came out.
+fn left_out_message(s: &rf_archive::ExtractStats) -> Option<String> {
+    let mut lines = Vec::new();
+    if s.skipped > 0 {
+        lines.push(format!("{}: {}", t!("Links and special files that were not extracted"), s.skipped));
+    }
+    if !s.rejected.is_empty() {
+        lines.push(t!("These names can't be used on this system or lead out of the folder:").to_string());
+        lines.extend(s.rejected.iter().take(12).cloned());
+        if s.rejected.len() > 12 {
+            lines.push(format!("... (+{})", s.rejected.len() - 12));
+        }
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// Creates an archive with options: a password, a 7z dictionary size, parts of a given size.
