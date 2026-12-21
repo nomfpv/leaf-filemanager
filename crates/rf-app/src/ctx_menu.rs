@@ -434,6 +434,10 @@ impl FolderView {
             },
         };
         let me = cx.entity().downgrade();
+        // (the menu's "Send with Nearby" looks for devices as it is built: the engine for that is made at its first use)
+        if !background {
+            crate::nearby::localsend(cx);
+        }
         let mut menu = if background { self.background_menu(&me, &dir, cx) } else { self.items_menu(&me, &dir, &items, cx) };
         // an extension's own entries, at the end (nothing when none is registered)
         if crate::ext::active() {
