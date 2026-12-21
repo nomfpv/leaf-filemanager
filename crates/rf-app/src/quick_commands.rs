@@ -76,7 +76,12 @@ impl QuickCommand {
 }
 
 fn expand_path(text: &str) -> String {
-    rf_core::addrcmd::expand_vars(text.trim().trim_matches('"'), &|key| std::env::var(key).ok())
+    let text = text.trim().trim_matches('"');
+    // (elsewhere a variable is also written `$NAME` or `${NAME}`, and `~` is the home folder)
+    if !cfg!(windows) {
+        return leaf_sys::localized::expand_env(text);
+    }
+    rf_core::addrcmd::expand_vars(text, &|key| std::env::var(key).ok())
 }
 
 fn valid_program(program: &str) -> bool {

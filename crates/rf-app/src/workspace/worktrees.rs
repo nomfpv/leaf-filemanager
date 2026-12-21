@@ -25,8 +25,12 @@ pub(super) struct WtState {
     folded: bool,
 }
 
-/// `a` is `b` or inside it (both as git and Windows write them: slashes and case do not matter).
+/// `a` is `b` or inside it (on Windows, as git and Windows write them: slashes and case do not matter).
 fn within(a: &Path, b: &Path) -> bool {
+    // (elsewhere case matters and `\` is no separator: the paths are compared as they are)
+    if !cfg!(windows) {
+        return a.starts_with(b);
+    }
     let norm = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase().replace('/', "\\").trim_end_matches('\\'));
     norm(a).starts_with(norm(b))
 }
