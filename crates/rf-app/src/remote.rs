@@ -933,9 +933,7 @@ fn download_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
                 base_bytes = base_bytes.saturating_add(rep.bytes);
                 base_files += rep.files;
                 arrived.lock().unwrap_or_else(|e| e.into_inner()).push(target);
-                if !rep.skipped.is_empty() {
-                    log::info!("download: left out {} links", rep.skipped.len());
-                }
+                left_out += rep.skipped.len();
                 refused += rep.refused.len();
             }
             Err(FsError::Cancelled) => return Ok(false),
@@ -944,6 +942,9 @@ fn download_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
     }
     if refused > 0 {
         return Err(anyhow::anyhow!("{} {refused}", t!("Everything else arrived. Left out, because their names cannot be used on this PC:")));
+    }
+    if left_out > 0 {
+        return Err(anyhow::anyhow!("{} {left_out}", t!("Everything else arrived. Left out (links, or a file where a folder has the name):")));
     }
     Ok(true)
 }
@@ -1238,7 +1239,7 @@ fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
             Ok(rep) => {
                 base_bytes = base_bytes.saturating_add(rep.bytes);
                 base_files += rep.files;
-                left_out += rep.refused.len() + rep.skipped.iter().filter(|(_, why)| *why == "link").count();
+                left_out += rep.refused.len() + rep.skipped.len();
                 if items.len() == 1 && !is_dir && v.scheme() == "file" && dest.scheme() == "sftp" && rep.bytes >= VERIFY_MIN {
                     *offer.lock().unwrap_or_else(|e| e.into_inner()) = Some((LocalFs::native(v), target.clone()));
                 }
@@ -1248,7 +1249,7 @@ fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
         }
     }
     if left_out > 0 {
-        return Err(anyhow::anyhow!("{} {left_out}", t!("Everything else arrived. Left out (links, or names that cannot be used there):")));
+        return Err(anyhow::anyhow!("{} {left_out}", t!("Everything else arrived. Left out (links, a file where a folder has the name, or names that cannot be used there):")));
     }
     Ok(true)
 }
