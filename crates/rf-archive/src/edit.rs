@@ -1,8 +1,7 @@
 //! Editing archives: [`add`] files / folders under an inner directory and [`delete`] entries.
 //!
-//! Every edit rewrites the archive into `<archive>.part` next to it and atomically renames that
-//! over the original on success. Errors and cancellation remove the `.part` file and leave the
-//! original untouched.
+//! Every edit rewrites the archive into a temp file of its own next to it, reads that back and only then renames it over the
+//! original. Errors and cancellation remove the temp file and leave the original untouched. Edits of one archive take turns.
 //!
 //! * zip: untouched entries are raw-copied (no recompression, encrypted entries stay as they
 //!   are, no password needed); new entries are deflated, AES-256 encrypted when the archive
@@ -20,11 +19,13 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
 use super::{
-    Cancelled, CompressCtx, Item, Kind, Options, PasswordError, Progress, collect, kind_of, names,
+    Cancelled, CompressCtx, Item, Kind, Options, PasswordError, Progress, TempFile, collect, kind_of, names,
     open_7z_archive, open_source, open_stream, sanitize, split_name, sz_content_methods, sz_is_encrypted,
     sz_password, sz_put, tar_put, volume, zip_put, zstd_level, CHUNK,
 };
@@ -63,6 +64,35 @@ fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") }
 }
 
+/// Archives being edited right now, by their real path. Edits of one archive go one after the other: two at once both rewrote
+/// the same old archive, and the later one threw the other's change away (or renamed a half-written file over it).
+static BUSY: (Mutex<Vec<PathBuf>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
+
+/// One edit's turn on an archive; the next one starts when it is dropped.
+struct Turn(PathBuf);
+
+impl Turn {
+    fn wait(archive: &Path, cancelled: &dyn Fn() -> bool) -> Result<Turn> {
+        let key = fs::canonicalize(archive).unwrap_or_else(|_| archive.to_path_buf());
+        let mut busy = BUSY.0.lock().unwrap_or_else(PoisonError::into_inner);
+        while busy.contains(&key) {
+            if cancelled() {
+                return Err(Cancelled.into());
+            }
+            busy = BUSY.1.wait_timeout(busy, Duration::from_millis(100)).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        busy.push(key.clone());
+        Ok(Turn(key))
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        BUSY.0.lock().unwrap_or_else(PoisonError::into_inner).retain(|k| *k != self.0);
+        BUSY.1.notify_all();
+    }
+}
+
 /// Adds files / folders from disk under `inner_dir` (`/` separated path inside the archive,
 /// `""` = root). A top-level name that already exists inside `inner_dir` becomes `name (2).ext`
 /// (folders: `name (2)`); the archive itself is never added to itself. Symlinks / junctions are
@@ -83,8 +113,8 @@ pub fn add(
     if !inner.is_empty() {
         sanitize(&inner)?;
     }
-    let part = part_path(archive);
-    let mut items = collect(sources, &[archive.to_path_buf(), part])?;
+    let _turn = Turn::wait(archive, cancelled)?;
+    let mut items = collect(sources, &[archive.to_path_buf()])?;
 
     // Names that already exist in the archive (files, folders and the folders they imply).
     let mut taken: HashSet<String> = HashSet::new();
@@ -154,6 +184,7 @@ pub fn delete(
         bail!("Nothing to delete");
     }
     let prefixes: Vec<String> = paths.iter().map(|p| format!("{p}/")).collect();
+    let _turn = Turn::wait(archive, cancelled)?;
     let removed = |name: &str| {
         let n = norm(name);
         paths.iter().zip(&prefixes).any(|(p, pre)| n == *p || n.starts_with(pre.as_str()))
@@ -210,6 +241,7 @@ pub fn rename(
         bail!("Item not found");
     }
     let prefix = format!("{from}/");
+    let _turn = Turn::wait(archive, cancelled)?;
     let (taken, raw) = existing_names(archive, opts)?;
     if !raw.iter().any(|n| *n == from || n.starts_with(&prefix)) {
         bail!("Item not found");
@@ -253,6 +285,7 @@ pub fn create_dir(
         sanitize(&inner)?;
     }
     let full = join(&inner, name);
+    let _turn = Turn::wait(archive, cancelled)?;
     let (taken, _) = existing_names(archive, opts)?;
     if taken.contains(&full.to_lowercase()) {
         bail!("An item with this name already exists");
@@ -280,12 +313,6 @@ fn ensure_editable(archive: &Path) -> Result<()> {
     Ok(())
 }
 
-fn part_path(archive: &Path) -> PathBuf {
-    let mut s = archive.to_path_buf().into_os_string();
-    s.push(".part");
-    PathBuf::from(s)
-}
-
 struct Info {
     removed: u64,
     mapped: u64,
@@ -300,6 +327,15 @@ fn check(ctx: &mut CompressCtx) -> Result<()> {
     Ok(())
 }
 
+/// What the new archive has to hold: each entry's name and, where the old archive gave it, its size.
+type Expected = Vec<(String, Option<u64>)>;
+
+/// What tells one version of a file from another.
+fn stamp(path: &Path) -> Result<(u64, Option<std::time::SystemTime>)> {
+    let m = fs::metadata(path).with_context(|| format!("Couldn't read the archive: {}", path.display()))?;
+    Ok((m.len(), m.modified().ok()))
+}
+
 /// Rewrites `archive` without the entries `removed` selects and with `items` appended.
 fn rewrite(
     archive: &Path,
@@ -311,8 +347,13 @@ fn rewrite(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Info> {
     let kind = kind_of(archive).context("Unsupported archive type")?;
-    let part = part_path(archive);
-    let _ = fs::remove_file(&part); // stale leftover of a crashed edit
+    // a link to an archive stays a link: its target is what gets replaced
+    let linked = fs::symlink_metadata(archive).is_ok_and(|m| m.is_symlink());
+    let target = if linked { fs::canonicalize(archive)? } else { archive.to_path_buf() };
+    let before = stamp(&target)?;
+    let temp = TempFile::beside(&target).context("Couldn't create a temporary file beside the archive")?;
+    let part = temp.path.clone();
+    let mut expected = Expected::new();
     let new_total: u64 = items.iter().map(|i| i.size).sum();
     let mut ctx = CompressCtx {
         progress,
@@ -333,28 +374,92 @@ fn rewrite(
         r
     };
     let res = match kind {
-        Kind::Zip => rewrite_zip(archive, &part, opts, removed, &map, &items, &mut ctx),
-        Kind::SevenZ => rewrite_7z(archive, &part, opts, removed, &map, &items, &mut ctx),
-        _ => rewrite_tar(kind, archive, &part, removed, &map, &items, &mut ctx),
+        Kind::Zip => rewrite_zip(archive, &part, opts, removed, &map, &items, &mut ctx, &mut expected),
+        Kind::SevenZ => rewrite_7z(archive, &part, opts, removed, &map, &items, &mut ctx, &mut expected),
+        _ => rewrite_tar(kind, archive, &part, removed, mapper, &map, &items, &mut ctx, &mut expected),
     };
+    let res = res.and_then(|n| {
+        if n == 0 && items.is_empty() && mapped.get() == 0 {
+            return Ok(0);
+        }
+        // the old archive goes only for a new one that was read back whole
+        expected.extend(items.iter().map(|i| (norm(&i.name), None)));
+        verify(kind, &part, opts, expected, &mut ctx).context("The new archive didn't read back, so the old one was kept")?;
+        File::options().write(true).open(&part)?.sync_all().context("Couldn't write the archive")?;
+        #[cfg(unix)]
+        fs::set_permissions(&part, fs::metadata(&target)?.permissions())?;
+        if stamp(&target)? != before {
+            bail!("The archive changed while it was being edited, so nothing was changed. Try again.");
+        }
+        temp.rename_to(&target).with_context(|| format!("Couldn't update the archive: {}", archive.display()))?;
+        ctx.emit(true);
+        Ok(n)
+    });
     match res {
-        Ok(n) if n == 0 && items.is_empty() && mapped.get() == 0 => {
-            let _ = fs::remove_file(&part);
-            Ok(Info { removed: 0, mapped: 0, archive_bytes: fs::metadata(archive).map(|m| m.len()).unwrap_or(0) })
-        }
-        Ok(n) => {
-            if let Err(e) = fs::rename(&part, archive) {
-                let _ = fs::remove_file(&part);
-                return Err(anyhow::Error::new(e).context(format!("Couldn't update the archive: {}", archive.display())));
-            }
-            ctx.emit(true);
-            Ok(Info { removed: n, mapped: mapped.get(), archive_bytes: fs::metadata(archive).map(|m| m.len()).unwrap_or(0) })
-        }
+        Ok(n) => Ok(Info { removed: n, mapped: mapped.get(), archive_bytes: fs::metadata(archive).map(|m| m.len()).unwrap_or(0) }),
         Err(e) => {
-            let _ = fs::remove_file(&part);
             if ctx.was_cancelled || (ctx.cancelled)() { Err(Cancelled.into()) } else { Err(e) }
         }
     }
+}
+
+/// Reads the whole new archive and compares its entries with what it was to hold.
+fn verify(kind: Kind, part: &Path, opts: &Options, mut expected: Expected, ctx: &mut CompressCtx) -> Result<()> {
+    let mut found: Vec<(String, u64)> = Vec::new();
+    match kind {
+        Kind::Zip => {
+            let mut za = zip::ZipArchive::new(BufReader::new(File::open(part)?))?;
+            for i in 0..za.len() {
+                check(ctx)?;
+                let mut f = za.by_index_raw(i)?;
+                let name = names::entry_name(f.name_raw(), f.name()?).into_owned();
+                let (size, packed) = (f.size(), f.compressed_size());
+                if io::copy(&mut f, &mut io::sink())? != packed {
+                    bail!("{name} is cut short");
+                }
+                found.push((norm(&name), size));
+            }
+        }
+        Kind::SevenZ => {
+            let ar = open_7z_archive(part, opts)?;
+            let mut reader = sevenz_rust2::ArchiveReader::from_archive(ar, File::open(part)?, sz_password(opts));
+            let mut failure = None;
+            reader.for_each_entries(|e, r| {
+                if let Err(err) = check(ctx) {
+                    failure = Some(err);
+                    return Ok(false);
+                }
+                found.push((norm(&e.name), io::copy(r, &mut io::sink())?));
+                Ok(true)
+            })?;
+            if let Some(e) = failure {
+                return Err(e);
+            }
+        }
+        _ => {
+            let mut ar = tar::Archive::new(open_stream(kind, part, Rc::new(Cell::new(0)))?);
+            for e in ar.entries()? {
+                check(ctx)?;
+                let mut e = e?;
+                if e.header().entry_type().is_pax_global_extensions() {
+                    continue;
+                }
+                let name = String::from_utf8_lossy(&e.path_bytes()).into_owned();
+                found.push((norm(&name), io::copy(&mut e, &mut io::sink())?));
+            }
+            // to the end of the stream: a compressed one only checks itself there
+            io::copy(&mut ar.into_inner(), &mut io::sink())?;
+        }
+    }
+    expected.sort();
+    found.sort();
+    if expected.len() != found.len() {
+        bail!("{} entries instead of {}", found.len(), expected.len());
+    }
+    if let Some(((want, _), _)) = expected.iter().zip(&found).find(|((name, size), (n, s))| name != n || size.is_some_and(|size| size != *s)) {
+        bail!("{want} didn't come through");
+    }
+    Ok(())
 }
 
 fn rewrite_zip(
@@ -365,6 +470,7 @@ fn rewrite_zip(
     map: &dyn Fn(&str) -> Option<String>,
     items: &[Item],
     ctx: &mut CompressCtx,
+    expected: &mut Expected,
 ) -> Result<u64> {
     let mut za = zip::ZipArchive::new(BufReader::new(open_source(archive)?)).context("Couldn't read the zip file")?;
     let mut encrypted = false;
@@ -390,9 +496,16 @@ fn rewrite_zip(
             continue;
         }
         let csize = f.compressed_size();
+        let size = f.size();
         match map(&name) {
-            Some(new) => zw.raw_copy_file_rename(f, new.as_str()).context("Couldn't copy a zip entry")?,
-            None => zw.raw_copy_file(f).context("Couldn't copy a zip entry")?,
+            Some(new) => {
+                expected.push((norm(&new), Some(size)));
+                zw.raw_copy_file_rename(f, new.as_str()).context("Couldn't copy a zip entry")?
+            }
+            None => {
+                expected.push((norm(&name), Some(size)));
+                zw.raw_copy_file(f).context("Couldn't copy a zip entry")?
+            }
         }
         ctx.current = name;
         ctx.done += csize;
@@ -432,6 +545,7 @@ fn rewrite_7z(
     map: &dyn Fn(&str) -> Option<String>,
     items: &[Item],
     ctx: &mut CompressCtx,
+    expected: &mut Expected,
 ) -> Result<u64> {
     // Header-encrypted archives only open with the password; otherwise look at the coders.
     let (ar, header_encrypted) = match open_7z_archive(archive, &Options::default()) {
@@ -475,6 +589,7 @@ fn rewrite_7z(
         if let Some(new) = map(&e.name) {
             entry.name = new;
         }
+        expected.push((norm(&entry.name), Some(if e.is_directory { 0 } else { e.size })));
         let pushed = if e.is_directory {
             sw.push_archive_entry::<&[u8]>(entry, None).map(|_| ())
         } else {
@@ -504,9 +619,11 @@ fn rewrite_tar(
     archive: &Path,
     part: &Path,
     removed: &dyn Fn(&str) -> bool,
+    mapper: &dyn Fn(&str) -> Option<String>,
     map: &dyn Fn(&str) -> Option<String>,
     items: &[Item],
     ctx: &mut CompressCtx,
+    expected: &mut Expected,
 ) -> Result<u64> {
     let old_len = super::source_len(archive)?;
     ctx.total += old_len;
@@ -517,31 +634,31 @@ fn rewrite_tar(
     let finish: Box<dyn FnOnce() -> io::Result<()>>;
     match kind {
         Kind::Tar => {
-            let (k, out) = tar_copy(out, &mut ar, &counter, old_len, removed, map, items, ctx)?;
+            let (k, out) = tar_copy(out, &mut ar, &counter, old_len, removed, mapper, map, items, ctx, expected)?;
             n = k;
             finish = Box::new(move || out.into_inner().map_err(|e| e.into_error())?.flush());
         }
         Kind::TarGz => {
             let enc = flate2::write::GzEncoder::new(out, flate2::Compression::new(6));
-            let (k, enc) = tar_copy(enc, &mut ar, &counter, old_len, removed, map, items, ctx)?;
+            let (k, enc) = tar_copy(enc, &mut ar, &counter, old_len, removed, mapper, map, items, ctx, expected)?;
             n = k;
             finish = Box::new(move || enc.finish()?.flush());
         }
         Kind::TarZst => {
             let enc = zstd::Encoder::new(out, zstd_level(5))?;
-            let (k, enc) = tar_copy(enc, &mut ar, &counter, old_len, removed, map, items, ctx)?;
+            let (k, enc) = tar_copy(enc, &mut ar, &counter, old_len, removed, mapper, map, items, ctx, expected)?;
             n = k;
             finish = Box::new(move || enc.finish()?.flush());
         }
         Kind::TarXz => {
             let enc = lzma_rust2::XzWriter::new(out, lzma_rust2::XzOptions::with_preset(5))?;
-            let (k, enc) = tar_copy(enc, &mut ar, &counter, old_len, removed, map, items, ctx)?;
+            let (k, enc) = tar_copy(enc, &mut ar, &counter, old_len, removed, mapper, map, items, ctx, expected)?;
             n = k;
             finish = Box::new(move || enc.finish()?.flush());
         }
         Kind::TarBz2 => {
             let enc = bzip2::write::BzEncoder::new(out, bzip2::Compression::new(6));
-            let (k, enc) = tar_copy(enc, &mut ar, &counter, old_len, removed, map, items, ctx)?;
+            let (k, enc) = tar_copy(enc, &mut ar, &counter, old_len, removed, mapper, map, items, ctx, expected)?;
             n = k;
             finish = Box::new(move || enc.finish()?.flush());
         }
@@ -558,9 +675,11 @@ fn tar_copy<W: Write, R: Read>(
     counter: &Rc<Cell<u64>>,
     old_len: u64,
     removed: &dyn Fn(&str) -> bool,
+    mapper: &dyn Fn(&str) -> Option<String>,
     map: &dyn Fn(&str) -> Option<String>,
     items: &[Item],
     ctx: &mut CompressCtx,
+    expected: &mut Expected,
 ) -> Result<(u64, W)> {
     let mut tb = tar::Builder::new(w);
     let mut n_removed = 0u64;
@@ -577,12 +696,14 @@ fn tar_copy<W: Write, R: Read>(
             continue;
         }
         let new_name = map(&name).unwrap_or_else(|| name.clone());
+        let size = if t.is_symlink() || t.is_hard_link() { 0 } else { e.size() };
+        expected.push((norm(&new_name), Some(size)));
         let mut h = e.header().clone();
         if t.is_symlink() || t.is_hard_link() {
             let target = e.link_name().context("Couldn't read a tar link")?.map(|l| l.into_owned());
             match target {
                 Some(l) => tb.append_link(&mut h, &new_name, l)?,
-                None => continue,
+                None => bail!("{name} is a link without a target; editing would drop it, so nothing was changed"),
             }
         } else {
             tb.append_data(&mut h, &new_name, &mut e).with_context(|| format!("Couldn't copy: {name}"))?;
@@ -643,6 +764,11 @@ mod tests {
         (out, arch)
     }
 
+    /// leaf's temp files left beside `arch`.
+    fn temps(arch: &Path) -> Vec<PathBuf> {
+        fs::read_dir(arch.parent().unwrap()).unwrap().map(|e| e.unwrap().path()).filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(".leaf-")).collect()
+    }
+
     fn names(arch: &Path, o: &Options) -> Vec<String> {
         let mut v: Vec<String> = list_with(arch, o).unwrap().iter().map(|e| norm(&e.path)).collect();
         v.sort();
@@ -685,7 +811,7 @@ mod tests {
         // case-only change is allowed
         run_rename(&arch, "proje/z.txt", "Z.txt", &o).unwrap();
         assert!(names(&arch, &o).contains(&"proje/Z.txt".to_string()));
-        assert!(!part_path(&arch).exists());
+        assert!(temps(&arch).is_empty());
 
         // create_dir
         create_dir(&arch, "proje", "klasor", &o, &mut |_| {}, &|| false).unwrap();
@@ -750,7 +876,37 @@ mod tests {
         let e = rename(&arch, "proje/a.txt", "q.txt", &opts(None), &mut |_| {}, &|| true).unwrap_err();
         assert!(e.downcast_ref::<Cancelled>().is_some());
         assert_eq!(fs::read(&arch).unwrap(), before);
-        assert!(!part_path(&arch).exists());
+        assert!(temps(&arch).is_empty());
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn two_edits_at_once_both_count() {
+        let (out, arch) = build(Some(Format::Zip), "two.zip", None);
+        fs::write(out.join("big.bin"), (0..4_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8).collect::<Vec<_>>()).unwrap();
+        add(&arch, &[out.join("big.bin")], "", &opts(None), &mut |_| {}, &|| false).unwrap();
+        std::thread::scope(|s| {
+            for name in ["proje/a.txt", "proje/sub/b.txt"] {
+                let arch = arch.clone();
+                s.spawn(move || delete(&arch, &[name.to_string()], &opts(None), &mut |_| {}, &|| false).unwrap());
+            }
+        });
+        let n = names(&arch, &opts(None));
+        assert!(!n.contains(&"proje/a.txt".to_string()) && !n.contains(&"proje/sub/b.txt".to_string()), "{n:?}");
+        assert!(n.contains(&"big.bin".to_string()) && temps(&arch).is_empty(), "{n:?}");
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn a_foreign_part_file_stays() {
+        let (out, arch) = build(Some(Format::Zip), "p.zip", None);
+        let foreign = out.join("p.zip.part");
+        fs::write(&foreign, b"half a download").unwrap();
+        delete(&arch, &["proje/a.txt".into()], &opts(None), &mut |_| {}, &|| false).unwrap();
+        compress_with(&[out.join("proje")], &out.join("p.zip"), Format::Zip, 5, &CompressOptions::default(), &mut |_| {}, &|| false).unwrap();
+        assert_eq!(fs::read(&foreign).unwrap(), b"half a download");
+        assert!(temps(&arch).is_empty());
         let _ = fs::remove_dir_all(&out);
     }
 }
+

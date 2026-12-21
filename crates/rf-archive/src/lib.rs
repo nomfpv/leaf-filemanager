@@ -1188,6 +1188,46 @@ fn extract_single(
     Ok(ex.stats)
 }
 
+// ---------------------------------------------------------------- temp files
+
+/// A file of leaf's own beside `target`, made exclusively (never one that was already there: `x.zip.part` is what Firefox calls
+/// its unfinished download of `x.zip`), and removed again unless it took its place, a panic on the way included.
+pub(crate) struct TempFile {
+    pub(crate) path: PathBuf,
+    kept: bool,
+}
+
+impl TempFile {
+    pub(crate) fn beside(target: &Path) -> io::Result<TempFile> {
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        loop {
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let t = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+            let path = target.with_file_name(format!(".leaf-{}-{t:08x}-{n}.part", std::process::id()));
+            match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => return Ok(TempFile { path, kept: false }),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Renames it to `target` (which it replaces).
+    pub(crate) fn rename_to(mut self, target: &Path) -> io::Result<()> {
+        fs::rename(&self.path, target)?;
+        self.kept = true;
+        Ok(())
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if !self.kept {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 // ---------------------------------------------------------------- compress
 
 struct Item {
@@ -1317,7 +1357,7 @@ fn zstd_level(level: u32) -> i32 {
 /// Creates `dest_archive` from files / folders. `level` is 0 (store / fastest) to 9 (smallest);
 /// 5 is a good default. Folders are added recursively under their own name; symlinks and
 /// junctions are skipped. If `dest_archive` already exists a free name (`x (2).zip`) is used —
-/// see [`CompressStats::path`]. The archive is written to `<name>.part` and renamed on success,
+/// see [`CompressStats::path`]. The archive is written to a temp file of its own and renamed on success,
 /// so cancellation or failure never leaves a truncated archive behind.
 pub fn compress(
     sources: &[PathBuf],
@@ -1355,14 +1395,11 @@ pub fn compress_with(
         Some(_) => unique_split_path(dest_archive),
         None => unique_path(dest_archive, true),
     };
-    let part = {
-        let mut s = final_path.clone().into_os_string();
-        s.push(".part");
-        PathBuf::from(s)
-    };
     if let Some(parent) = final_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
+    let temp = TempFile::beside(&final_path).with_context(|| format!("Couldn't save the archive: {}", final_path.display()))?;
+    let part = temp.path.clone();
     let items = collect(sources, &[final_path.clone(), part.clone()])?;
     let total: u64 = items.iter().map(|i| i.size).sum();
     let mut ctx = CompressCtx { progress, cancelled, done: 0, total, last_emit: 0, was_cancelled: false, current: String::new() };
@@ -1381,13 +1418,14 @@ pub fn compress_with(
                 Some(v) if archive_bytes > v => match split_into_volumes(&part, &final_path, v, ctx.cancelled) {
                     Ok(first) => first,
                     Err(e) => {
-                        let _ = fs::remove_file(&part);
                         return if (ctx.cancelled)() { Err(Cancelled.into()) } else { Err(e) };
                     }
                 },
                 _ => {
-                    fs::rename(&part, &final_path).with_context(|| format!("Couldn't save the archive: {}", final_path.display()))?;
-                    final_path.clone()
+                    // (a file of that name may have come while the archive was being written)
+                    let path = unique_path(&final_path, true);
+                    temp.rename_to(&path).with_context(|| format!("Couldn't save the archive: {}", path.display()))?;
+                    path
                 }
             };
             ctx.emit(true);
@@ -1400,7 +1438,6 @@ pub fn compress_with(
             })
         }
         Err(e) => {
-            let _ = fs::remove_file(&part);
             if ctx.was_cancelled || (ctx.cancelled)() { Err(Cancelled.into()) } else { Err(e) }
         }
     }
@@ -1442,7 +1479,8 @@ fn split_into_volumes(part: &Path, final_path: &Path, size: u64, cancelled: &dyn
         let mut n = 1u32;
         while done < total {
             let path = name(n);
-            let mut out = File::create(&path).with_context(|| format!("Couldn't save the archive: {}", path.display()))?;
+            // (never over a file that is already there: only `.001` was looked at when the name was chosen)
+            let mut out = fs::OpenOptions::new().write(true).create_new(true).open(&path).with_context(|| format!("Couldn't save the archive: {}", path.display()))?;
             written.push(path);
             let mut left = size.min(total - done);
             while left > 0 {
