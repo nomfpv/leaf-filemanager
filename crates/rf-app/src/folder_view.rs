@@ -685,6 +685,12 @@ pub struct FolderView {
     overlay_cancel: Arc<AtomicBool>,
     _overlay_task: Option<Task<()>>,
     overlay_soon: Option<Task<()>>,
+    /// The names that changed since the marks were last asked for, when all of them were last asked for, and the pass over all
+    /// of them that is still owed.
+    overlay_names: HashSet<Arc<str>>,
+    overlay_full_at: Instant,
+    overlay_later: Option<Task<()>>,
+    _overlay_part: Option<Task<()>>,
     /// When git status was last asked for, and a later ask waiting (changes coming in fast).
     git_last: Option<Instant>,
     git_soon: Option<Task<()>>,
@@ -903,6 +909,10 @@ impl FolderView {
             overlay_cancel: Arc::new(AtomicBool::new(false)),
             _overlay_task: None,
             overlay_soon: None,
+            overlay_names: HashSet::new(),
+            overlay_full_at: Instant::now(),
+            overlay_later: None,
+            _overlay_part: None,
             git_last: None,
             git_soon: None,
             shown: false,
@@ -1409,6 +1419,10 @@ impl FolderView {
         const MOST: usize = 5_000;
         self.overlay_cancel.store(true, Ordering::Relaxed);
         self.overlay_cancel = Arc::new(AtomicBool::new(false));
+        self.overlay_full_at = Instant::now();
+        self.overlay_names.clear();
+        self.overlay_later = None;
+        self._overlay_part = None;
         let dir = self.location().path().map(|p| p.to_path_buf()).filter(|d| {
             #[cfg(windows)]
             let plain = {
@@ -1449,9 +1463,51 @@ impl FolderView {
             cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
             let _ = this.update(cx, |v, cx| {
                 v.overlay_soon = None;
-                v.refresh_overlays(cx);
+                v.refresh_changed_overlays(cx);
             });
         }));
+    }
+
+    /// After changes on the disk: the marks of the changed names alone, and of everything at most every [`OVERLAY_FULL_EVERY`]
+    /// (a large folder that is being written to asked for thousands of names a second and a half after every change).
+    fn refresh_changed_overlays(&mut self, cx: &mut Context<Self>) {
+        let names = std::mem::take(&mut self.overlay_names);
+        let since = self.overlay_full_at.elapsed();
+        let (Some(dir), Some(_)) = (self.location().path().map(|p| p.to_path_buf()), &self.overlays) else {
+            self.refresh_overlays(cx);
+            return;
+        };
+        if overlay_full_due(self.entries.len(), &names, since) || !cx.global::<crate::settings::Settings>().show_overlays {
+            self.refresh_overlays(cx);
+            return;
+        }
+        let ask: Vec<String> = self.entries.iter().filter(|e| !e.link && names.contains(&e.name)).map(|e| e.name.to_string()).collect();
+        let cancel = self.overlay_cancel.clone();
+        let stop = cancel.clone();
+        let work = cx.background_spawn(async move { leaf_sys::overlays::indexes(&dir, ask, stop) });
+        self._overlay_part = Some(cx.spawn(async move |this, cx| {
+            let got = work.await;
+            let _ = this.update(cx, |v, cx| {
+                // (another folder, or a pass over everything, has taken over)
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let Some(old) = v.overlays.as_ref() else { return };
+                let mut map = (**old).clone();
+                map.retain(|n, _| !names.contains(n));
+                map.extend(got.into_iter().map(|(n, i)| (Arc::from(n), i)));
+                if **old != map {
+                    v.overlays = Some(Arc::new(map));
+                    cx.notify();
+                }
+            });
+        }));
+        if self.overlay_later.is_none() {
+            self.overlay_later = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(OVERLAY_FULL_EVERY.saturating_sub(since)).await;
+                let _ = this.update(cx, |v, cx| v.refresh_overlays(cx));
+            }));
+        }
     }
 
     /// The overlay picture over item `ei`'s icon drawn `size` wide, when another program marks it.
@@ -1501,6 +1557,9 @@ impl FolderView {
         self.overlays = None;
         self._overlay_task = None;
         self.overlay_soon = None;
+        self.overlay_later = None;
+        self._overlay_part = None;
+        self.overlay_names.clear();
         self.renaming = None;
         self._rename_sub = None;
         self.renamed = None;
@@ -2450,6 +2509,7 @@ impl FolderView {
             self.refresh_git_soon(std::time::Duration::from_secs(if only_git { 5 } else { 2 }), cx);
         }
         self.soft_started = Instant::now();
+        self.overlay_names.extend(found.iter().map(|(n, _)| Arc::<str>::from(n.as_str())));
         self.swap_in(Change::Patch(found), cx);
     }
 
@@ -7350,6 +7410,31 @@ mod selection_key_tests {
         assert_ne!(k(&[1, 4], 7), k(&[2, 3], 7));
         assert_ne!(k(&[0], 7), k(&[], 7));
         assert_ne!(k(&[1, 2], 7), k(&[1, 2], 8));
+    }
+}
+
+/// How often the marks of everything in a folder under changes are asked for at most.
+const OVERLAY_FULL_EVERY: Duration = Duration::from_secs(10);
+
+/// Whether a change asks for every item's mark again: a small folder, a list read anew (no names), a repository that moved
+/// (`.git`: any file's mark may follow), or the last full pass long enough ago.
+fn overlay_full_due(items: usize, changed: &HashSet<Arc<str>>, since_full: Duration) -> bool {
+    items <= 200 || changed.is_empty() || changed.contains(".git") || since_full >= OVERLAY_FULL_EVERY
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+
+    #[test]
+    fn a_large_folder_under_writes_asks_only_about_what_changed() {
+        let names = |n: &[&str]| n.iter().map(|s| Arc::<str>::from(*s)).collect::<HashSet<_>>();
+        let second = Duration::from_secs(1);
+        assert!(!overlay_full_due(5_000, &names(&["a.log"]), second));
+        assert!(overlay_full_due(50, &names(&["a.log"]), second));
+        assert!(overlay_full_due(5_000, &names(&[".git"]), second));
+        assert!(overlay_full_due(5_000, &names(&[]), second));
+        assert!(overlay_full_due(5_000, &names(&["a.log"]), OVERLAY_FULL_EVERY));
     }
 }
 
