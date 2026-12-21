@@ -14,6 +14,7 @@ mod features_page;
 mod guide_page;
 mod guide_topics;
 mod whats_new_page;
+mod news_popup;
 mod bench_view;
 mod card_img;
 mod nearby;
@@ -301,6 +302,7 @@ fn open_placed(
         return false;
     }
     settings::show_problems(cx);
+    news_popup::offer(cx);
     true
 }
 
