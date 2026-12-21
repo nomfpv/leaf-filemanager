@@ -1209,6 +1209,11 @@ fn themes_folder_card(p: &Palette) -> AnyElement {
     let dir = theme::data::user_dir();
     let shown = dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
     let desc = format!("Your own themes are .toml files in {shown}. A theme lists only what it changes; the rest comes from its base theme (see docs/themes.md).");
+    // a file that could not be used, or a part of one: said here, where the theme is missed
+    let problems = theme::data::problems();
+    let list = v_flex().pl(px(56.)).pr_4().pb_3().gap_2().children(
+        problems.iter().map(|(file, why)| div().text_xs().text_color(p.danger).child(format!("{file}: {why}"))),
+    );
     shell(p)
         .child(card_body(
             p,
@@ -1229,6 +1234,7 @@ fn themes_folder_card(p: &Palette) -> AnyElement {
                 }
             })),
         ))
+        .when(!problems.is_empty(), |d| d.child(list))
         .into_any_element()
 }
 
