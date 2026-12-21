@@ -227,6 +227,17 @@ pub(crate) fn bgra_within(img: RgbaImage, max_side: u32) -> Bgra {
     to_bgra(shrink(img, max_side))
 }
 
+/// Larger files than this are not read into memory for a picture.
+const MAX_FILE: u64 = 400 * 1024 * 1024;
+
+fn read_picture(path: &Path) -> anyhow::Result<Vec<u8>> {
+    let len = std::fs::metadata(path).with_context(|| path.display().to_string())?.len();
+    if len > MAX_FILE {
+        bail!("file too large for a picture: {len} bytes");
+    }
+    std::fs::read(path).with_context(|| path.display().to_string())
+}
+
 /// Resmin (EXIF yönüne göre döndürülmüş) boyutu; yalnız başlık okunur, hızlıdır.
 pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -236,7 +247,7 @@ pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
         }
     }
     if ext == "svg" || ext == "svgz" {
-        let bytes = std::fs::read(path).ok()?;
+        let bytes = read_picture(path).ok()?;
         let tree = resvg::usvg::Tree::from_data(&bytes, &resvg::usvg::Options::default()).ok()?;
         return Some((tree.size().width().round() as u32, tree.size().height().round() as u32));
     }
@@ -279,11 +290,11 @@ pub fn decode_full(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
     }
     let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
     if ext == "svg" || ext == "svgz" {
-        return svg(&bytes, max_side);
+        return svg(&read_picture(path)?, max_side);
     }
-    let raw = leaf_decode::is_raw_ext(&ext);
-    if !raw {
-        if let Ok(d) = with_image_crate(&bytes, max_side) {
+    // (a RAW file is not read here: WIC and the fallback read what they need of it)
+    if !leaf_decode::is_raw_ext(&ext) {
+        if let Ok(d) = with_image_crate(&read_picture(path)?, max_side) {
             return Ok(d);
         }
     }
