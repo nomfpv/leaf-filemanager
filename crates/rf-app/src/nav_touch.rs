@@ -285,14 +285,14 @@ mod tests {
     #[test]
     fn a_menu_over_many_archives_asks_only_about_their_folders() {
         let disk = SlowDisk::new(0);
-        let many: Vec<PathBuf> = (0..500).map(|i| PathBuf::from(format!(r"\\server\share\{i}.zip"))).collect();
+        let many: Vec<PathBuf> = (0..500).map(|i| osp(&format!(r"\\server\share\{i}.zip"))).collect();
         assert!(!any_inside_archive(&disk, &many));
         assert_eq!(disk.asked(), 0);
         // members of an archive are told apart from the archive itself
-        let disk = SlowDisk::new(0).with_file(r"C:\data\x.zip");
-        let inside = [PathBuf::from(r"C:\data\x.zip\a.txt"), PathBuf::from(r"C:\data\x.zip\b.txt")];
+        let disk = SlowDisk::new(0).with_file(&os(r"C:\data\x.zip"));
+        let inside = [osp(r"C:\data\x.zip\a.txt"), osp(r"C:\data\x.zip\b.txt")];
         assert!(any_inside_archive(&disk, &inside));
-        assert!(!any_inside_archive(&disk, &[PathBuf::from(r"C:\data\x.zip")]));
+        assert!(!any_inside_archive(&disk, &[osp(r"C:\data\x.zip")]));
     }
 
     /// The tokens by which the text of a function shows that it asks the disk (or the shell) by itself: the plain calls, and the
