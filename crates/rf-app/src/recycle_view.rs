@@ -141,13 +141,7 @@ impl RecycleView {
                 let selected: HashSet<String> = v.selected.iter().filter_map(|&i| v.items.get(i)).map(key).collect();
                 let cursor = v.cursor.and_then(|i| v.items.get(i)).map(key);
                 v.items = items;
-                // the sidebar counts again; a change that came in while reading is still to be read
-                if bin_epoch() == v.seen {
-                    bin_changed();
-                    v.seen = bin_epoch();
-                } else {
-                    bin_changed();
-                }
+                // (a read tells nobody: two Trash pages would make each other read for ever; `reload` and `ended_one` tell)
                 v.selected = (0..v.items.len()).filter(|&i| selected.contains(&v.items[i].parsing_path)).collect();
                 v.cursor = cursor.and_then(|c| v.items.iter().position(|it| it.parsing_path == c));
                 v.anchor = v.cursor;
