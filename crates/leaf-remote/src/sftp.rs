@@ -344,9 +344,17 @@ fn plain_rename(c: &Conn, from: &str, to: &str, limit: std::time::Duration) -> R
 fn rename_case(c: &Conn, from: &str, to: &str, limit: std::time::Duration) -> Result<(), FsError> {
     let (dir, name) = from.rsplit_once('/').ok_or(FsError::Denied)?;
     let temp = format!("{dir}/{}", side_name(name, "leaf-old"));
-    plain_rename(c, from, &temp, limit)?;
+    // a lost answer does not say whether the server did the rename: both names it may have now are said
+    let lost = |e: FsError| match e {
+        FsError::Offline(why) => FsError::Offline(format!("{why}. The item may have another name on the server now: look for it as {temp} or {to}")),
+        e => e,
+    };
+    plain_rename(c, from, &temp, limit).map_err(lost)?;
     let done = match lstat_on(c, to, limit) {
-        Ok(None) => plain_rename(c, &temp, to, limit),
+        Ok(None) => match plain_rename(c, &temp, to, limit) {
+            Err(e @ FsError::Offline(_)) => return Err(lost(e)),
+            r => r,
+        },
         Ok(Some(_)) => Err(FsError::Exists),
         Err(e) => Err(e),
     };
