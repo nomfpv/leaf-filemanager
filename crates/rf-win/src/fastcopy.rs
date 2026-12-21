@@ -833,8 +833,33 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: A
 }
 
 /// After our engine: the shell for the leftovers, verification, and for moves the removal of
-/// what was moved.
+/// what was moved. A move's undo pairs are settled however this ends.
 fn finish(kind: Transfer, dest_dir: &Path, tracker: &Arc<Tracker>, out: Outcome) -> anyhow::Result<bool> {
+    let before = tracker.results.lock().unwrap().len();
+    let mut files = if kind == Transfer::Move { out.copied.clone() } else { Vec::new() };
+    let r = finish_pairs(kind, dest_dir, tracker, out, &mut files);
+    if kind == Transfer::Move {
+        settle_moved(&mut tracker.results.lock().unwrap(), before, &files);
+    }
+    r
+}
+
+/// Of a move's pairs from `from` on, keeps those whose source is really gone (a cancel, a copy that did not check out or a source
+/// that could not be removed leaves it: moving the copy "back" would go onto the original). A folder whose source is still there is
+/// replaced by those of its `files` that left.
+fn settle_moved(pairs: &mut Vec<(PathBuf, PathBuf)>, from: usize, files: &[(PathBuf, PathBuf)]) {
+    let gone = |p: &Path| std::fs::symlink_metadata(verbatim(p)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    for (src, dst) in pairs.split_off(from.min(pairs.len())) {
+        if gone(&src) {
+            pairs.push((src, dst));
+        } else if std::fs::symlink_metadata(verbatim(&src)).is_ok_and(|m| m.is_dir()) {
+            pairs.extend(files.iter().filter(|(s, _)| s.starts_with(&src) && gone(s)).cloned());
+        }
+    }
+}
+
+/// [`finish`]'s work; `files` also gets what the shell did inside a folder that has a pair of its own.
+fn finish_pairs(kind: Transfer, dest_dir: &Path, tracker: &Arc<Tracker>, out: Outcome, files: &mut Vec<(PathBuf, PathBuf)>) -> anyhow::Result<bool> {
     tracker.results.lock().unwrap().extend(out.undo.iter().cloned());
     if out.cancelled || tracker.cancel.load(Ordering::Relaxed) {
         return Ok(false);
@@ -873,7 +898,9 @@ fn finish(kind: Transfer, dest_dir: &Path, tracker: &Arc<Tracker>, out: Outcome)
         let pairs = std::mem::take(&mut *t.results.lock().unwrap());
         // (inside a whole new folder the folder's own pair covers it)
         let covered = |to: &Path| out.undo.iter().any(|(_, d)| to.starts_with(d));
-        tracker.results.lock().unwrap().extend(pairs.into_iter().filter(|(_, to)| !covered(to)));
+        let (inside, outside): (Vec<_>, Vec<_>) = pairs.into_iter().partition(|(_, to)| covered(to));
+        files.extend(inside);
+        tracker.results.lock().unwrap().extend(outside);
         ok &= absorb_no_shell(r, fs.len(), &mut left)?;
     }
     // checks: asked for, or a move about to delete its sources
@@ -888,14 +915,12 @@ fn finish(kind: Transfer, dest_dir: &Path, tracker: &Arc<Tracker>, out: Outcome)
     if kind == Transfer::Move {
         // only sources whose copy checked out go; skipped and failed ones stay
         let bad_set: HashSet<&PathBuf> = bad.iter().collect();
-        let files: Vec<PathBuf> = out.copied.iter().filter(|(s, _)| !bad_set.contains(s)).map(|(s, _)| s.clone()).collect();
-        // a copy that did not check out is not to be "moved back" over its good original
-        tracker.results.lock().unwrap().retain(|(s, _)| !bad_set.contains(s));
+        let verified: Vec<PathBuf> = out.copied.iter().filter(|(s, _)| !bad_set.contains(s)).map(|(s, _)| s.clone()).collect();
         // folders emptied by the move: merged ones, and whole ones copied across volumes
         let mut dirs: Vec<PathBuf> = out.src_dirs.clone();
         dirs.sort_by_key(|d| d.components().count());
         dirs.dedup();
-        if !crate::fastdelete::remove_verified(&files, &dirs) {
+        if !crate::fastdelete::remove_verified(&verified, &dirs) {
             log::info!("fastcopy: some sources stay (skipped, failed or changed meanwhile)");
         }
     }
@@ -1789,6 +1814,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// A move to another drive (run here on one) that is cancelled, or has a copy that does not check out inside a new folder:
+    /// the undo pairs name only what left its place.
+    #[test]
+    fn a_move_is_undone_only_for_what_left() {
+        let b = base("move-undo");
+        let (src, dst) = (b.join("s"), b.join("d"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("good"), b"good").unwrap();
+        std::fs::write(src.join("bad"), b"bad").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let t = Arc::new(Tracker::new(Box::new(|_, _, _| {}), cancel.clone()));
+        let (out, _) = execute(Transfer::Move, std::slice::from_ref(&src), &dst, &t, 2, false);
+        cancel.store(true, Ordering::Relaxed);
+        assert!(!finish(Transfer::Move, &dst, &t, out).unwrap());
+        assert!(t.results.lock().unwrap().is_empty(), "no source went");
+        std::fs::remove_dir_all(dst.join("s")).unwrap();
+        let t = Arc::new(tracker());
+        let (out, _) = execute(Transfer::Move, std::slice::from_ref(&src), &dst, &t, 2, false);
+        std::fs::write(dst.join("s").join("bad"), b"torn copy").unwrap();
+        assert!(finish(Transfer::Move, &dst, &t, out).is_err());
+        assert!(src.join("bad").exists() && !src.join("good").exists());
+        assert_eq!(*t.results.lock().unwrap(), vec![(src.join("good"), dst.join("s").join("good"))]);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
     #[test]
     fn verify_catches_a_changed_copy() {
         let base = base("verify");
@@ -2020,7 +2071,7 @@ mod tests {
     #[test]
     fn a_copy_whose_leftovers_need_a_missing_shell_says_how_many_are_left_and_not_that_nothing_changed() {
         let base = base("fastcopy-noshell-copy");
-        let (src, dst, out) = done_by_us(&base);
+        let (_, dst, out) = done_by_us(&base);
         let t = Arc::new(tracker());
         let r = crate::engine_guard::with_no_shell(|| finish(Transfer::Copy, &dst, &t, out));
         let e = r.expect_err("two items could not be copied");

@@ -196,6 +196,8 @@ struct Job<'a> {
     resume: Option<ResumeState>,
     /// The disk went away or filled up: the journal stays for a resume.
     cut: bool,
+    /// Every file and link copied inside a tree, as (source, copy): a move's undo pairs for a folder that only partly left.
+    files: Vec<(PathBuf, PathBuf)>,
 }
 
 impl<'a> Job<'a> {
@@ -222,6 +224,7 @@ impl<'a> Job<'a> {
             jr: None,
             resume: None,
             cut: false,
+            files: Vec::new(),
         }
     }
 
@@ -808,6 +811,7 @@ fn copy_tree(job: &mut Job, src: &Path, dst: &Path, verify: Verify, copied: &mut
                     return Ok(false);
                 }
             }
+            job.files.push((src.to_path_buf(), dst.to_path_buf()));
             if remove_now {
                 remove_source_file(job, src, &was);
             } else {
@@ -829,6 +833,7 @@ fn copy_tree(job: &mut Job, src: &Path, dst: &Path, verify: Verify, copied: &mut
                 job.fail(src, "changed during the copy");
                 return Ok(false);
             }
+            job.files.push((src.to_path_buf(), dst.to_path_buf()));
             if remove_now {
                 remove_source_file(job, src, &was);
             } else {
@@ -878,6 +883,20 @@ fn copy_tree(job: &mut Job, src: &Path, dst: &Path, verify: Verify, copied: &mut
         }
     }
 }
+/// Of a move's pairs from `from` on, keeps those whose source is really gone (a cancel, a copy that did not check out or a source
+/// that could not be removed leaves it: moving the copy "back" would go onto the original). A folder whose source is still there is
+/// replaced by those of its `files` that left.
+fn settle_moved(pairs: &mut Vec<(PathBuf, PathBuf)>, from: usize, files: &[(PathBuf, PathBuf)]) {
+    let gone = |p: &Path| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+    for (src, dst) in pairs.split_off(from.min(pairs.len())) {
+        if gone(&src) {
+            pairs.push((src, dst));
+        } else if std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir()) {
+            pairs.extend(files.iter().filter(|(s, _)| s.starts_with(&src) && gone(s)).cloned());
+        }
+    }
+}
+
 /// Removes exactly the source items of a finished move that `copied` lists: files and links, then folders deepest first and only
 /// when empty (something added meanwhile keeps its folder).
 fn remove_copied(job: &mut Job, copied: &Copied) {
@@ -1199,6 +1218,7 @@ fn run(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracke
         job.cut = true;
     }
     job.progress(0, None);
+    let before = tracker.results.lock().unwrap().len();
     let mut cancelled = false;
     for (s, d, _) in &jobs {
         match item(&mut job, kind, s, d) {
@@ -1209,6 +1229,9 @@ fn run(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracke
             Err(e) => job.fail_err(s, e),
             Ok(()) => {}
         }
+    }
+    if kind == Transfer::Move {
+        settle_moved(&mut tracker.results.lock().unwrap(), before, &job.files);
     }
     if let Some(mut j) = job.jr.take() {
         if job.cut && !cancelled {
@@ -1773,6 +1796,31 @@ mod tests {
         assert_eq!(std::fs::read(root.join("dest/y")).unwrap(), b"old");
         assert_eq!(std::fs::read(root.join("dest/x (2)")).unwrap(), b"file");
         assert!(root.join("dest/y (2)").is_dir());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A move across devices (forced here) that is cancelled, or leaves something behind inside a folder: the undo pairs name only
+    /// what left its place.
+    #[test]
+    fn a_move_is_undone_only_for_what_left() {
+        let (root, _) = fresh("move-undo");
+        std::fs::create_dir_all(root.join("src/d")).unwrap();
+        std::fs::write(root.join("src/d/good"), b"good").unwrap();
+        let pipe = crate::fileops::cpath(&root.join("src/d/pipe")).unwrap();
+        // SAFETY: a NUL-terminated path; a FIFO is never copied, so the folder stays.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        let t = quiet();
+        assert!(run(Transfer::Move, &[root.join("src/d")], &root.join("dest"), t.clone(), true, Start::New(None)).is_err());
+        assert_eq!(*t.results.lock().unwrap(), vec![(root.join("src/d/good"), root.join("dest/d/good"))]);
+        // cancelled at the first chunk of a big file
+        std::fs::create_dir_all(root.join("src/e")).unwrap();
+        std::fs::write(root.join("src/e/big.bin"), pattern(9 << 20, 3)).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c = cancel.clone();
+        let t = Arc::new(Tracker::new(Box::new(move |_, done, _| if done > 0 { c.store(true, Ordering::Relaxed) }), cancel));
+        assert!(!run(Transfer::Move, &[root.join("src/e")], &root.join("dest"), t.clone(), true, Start::New(None)).unwrap());
+        assert!(root.join("src/e/big.bin").exists());
+        assert!(t.results.lock().unwrap().is_empty());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
