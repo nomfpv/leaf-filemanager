@@ -457,16 +457,25 @@ const LOOK_FOLLOW_MAX: u64 = 64 << 20;
 pub fn look_send(path: PathBuf, size: u64, follow: bool) {
     use crate::look::ipc::{Msg, send};
     let msg = move |p: PathBuf| if follow { Msg::Follow(p) } else { Msg::Toggle(p) };
-    if path.exists() || split(&path).is_none() {
+    // the newest request wins: a slow extraction that ends after the selection moved on is dropped
+    static LATEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mine = LATEST.fetch_add(1, Ordering::SeqCst) + 1;
+    // (a member too big to extract in passing is sent as it is: the viewer says so)
+    if path.exists() || split(&path).is_none() || (follow && size > LOOK_FOLLOW_MAX) {
         send(msg(path), !follow);
         return;
-    }
-    if follow && size > LOOK_FOLLOW_MAX {
-        return;
+    use std::sync::atomic::Ordering;
     }
     std::thread::spawn(move || {
-        if let Some(real) = view_copy(&path) {
-            send(msg(real), !follow);
+        let real = view_copy(&path);
+        if LATEST.load(Ordering::SeqCst) != mine {
+            return;
+        }
+        match real {
+            Some(real) => send(msg(real), !follow),
+            // nothing was shown: the next Space opens again
+            None if !follow => crate::folder_view::QUICK_LOOK_OPEN.store(false, Ordering::SeqCst),
+            None => {}
         }
     });
 }
