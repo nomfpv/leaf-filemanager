@@ -597,6 +597,8 @@ pub struct FolderView {
     load_serial: u64,
     /// Entries of an in-flight background refresh (swapped in atomically when complete).
     soft_pending: Option<Vec<Entry>>,
+    /// Why the last re-read of the folder failed; the list shown is the one from before it.
+    reread_error: Option<String>,
     /// When Space opened Quick Look (a long press closes it again on release).
     space_hold: Option<Instant>,
     /// When the current soft reload (watcher) started (for the live trace).
@@ -831,6 +833,7 @@ impl FolderView {
             first_click: None,
             load_serial: 0,
             soft_pending: None,
+            reread_error: None,
             space_hold: None,
             soft_started: Instant::now(),
             _watch: None,
@@ -1687,6 +1690,7 @@ impl FolderView {
             self.marquee = None;
             self.drag_origin = None;
             self.error = None;
+            self.reread_error = None;
             self.load_ms = None;
             // The list is drawn with no rows for the first frames of a listing, and a list with no rows throws a pending "scroll to the
             // top" away without applying it (gpui takes it before it looks at the row count): the old page's offset then stayed and
@@ -2362,7 +2366,8 @@ impl FolderView {
                     }
                 }
                 Msg::Hits(..) | Msg::Lines(_) | Msg::Shell(..) | Msg::ShellName(_) | Msg::Stage(_) => {}
-                Msg::Done(Err(e)) if e.contains("not found") => {
+                // (not "Network path not found": a share that hiccups is not a folder that is gone)
+                Msg::Done(Err(e)) if e == leaf_sys::ListError::NotFound.to_string() => {
                     // The folder we are showing was deleted/renamed away: step up.
                     self.soft_pending = None;
                     if let Some(parent) = self.location().parent() {
@@ -2370,13 +2375,22 @@ impl FolderView {
                     }
                     return;
                 }
-                Msg::Done(_) => done = true,
+                // what was read so far is not the folder: the list stays as it was, and says why it is not newer
+                Msg::Done(Err(e)) => {
+                    self.soft_pending = None;
+                    self.reread_error = Some(e);
+                    cx.notify();
+                    return;
+                }
+                Msg::Done(Ok(_)) => done = true,
             }
         }
         if !done {
             return;
         }
         let Some(new_entries) = self.soft_pending.take() else { return };
+        self.error = None;
+        self.reread_error = None;
         self.swap_in(new_entries, view, None, cx);
     }
 
@@ -5974,6 +5988,9 @@ impl FolderView {
                     }))
                     .child(body)
                     .children(self.ghost_strip(p, cx))
+                    .children(self.reread_error.as_deref().map(|e| {
+                        div().w_full().flex_shrink_0().px(px(16.)).py_1().border_t_1().border_color(p.divider).text_size(px(p.fs_small)).text_color(p.warning).child(format!("{} {}", t!("Couldn't open folder"), crate::i18n::td(e)))
+                    }))
                     // last child: painted over the list, so its clicks and drags come first. Shown
                     // while scrolling and fading out after, like File Explorer's on Windows 11,
                     // so it doesn't sit over the right-aligned Size column; always, when Windows is
