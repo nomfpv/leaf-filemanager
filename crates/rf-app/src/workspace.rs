@@ -6148,6 +6148,7 @@ impl Render for Workspace {
         let pane = |view: Entity<FolderView>, is_right: bool, active: bool, cx: &mut Context<Self>| {
             let marked = dual && active;
             let header = pane_header(&view, marked, dual, &p, cx);
+            let pane_focus = view.read(cx).focus.clone();
             theme::sheet(&p, p.content_bg)
                 .flex_1()
                 .min_w_0()
@@ -6160,9 +6161,14 @@ impl Render for Workspace {
                 .relative()
                 .when(marked && p.pane_marker == "rim", |d| d.shadow(p.focus_rim()))
                 .when(crate::ext::active(), |d| d.child(crate::ext::probe(crate::ext::Spot::Pane(usize::from(is_right)))))
-                .capture_any_mouse_down(cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                .capture_any_mouse_down(cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                     if dual {
-                        this.set_active_pane(is_right, cx)
+                        this.set_active_pane(is_right, cx);
+                        // the keyboard goes with the mark, also on a click the list does not see (the header): Del, F2 and
+                        // Ctrl+X act on the pane that is marked
+                        if !pane_focus.contains_focused(window, cx) {
+                            window.focus(&pane_focus, cx);
+                        }
                     }
                 }))
                 .children(header)
