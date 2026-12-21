@@ -2150,8 +2150,8 @@ theme = \"dark\"
     }
 }
 
-/// Starts or stops the name index when the setting changes. The first start waits a few seconds
-/// so it never competes with opening the window.
+/// Starts or stops the name index when the setting changes. The first start waits until the window has been quiet (`warmup`)
+/// so it never competes with opening it.
 fn sync_name_index(on: bool, excluded: &[String]) {
     use std::sync::atomic::{AtomicU8, Ordering};
     // leaf-look reads these settings too: the index is leaf's (a second indexer would walk
@@ -2181,9 +2181,7 @@ fn sync_name_index(on: bool, excluded: &[String]) {
         std::thread::spawn(leaf_sys::indexer::stop);
         return;
     }
-    let delay = if was == 0 { 5 } else { 0 };
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(delay));
+    let start = move || {
         // extra instances (tests, the speed test's) leave it to the main one
         // (LEAF_INDEX=1 indexes there too, for testing)
         let extra = (std::env::var_os("LEAF_MULTI_INSTANCE").is_some() || std::env::var_os("LEAF_INSTANCE").is_some()) && std::env::var_os("LEAF_INDEX").is_none();
@@ -2210,5 +2208,10 @@ fn sync_name_index(on: bool, excluded: &[String]) {
             Err(_) => leaf_sys::indexer::local_roots(),
         };
         leaf_sys::indexer::start(roots, dir);
-    });
+    };
+    if was == 0 {
+        crate::warmup::when_quiet(2, start);
+    } else {
+        std::thread::spawn(start);
+    }
 }

@@ -25,6 +25,7 @@ mod command_palette;
 mod compare_mode;
 mod conflict_dialog;
 mod ctx_menu;
+mod warmup;
 mod menu_model;
 mod modules;
 mod setup;
@@ -890,7 +891,7 @@ pub fn run_with(ext: ext::Extensions) {
         lanes::init(cx);
         // leaf-look ayrı süreç: önceden başlatılır ki ilk Boşluk beklemesin (testlerde değil)
         if cx.global::<settings::Settings>().look_enabled && std::env::var_os("LEAF_MULTI_INSTANCE").is_none() {
-            look::ipc::send(look::ipc::Msg::Wake, true);
+            warmup::when_quiet(1, || look::ipc::send(look::ipc::Msg::Wake, true));
         }
         // "Safely remove" / eject: let go of a drive when Windows asks (see leaf_sys::removal)
         {
