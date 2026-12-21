@@ -237,6 +237,18 @@ pub(super) fn enter_targets(cursor: Option<usize>, visible: &[u32], selected: &H
     cursor.and_then(|c| visible.get(c).copied()).filter(|ei| selected.contains(ei)).or_else(|| selected.iter().next().copied()).into_iter().collect()
 }
 
+/// Whether a name asked to be selected may mean entry `ei`. A list of several folders (search results, a library) holds the
+/// same name many times: there `only_in` is the folder it was meant in (where leaf made or put it).
+pub(super) fn meant(parents: &[std::sync::Arc<std::path::Path>], ei: u32, only_in: Option<Option<&std::path::Path>>) -> bool {
+    only_in.is_none_or(|folder| parents.get(ei as usize).map(|p| &**p) == folder)
+}
+
+/// The rows of items asked about before (folder and name), wherever they stand in the listing now.
+pub(super) fn same_items(entries: &[Entry], parents: &[std::sync::Arc<std::path::Path>], asked: &[(Option<std::sync::Arc<std::path::Path>>, std::sync::Arc<str>)]) -> Vec<u32> {
+    let at: HashMap<(Option<&std::path::Path>, &str), u32> = entries.iter().enumerate().map(|(i, e)| ((parents.get(i).map(|p| &**p), &*e.name), i as u32)).collect();
+    asked.iter().filter_map(|(dir, name)| at.get(&(dir.as_deref(), &**name)).copied()).collect()
+}
+
 /// Opening more items at once than this asks first.
 pub(super) const ASK_ABOVE: usize = 15;
 
@@ -255,6 +267,23 @@ mod tests {
     use rf_core::entry::Filter;
     use rf_core::{Entry, EntryKind, SortKey, SortSpec};
     use std::collections::HashSet;
+
+    #[test]
+    fn two_rows_of_one_name_are_told_apart_by_their_folder() {
+        use std::path::Path;
+        use std::sync::Arc;
+        let file = |n: &str| Entry::new(n, EntryKind::File, 1, 1, 1, 0);
+        let parents: Vec<Arc<Path>> = vec![Path::new("/s/old").into(), Path::new("/s").into()];
+        let entries = [file("New folder"), file("New folder")];
+        // in a search the new item is the one in the folder searched; in a plain list any of that name
+        let root = Some(Path::new("/s"));
+        assert!(!super::meant(&parents, 0, Some(root)) && super::meant(&parents, 1, Some(root)));
+        assert!(super::meant(&parents, 0, None));
+        // asked about before the list was read again in another order: the same items
+        let asked = [(Some(parents[1].clone()), entries[1].name.clone()), (Some(parents[0].clone()), Arc::from("gone"))];
+        let now: Vec<Arc<Path>> = vec![parents[1].clone(), parents[0].clone()];
+        assert_eq!(super::same_items(&entries, &now, &asked), [0]);
+    }
 
     #[test]
     fn several_selected_items_are_all_opened_folders_among_them() {

@@ -914,9 +914,13 @@ impl FolderView {
             if let Some(dir) = self.parent_of(ei).map(|d| d.to_path_buf()) {
                 let from = dir.join(&old);
                 let to = dir.join(&new_name);
-                self.set_reselect(new_name.clone());
-                // (the row shows the new name at once, not the old one until the watcher has seen the rename)
-                self.show_renamed(&old, &new_name);
+                // (not in search results, a tag or a library: other rows there have these names, and the renamed row is
+                // patched and stays selected by itself)
+                if !self.is_search() {
+                    self.set_reselect(new_name.clone());
+                    // (the row shows the new name at once, not the old one until the watcher has seen the rename)
+                    self.show_renamed(&old, &new_name);
+                }
                 // Explorer-style warning when a file's extension changes.
                 let ext = |n: &str| std::path::Path::new(n).extension().map(|e| e.to_string_lossy().to_lowercase());
                 let warn = cx.global::<crate::settings::Settings>().warn_extension_change;

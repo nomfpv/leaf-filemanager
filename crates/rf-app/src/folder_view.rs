@@ -2359,6 +2359,11 @@ impl FolderView {
         names
     }
 
+    /// Where a name asked for by `reselect` has to be: see `meant`.
+    fn reselect_folder(&self) -> Option<Option<PathBuf>> {
+        self.is_search().then(|| self.current_dir())
+    }
+
     fn apply_reselect(&mut self, cx: &mut Context<Self>) {
         // (the list is about to change: asked again when it has)
         if self.jobs.busy() {
@@ -2368,7 +2373,9 @@ impl FolderView {
             && seen == self.selected_names()
         {
             let want: HashSet<&str> = names.iter().map(String::as_str).collect();
-            let found: Vec<usize> = self.visible.iter().enumerate().filter(|&(_, &i)| want.contains(&*self.entries[i as usize].name)).map(|(vi, _)| vi).collect();
+            let folder = self.reselect_folder();
+            let only_in = folder.as_ref().map(Option::as_deref);
+            let found: Vec<usize> = self.visible.iter().enumerate().filter(|&(_, &i)| want.contains(&*self.entries[i as usize].name) && meant(&self.parents, i, only_in)).map(|(vi, _)| vi).collect();
             if !found.is_empty() {
                 self.selected.clear();
                 for &vi in &found {
@@ -2391,7 +2398,9 @@ impl FolderView {
             self.renamed = None;
         }
         if let Some(name) = self.reselect.take() {
-            if let Some(vi) = self.visible.iter().position(|&i| &*self.entries[i as usize].name == name) {
+            let folder = self.reselect_folder();
+            let only_in = folder.as_ref().map(Option::as_deref);
+            if let Some(vi) = self.visible.iter().position(|&i| &*self.entries[i as usize].name == name && meant(&self.parents, i, only_in)) {
                 self.select_only(vi);
                 self.scroll.scroll_to_item(self.list_row(vi), ScrollStrategy::Nearest);
                 if std::mem::take(&mut self.rename_after_load) {
