@@ -1448,6 +1448,7 @@ impl Workspace {
             self.tabs[ix].right_active = true;
         }
         self.sync_shown(cx);
+        self.sync_filter_boxes(window, cx);
         self.focus_active(window, cx);
         cx.notify();
     }
@@ -1473,12 +1474,22 @@ impl Workspace {
         })
     }
 
-    fn set_active_pane(&mut self, right: bool, cx: &mut Context<Self>) {
+    fn set_active_pane(&mut self, right: bool, window: &mut Window, cx: &mut Context<Self>) {
         let t = &mut self.tabs[self.active];
         if t.right.is_some() && t.right_active != right {
             t.right_active = right;
+            self.sync_filter_boxes(window, cx);
             cx.notify();
         }
+    }
+
+    /// The search box and the filter bar show what filters the focused pane, so typing does not add to the other pane's text.
+    fn sync_filter_boxes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let q = self.active_tab().read(cx).filter.query.clone();
+        if self.filter_bar {
+            self.filter_input.update(cx, |s, cx| s.set_value(q.clone(), window, cx));
+        }
+        self.search.update(cx, |s, cx| s.set_value(q, window, cx));
     }
 
     /// Tells every folder view whether it is on screen (the panes of the active tab): the others do not run git for file changes.
@@ -1499,8 +1510,7 @@ impl Workspace {
         }
         self.active = ix;
         self.sync_shown(cx);
-        let q = self.active_tab().read(cx).filter.query.clone();
-        self.search.update(cx, |s, cx| s.set_value(q, window, cx));
+        self.sync_filter_boxes(window, cx);
         self.editing_address = false;
         self.focus_active(window, cx);
         cx.notify();
@@ -2116,6 +2126,7 @@ impl Workspace {
         t.right_active = false;
         t.left.update(cx, |v, _| v.dual = false);
         self.sync_shown(cx);
+        self.sync_filter_boxes(window, cx);
         self.focus_active(window, cx);
         cx.notify();
     }
@@ -6224,7 +6235,7 @@ impl Render for Workspace {
                 .when(crate::ext::active(), |d| d.child(crate::ext::probe(crate::ext::Spot::Pane(usize::from(is_right)))))
                 .capture_any_mouse_down(cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                     if dual {
-                        this.set_active_pane(is_right, cx);
+                        this.set_active_pane(is_right, window, cx);
                         // the keyboard goes with the mark, also on a click the list does not see (the header): Del, F2 and
                         // Ctrl+X act on the pane that is marked
                         if !pane_focus.contains_focused(window, cx) {
@@ -6721,7 +6732,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &GoRecycleBin, window, cx| this.navigate(Location::RecycleBin, window, cx)))
             .on_action(cx.listener(|this, _: &SwitchPane, window, cx| {
                 let r = !this.tabs[this.active].right_active;
-                this.set_active_pane(r, cx);
+                this.set_active_pane(r, window, cx);
                 this.focus_active(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ViewDetails, _, cx| this.with_tab(cx, |v, cx| v.set_view_mode(ViewMode::Details, cx))))
