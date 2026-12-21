@@ -110,6 +110,7 @@ fn build_item(p: &MenuPlace, b: &Build) -> Item {
         Slot::New => Item::Sub { label: label.into(), icon: ic, items: Sub::Pending { key: "new", fallback: Some(Rc::new(own_new_items(me))) }, click: None },
         Slot::PasteShortcut => Item::action(label, ic, act(me, |v, w, cx| v.paste_shortcuts(w, cx))).enabled(leaf_sys::clipboard::has_files()),
         Slot::Pin => Item::action(label, ic, act(me, move |v, _, cx| v.pin(d.clone(), cx))),
+        Slot::Unpin => Item::action(label, ic, act(me, move |v, _, cx| v.unpin(d.clone(), cx))),
         Slot::CopyPath => Item::action(label, ic, act(me, |v, _, cx| v.copy_path(cx))),
         Slot::ProtectFromAgents => Item::action(label, ic, act(me, |v, w, cx| crate::agent_rules::change(v.selection_paths(), false, w, cx))),
         Slot::AllowAgentsHere => Item::action(label, ic, act(me, |v, w, cx| crate::agent_rules::change(v.selection_paths(), true, w, cx))),
@@ -317,7 +318,7 @@ fn build_item(p: &MenuPlace, b: &Build) -> Item {
         Slot::YourActions => b.own.clone().expect("a row for the user's actions is shown only when there are some"),
         Slot::More => Item::Sub { label: label.into(), icon: ic, items: Sub::Pending { key: "more", fallback: None }, click: None },
         // the rows of the Recycle Bin page and of the sidebar are made where those menus are (`recycle_view.rs`, `workspace.rs`)
-        Slot::BinRestore | Slot::BinDelete | Slot::BinSettings | Slot::Unpin | Slot::Properties | Slot::HidePlace | Slot::HideDrive => {
+        Slot::BinRestore | Slot::BinDelete | Slot::BinSettings | Slot::Properties | Slot::HidePlace | Slot::HideDrive => {
             unreachable!("no file list menu shows {:?}", p.slot)
         }
     }
@@ -560,6 +561,7 @@ impl FolderView {
             archive_path: crate::archive_view::split(&ctx_dir).is_some(),
             ftp: crate::remote::is_address_path(&ctx_dir),
             organizer: false,
+            pinned: single_dir && self.places_pinned_paths(cx).contains(&items[0]),
             rotatable: !items.is_empty() && items.iter().all(|p| leaf_sys::rotate::can_rotate(p) && crate::archive_view::split(p).is_none()),
             image,
             runnable: items.len() == 1 && !image && leaf_sys::fileactions::is_runnable(&items[0]),
@@ -645,6 +647,7 @@ impl FolderView {
             archive_path,
             ftp: crate::remote::is_address_path(dir),
             organizer: !in_search && crate::organizer::has_rules_for(dir, cx),
+            pinned: self.places_pinned_paths(cx).iter().any(|p| p == dir),
             own_actions: own.is_some(),
             undo,
             redo,

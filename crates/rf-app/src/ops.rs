@@ -1303,6 +1303,13 @@ impl FolderView {
         self.refresh_places(cx);
     }
 
+    pub fn unpin(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let mut list = self.places_pinned_paths(cx);
+        list.retain(|p| *p != dir);
+        crate::settings::update(cx, |s| s.pinned = Some(list));
+        self.refresh_places(cx);
+    }
+
     /// Our Properties window for the selection (or the current folder when nothing is selected).
     pub fn properties(&self, cx: &mut App) {
         // a folder on a server: its own small window (what the server says; the permission grid where it can be changed)
