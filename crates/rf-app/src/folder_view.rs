@@ -545,6 +545,9 @@ pub struct FolderView {
     cursor: Option<usize>,
     /// Where the next right-click menu opens when a key asked for it (not at the pointer).
     pub(crate) menu_at: Option<Point<Pixels>>,
+    /// A right-click on a row of a side column (Columns view): the folder gone to, the item, where the menu opens and until when
+    /// it is worth opening. Shown once that folder is listed with the item selected.
+    column_menu: Option<(PathBuf, String, Point<Pixels>, Instant)>,
     anchor: Option<usize>,
     /// The other pane of a split tab has the focus: the selection here is drawn in the neutral colour (set by the workspace).
     pub pane_inactive: bool,
@@ -817,6 +820,7 @@ impl FolderView {
             ghosts: HashSet::new(),
             cursor: None,
             menu_at: None,
+            column_menu: None,
             anchor: None,
             pane_inactive: false,
             kind_at: None,
@@ -3664,6 +3668,33 @@ impl FolderView {
         .detach();
     }
 
+    /// Right-click on a row of a side column: its folder becomes the list, the item is selected and gets its own menu.
+    fn menu_in_column(&mut self, dir: PathBuf, name: String, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        self.static_pick += 1;
+        self.set_reselect(name.clone());
+        self.column_menu = Some((dir.clone(), name, at, Instant::now() + std::time::Duration::from_secs(3)));
+        self.navigate(Location::Path(dir), cx);
+        cx.notify();
+    }
+
+    fn show_column_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((dir, name, at, until)) = self.column_menu.clone() else { return };
+        if Instant::now() > until || self.current_dir().as_deref() != Some(dir.as_path()) {
+            self.column_menu = None;
+            return;
+        }
+        if self.loading || !self.selected_names().iter().any(|n| **n == *name) {
+            return;
+        }
+        self.column_menu = None;
+        cx.defer_in(window, move |v, window, cx| {
+            v.menu_at = Some(at);
+            v.show_context_menu(false, window, cx);
+            v.menu_at = None;
+        });
+    }
+
     fn arm_slow_click(&mut self, ei: u32, cx: &mut Context<Self>) {
         self.slow_click_serial += 1;
         let serial = self.slow_click_serial;
@@ -6211,6 +6242,13 @@ fn static_column(
                         let drop_path = target.clone();
                         let is_dir = e.is_dir();
                         let view = view.clone();
+                        let menu = {
+                            let (view, dir, name) = (view.clone(), dir.clone(), e.name.to_string());
+                            move |ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+                                cx.stop_propagation();
+                                view.update(cx, |v, cx| v.menu_in_column(dir.clone(), name.clone(), ev.position, window, cx));
+                            }
+                        };
                         let row = h_flex()
                             .id(("scol", i))
                             .w_full()
@@ -6229,6 +6267,7 @@ fn static_column(
                             // cleared the selection, which took this column away before the button came up, and the click was lost
                             // (issue 57: "If I click on one of the folders in the second column, it disappears")
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Right, menu)
                             .on_click({
                                 let (dir, name) = (dir.clone(), e.name.to_string());
                                 move |ev: &ClickEvent, _, cx| {
@@ -6262,6 +6301,7 @@ fn static_column(
         // a press on the column's empty space is not the list's: the list's background took it as a click on nothing, cleared the
         // selection, and the column of the selected folder went away under the pointer (issue 140)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .child(body)
 }
 
@@ -6382,6 +6422,7 @@ impl Render for FolderView {
         if self.view_mode == ViewMode::Details {
             self.refresh_auto_cols(window, cx);
         }
+        self.show_column_menu(window, cx);
         // the Trash page is made anew on each visit (back and forward too): its listing is not to be an old one
         if !matches!(self.location(), Location::RecycleBin) {
             self.recycle = None;
