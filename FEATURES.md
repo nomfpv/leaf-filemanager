@@ -16,8 +16,8 @@ To write it again: `LEAF_WRITE_FEATURES=1 cargo test -p rf-app features_md`.
 | Close all tabs | Closes every tab of the window. |  |
 | Reopen closed tab | Opens the tab closed last again. | `Ctrl+Shift+T` |
 | Full screen | Fills the screen with the window. | `F11` |
-| Always on top | Keeps the window above other windows. |  |
-| Compact overlay | Turns the window into a small one that stays on top. |  |
+| Always on top | Keeps the window above other windows. (Windows only) |  |
+| Compact overlay | Turns the window into a small one that stays on top. (Windows only) |  |
 | Search tabs | Finds an open tab or one closed recently. | `Ctrl+Shift+A` |
 | Open in new window | Opens the selected folder in a new window. | `Ctrl+Alt+Enter` |
 | Next tab | Goes to the tab on the right. | `Ctrl+Tab` |

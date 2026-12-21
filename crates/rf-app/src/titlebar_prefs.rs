@@ -22,7 +22,9 @@ pub fn width(cx: &App) -> f32 {
 
 /// The VPN dot is there once a Mullvad account is signed in (or while a tunnel runs): a PC without one has no use for it.
 fn vpn_shown(cx: &App) -> bool {
-    cx.global::<crate::settings::Settings>().vpn_signed_in || !matches!(leaf_vpn::state(), leaf_vpn::State::Off)
+    // (the module off: no dot, whose menu could start a tunnel)
+    crate::modules::enabled(cx, crate::modules::Module::Vpn)
+        && (cx.global::<crate::settings::Settings>().vpn_signed_in || !matches!(leaf_vpn::state(), leaf_vpn::State::Off))
 }
 
 /// A 32 x 28 icon button of the group (the mockup's `.prefs button`).
@@ -176,6 +178,7 @@ fn appearance_menu(window: &mut Window, cx: &mut App) {
     let shown = if crate::settings::materials_available() { backdrop } else { s.backdrop_in_use() };
     let mut items: Vec<Item> = materials
         .into_iter()
+        .filter(|(v, _)| *v != BackdropPref::Glass || crate::settings::glass_available())
         .map(|(v, label)| Item::action(label, MenuIcon::None, move |_, cx: &mut App| crate::settings::update(cx, |s| s.backdrop = v)).checked(v == shown))
         .collect();
     let themes = crate::theme::data::list();
@@ -195,7 +198,10 @@ fn appearance_menu(window: &mut Window, cx: &mut App) {
             })
             .collect(),
     ));
-    items.push(Item::action(t!("Appearance settings"), MenuIcon::Lucide(L::Settings), |w, cx| w.dispatch_action(Box::new(crate::actions::GoSettings), cx)));
+    items.push(Item::action(t!("Appearance settings"), MenuIcon::Lucide(L::Settings), |w, cx| {
+        crate::settings_view::open_page(crate::settings_view::Page::Appearance, cx);
+        w.dispatch_action(Box::new(crate::actions::GoSettings), cx)
+    }));
     crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
 }
 
@@ -217,9 +223,16 @@ fn main_menu(window: &mut Window, cx: &mut App) {
     items.extend([
         Item::Separator,
         Item::action(t!("Command palette"), MenuIcon::Lucide(L::Command), run::<ToggleCommandPalette>()).hint("Ctrl+Shift+P"),
-        Item::action(t!("Sync jobs"), MenuIcon::Lucide(L::RefreshCw), run::<SyncJobs>()),
-        Item::action(t!("Full screen"), MenuIcon::Lucide(L::Maximize), run::<ToggleFullscreen>()).hint("F11"),
-        Item::action(t!("Always on top"), MenuIcon::Lucide(L::Pin), run::<ToggleAlwaysOnTop>()),
+    ]);
+    if crate::modules::enabled(cx, crate::modules::Module::Sync) {
+        items.push(Item::action(t!("Sync jobs"), MenuIcon::Lucide(L::RefreshCw), run::<SyncJobs>()));
+    }
+    items.push(Item::action(t!("Full screen"), MenuIcon::Lucide(L::Maximize), run::<ToggleFullscreen>()).hint("F11"));
+    // (Wayland has no such request for a window: the command is not offered where it cannot work)
+    if cfg!(windows) {
+        items.push(Item::action(t!("Always on top"), MenuIcon::Lucide(L::Pin), run::<ToggleAlwaysOnTop>()));
+    }
+    items.extend([
         Item::Separator,
         Item::action(t!("Settings"), MenuIcon::Lucide(L::Settings), run::<GoSettings>()).hint("Ctrl+,"),
         Item::action(t!("Guide"), MenuIcon::Lucide(L::CircleQuestionMark), run::<ShowGuide>()).hint("F1"),
@@ -252,7 +265,7 @@ fn command_groups(cx: &App) -> Vec<Item> {
             }
             let item = Item::action(crate::i18n::t(c.title), MenuIcon::Lucide(c.icon.clone()), move |w: &mut Window, cx: &mut App| w.dispatch_action(c.make_action(), cx));
             let keys = c.shown_keys();
-            items.push(if keys.is_empty() { item } else { item.hint(keys) });
+            items.push(if keys.is_empty() { item } else { item.hint_exact(keys) });
         }
         let icon = match cat {
             Category::Tabs => L::PanelTop,

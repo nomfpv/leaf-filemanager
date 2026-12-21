@@ -139,6 +139,8 @@ impl Platforms {
     pub const WINDOWS: Platforms = Platforms(1);
     pub const LINUX: Platforms = Platforms(2);
     pub const ALL: Platforms = Platforms(1 | 2);
+    /// The system this build runs on.
+    pub const HERE: Platforms = if cfg!(windows) { Platforms::WINDOWS } else { Platforms::LINUX };
 
     pub const fn contains(self, other: Platforms) -> bool {
         self.0 & other.0 == other.0
@@ -192,6 +194,21 @@ impl CommandSpec {
 
     /// The shortcut as shown ("Ctrl+Shift+N", "Alt+←", "Del"); empty when it has none.
     pub fn shown_keys(&self) -> String {
+        self.keys_with(&crate::keymap_editor::user_keys())
+    }
+
+    /// The shortcut with the user's `[keybindings]` taken into account: their own one, else the built-in one unless they gave that
+    /// key to another command.
+    fn keys_with(&self, user: &std::collections::BTreeMap<String, String>) -> String {
+        if let Some((keys, _)) = user.iter().find(|(_, a)| a.strip_prefix("leaf::").unwrap_or(a.as_str()) == self.id) {
+            return shown(keys);
+        }
+        let built_in = self.built_in_keys();
+        if self.hint.is_empty() && user.keys().any(|k| shown(k) == built_in) { String::new() } else { built_in }
+    }
+
+    /// The shortcut leaf ships with.
+    pub fn built_in_keys(&self) -> String {
         if !self.hint.is_empty() {
             return self.hint.to_string();
         }
@@ -199,7 +216,7 @@ impl CommandSpec {
     }
 
     pub fn available(&self, cx: &App) -> bool {
-        self.module_on(cx) && self.when.is_none_or(|w| w(cx))
+        self.platforms.contains(Platforms::HERE) && self.module_on(cx) && self.when.is_none_or(|w| w(cx))
     }
 
     /// The module this command belongs to (`modules.rs`), when it has one.
@@ -212,6 +229,27 @@ impl CommandSpec {
     pub fn module_on(&self, cx: &App) -> bool {
         self.module().is_none_or(|m| crate::modules::enabled(cx, m))
     }
+}
+
+/// A menu row's shortcut text, made current: rows name the built-in keys, and the user may have moved the command that has them.
+/// `None`: the keys belong to another command now, or the command has none. A text that is no command's key stays as it is.
+pub fn menu_keys(built_in: &str) -> Option<String> {
+    menu_keys_with(built_in, &crate::keymap_editor::user_keys())
+}
+
+fn menu_keys_with(built_in: &str, user: &std::collections::BTreeMap<String, String>) -> Option<String> {
+    if user.is_empty() {
+        return Some(built_in.to_string());
+    }
+    let of_command = |c: &&CommandSpec| c.default_keys.iter().any(|k| shown(k.keys) == built_in);
+    let moved = |c: &&CommandSpec| user.values().any(|a| a.strip_prefix("leaf::").unwrap_or(a.as_str()) == c.id);
+    if let Some(c) = COMMANDS.iter().filter(of_command).find(moved) {
+        return Some(c.keys_with(user));
+    }
+    if COMMANDS.iter().any(|c| of_command(&c)) && user.keys().any(|k| shown(k) == built_in) {
+        return None;
+    }
+    Some(built_in.to_string())
 }
 
 /// "alt-left" → "Alt+←", "shift-delete" → "Shift+Del", "ctrl-shift-n" → "Ctrl+Shift+N".
@@ -334,8 +372,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     c!(CopyBasketAsMentions, CopyPath, "Copy basket as @paths", "Copies the files of this project's context basket as @path mentions, one per line.", ShoppingBasket, [], keywords: &["ai", "llm", "prompt", "mention"]),
     c!(ToggleShelf, View, "Show/hide shelf", "Shows or hides the shelf.", Inbox, []),
     c!(ToggleFullscreen, Tabs, "Full screen", "Fills the screen with the window.", Maximize, [w("f11")]),
-    c!(ToggleAlwaysOnTop, Tabs, "Always on top", "Keeps the window above other windows.", Pin, [], keywords: &["pin"]),
-    c!(ToggleCompactOverlay, Tabs, "Compact overlay", "Turns the window into a small one that stays on top.", PictureInPicture2, [], keywords: &["mini", "picture in picture"]),
+    c!(ToggleAlwaysOnTop, Tabs, "Always on top", "Keeps the window above other windows.", Pin, [], keywords: &["pin"], platforms: Platforms::WINDOWS),
+    c!(ToggleCompactOverlay, Tabs, "Compact overlay", "Turns the window into a small one that stays on top.", PictureInPicture2, [], keywords: &["mini", "picture in picture"], platforms: Platforms::WINDOWS),
     c!(ToggleAddressFullPath, View, "Show full path in address bar", "Shows the path as text instead of the clickable parts.", TextCursorInput, [], keywords: &["breadcrumbs"]),
     c!(GoToFolderAlias, Navigation, "Go to folder alias", "Opens a folder by its short name: type @ and the name in the address bar.", AtSign, [], hint: "@", keywords: &["bookmark", "shortcut"]),
     c!(SearchFolderHistory, Navigation, "Search past folders", "Finds a folder you went to before.", Clock, [w("ctrl-p")], keywords: &["history", "recent", "jump"]),
@@ -543,7 +581,7 @@ pub fn unbind_defaults(id: &str, keep: &str) -> Vec<KeyBinding> {
 /// Every command for the shortcut editor: (title, default keys as shown, action id).
 pub fn shortcut_entries() -> Vec<(&'static str, String, String)> {
     // (the user's own actions are all here, even those the palette does not list: their shortcut is edited here)
-    COMMANDS.iter().filter(|c| c.places.contains(Places::PALETTE)).chain(custom()).map(|c| (c.title, c.shown_keys(), c.id.to_string())).collect()
+    COMMANDS.iter().filter(|c| c.places.contains(Places::PALETTE) && c.platforms.contains(Platforms::HERE)).chain(custom()).map(|c| (c.title, c.built_in_keys(), c.id.to_string())).collect()
 }
 
 /// `FEATURES.md`: the listed commands grouped as on the page.
@@ -617,6 +655,12 @@ mod tests {
     #[test]
     fn shown_keys_read_as_before() {
         let keys = |id| by_id(id).unwrap().shown_keys();
+        // the user's own shortcut replaces the built-in one everywhere it is shown; a key given away is shown by no other command
+        let user: std::collections::BTreeMap<String, String> = [("ctrl-alt-j".into(), "NewTab".into()), ("ctrl-t".into(), "NewWindow".into())].into();
+        assert_eq!(by_id("NewTab").unwrap().keys_with(&user), "Ctrl+Alt+J");
+        assert_eq!(menu_keys_with("Ctrl+T", &user).as_deref(), Some("Ctrl+Alt+J"));
+        assert_eq!(menu_keys_with("Ctrl+N", &user).as_deref(), Some("Ctrl+T"));
+        assert_eq!(menu_keys_with("12 s", &user).as_deref(), Some("12 s"));
         assert_eq!(keys("GoBack"), "Alt+←");
         assert_eq!(keys("DeleteItems"), "Del");
         assert_eq!(keys("DeletePermanently"), "Shift+Del");

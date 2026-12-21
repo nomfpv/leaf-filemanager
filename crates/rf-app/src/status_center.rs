@@ -444,6 +444,7 @@ impl Ops {
                 pace: Pace { speed: Some(speed), eta_secs: Some(eta) },
                 bars: Vec::new(),
                 paused: false,
+                pausable: true,
                 question: None,
                 stage: Stage::Hidden,
                 collapsed: false,
@@ -593,6 +594,8 @@ pub(crate) struct OpView {
     /// The last minute's speed, 0 ..= 1 a bar.
     pub bars: Vec<f32>,
     pub paused: bool,
+    /// Its engine waits while paused: only then is a pause button drawn.
+    pub pausable: bool,
     /// Names waiting for an answer: how many.
     pub question: Option<usize>,
     pub stage: Stage,
@@ -635,6 +638,7 @@ impl OpState {
             pace,
             bars: if stage == Stage::Running { self.stats.bars(self.secs()) } else { Vec::new() },
             paused,
+            pausable: self.pausable,
             question,
             stage,
             collapsed: self.collapsed,
@@ -1085,6 +1089,11 @@ pub fn paste_virtual(cx: &mut App, dest: std::path::PathBuf, after: impl FnOnce(
     );
 }
 
+/// An undo's move back: not recorded; `after` runs when it has ended, however it ended.
+pub fn transfer_replay(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, after: impl FnOnce(&mut App) + 'static) {
+    transfer_inner(cx, kind, sources, dest, false, Some(Box::new(|_, cx| after(cx))));
+}
+
 /// `record = false` for undo/redo replays (they must not land on the undo stack again).
 pub fn transfer_ex(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, record: bool) {
     transfer_inner(cx, kind, sources, dest, record, None);
@@ -1178,6 +1187,8 @@ fn transfer_run(
     let mark = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
     let marker = mark.clone();
     let lock_paths = sources.clone();
+    // only leaf's own engine waits while the pause flag is set; the system's does not look at it
+    let pausable = cfg!(not(windows)) || fast && leaf_sys::fastcopy::own_engine(&sources, &dest);
     let note_what = match sources.as_slice() {
         [one] => one.file_name().map_or_else(|| one.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()),
         many => crate::i18n::items(many.len()),
@@ -1229,8 +1240,7 @@ fn transfer_run(
     own_id.set(id);
     set_extras(cx, id, Some(words), Some(open_dest), record.then_some(mark));
     set_lock_paths(cx, id, lock_paths);
-    // (only leaf's own engine waits while the flag is set; the system's does not look at it)
-    if fast {
+    if pausable {
         set_pausable(cx, id);
     }
     set_transfer(cx, id, crate::xfer_history::Note::new(if kind == Transfer::Copy { crate::xfer_history::Kind::Copy } else { crate::xfer_history::Kind::Move }, note_what, note_from, note_to));
@@ -1453,10 +1463,11 @@ pub fn resume_job(cx: &mut App, job: leaf_sys::fastcopy::Interrupted) {
     };
     let title = format!("{verb}: {} → {}", crate::i18n::items(job.sources.len()), short(&job.dest));
     let limit = u64::from(cx.global::<crate::settings::Settings>().copy_speed_limit) << 20;
-    start(cx, title, move |t| {
+    let id = start_with_id(cx, title, move |t| {
         t.limit.store(limit, Ordering::Relaxed);
         leaf_sys::fastcopy::resume(&job.journal, t)
-    });
+    }, None);
+    set_pausable(cx, id);
 }
 
 pub fn archive_progress_pub(t: &Tracker) -> impl FnMut(rf_archive::Progress) + '_ {
@@ -2017,6 +2028,10 @@ pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, 
     }, on_done);
     own_id.set(id);
     set_lock_paths(cx, id, lock_paths);
+    // the shell's delete cannot be held; leaf's own (and on Linux the Trash too) can
+    if cfg!(not(windows)) || permanent && fast {
+        set_pausable(cx, id);
+    }
     if record && !permanent {
         set_extras(cx, id, None, None, Some(mark));
     }
@@ -2341,7 +2356,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette) -> AnyElement {
                         })),
                 ),
         )
-        .when(running, |d| {
+        .when(running && op.pausable, |d| {
             d.child(
                 div()
                     .id(("op-pause", op.id as usize))

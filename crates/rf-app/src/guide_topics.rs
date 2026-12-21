@@ -102,7 +102,7 @@ pub static TOPICS: &[Topic] = &[
             "Press Ctrl+N for another leaf window.",
             "Press Ctrl+Alt+Enter to open the selected folder in a new window.",
             "Press F11 to fill the screen with the window, and F11 again to go back.",
-            "Press Ctrl+Shift+P and type \"Always on top\" to keep the window above others, or \"Compact overlay\" for a small window that stays on top.",
+            "Press Ctrl+Shift+P and type \"Always on top\" to keep the window above others, or \"Compact overlay\" for a small window that stays on top (both on Windows).",
         ],
         &["Ctrl+Alt+Shift+R closes leaf and starts it again with the same tabs."],
         Go::No,
@@ -484,7 +484,7 @@ pub static TOPICS: &[Topic] = &[
             "Press Customize. Buttons appear to add, remove, resize and reorder the widgets.",
             "Press Done when you are happy.",
         ],
-        &["Press Ctrl+Shift+P and choose \"Reset Home\" to put the default widgets back."],
+        &["Press Ctrl+Shift+P and choose \"Reset Home\" to put the default widgets back; leaf asks first."],
         Go::Cmd("CustomizeHome"),
     ),
     t(
@@ -495,7 +495,7 @@ pub static TOPICS: &[Topic] = &[
         &[
             "Open Settings > Actions.",
             "Under \"Keyboard shortcuts\", click the command.",
-            "Press the new keys. Escape cancels.",
+            "Press the new keys: with Ctrl, Alt or Win, or a function key. Escape cancels.",
             "The arrow next to a changed shortcut puts the default back.",
         ],
         &["If another command has the same shortcut, the page lists it under \"Same shortcut:\"."],

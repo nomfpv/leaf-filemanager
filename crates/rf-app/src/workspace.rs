@@ -417,6 +417,29 @@ pub fn release_drive(letter: char, cx: &mut App) {
 }
 
 /// Whether any app window (not a menu / flyout popup) is still open.
+/// Whether the pane the user works in, in the window `window`, shows Settings.
+pub(crate) fn shows_settings(window: AnyWindowHandle, cx: &App) -> bool {
+    workspace_of(window, cx).is_some_and(|ws| matches!(ws.read(cx).active_tab().read(cx).location(), Location::Settings))
+}
+
+/// The folders open in the tabs of `window`, as the session keeps them. A tab showing Settings counts as the place it showed before
+/// (the button that asks for this is on a settings page, which replaced it).
+pub(crate) fn open_folders(window: AnyWindowHandle, cx: &App) -> Vec<String> {
+    let Some(ws) = workspace_of(window, cx) else { return Vec::new() };
+    let w = ws.read(cx);
+    w.tabs
+        .iter()
+        .filter_map(|t| {
+            let history = &t.view().read(cx).history;
+            std::iter::once(history.current()).chain(history.back_entries()).find(|l| !matches!(l, Location::Settings)).map(session_text)
+        })
+        .collect()
+}
+
+fn workspace_of(window: AnyWindowHandle, cx: &App) -> Option<Entity<Workspace>> {
+    cx.try_global::<OpenWorkspaces>()?.0.iter().find(|(h, _)| h.window_id() == window.window_id())?.1.upgrade()
+}
+
 /// The open main windows (not Settings, leaf-look or popups).
 pub fn main_windows(cx: &App) -> Vec<AnyWindowHandle> {
     let open = cx.windows();
@@ -6585,7 +6608,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|_, _: &ToggleTheme, window, cx| {
                 use crate::settings::ThemePref;
                 let dark = crate::theme::Palette::for_window(window).dark;
-                crate::settings::update(cx, |s| s.theme = if dark { ThemePref::Light } else { ThemePref::Dark });
+                static BEFORE: parking_lot::Mutex<Option<(ThemePref, ThemePref)>> = parking_lot::Mutex::new(None);
+                crate::settings::update(cx, |s| s.theme = crate::settings::toggled_theme(s.theme, dark, &mut BEFORE.lock()));
             }))
             .on_action(cx.listener(|this, _: &CompareFolders, window, cx| this.toggle_compare(window, cx)))
             .on_action(cx.listener(|this, _: &FindDuplicates, _, cx| {

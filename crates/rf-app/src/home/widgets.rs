@@ -586,7 +586,7 @@ pub fn recent_clear(p: &Palette, cx: &mut Context<FolderView>) -> AnyElement {
         .text_color(p.text_secondary)
         .cursor_pointer()
         .hover(|s| s.bg(p.hover).text_color(p.text))
-        .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Empties this list; Windows' own list of recent items is left alone")).build(w, cx))
+        .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Empties this list; the system's own list of recent items is left alone")).build(w, cx))
         .child(t!("Clear"))
         .on_click(cx.listener(|_, _, _, cx| {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);

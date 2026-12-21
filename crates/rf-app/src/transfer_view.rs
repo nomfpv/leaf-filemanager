@@ -533,7 +533,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, wide: bool, cx: 
                     .children(pace.map(|s| div().flex_shrink_0().whitespace_nowrap().child(s))),
             )
             // (the pause button; cancelling is a hover away, and in the Status Center)
-            .when(fit.buttons, |d| d.child(pause).child(div().flex_shrink_0().invisible().group_hover("strip", |s| s.visible()).child(cancel)))
+            .when(fit.buttons, |d| d.children(v.pausable.then_some(pause)).child(div().flex_shrink_0().invisible().group_hover("strip", |s| s.visible()).child(cancel)))
             .when(fit.chip, |d| d.child(chip))
             .into_any_element(),
     )
@@ -746,7 +746,7 @@ fn running_card(ops: &Entity<Ops>, p: &Palette, v: &OpView, shell: Stateful<Div>
                 .child(div().flex_1().children(bars))
                 // a button the operation brought for while it runs (a download's "Limit speed")
                 .children(v.action.clone().map(|(label, run)| text_button(("card-live", id), p, label, false, move |_, cx| run(cx))))
-                .child(pause)
+                .children(v.pausable.then_some(pause))
                 .child(cancel),
         )
 }

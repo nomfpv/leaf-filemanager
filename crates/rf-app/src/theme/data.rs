@@ -376,36 +376,44 @@ pub fn user_dir() -> Option<PathBuf> {
     crate::settings::app_dir().map(|d| d.join("themes"))
 }
 
-/// Reads every `*.toml` in `dir`. A file that is not TOML, or that takes a built-in's name, is logged and skipped.
-pub fn read_user_themes(dir: &Path) -> Vec<ThemeFile> {
-    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+/// Reads every `*.toml` in `dir`. A file that is not TOML, or that takes a built-in's name, is skipped. The second list says, per
+/// file, what could not be used of it (Settings shows it under the theme card).
+pub fn read_user_themes(dir: &Path) -> (Vec<ThemeFile>, Vec<(String, String)>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Default::default() };
+    let mut problems = Vec::new();
     let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("toml"))).collect();
     paths.sort();
     let mut out = Vec::new();
     for p in paths {
+        let file = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut problem = |why: String| {
+            log::warn!("theme {}: {why}", p.display());
+            problems.push((file.clone(), why));
+        };
         let Some(id) = p.file_stem().and_then(|s| s.to_str()).map(|s| s.to_ascii_lowercase()) else { continue };
         if BUILTIN_SOURCES.iter().any(|(b, _)| *b == id) || out.iter().any(|t: &ThemeFile| t.id == id) {
-            log::warn!("theme {}: the name is taken, skipped", p.display());
+            problem(crate::t!("The name is already taken by another theme.").to_string());
             continue;
         }
         let text = match std::fs::read_to_string(&p) {
             Ok(t) => t,
             Err(e) => {
-                log::warn!("theme {}: {e}", p.display());
+                problem(e.to_string());
                 continue;
             }
         };
         match parse(&id, &text, false) {
             Ok((f, w)) => {
                 for w in w {
-                    log::warn!("theme {}: {w} (the base theme's value is used)", p.display());
+                    problem(format!("{w} {}", crate::t!("(the base theme's value is used)")));
                 }
                 out.push(f);
             }
-            Err(e) => log::warn!("theme {}: skipped, {e}", p.display()),
+            // (the parser's own text names the line and column)
+            Err(e) => problem(e.trim_end().to_string()),
         }
     }
-    out
+    (out, problems)
 }
 
 /// What the user themes folder holds now, cheaply: names, sizes and times. The themes are read again when it changes.
@@ -425,19 +433,27 @@ pub fn dir_signature(dir: &Path) -> Vec<(PathBuf, u64, Option<std::time::SystemT
 
 /// Every theme the app knows now: the built-ins, then the user's.
 pub fn all_themes() -> Vec<ThemeFile> {
-    static USER: parking_lot::Mutex<Option<(Vec<(PathBuf, u64, Option<std::time::SystemTime>)>, Vec<ThemeFile>)>> = parking_lot::Mutex::new(None);
     let mut all = builtins().to_vec();
-    if let Some(dir) = user_dir() {
-        let sig = dir_signature(&dir);
-        let mut cache = USER.lock();
-        if cache.as_ref().is_none_or(|(s, _)| *s != sig) {
-            *cache = Some((sig, read_user_themes(&dir)));
-        }
-        if let Some((_, users)) = cache.as_ref() {
-            all.extend(users.iter().cloned());
-        }
-    }
+    all.extend(user_themes().0);
     all
+}
+
+/// What is wrong with the user's theme files now: (file name, what).
+pub fn problems() -> Vec<(String, String)> {
+    user_themes().1
+}
+
+/// The user's themes and what is wrong with them, read again when the folder changed.
+fn user_themes() -> (Vec<ThemeFile>, Vec<(String, String)>) {
+    type Read = (Vec<ThemeFile>, Vec<(String, String)>);
+    static USER: parking_lot::Mutex<Option<(Vec<(PathBuf, u64, Option<std::time::SystemTime>)>, Read)>> = parking_lot::Mutex::new(None);
+    let Some(dir) = user_dir() else { return Default::default() };
+    let sig = dir_signature(&dir);
+    let mut cache = USER.lock();
+    if cache.as_ref().is_none_or(|(s, _)| *s != sig) {
+        *cache = Some((sig, read_user_themes(&dir)));
+    }
+    cache.as_ref().map(|(_, r)| r.clone()).unwrap_or_default()
 }
 
 /// The file that holds the theme `id`, as Settings lists it: (id, shown name).
@@ -593,10 +609,13 @@ mod tests {
         std::fs::write(dir.join("broken.toml"), "[[[").unwrap();
         std::fs::write(dir.join("Stem.toml"), "name = \"Not stem\"").unwrap();
         std::fs::write(dir.join("notes.txt"), "not a theme").unwrap();
-        let got = read_user_themes(&dir);
+        let (got, problems) = read_user_themes(&dir);
         assert_eq!(got.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["good"]);
         assert_eq!(got[0].name, "Good");
         assert_eq!(dir_signature(&dir).len(), 3);
+        // what was skipped is said, by file, with the line for a mistake in it
+        assert_eq!(problems.iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(), ["Stem.toml", "broken.toml"]);
+        assert!(problems[1].1.contains("line 1"), "{}", problems[1].1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

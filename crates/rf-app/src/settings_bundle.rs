@@ -70,6 +70,12 @@ pub fn to_text(b: &Bundle) -> Result<String, String> {
     toml::to_string_pretty(b).map_err(|e| e.to_string())
 }
 
+/// Collects and writes the bundle to `to`; every failure is the caller's to show.
+pub fn export(dir: &Path, settings: String, with_tags: bool, to: &Path) -> Result<(), String> {
+    let text = to_text(&build(dir, settings, with_tags))?;
+    std::fs::write(to, text).map_err(|e| e.to_string())
+}
+
 pub fn parse(text: &str) -> Result<Bundle, String> {
     let mut b: Bundle = toml::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
     if b.format != FORMAT {
@@ -155,6 +161,17 @@ pub fn summary(p: &[(String, Change)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_export_that_cannot_be_written_says_so() {
+        let dir = std::env::temp_dir().join(format!("leaf-export-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(export(&dir, "a = 1\n".into(), false, &dir.join("no-such-folder").join("out.toml")).is_err());
+        let out = dir.join("out.toml");
+        export(&dir, "a = 1\n".into(), false, &out).unwrap();
+        assert_eq!(parse(&std::fs::read_to_string(&out).unwrap()).unwrap().files["settings.toml"], "a = 1\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn import_keeps_a_backup_of_what_it_overwrites() {

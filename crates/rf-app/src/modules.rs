@@ -247,7 +247,7 @@ pub static MODULES: &[Spec] = &[
         desc: "Git changes and marks, worktrees, the build-junk finder, copy as context and checkpoints.",
         icon: L::GitBranch,
         default_on: true,
-        hides: "Show changes, Checkpoint(s), Worktrees, Find build junk, Copy as context, Show project brain, Docker, the Git pulse and Reclaimable space widgets, and the Developer tools in Settings > Advanced.",
+        hides: "Show changes, Checkpoint(s), Worktrees, Find build junk, Copy as context, Show project brain, Docker, the Git pulse and Reclaimable space widgets, and their settings in Settings > Advanced.",
         needs: None,
         helpers: &[Helper::Git],
         restart_note: "",

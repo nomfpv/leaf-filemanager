@@ -487,7 +487,7 @@ fn owner_of(key: &Path, trashes: &[Trash]) -> Option<Trash> {
 }
 
 /// Puts one trashed item back where its info file says it came from. Never replaces.
-fn restore_one(t: &Trash, at: &Path) -> anyhow::Result<()> {
+fn restore_one(t: &Trash, at: &Path) -> anyhow::Result<PathBuf> {
     let name = at.file_name().ok_or_else(|| anyhow::anyhow!("not a trashed item"))?;
     let info = t.info_of(name);
     let (orig, _) = parse_info(&std::fs::read_to_string(&info)?, t.top.as_deref()).ok_or_else(|| anyhow::anyhow!("unreadable trash record"))?;
@@ -505,12 +505,23 @@ fn restore_one(t: &Trash, at: &Path) -> anyhow::Result<()> {
     if let Err(e) = std::fs::remove_file(&info) {
         log::warn!("trash: {} not removed ({e})", info.display());
     }
-    Ok(())
+    Ok(orig)
 }
 
 /// Restores `items` to their original locations. Each that cannot be restored (its name is taken, its record is gone) stays in the
 /// trash and is named in the error; the others are restored.
 pub fn restore(items: &[RecycleItem]) -> anyhow::Result<()> {
+    restore_reporting(items).1
+}
+
+/// [`restore`], answering also which original paths this call put back (an undo must touch no others).
+pub fn restore_reporting(items: &[RecycleItem]) -> (Vec<PathBuf>, anyhow::Result<()>) {
+    let mut back = Vec::new();
+    let r = restore_into(items, &mut back);
+    (back, r)
+}
+
+fn restore_into(items: &[RecycleItem], back: &mut Vec<PathBuf>) -> anyhow::Result<()> {
     let trashes = all_trashes();
     let mut failed = Vec::new();
     for it in items {
@@ -519,8 +530,9 @@ pub fn restore(items: &[RecycleItem]) -> anyhow::Result<()> {
             Some(t) => restore_one(&t, &at),
             None => Err(anyhow::anyhow!("not in a trash")),
         };
-        if let Err(e) = r {
-            failed.push(format!("{}: {e}", it.name));
+        match r {
+            Ok(orig) => back.push(orig),
+            Err(e) => failed.push(format!("{}: {e}", it.name)),
         }
     }
     anyhow::ensure!(failed.is_empty(), "{} item(s) could not be restored: {}", failed.len(), failed.join("; "));

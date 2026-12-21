@@ -77,7 +77,17 @@ impl Item {
     pub fn sub_click(label: impl Into<SharedString>, icon: MenuIcon, items: Vec<Item>, run: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         Item::Sub { label: label.into(), icon, items: Sub::Items(Rc::new(items)), click: Some(Rc::new(run)) }
     }
-    pub fn hint(mut self, h: impl Into<SharedString>) -> Self {
+    /// The quieter text at the right of a row. A shortcut given as the built-in one is shown as the user has it now.
+    pub fn hint(self, h: impl Into<SharedString>) -> Self {
+        let h: SharedString = h.into();
+        match crate::registry::menu_keys(&h) {
+            Some(now) if now == h.as_ref() => self.hint_exact(h),
+            Some(now) if !now.is_empty() => self.hint_exact(now),
+            _ => self,
+        }
+    }
+    /// [`Item::hint`] for a text that is already current (the user's own shortcut, another program's).
+    pub fn hint_exact(mut self, h: impl Into<SharedString>) -> Self {
         if let Item::Action { hint, .. } = &mut self {
             *hint = Some(h.into());
         }

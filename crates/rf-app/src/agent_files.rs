@@ -755,6 +755,8 @@ fn transfer(tag: &str, who: String, root: Arc<Root>, moving: bool, sources: Vec<
         })),
     );
     if id != 0 {
+        // (our engine only, which waits while paused)
+        crate::status_center::set_pausable(cx, id);
         crate::status_center::set_extras(cx, id, Some(words), Some(card_dest), Some(mark));
         crate::status_center::set_lock_paths(cx, id, lock_paths);
     }

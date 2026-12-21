@@ -180,6 +180,35 @@ mod tests {
         assert!(top_made(&[bin, copy], &made));
     }
 
+    /// Undo of a move: a removed source folder is made again, and only what left the destination counts as taken back.
+    #[test]
+    fn undo_of_a_move_recreates_folders_and_keeps_what_stayed() {
+        let dir = std::env::temp_dir().join(format!("rf-undo-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        super::recreate_dirs(&[dir.join("gone").join("deeper")].into_iter().collect()).unwrap();
+        assert!(dir.join("gone").join("deeper").is_dir());
+        std::fs::write(dir.join("still"), b"x").unwrap();
+        assert!(super::recreate_dirs(&[dir.join("still").join("x")].into_iter().collect()).is_err());
+        let (stayed, back) = super::split_undone(vec![(dir.join("a"), dir.join("still")), (dir.join("b"), dir.join("left"))]);
+        assert_eq!((stayed.len(), back.len()), (1, 1));
+        assert_eq!(stayed[0].1, dir.join("still"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_of_a_move_keeps_names_ending_in_a_dot() {
+        let dir = std::env::temp_dir().join(format!("rf-undo-dot-{}", std::process::id()));
+        let real = |p: &std::path::Path| leaf_sys::fileops::verbatim(p);
+        std::fs::create_dir_all(&dir).unwrap();
+        super::recreate_dirs(&[dir.join("proj.")].into_iter().collect()).unwrap();
+        assert!(real(&dir.join("proj.")).is_dir() && !dir.join("proj").exists());
+        std::fs::write(dir.join("a"), b"sibling").unwrap();
+        let (stayed, back) = super::split_undone(vec![(dir.join("x"), dir.join("a."))]);
+        assert_eq!((stayed.len(), back.len()), (0, 1));
+        let _ = std::fs::remove_dir_all(real(&dir));
+    }
+
     /// Redo of a restore takes, for each path, the newest bin item that came from exactly there (the undo deleted it again: that is
     /// the newest), and nothing for a path the bin does not hold.
     #[test]
@@ -239,7 +268,9 @@ fn undo_op(op: UndoOp, cx: &mut App) {
     };
     let Some(op) = more::undo(op, cx) else { return };
     // creating an item can't be replayed (its contents may have changed), everything else can
-    if !matches!(op, UndoOp::Created { .. } | UndoOp::Reverted { .. } | UndoOp::Scrubbed { .. }) {
+    // (a move and a restore from the bin record for Redo what they really took back, when they are done)
+    let later = matches!(op, UndoOp::Recycled { .. } | UndoOp::Transferred { kind: Transfer::Move, .. });
+    if !later && !matches!(op, UndoOp::Created { .. } | UndoOp::Reverted { .. } | UndoOp::Scrubbed { .. }) {
         REDO.lock().push(op.clone());
     }
     match op {
@@ -264,18 +295,7 @@ fn undo_op(op: UndoOp, cx: &mut App) {
         UndoOp::Transferred { kind: Transfer::Copy, pairs } => {
             crate::status_center::delete_ex(cx, pairs.into_iter().map(|(_, dst)| dst).collect(), false, false)
         }
-        UndoOp::Transferred { kind: Transfer::Move, pairs } => {
-            // Move everything back, grouped by original folder.
-            let mut groups: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> = Default::default();
-            for (src, dst) in pairs {
-                if let Some(parent) = src.parent() {
-                    groups.entry(parent.to_path_buf()).or_default().push(dst);
-                }
-            }
-            for (dir, items) in groups {
-                crate::status_center::transfer_ex(cx, Transfer::Move, items, dir, false);
-            }
-        }
+        UndoOp::Transferred { kind: Transfer::Move, pairs } => undo_move(pairs, cx),
         UndoOp::Recycled { pairs } => {
             let n = pairs.len();
             crate::status_center::start(cx, format!("{} {}", t!("Restoring from Trash:"), crate::i18n::items(n)), move |_| {
@@ -285,7 +305,19 @@ fn undo_op(op: UndoOp, cx: &mut App) {
                     .filter(|it| wanted.iter().any(|w| leaf_sys::recycle::same_key(w, &it.parsing_path)))
                     .collect();
                 anyhow::ensure!(!items.is_empty(), t!("items were not found in the Trash"));
-                leaf_sys::recycle::restore(&items)?;
+                let (back, r) = leaf_sys::recycle::restore_reporting(&items);
+                // Redo deletes only what came back (never the item that held a restored one's name)
+                let done: Vec<(PathBuf, PathBuf)> = pairs
+                    .into_iter()
+                    .filter(|(_, bin)| {
+                        let key = bin.to_string_lossy();
+                        items.iter().any(|it| leaf_sys::recycle::same_key(&key, &it.parsing_path) && back.contains(&std::path::Path::new(&it.original_location).join(&it.name)))
+                    })
+                    .collect();
+                if !done.is_empty() {
+                    REDO.lock().push(UndoOp::Recycled { pairs: done });
+                }
+                r?;
                 Ok(true)
             });
         }
@@ -329,6 +361,65 @@ fn undo_op(op: UndoOp, cx: &mut App) {
         // (taken by `more::undo` above)
         UndoOp::Final { .. } | UndoOp::Gathered { .. } | UndoOp::Made { .. } | UndoOp::RemoteRenamed { .. } | UndoOp::RemoteCreated { .. } => {}
     }
+}
+
+/// Moves everything of a move back, grouped by original folder; folders the move emptied and removed are made again first. What
+/// could not go back stays on the undo stack for another try, what did can be redone.
+fn undo_move(pairs: Vec<(PathBuf, PathBuf)>, cx: &mut App) {
+    let dirs: std::collections::BTreeSet<PathBuf> = pairs.iter().filter_map(|(src, _)| src.parent().map(Into::into)).collect();
+    let title = format!("{} {}", t!("Undoing move:"), crate::i18n::items(pairs.len()));
+    crate::status_center::start_with(cx, title, move |_| {
+        recreate_dirs(&dirs)?;
+        Ok(true)
+    }, Some(Box::new(move |ok, cx| {
+        if !ok {
+            STACK.lock().push(UndoOp::Transferred { kind: Transfer::Move, pairs });
+            return;
+        }
+        let mut groups: std::collections::BTreeMap<PathBuf, Vec<(PathBuf, PathBuf)>> = Default::default();
+        for (src, dst) in pairs {
+            if let Some(parent) = src.parent() {
+                groups.entry(parent.to_path_buf()).or_default().push((src, dst));
+            }
+        }
+        // (groups still running, what stayed, what went back)
+        let state = std::sync::Arc::new(Mutex::new((groups.len(), Vec::new(), Vec::new())));
+        for (dir, group) in groups {
+            let items = group.iter().map(|(_, dst)| dst.clone()).collect();
+            let state = state.clone();
+            crate::status_center::transfer_replay(cx, Transfer::Move, items, dir, move |_| {
+                let mut s = state.lock();
+                let (stayed, back) = split_undone(group);
+                s.1.extend(stayed);
+                s.2.extend(back);
+                s.0 -= 1;
+                if s.0 > 0 {
+                    return;
+                }
+                let (stayed, back) = (std::mem::take(&mut s.1), std::mem::take(&mut s.2));
+                if !stayed.is_empty() {
+                    STACK.lock().push(UndoOp::Transferred { kind: Transfer::Move, pairs: stayed });
+                }
+                if !back.is_empty() {
+                    REDO.lock().push(UndoOp::Transferred { kind: Transfer::Move, pairs: back });
+                }
+            });
+        }
+    })));
+}
+
+fn recreate_dirs(dirs: &std::collections::BTreeSet<PathBuf>) -> anyhow::Result<()> {
+    for d in dirs {
+        std::fs::create_dir_all(leaf_sys::fileops::verbatim(d)).map_err(|e| anyhow::anyhow!("{}: {}: {e}", t!("The original folder could not be made again"), d.display()))?;
+    }
+    Ok(())
+}
+
+/// The pairs of an undone move whose item is still at the destination, and those whose item left it.
+#[allow(clippy::type_complexity)]
+fn split_undone(pairs: Vec<(PathBuf, PathBuf)>) -> (Vec<(PathBuf, PathBuf)>, Vec<(PathBuf, PathBuf)>) {
+    // (verbatim: "a." must not be judged by "a" beside it)
+    pairs.into_iter().partition(|(_, dst)| std::fs::symlink_metadata(leaf_sys::fileops::verbatim(dst)).is_ok())
 }
 
 /// Puts the previous version of `path` (in the Trash at `bin`) back: only while `path` is still what was written (`wrote`), that
@@ -384,8 +475,10 @@ fn run_bulk(cx: &mut App, title: String, pairs: Vec<(PathBuf, PathBuf)>) {
 /// Repeats the last undone operation.
 pub fn redo(cx: &mut App) {
     let Some(op) = REDO.lock().pop() else { return };
-    // it becomes undoable again
-    STACK.lock().push(op.clone());
+    // it becomes undoable again (a restore from the bin: with what it really puts back, when it is done)
+    if !matches!(op, UndoOp::Restored { .. }) {
+        STACK.lock().push(op.clone());
+    }
     match op {
         // (unwrapped before: an agent's record holds the operation itself; the redo stack gets the bare operation)
         UndoOp::ByAgent { .. } => {}
@@ -421,7 +514,11 @@ pub fn redo(cx: &mut App) {
             crate::status_center::start(cx, format!("{} {}", t!("Restoring from Trash:"), crate::i18n::items(n)), move |_| {
                 let items = newest_in_bin(leaf_sys::recycle::list()?, &paths);
                 anyhow::ensure!(!items.is_empty(), t!("items were not found in the Trash"));
-                leaf_sys::recycle::restore(&items)?;
+                let (back, r) = leaf_sys::recycle::restore_reporting(&items);
+                if !back.is_empty() {
+                    STACK.lock().push(UndoOp::Restored { paths: back });
+                }
+                r?;
                 Ok(true)
             });
         }
