@@ -29,6 +29,7 @@ pub mod kit;
 pub mod ownfolder;
 pub mod perms;
 pub mod photo;
+pub mod picture_keep;
 pub mod portable;
 pub mod tree_watch;
 pub mod watch;

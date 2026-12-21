@@ -5,24 +5,27 @@
 //!   thumbnails (they come from the shell).
 //! * PNG, BMP, TIFF, GIF (single frame), ICO…: the pixels are rotated through WIC and written
 //!   back in the same container format (lossless for those formats), via a temp file that
-//!   replaces the original only once it is complete.
+//!   replaces the original only once it is complete and reads back. Metadata and colour profile
+//!   go along; a file with more than one page or frame is refused.
 //!
 //! Blocking + COM: call off the UI thread.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Foundation::GENERIC_WRITE;
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, IWICImagingFactory, WICBitmapEncoderNoCache, WICBitmapTransformRotate90,
-    WICBitmapTransformRotate270, WICDecodeMetadataCacheOnLoad,
+    CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_ContainerFormatTiff, IWICImagingFactory, IWICMetadataBlockReader,
+    IWICMetadataBlockWriter, WICBitmapCacheOnLoad, WICBitmapEncoderNoCache, WICBitmapTransformRotate90, WICBitmapTransformRotate270,
+    WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::Storage::EnhancedStorage::PKEY_Photo_Orientation;
 use windows::Win32::Storage::FileSystem::{REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW};
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Shell::PropertiesSystem::{GPS_READWRITE, IPropertyStore, SHGetPropertyStoreFromParsingName};
-use windows::core::PCWSTR;
+use windows::core::{Interface, PCWSTR};
 
 use crate::shell::ensure_com;
 use crate::wide::wide;
@@ -83,12 +86,38 @@ fn rotate_by_tag(path: &Path, clockwise: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The temp file of one rotation: made new (never a file that was there) and removed unless it took the picture's place.
+struct Temp(PathBuf);
+
+impl Temp {
+    fn beside(path: &Path) -> std::io::Result<Temp> {
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        loop {
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = path.with_file_name(format!(".leaf-rotate-{}-{n}.tmp", std::process::id()));
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(_) => return Ok(Temp(tmp)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 fn rotate_pixels(path: &Path, clockwise: bool) -> anyhow::Result<()> {
-    let tmp: PathBuf = {
-        let mut name = path.file_name().unwrap_or_default().to_os_string();
-        name.push(".rf-rotate.tmp");
-        path.with_file_name(name)
-    };
+    let old = std::fs::read(path)?;
+    // (WIC reports one frame for an animated PNG)
+    anyhow::ensure!(!leaf_common::picture_keep::has_more_pictures(&old), "Multi-page or animated images can't be rotated");
+    let temp = Temp::beside(path)?;
+    let tmp = temp.0.clone();
+    let mut png = false;
+    let mut size = (0u32, 0u32);
     let res = (|| -> anyhow::Result<()> {
         unsafe {
             let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
@@ -120,21 +149,46 @@ fn rotate_pixels(path: &Path, clockwise: bool) -> anyhow::Result<()> {
                 let _ = fe.SetResolution(dy, dx);
             }
             fe.SetPixelFormat(&mut fmt)?;
+            png = container == GUID_ContainerFormatPng;
+            size = (w, h);
+            // TIFF: its tags and colour profile go along (PNG's are copied into the finished file below)
+            if container == GUID_ContainerFormatTiff {
+                let lost = "The picture's metadata can't be kept, so it was left as it is";
+                let (reader, writer) = (frame.cast::<IWICMetadataBlockReader>(), fe.cast::<IWICMetadataBlockWriter>());
+                reader.and_then(|r| writer.and_then(|w| w.InitializeFromBlockReader(&r))).map_err(|e| anyhow::anyhow!("{lost}: {e}"))?;
+                let mut n = 0u32;
+                if frame.GetColorContexts(&mut [], &mut n).is_ok() && n > 0 {
+                    let mut contexts = (0..n).map(|_| f.CreateColorContext().map(Some)).collect::<windows::core::Result<Vec<_>>>()?;
+                    frame.GetColorContexts(&mut contexts, &mut n)?;
+                    fe.SetColorContexts(&contexts).map_err(|e| anyhow::anyhow!("{lost}: {e}"))?;
+                }
+            }
             fe.WriteSource(&rot, std::ptr::null())?;
             fe.Commit()?;
             enc.Commit()?;
         }
         Ok(())
     })();
-    if let Err(e) = res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+    res?;
+    if png {
+        let new = std::fs::read(&tmp)?;
+        std::fs::write(&tmp, leaf_common::picture_keep::keep_png_chunks(&old, &new)?)?;
     }
+    // the original goes only for a picture that decodes, and it is on the disk
+    unsafe {
+        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let tw = wide(&tmp);
+        let dec = f.CreateDecoderFromFilename(PCWSTR(tw.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnLoad)?;
+        let whole = f.CreateBitmapFromSource(&dec.GetFrame(0)?, WICBitmapCacheOnLoad)?;
+        let (mut w, mut h) = (0u32, 0u32);
+        whole.GetSize(&mut w, &mut h)?;
+        anyhow::ensure!((w, h) == size, "The turned picture didn't read back, so the original was kept");
+    }
+    std::fs::OpenOptions::new().write(true).open(&tmp).and_then(|mut f| f.flush().and_then(|()| f.sync_all()))?;
     // everything was released above: swap the finished file in (keeps attributes / ACLs)
     let (pw, tw) = (wide(path), wide(&tmp));
     let r = unsafe { ReplaceFileW(PCWSTR(pw.as_ptr()), PCWSTR(tw.as_ptr()), PCWSTR::null(), REPLACEFILE_IGNORE_MERGE_ERRORS, None, None) };
     if let Err(e) = r {
-        let _ = std::fs::remove_file(&tmp);
         anyhow::bail!("Couldn't change the image: {e}");
     }
     Ok(())
@@ -229,7 +283,52 @@ mod tests {
         let ow = i32::from_le_bytes(out[18..22].try_into().unwrap());
         let oh = i32::from_le_bytes(out[22..26].try_into().unwrap()).abs();
         assert_eq!((ow, oh), (2, 3));
-        assert!(!dir.join("t.bmp.rf-rotate.tmp").exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temp file is left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 2×1 gray TIFF with a description, as a scanner writes it; `pages` two adds a second directory.
+    fn tiff(pages: u8) -> Vec<u8> {
+        let mut f = b"II*\0\x08\0\0\0".to_vec();
+        let n = 10u16;
+        let data_at = 8 + 2 + u32::from(n) * 12 + 4;
+        f.extend_from_slice(&n.to_le_bytes());
+        for (tag, kind, count, value) in [
+            (256u16, 3u16, 1u32, 2u32),
+            (257, 3, 1, 1),
+            (258, 3, 1, 8),
+            (259, 3, 1, 1),
+            (262, 3, 1, 1),
+            (270, 2, 8, data_at + 2),
+            (273, 4, 1, data_at),
+            (277, 3, 1, 1),
+            (278, 3, 1, 1),
+            (279, 4, 1, 2),
+        ] {
+            f.extend_from_slice(&tag.to_le_bytes());
+            f.extend_from_slice(&kind.to_le_bytes());
+            f.extend_from_slice(&count.to_le_bytes());
+            f.extend_from_slice(&value.to_le_bytes());
+        }
+        f.extend_from_slice(&(if pages > 1 { 8u32 } else { 0 }).to_le_bytes());
+        f.extend_from_slice(&[10, 200]);
+        f.extend_from_slice(b"invoice\0");
+        f
+    }
+
+    #[test]
+    fn a_tiff_keeps_its_description_and_its_pages() {
+        let dir = std::env::temp_dir().join(format!("rf-rotate-tif-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.tif");
+        std::fs::write(&p, tiff(2)).unwrap();
+        assert!(rotate(&p, true).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), tiff(2));
+        std::fs::write(&p, tiff(1)).unwrap();
+        rotate(&p, true).unwrap();
+        let out = std::fs::read(&p).unwrap();
+        assert!(out.windows(7).any(|w| w == b"invoice"), "the description is kept");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
