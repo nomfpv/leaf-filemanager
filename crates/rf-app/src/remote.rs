@@ -1883,13 +1883,13 @@ fn reopen_edit(
 
 /// From now on the editing copy `local` is the server's file `to` (the user saved theirs as that copy): further saves go
 /// there, so none is refused for ever against the file someone else changed.
-fn follow_copy(local: &Path, to: VPath, meta: &leaf_vfs::Meta, sent: Option<(u64, std::time::SystemTime)>) {
+fn follow_copy(local: &Path, to: VPath, meta: &leaf_vfs::Meta, sent: Option<(u64, std::time::SystemTime)>) -> bool {
     let mut edits = EDITS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, e)) = edits.iter_mut().find(|(l, _)| l == local) {
-        e.remote = to;
-        *e.fetched.lock().unwrap_or_else(|e| e.into_inner()) = leaf_remote::edit::Fetched::of(meta);
-        *e.stamp.lock().unwrap_or_else(|e| e.into_inner()) = sent;
-    }
+    let Some((_, e)) = edits.iter_mut().find(|(l, _)| l == local) else { return false };
+    e.remote = to;
+    *e.fetched.lock().unwrap_or_else(|e| e.into_inner()) = leaf_remote::edit::Fetched::of(meta);
+    *e.stamp.lock().unwrap_or_else(|e| e.into_inner()) = sent;
+    true
 }
 
 /// The editing copy `local` was saved: uploaded over the server's file (the old version kept as `name.leaf-bak`), or, when
@@ -2007,12 +2007,21 @@ fn offer_copy(remote: VPath, local: PathBuf, cx: &mut App) {
             vec![
                 Button::new(t!("Save as copy on server"), Kind::Primary, move |_, _, cx| {
                     let (remote, local) = (remote.clone(), local.clone());
-                    let said: Arc<Mutex<Option<String>>> = Arc::default();
+                    // the copy's name, and whether the edit goes on with it
+                    let said: Arc<Mutex<Option<(String, bool)>>> = Arc::default();
+                    // no save of this edit runs until it is switched
+                    let saving = EDITS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(l, _)| *l == local).map(|(_, e)| e.saving.clone()).unwrap_or_default();
+                    let again = EDIT_TX.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     let say = said.clone();
                     let done: crate::status_center::OnDone = Box::new(move |_, cx| {
-                        let Some(name) = say.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+                        let Some((name, switched)) = say.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
                         if let Some(w) = crate::workspace::main_windows(cx).first().copied() {
-                            let msg = format!("{name}\n\n{}", t!("Your version is on the server under this name. Further saves of the file you are editing go there."));
+                            let what = if switched {
+                                t!("Your version is on the server under this name. Further saves of the file you are editing go there.")
+                            } else {
+                                t!("Your version is on the server under this name. The new file could not be read, so your next save is checked against the old one again.")
+                            };
+                            let msg = format!("{name}\n\n{what}");
                             let _ = w.update(cx, |_, window, cx| crate::prompt::notice(t!("Saved as a copy"), msg, window, cx));
                         }
                     });
@@ -2021,14 +2030,21 @@ fn offer_copy(remote: VPath, local: PathBuf, cx: &mut App) {
                         cx,
                         title,
                         move |tr| {
+                            let _one = saving.lock().unwrap_or_else(|e| e.into_inner());
                             let sent = local_stamp(&local);
                             match leaf_remote::edit::save_as_copy(&remote, &local, &|| tr.cancel.load(Ordering::Relaxed)) {
                                 Ok(to) => {
                                     log::info!("remote: the edit was saved as {}", to.name());
-                                    *said.lock().unwrap_or_else(|e| e.into_inner()) = Some(to.name().to_string());
+                                    let name = to.name().to_string();
                                     // (unread: the edit stays on the old file, and the next save offers a copy again)
-                                    if let Ok(m) = leaf_vfs::fs_for(to.scheme()).and_then(|fs| fs.stat(&to)) {
-                                        follow_copy(&local, to, &m, sent);
+                                    let switched = leaf_vfs::fs_for(to.scheme()).and_then(|fs| fs.stat(&to)).is_ok_and(|m| follow_copy(&local, to, &m, sent));
+                                    *said.lock().unwrap_or_else(|e| e.into_inner()) = Some((name, switched));
+                                    // saved in the editor while the copy went up: that goes to the copy now
+                                    if switched
+                                        && local_stamp(&local) != sent
+                                        && let Some(tx) = again.as_ref()
+                                    {
+                                        let _ = tx.unbounded_send(local.clone());
                                     }
                                     Ok(true)
                                 }
