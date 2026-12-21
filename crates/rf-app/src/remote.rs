@@ -592,6 +592,7 @@ pub fn open_file(cx: &mut App, v: VPath, size: u64) {
         });
         return;
     }
+    let said = v.clone();
     crate::status_center::start(cx, format!("{} {name}", t!("Opening from the server:")), move |tr| {
         let cancel = tr.cancel.clone();
         let mut progress = |d: u64, total: u64| {
@@ -608,6 +609,21 @@ pub fn open_file(cx: &mut App, v: VPath, size: u64) {
         }
         Ok(true)
     });
+    // said once per file and run: what opens is a copy, and a change to it goes nowhere
+    static TOLD: Mutex<Vec<VPath>> = Mutex::new(Vec::new());
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    if !told.contains(&said) {
+        let how = if said.scheme() == "sftp" {
+            t!("To change it on the server, use Edit in the file's right-click menu.")
+        } else {
+            t!("This kind of server has no Edit: save your changes on this PC and upload the file.")
+        };
+        let msg = format!("{}\n\n{} {how}", said.name(), t!("This opens a read-only copy of the file on the server."));
+        told.push(said);
+        if let Some(w) = crate::workspace::main_windows(cx).first().copied() {
+            let _ = w.update(cx, |_, window, cx| crate::prompt::notice(t!("Read-only copy"), msg, window, cx));
+        }
+    }
 }
 
 /// leaf-look for a file on a server: a copy (up to 64 MB) is fetched first, in the background.
