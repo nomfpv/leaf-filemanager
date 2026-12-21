@@ -703,6 +703,7 @@ impl Fs for WebDavFs {
         }
         let mut entries = Vec::with_capacity(items.len());
         let mut left_out = 0;
+        let mut outside = 0;
         for (i, r) in items.iter().enumerate() {
             if Some(i) == own {
                 continue;
@@ -711,11 +712,16 @@ impl Fs for WebDavFs {
             let parent = trim_slash(&r.path).rsplit_once('/').map_or("", |(a, _)| a);
             let elsewhere = r.slash_in_name || trim_slash(parent) != me || r.host.as_deref().is_some_and(|h| !h.eq_ignore_ascii_case(t.host.trim_matches(['[', ']'])));
             let name = r.name();
+            outside += elsewhere as usize;
             if elsewhere || leaf_vfs::names::address_problem(&name).is_some() {
                 left_out += 1;
                 continue;
             }
             entries.push(r.entry());
+        }
+        // every entry points somewhere else (a proxy that rewrites the path or the host): never shown as an empty folder
+        if entries.is_empty() && outside > 0 {
+            return Err(FsError::Other("The server's listing names another path or host than the one asked for, so leaf cannot tell what is in this folder".into()));
         }
         if left_out > 0 {
             log::warn!("webdav: {left_out} names in a listing cannot be used (empty, . or .., / or \\, NUL) and are left out");
