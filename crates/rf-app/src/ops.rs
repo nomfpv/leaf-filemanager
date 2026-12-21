@@ -172,6 +172,32 @@ fn by_parent(paths: Vec<PathBuf>) -> std::collections::BTreeMap<PathBuf, Vec<Pat
     groups
 }
 
+/// The clipboard's files into `dest`. After a cut that moved them all the clipboard is emptied, as Explorer does: its paths lead
+/// nowhere now, and pasting them again failed with "not found". `seq` is the clipboard's number when the files were read.
+fn paste_files(cx: &mut App, kind: Transfer, paths: Vec<PathBuf>, dest: PathBuf, seq: u32, after: impl FnOnce(Vec<PathBuf>, &mut App) + 'static) {
+    let cut = (kind == Transfer::Move).then(|| paths.clone());
+    crate::status_center::transfer_then(cx, kind, paths, dest, move |arrived, cx| {
+        if let Some(cut) = cut {
+            leaf_sys::sta::run(move |owner| {
+                let left = cut.iter().any(|p| p.symlink_metadata().is_ok());
+                let held = leaf_sys::clipboard::get_files(owner).ok().flatten();
+                if cut_is_spent(&cut, left, seq, leaf_sys::clipboard::sequence(), held.as_ref()) {
+                    if let Err(e) = leaf_sys::clipboard::clear(owner) {
+                        log::warn!("clipboard: {e:#}");
+                    }
+                }
+            });
+        }
+        after(arrived, cx);
+    });
+}
+
+/// Whether the clipboard is to be emptied after pasting the cut files `cut`: none is left where it was, and the clipboard still
+/// holds that very cut (on Linux another program's copy shows in what it holds, not in the number).
+fn cut_is_spent(cut: &[PathBuf], any_left: bool, then: u32, now: u32, held: Option<&(Vec<PathBuf>, Transfer)>) -> bool {
+    !any_left && then == now && matches!(held, Some((paths, Transfer::Move)) if paths == cut)
+}
+
 fn bg(name: &'static str, f: impl FnOnce() -> anyhow::Result<bool> + Send + 'static) {
     std::thread::Builder::new()
         .name(format!("rf-op-{name}"))
@@ -452,14 +478,16 @@ impl FolderView {
         // GetClipboardData can block on a slow source app (delayed rendering).
         let (tx, rx) = oneshot::channel();
         leaf_sys::sta::run(move |owner| {
-            let _ = tx.send(leaf_sys::clipboard::get_files(owner).map_err(|e| log::warn!("paste: {e:#}")).ok().flatten());
+            // (which clipboard this was, to tell later whether it still is the one that was pasted)
+            let seq = leaf_sys::clipboard::sequence();
+            let _ = tx.send((leaf_sys::clipboard::get_files(owner).map_err(|e| log::warn!("paste: {e:#}")).ok().flatten(), seq));
         });
         // (paste onto a server goes through `paste_remote`; an address kept as a path is no folder to paste in)
         if crate::remote::is_address_path(&dir) {
             return;
         }
         cx.spawn(async move |this, cx| {
-            let clip = rx.await.ok().flatten();
+            let (clip, seq) = rx.await.unwrap_or_default();
             // No files with paths: files that live only in the program that copied them (a remote desktop session, a tool that
             // carries the clipboard between PCs) are pasted from that program's own data (`leaf_sys::vfiles`).
             if clip.is_none() && !leaf_sys::vfiles::clipboard_has() {
@@ -496,7 +524,7 @@ impl FolderView {
                     });
                 };
                 match clip {
-                    Some((paths, kind)) => crate::status_center::transfer_then(cx, kind, paths, dir, select),
+                    Some((paths, kind)) => paste_files(cx, kind, paths, dir, seq, select),
                     None => crate::status_center::paste_virtual(cx, dir, select),
                 }
             });
@@ -1026,7 +1054,7 @@ impl FolderView {
         let target_dir = if single_dir { items[0].clone() } else { dir.clone() };
         let tag_items = items.clone();
         let paste_dir_ui = dir.clone();
-        let (tx, rx) = oneshot::channel::<(MenuOutcome, Option<(Vec<PathBuf>, Transfer)>)>();
+        let (tx, rx) = oneshot::channel::<(MenuOutcome, Option<(Vec<PathBuf>, Transfer)>, u32)>();
         // Read Shift here: the shell thread has its own input state.
         let extended = leaf_sys::input::shift_down();
         leaf_sys::sta::run(move |owner| {
@@ -1046,14 +1074,14 @@ impl FolderView {
             } else {
                 None
             };
-            let _ = tx.send((r, clip));
+            let _ = tx.send((r, clip, leaf_sys::clipboard::sequence()));
         });
         cx.spawn(async move |this, cx| {
-            let (outcome, clip) = rx.await.unwrap_or((MenuOutcome::Dismissed, None));
+            let (outcome, clip, seq) = rx.await.unwrap_or((MenuOutcome::Dismissed, None, 0));
             let _ = this.update(cx, |v, cx| match outcome {
                 MenuOutcome::Custom(MENU_PASTE) => {
                     if let Some((paths, kind)) = clip {
-                        crate::status_center::transfer(cx, kind, paths, paste_dir_ui.clone());
+                        paste_files(cx, kind, paths, paste_dir_ui.clone(), seq, |_, _| {});
                     } else if leaf_sys::vfiles::clipboard_has() {
                         crate::status_center::paste_virtual(cx, paste_dir_ui.clone(), |_, _| {});
                     }
@@ -1331,7 +1359,7 @@ impl FolderView {
 #[cfg(test)]
 mod tests {
     // not `super::*`: gpui's `test` macro would shadow the built-in one
-    use super::{Flattened, by_parent, fileops, flatten, path_text, reflatten, unflatten};
+    use super::{Flattened, PathBuf, Transfer, by_parent, cut_is_spent, fileops, flatten, path_text, reflatten, unflatten};
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
@@ -1379,6 +1407,19 @@ mod tests {
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[&root.join("a")], [hits[0].clone(), hits[2].clone()]);
         assert_eq!(groups[&root.join("b").join("deep")], [hits[1].clone()]);
+    }
+
+    #[test]
+    fn a_pasted_cut_empties_the_clipboard_only_when_it_is_still_that_cut() {
+        let cut = vec![PathBuf::from("a"), PathBuf::from("b")];
+        let held = (cut.clone(), Transfer::Move);
+        assert!(cut_is_spent(&cut, false, 7, 7, Some(&held)));
+        // something stayed behind (skipped, failed, cancelled), or someone copied since
+        assert!(!cut_is_spent(&cut, true, 7, 7, Some(&held)));
+        assert!(!cut_is_spent(&cut, false, 7, 8, Some(&held)));
+        assert!(!cut_is_spent(&cut, false, 7, 7, Some(&(vec![PathBuf::from("c")], Transfer::Move))));
+        assert!(!cut_is_spent(&cut, false, 7, 7, Some(&(cut.clone(), Transfer::Copy))));
+        assert!(!cut_is_spent(&cut, false, 7, 7, None));
     }
 
     #[test]
