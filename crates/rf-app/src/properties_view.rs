@@ -296,9 +296,9 @@ fn signable(p: &Path) -> bool {
     is_pe(p) || matches!(ext_of(p).as_str(), "msi" | "msp" | "cab" | "cat" | "ps1" | "psm1" | "psd1" | "vbs" | "js" | "appx" | "msix" | "appxbundle" | "msixbundle")
 }
 
-/// A drive's root ("C:\").
+/// A drive's root ("C:\"), or `/` where there are no drive letters.
 fn is_root(p: &Path) -> bool {
-    p.parent().is_none() && p.to_string_lossy().contains(':')
+    p.parent().is_none() && (p.to_string_lossy().contains(':') || (cfg!(not(windows)) && p.has_root()))
 }
 
 /// Text with a breaking point after each backslash (long paths wrap at folders).
@@ -2338,7 +2338,8 @@ mod tests {
     fn kinds_of_files() {
         assert!(is_pe(Path::new(r"C:\a\b.EXE")) && is_pe(Path::new("x.dll")) && !is_pe(Path::new("x.txt")));
         assert!(signable(Path::new("kur.msi")) && signable(Path::new("a.ps1")) && !signable(Path::new("a.png")));
-        assert!(is_root(Path::new(r"C:\")) && !is_root(Path::new(r"C:\Windows")));
+        let root = Path::new(if cfg!(windows) { r"C:\" } else { "/" });
+        assert!(is_root(root) && !is_root(&crate::test_paths::osp(r"C:\Windows")));
     }
 
     #[test]
