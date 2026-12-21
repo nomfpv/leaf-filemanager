@@ -520,7 +520,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let zip = dir.join("paket.zip");
         // an empty ZIP (its end record): the path rules look at the name and that it is a file
-        let mut eocd = b"PK".to_vec();
+        let mut eocd = b"PK\x05\x06".to_vec();
         eocd.resize(22, 0);
         std::fs::write(&zip, eocd).unwrap();
         assert!(split(&zip).is_some_and(|(_, inner)| inner.as_os_str().is_empty()), "the root still splits");
