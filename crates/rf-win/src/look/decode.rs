@@ -77,13 +77,22 @@ fn orient(img: DynamicImage, o: u8) -> DynamicImage {
     }
 }
 
-fn frames_of<'a>(frames: image::Frames<'a>, max_side: u32) -> anyhow::Result<Vec<(Bgra, u32)>> {
+/// The most an animation's decoded frames take; a longer one shows its first frame as a still picture.
+const ANIMATION_BYTES: usize = 512 << 20;
+
+fn frames_of<'a>(frames: image::Frames<'a>, max_side: u32, budget: usize) -> anyhow::Result<Vec<(Bgra, u32)>> {
     let mut out = Vec::new();
+    let mut bytes = 0usize;
     for f in frames {
         let f = f?;
         let (n, d) = f.delay().numer_denom_ms();
         let ms = if d == 0 { 100 } else { (n / d).max(20) };
-        out.push((to_bgra(shrink(f.into_buffer(), max_side)), ms));
+        let frame = to_bgra(shrink(f.into_buffer(), max_side));
+        bytes = bytes.saturating_add(frame.data.len());
+        if bytes > budget {
+            return Ok(Vec::new());
+        }
+        out.push((frame, ms));
     }
     Ok(out)
 }
@@ -92,20 +101,20 @@ fn frames_of<'a>(frames: image::Frames<'a>, max_side: u32) -> anyhow::Result<Vec
 fn animated(bytes: &[u8], format: image::ImageFormat, max_side: u32) -> Option<Vec<(Bgra, u32)>> {
     use image::codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder};
     let frames = match format {
-        image::ImageFormat::Gif => frames_of(GifDecoder::new(Cursor::new(bytes)).ok()?.into_frames(), max_side).ok()?,
+        image::ImageFormat::Gif => frames_of(GifDecoder::new(Cursor::new(bytes)).ok()?.into_frames(), max_side, ANIMATION_BYTES).ok()?,
         image::ImageFormat::Png => {
             let d = PngDecoder::new(Cursor::new(bytes)).ok()?;
             if !d.is_apng().ok()? {
                 return None;
             }
-            frames_of(d.apng().ok()?.into_frames(), max_side).ok()?
+            frames_of(d.apng().ok()?.into_frames(), max_side, ANIMATION_BYTES).ok()?
         }
         image::ImageFormat::WebP => {
             let d = WebPDecoder::new(Cursor::new(bytes)).ok()?;
             if !d.has_animation() {
                 return None;
             }
-            frames_of(d.into_frames(), max_side).ok()?
+            frames_of(d.into_frames(), max_side, ANIMATION_BYTES).ok()?
         }
         _ => return None,
     };
@@ -341,6 +350,13 @@ mod tests {
     #[test]
     fn large_images_are_scaled_down() {
         let d = decode_full(&data("look/a.png"), 32).unwrap();
+    #[test]
+    fn a_long_animation_is_not_decoded_whole() {
+        let bytes = std::fs::read(data("look/anim.gif")).unwrap();
+        let gif = image::codecs::gif::GifDecoder::new(Cursor::new(&bytes[..])).unwrap();
+        assert!(frames_of(gif.into_frames(), 4096, 1).unwrap().is_empty());
+    }
+
         assert_eq!((d.frames[0].0.width, d.frames[0].0.height), (32, 24));
         assert_eq!((d.width, d.height), (64, 48));
     }
