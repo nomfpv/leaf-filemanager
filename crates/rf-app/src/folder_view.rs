@@ -3631,29 +3631,35 @@ impl FolderView {
             }
             return;
         }
-        if ev.modifiers.shift {
-            let anchor = self.anchor.unwrap_or(vi);
-            self.select_range(anchor, vi);
-            self.anchor = Some(anchor);
-        } else if ev.modifiers.control {
-            if !self.selected.remove(&ei) {
-                self.selected.insert(ei);
-            }
+        // Ctrl or Shift on a selected item may begin a drag of the selection (Ctrl copies, Shift moves): the pick or the range
+        // is made on release, and only when no drag started, as in Explorer
+        let waits = !plain && self.selected.contains(&ei);
+        if waits {
             self.cursor = Some(vi);
-            self.anchor = Some(vi);
+        } else if !plain {
+            self.pick_row(vi, ev.modifiers.control, ev.modifiers.shift);
         } else if !self.selected.contains(&ei) {
             self.select_only(vi);
         } else {
             // Clicking inside an existing multi-selection keeps it (so it can be dragged).
             self.cursor = Some(vi);
         }
-        self.drag_origin = Some(RowPress { origin: ev.position, open_on_release: plain && single && ev.click_count == 1 });
+        let pick_on_release = waits.then_some((ei, ev.modifiers.control, ev.modifiers.shift));
+        self.drag_origin = Some(RowPress { origin: ev.position, open_on_release: plain && single && ev.click_count == 1, pick_on_release });
         // Explorer: a click on the name of the item that was already the only one selected
         // renames it, once the double-click time passes without a second click or a drag
         if plain && !single && ev.click_count == 1 && on_name && was_only && had_focus && !was_renaming {
             self.arm_slow_click(ei, cx);
         }
         cx.notify();
+    }
+
+    /// A Ctrl or Shift click on the row `vi`.
+    fn pick_row(&mut self, vi: usize, ctrl: bool, shift: bool) {
+        let anchor = if shift { self.anchor.unwrap_or(vi) } else { vi };
+        pick(&mut self.selected, &self.visible, anchor, vi, ctrl, shift);
+        self.cursor = Some(vi);
+        self.anchor = Some(anchor);
     }
 
     fn opens_on_single_click(&self, ei: u32, cx: &App) -> bool {
@@ -3666,6 +3672,12 @@ impl FolderView {
 
     fn on_row_mouse_up(&mut self, vi: usize, ev: &MouseUpEvent, cx: &mut Context<Self>) {
         let Some(&ei) = self.visible.get(vi) else { return };
+        if let Some((_, ctrl, shift)) = self.drag_origin.as_ref().and_then(|p| p.pick_on_release).filter(|p| p.0 == ei) {
+            self.drag_origin = None;
+            self.pick_row(vi, ctrl, shift);
+            cx.notify();
+            return;
+        }
         // Open on release so a single-click setting still allows the item to start a drag.
         if self.drag_origin.as_ref().is_some_and(|press| press.open_on_release)
             && !ev.modifiers.control && !ev.modifiers.shift
@@ -6781,6 +6793,8 @@ struct FirstClick {
 struct RowPress {
     origin: Point<Pixels>,
     open_on_release: bool,
+    /// A Ctrl or Shift press on a selected item (entry, ctrl, shift): applied on release, unless it became a drag.
+    pick_on_release: Option<(u32, bool, bool)>,
 }
 
 /// Whether a click that Windows counts as the second of a double click is one HERE: its first click was made in this same listing

@@ -20,6 +20,21 @@ pub(super) fn starts_with_folded(name: &str, folded: &str) -> bool {
     folded.chars().all(|c| have.next() == Some(c))
 }
 
+/// Ctrl or Shift click on row `vi`. Ctrl toggles it; Shift selects from `anchor` to it, and with Ctrl as well keeps what
+/// was picked before.
+pub(super) fn pick(selected: &mut HashSet<u32>, visible: &[u32], anchor: usize, vi: usize, ctrl: bool, shift: bool) {
+    let Some(&ei) = visible.get(vi) else { return };
+    if shift {
+        if !ctrl {
+            selected.clear();
+        }
+        let (a, b) = if anchor <= vi { (anchor, vi) } else { (vi, anchor) };
+        selected.extend(visible.iter().take(b + 1).skip(a));
+    } else if ctrl && !selected.remove(&ei) {
+        selected.insert(ei);
+    }
+}
+
 /// The row entry `ei` has in `visible`.
 pub(super) fn row_of(visible: &[u32], ei: Option<u32>) -> Option<usize> {
     let ei = ei?;
@@ -39,7 +54,7 @@ pub(super) fn enter_targets(cursor: Option<usize>, visible: &[u32], selected: &H
 mod tests {
     // (not `use super::super::*`: that brings gpui's `test` attribute macro into scope and #[test] then loops)
     use super::super::{GroupBy, compute_view};
-    use super::{carry_by_name, enter_targets, row_of, starts_with_folded};
+    use super::{carry_by_name, enter_targets, pick, row_of, starts_with_folded};
     use rf_core::entry::Filter;
     use rf_core::{Entry, EntryKind, SortKey, SortSpec};
     use std::collections::HashSet;
@@ -52,6 +67,21 @@ mod tests {
                 assert_eq!(starts_with_folded(name, &want), rf_core::entry::fold_case(name).starts_with(&want), "{name} {typed}");
             }
         }
+    }
+
+    #[test]
+    fn ctrl_and_shift_clicks() {
+        let visible = [10, 11, 12, 13, 14];
+        let mut s: HashSet<u32> = [10].into();
+        pick(&mut s, &visible, 2, 2, true, false);
+        assert_eq!(s, HashSet::from([10, 12]));
+        // Ctrl+Shift adds the range to the earlier picks, Shift alone replaces them
+        pick(&mut s, &visible, 2, 4, true, true);
+        assert_eq!(s, HashSet::from([10, 12, 13, 14]));
+        pick(&mut s, &visible, 3, 1, false, true);
+        assert_eq!(s, HashSet::from([11, 12, 13]));
+        pick(&mut s, &visible, 3, 3, true, false);
+        assert_eq!(s, HashSet::from([11, 12]));
     }
 
     #[test]
