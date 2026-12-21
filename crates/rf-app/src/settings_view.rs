@@ -3046,6 +3046,7 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 if let Some(exe) = crate::look::ipc::exe() {
                     if let Err(e) = leaf_sys::dialogs::set_start_with_windows_as("leaf-look", &exe, &["--background"], !on) {
                         log::warn!("Preview start with Windows: {e}");
+                        settings::tell(format!("{}\n\n{e}", t!("Opening at sign-in could not be changed.")));
                     }
                 }
                 crate::look::ipc::send(crate::look::ipc::Msg::Wake, true);
@@ -3110,7 +3111,7 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 "look-imgtheme",
                 p,
                 l.look_image_theme,
-                vec![(LookImageTheme::Dark, t!("Dark").into()), (LookImageTheme::Light, t!("On").into())],
+                vec![(LookImageTheme::Dark, t!("Dark").into()), (LookImageTheme::Light, t!("Light").into())],
                 |s, v| s.look_image_theme = v,
             ),
         ),
@@ -3244,6 +3245,7 @@ pub(crate) fn set_default_file_manager(on: bool, refused: bool) {
     std::thread::spawn(move || {
         if let Err(e) = apply_default_file_manager(on) {
             log::warn!("default file manager: {e:#}");
+            settings::tell(format!("{}\n\n{e:#}", t!("The default file manager could not be changed.")));
         }
     });
 }
@@ -3359,6 +3361,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
                 if let Ok(exe) = std::env::current_exe() {
                     if let Err(e) = leaf_sys::dialogs::set_start_with_windows(&exe, !start_on) {
                         log::warn!("start with Windows: {e}");
+                        settings::tell(format!("{}\n\n{e}", t!("Opening at sign-in could not be changed.")));
                     }
                 }
                 window.refresh();
@@ -3888,6 +3891,7 @@ enum PickTarget {
     Ide,
     Export,
     Import,
+    IndexExclude,
 }
 
 /// Runs a Windows file dialog on the shell thread and applies the result.
@@ -3908,6 +3912,7 @@ fn pick_into(window: &mut Window, cx: &mut App, title: &str, target: PickTarget)
         PickTarget::Ide => 1,
         PickTarget::Export => 2,
         PickTarget::Import => 3,
+        PickTarget::IndexExclude => 4,
     };
     leaf_sys::sta::run(move |owner| {
         use leaf_sys::dialogs::{Pick, pick};
@@ -3918,6 +3923,7 @@ fn pick_into(window: &mut Window, cx: &mut App, title: &str, target: PickTarget)
             0 => pick(owner, &title, Pick::File { filters: &f(&images) }),
             1 => pick(owner, &title, Pick::File { filters: &f(&exe) }),
             2 => pick(owner, &title, Pick::Save { filters: &f(&toml), default_name: "leaf-settings.toml" }),
+            4 => pick(owner, &title, Pick::Folder),
             _ => pick(owner, &title, Pick::File { filters: &f(&toml) }),
         };
         let _ = tx.send(r);
@@ -3927,6 +3933,14 @@ fn pick_into(window: &mut Window, cx: &mut App, title: &str, target: PickTarget)
         let _ = cx.update(|cx| match kind {
             0 => settings::update(cx, |s| s.background_image = Some(path)),
             1 => settings::update(cx, |s| s.ide_path = path.display().to_string()),
+            4 => {
+                let d = path.to_string_lossy().trim_end_matches('\\').to_string();
+                settings::update(cx, |s| {
+                    if !s.index_excluded.iter().any(|e| rf_core::pathkey::name_eq(e, &d)) {
+                        s.index_excluded.push(d);
+                    }
+                });
+            }
             2 => {
                 let live = toml::to_string_pretty(cx.global::<Settings>()).unwrap_or_default();
                 let _ = handle.update(cx, |_, window, cx| {
@@ -3935,10 +3949,10 @@ fn pick_into(window: &mut Window, cx: &mut App, title: &str, target: PickTarget)
                         let with_tags = rx.await.unwrap_or(false);
                         std::thread::spawn(move || {
                             let Some(dir) = settings::app_dir() else { return };
-                            let b = crate::settings_bundle::build(&dir, live, with_tags);
-                            if let Ok(text) = crate::settings_bundle::to_text(&b) {
-                                let _ = std::fs::write(&path, text);
-                            }
+                            settings::tell(match crate::settings_bundle::export(&dir, live, with_tags, &path) {
+                                Ok(()) => format!("{}\n\n{}", t!("Settings saved to:"), path.display()),
+                                Err(e) => format!("{}\n\n{}\n{e}", t!("The settings could not be exported."), path.display()),
+                            });
                         });
                     })
                     .detach();
@@ -4056,15 +4070,7 @@ fn index_exclusions(p: &Palette, s: &Settings) -> AnyElement {
                         ))),
                 )
                 .child(button("idx-excl-add", p, t!("Add folder…"), |window, cx| {
-                    let owner = crate::platform::owner_of(window);
-                    if let Some(dir) = leaf_sys::dialogs::pick(owner, t!("Folder to leave out of the index"), leaf_sys::dialogs::Pick::Folder) {
-                        let d = dir.to_string_lossy().trim_end_matches('\\').to_string();
-                        settings::update(cx, |s| {
-                            if !s.index_excluded.iter().any(|e| rf_core::pathkey::name_eq(e, &d)) {
-                                s.index_excluded.push(d);
-                            }
-                        });
-                    }
+                    pick_into(window, cx, t!("Folder to leave out of the index"), PickTarget::IndexExclude)
                 })),
         )
         .when(!s.index_excluded.is_empty(), |d| d.child(div().h(px(1.)).bg(p.divider)).child(list))
