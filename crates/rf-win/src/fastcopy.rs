@@ -128,9 +128,9 @@ fn one_and_the_same(a: &Identity, b: &Identity) -> bool {
     if (a.serial, a.index) != (b.serial, b.index) {
         return false;
     }
-    // (a server that gives no file ids: every file of it would be every other)
+    // (a server that gives no file ids: every file of it would be every other; reached by two names, only size and time are left)
     if a.index == 0 {
-        return a.name.is_some() && a.name == b.name;
+        return a.name.is_some() && a.name == b.name || a.volume.is_none() && b.volume.is_none() && (a.size, a.written) == (b.size, b.written);
     }
     match (&a.volume, &b.volume) {
         (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
@@ -1578,9 +1578,10 @@ mod tests {
         let nas = file(None, r"\\?\unc\nas\s\a.txt", 3, 5);
         assert!(one_and_the_same(&nas, &file(None, r"\\?\unc\10.0.0.1\s\a.txt", 3, 5)));
         assert!(!one_and_the_same(&nas, &file(None, r"\\?\unc\nas2\s\a.txt", 4, 5)));
-        // no file ids: only the same name is the same file
+        // no file ids: the same name, or on a share the same size and time (one server by two names)
         let none = file(None, r"\\?\unc\nas\s\a.txt", 3, 0);
-        assert!(!one_and_the_same(&none, &file(None, r"\\?\unc\nas\s\b.txt", 3, 0)));
+        assert!(!one_and_the_same(&none, &file(None, r"\\?\unc\nas\s\b.txt", 4, 0)));
+        assert!(one_and_the_same(&none, &file(None, r"\\?\unc\10.0.0.1\s\a.txt", 3, 0)));
         assert!(one_and_the_same(&none, &file(None, r"\\?\unc\nas\s\a.txt", 3, 0)));
     }
 
