@@ -380,13 +380,13 @@ mod tests {
         let es: Vec<Entry> = [("report.txt", 1), ("setup.exe", 3), ("zz.txt", 2)].iter().map(|&(n, t)| Entry::new(n, EntryKind::File, 1, t, 0, 0)).collect();
         let by = |key| compute_view(&es, &Filter::default(), SortSpec { key, ..SortSpec::default() }, GroupBy::None, None).visible;
         let (names, dates) = (by(SortKey::Name), by(SortKey::Modified));
-        let selected: HashSet<u32> = [0].into();
-        let cursor = row_of(&names, Some(0));
+        let selected: HashSet<u32> = [1].into();
+        let cursor = row_of(&names, Some(1));
         let moved = row_of(&dates, cursor.and_then(|c| names.get(c).copied()));
         assert_ne!(cursor, moved, "the sort moves the file");
-        assert_eq!(enter_targets(moved, &dates, &selected), [0]);
+        assert_eq!(enter_targets(moved, &dates, &selected), [1]);
         // (a cursor left on the old row must not open what stands there now)
-        assert_eq!(enter_targets(cursor, &dates, &selected), [0]);
+        assert_eq!(enter_targets(cursor, &dates, &selected), [1]);
         // nothing selected: nothing opens
         assert!(enter_targets(moved, &dates, &HashSet::new()).is_empty());
     }
