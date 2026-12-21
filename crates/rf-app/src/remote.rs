@@ -1531,8 +1531,8 @@ fn delete_now(items: Vec<(VPath, bool)>, view: WeakEntity<crate::folder_view::Fo
                     return Ok(false);
                 }
                 (tr.on_progress)(items.len() as u32, i as u32, Some(v.name().to_string()));
-                match fs.remove(v, true) {
-                    Ok(()) | Err(FsError::NotFound) => {}
+                match leaf_remote::trash::delete_for_good(&*fs, v) {
+                    Ok(()) => {}
                     Err(e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
                 }
             }

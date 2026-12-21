@@ -1174,6 +1174,46 @@ fn empty_trash_removes_names_this_pc_cannot_have() {
     assert_eq!(fs.stat(&item).err(), Some(FsError::NotFound));
 }
 
+/// REM-24: "not found" from inside a folder is not "the folder is deleted".
+#[test]
+fn delete_for_good_reports_a_folder_that_stays() {
+    struct Half(leaf_vfs::MemFs);
+    impl Fs for Half {
+        fn caps(&self) -> leaf_vfs::Caps {
+            self.0.caps()
+        }
+        fn list(&self, d: &VPath, b: usize, c: &dyn Fn() -> bool, on: &mut dyn FnMut(Vec<leaf_vfs::Entry>)) -> Result<usize, FsError> {
+            self.0.list(d, b, c, on)
+        }
+        fn stat(&self, p: &VPath) -> Result<leaf_vfs::Meta, FsError> {
+            self.0.stat(p)
+        }
+        fn open_read(&self, p: &VPath, o: u64) -> Result<Box<dyn std::io::Read + Send>, FsError> {
+            self.0.open_read(p, o)
+        }
+        fn open_write(&self, p: &VPath, o: leaf_vfs::WriteOpts) -> Result<Box<dyn leaf_vfs::WriteSink>, FsError> {
+            self.0.open_write(p, o)
+        }
+        fn mkdir(&self, p: &VPath) -> Result<(), FsError> {
+            self.0.mkdir(p)
+        }
+        fn rename(&self, a: &VPath, b: &VPath, r: bool) -> Result<(), FsError> {
+            self.0.rename(a, b, r)
+        }
+        fn remove(&self, _: &VPath, _: bool) -> Result<(), FsError> {
+            Err(FsError::NotFound)
+        }
+        fn set_meta(&self, p: &VPath, m: &leaf_vfs::MetaChange) -> Result<(), FsError> {
+            self.0.set_meta(p, m)
+        }
+    }
+    let fs = Half(leaf_vfs::MemFs::new());
+    let dir = VPath::parse("mem://h/d").unwrap();
+    fs.0.put_dir(&dir, 0);
+    assert_eq!(crate::trash::delete_for_good(&fs, &dir), Err(FsError::NotFound));
+    assert_eq!(crate::trash::delete_for_good(&fs, &dir.join("gone")), Ok(()));
+}
+
 /// REM-5: "Edit" again takes the server's new version, and never over an unsent change.
 #[test]
 fn edit_again_fetches_a_changed_file_and_keeps_the_unsent_copy() {

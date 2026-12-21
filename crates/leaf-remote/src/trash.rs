@@ -169,6 +169,15 @@ pub fn restore(fs: &dyn Fs, home: &VPath, t: &Trashed) -> Result<(), FsError> {
     Ok(())
 }
 
+/// A permanent delete of `v` with everything in it. "Not found" counts as done only when `v` itself is gone: the same
+/// answer from somewhere inside the folder leaves the rest of it there.
+pub fn delete_for_good(fs: &dyn Fs, v: &VPath) -> Result<(), FsError> {
+    match fs.remove(v, true) {
+        Err(FsError::NotFound) if matches!(fs.stat(v), Err(FsError::NotFound)) => Ok(()),
+        r => r,
+    }
+}
+
 /// What the trash holds: (files and links, bytes). Folders are walked, links never followed. `home`: the login folder.
 pub fn usage(fs: &dyn Fs, home: &VPath, cancelled: &dyn Fn() -> bool) -> Result<(u64, u64), FsError> {
     let trash = root(home);
