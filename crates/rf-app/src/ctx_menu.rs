@@ -110,6 +110,7 @@ fn build_item(p: &MenuPlace, b: &Build) -> Item {
         Slot::New => Item::Sub { label: label.into(), icon: ic, items: Sub::Pending { key: "new", fallback: Some(Rc::new(own_new_items(me))) }, click: None },
         Slot::PasteShortcut => Item::action(label, ic, act(me, |v, w, cx| v.paste_shortcuts(w, cx))).enabled(leaf_sys::clipboard::has_files()),
         Slot::Pin => Item::action(label, ic, act(me, move |v, _, cx| v.pin(d.clone(), cx))),
+        Slot::Unpin => Item::action(label, ic, act(me, move |v, _, cx| v.unpin(d.clone(), cx))),
         Slot::CopyPath => Item::action(label, ic, act(me, |v, _, cx| v.copy_path(cx))),
         Slot::ProtectFromAgents => Item::action(label, ic, act(me, |v, w, cx| crate::agent_rules::change(v.selection_paths(), false, w, cx))),
         Slot::AllowAgentsHere => Item::action(label, ic, act(me, |v, w, cx| crate::agent_rules::change(v.selection_paths(), true, w, cx))),
@@ -137,7 +138,7 @@ fn build_item(p: &MenuPlace, b: &Build) -> Item {
             git_items.push(Item::action(t!("Clone repository…"), icon(L::GitFork), move |w, cx| crate::git_ui::clone_dialog(m.clone(), d.clone(), w, cx)));
             Item::sub(label, ic, git_items)
         }
-        Slot::Open => Item::action(label, ic, act(me, |v, _, cx| v.open_selected(cx))),
+        Slot::Open => Item::action(label, ic, act(me, |v, w, cx| v.open_selected(w, cx))),
         Slot::OpenNewTab | Slot::OpenNewWindow => {
             // (one archive that opens like a folder opens itself; a folder, the selected one)
             let opened = if b.ctx.single_archive { b.items[0].clone() } else { d };
@@ -164,7 +165,7 @@ fn build_item(p: &MenuPlace, b: &Build) -> Item {
         Slot::Duplicate => Item::action(label, ic, act(me, |v, _, cx| v.duplicate_selected(cx))),
         Slot::Shortcut => {
             let link_items = b.items.to_vec();
-            Item::action(label, ic, move |_, _| create_shortcuts(link_items.clone()))
+            Item::action(label, ic, move |_, cx| create_shortcuts(link_items.clone(), cx))
         }
         Slot::FolderWithSelection => {
             let sel = b.items.to_vec();
@@ -317,7 +318,7 @@ fn build_item(p: &MenuPlace, b: &Build) -> Item {
         Slot::YourActions => b.own.clone().expect("a row for the user's actions is shown only when there are some"),
         Slot::More => Item::Sub { label: label.into(), icon: ic, items: Sub::Pending { key: "more", fallback: None }, click: None },
         // the rows of the Recycle Bin page and of the sidebar are made where those menus are (`recycle_view.rs`, `workspace.rs`)
-        Slot::BinRestore | Slot::BinDelete | Slot::BinSettings | Slot::Unpin | Slot::Properties | Slot::HidePlace | Slot::HideDrive => {
+        Slot::BinRestore | Slot::BinDelete | Slot::BinSettings | Slot::Properties | Slot::HidePlace | Slot::HideDrive => {
             unreachable!("no file list menu shows {:?}", p.slot)
         }
     }
@@ -380,10 +381,13 @@ impl FolderView {
             items.push(Item::action(crate::i18n::td(crate::remote::NOT_WIRED), icon(L::Info), |_, _| {}).enabled(false));
         }
         items.push(Item::Separator);
+        // the addresses of the chosen items, or of this folder
+        items.push(Item::action(t!("Copy path"), icon(L::ClipboardCopy), act(&me, |v, _, cx| v.copy_path(cx))).hint("Ctrl+Shift+C"));
         items.push(Item::action(t!("Refresh"), icon(L::RefreshCw), act(&me, |v, _, cx| v.refresh(cx))));
         let properties = act(&me, move |v, _, cx| if background { v.folder_properties(cx) } else { v.properties(cx) });
         items.push(Item::action(t!("Properties"), icon(L::Wrench), properties).hint("Alt+Enter"));
-        fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
+        let at = self.menu_point(window);
+        fluent_menu::show(Menu { quick: Vec::new(), items }, at, window, cx);
     }
 
     /// The background of a list that is not a folder (a tag's files): no new, paste or shell items, only the list's own view options.
@@ -395,7 +399,8 @@ impl FolderView {
             Item::sub(t!("View"), icon(L::LayoutGrid), layout_items(&me, self.view_mode, self.grid_style)),
             Item::sub(t!("Sort"), icon(L::ArrowUpDown), sort_items(&me, self.sort, self.sort_offers(cx))),
         ];
-        fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
+        let at = self.menu_point(window);
+        fluent_menu::show(Menu { quick: Vec::new(), items }, at, window, cx);
     }
 
     /// Opens our context menu for the selection (or the folder background) at the mouse.
@@ -412,7 +417,8 @@ impl FolderView {
             self.show_remote_menu(background, window, cx);
             return;
         }
-        let shift = leaf_sys::input::shift_down();
+        // (Shift+F10 holds Shift too: a menu asked for by key is ours, at the row)
+        let shift = leaf_sys::input::shift_down() && self.menu_at.is_none();
         if shift {
             // power users: the full classic Explorer menu (extended verbs)
             self.show_native_menu(background, cx);
@@ -444,7 +450,8 @@ impl FolderView {
             let ctx = crate::ext::CmdCtx { dir: Some(dir.clone()), selection: items.clone() };
             crate::ext::extend_menu(&mut menu, crate::ext::target_of(background, &items), &ctx);
         }
-        let menu_view = fluent_menu::show(menu, window.mouse_position(), window, cx);
+        let at = self.menu_point(window);
+        let menu_view = fluent_menu::show(menu, at, window, cx);
 
         // Shell items in the background: QueryContextMenu can take a second with slow extensions.
         let target = if background { ShellTarget::Background(dir.clone()) } else { ShellTarget::Items(items.clone()) };
@@ -527,7 +534,8 @@ impl FolderView {
             Quick::new(L::Copy, t!("Copy  (Ctrl+C)"), true, act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))),
             Quick::new(
                 L::ClipboardPaste,
-                t!("Paste  (Ctrl+V)"),
+                // (on a selected folder it pastes into that folder, which is the other key)
+                if self.selected_is_single_dir() { t!("Paste into folder  (Ctrl+Shift+V)") } else { t!("Paste  (Ctrl+V)") },
                 paste_ok,
                 act(me, |v, w, cx| if v.selected_is_single_dir() { v.paste_into_selected(w, cx) } else { v.paste(w, cx) }),
             ),
@@ -565,6 +573,7 @@ impl FolderView {
             archive_path: crate::archive_view::split(&ctx_dir).is_some(),
             ftp: crate::remote::is_address_path(&ctx_dir),
             organizer: false,
+            pinned: single_dir && self.places_pinned_paths(cx).contains(&items[0]),
             rotatable: !items.is_empty() && !in_archive && items.iter().all(|p| leaf_sys::rotate::can_rotate(p)),
             image,
             runnable: items.len() == 1 && !image && leaf_sys::fileactions::is_runnable(&items[0]),
@@ -650,6 +659,7 @@ impl FolderView {
             archive_path,
             ftp: crate::remote::is_address_path(dir),
             organizer: !in_search && crate::organizer::has_rules_for(dir, cx),
+            pinned: self.places_pinned_paths(cx).iter().any(|p| p == dir),
             own_actions: own.is_some(),
             undo,
             redo,
@@ -661,8 +671,16 @@ impl FolderView {
 
     /// F2 from the menu: bulk rename for several items, inline for one.
     pub(crate) fn rename_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selection_paths().len() > 1 {
-            cx.emit(FolderEvent::BulkRename(self.selection_paths()));
+        let paths = self.selection_paths();
+        if paths.len() > 1 {
+            // where the menu has no "Bulk rename", the key and the button say why
+            if self.is_search() {
+                crate::prompt::notice(t!("Bulk rename"), t!("Search results can only be renamed one at a time. Open the folder to rename several.").to_string(), window, cx);
+            } else if paths.iter().any(|p| crate::archive_view::split(p).is_some() && !p.exists()) {
+                crate::prompt::notice(t!("Bulk rename"), t!("Items inside an archive can only be renamed one at a time. Extract them to rename several.").to_string(), window, cx);
+            } else {
+                cx.emit(FolderEvent::BulkRename(paths));
+            }
         } else {
             self.begin_rename(window, cx);
         }
@@ -805,6 +823,12 @@ impl FolderView {
         let me = cx.entity().downgrade();
         let items = match which {
             BarMenu::New => {
+                // on a server: a folder or an empty file (it has no shell templates and nothing is downloaded into it)
+                if self.remote_writable_dir().is_some() {
+                    let items = own_new_items(&me).into_iter().take(2).collect();
+                    fluent_menu::show(Menu { quick: Vec::new(), items }, pos, window, cx);
+                    return;
+                }
                 let Some(dir) = self.current_dir() else { return };
                 let view = fluent_menu::show(Menu { quick: Vec::new(), items: own_new_items(&me) }, pos, window, cx);
                 // the shell's templates (Word, Excel…) join as soon as the shell answers
@@ -830,11 +854,14 @@ impl FolderView {
                 let (undo, redo) = crate::undo::next_labels();
                 let none = self.selected.is_empty();
                 // (the commands the tool bar leaves out to stay as short as the mockups': paste, cut by its own name, share)
-                let paste_ok = self.location().path().is_some() && leaf_sys::clipboard::can_paste();
+                let remote = matches!(self.location(), Location::Remote(_));
+                let server_writable = self.remote_writable_dir().is_some();
+                let paste_ok = (self.location().path().is_some() && leaf_sys::clipboard::can_paste())
+                    || (server_writable && (crate::remote::clipboard_items(cx).is_some() || leaf_sys::clipboard::can_paste()));
                 let mut more = vec![
                     Item::action(t!("Paste"), icon(L::ClipboardPaste), act(&me, |v, w, cx| v.paste(w, cx))).hint("Ctrl+V").enabled(paste_ok),
-                    Item::action(t!("Cut"), icon(L::Scissors), act(&me, |v, w, cx| v.copy_to_clipboard(leaf_sys::fileops::Transfer::Move, w, cx))).hint("Ctrl+X").enabled(!none),
-                    Item::action(t!("Share"), icon(L::Share2), act(&me, |v, w, cx| v.share(w, cx))).enabled(!none),
+                    Item::action(t!("Cut"), icon(L::Scissors), act(&me, |v, w, cx| v.copy_to_clipboard(leaf_sys::fileops::Transfer::Move, w, cx))).hint("Ctrl+X").enabled(!none && (!remote || server_writable)),
+                    Item::action(t!("Share"), icon(L::Share2), act(&me, |v, w, cx| v.share(w, cx))).enabled(!none && !remote),
                     Item::Separator,
                     Item::action(undo_text(undo.as_deref()), icon(L::Undo2), move |_, cx| crate::undo::undo(cx)).hint("Ctrl+Z").enabled(undo.is_some()),
                     Item::action(redo_text(redo.as_deref()), icon(L::Redo2), move |_, cx| crate::undo::redo(cx)).hint("Ctrl+Y").enabled(redo.is_some()),
@@ -1153,24 +1180,29 @@ fn open_terminal(d: PathBuf, cx: &App) {
 }
 
 /// "<name> - Kısayol.lnk" next to each item (unique name), like Explorer's "Create shortcut".
-fn create_shortcuts(items: Vec<PathBuf>) {
+fn create_shortcuts(items: Vec<PathBuf>, cx: &mut App) {
+    let (tx, rx) = futures::channel::oneshot::channel();
     std::thread::spawn(move || {
         leaf_sys::shell::ensure_com();
+        let mut made = Vec::new();
         for target in items {
-            let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else { continue };
-            let base = format!("{} - {}", name.to_string_lossy(), t!("Shortcut"));
-            let ext = if cfg!(windows) { ".lnk" } else { "" };
-            let mut link = parent.join(format!("{base}{ext}"));
-            let mut n = 2;
-            while link.symlink_metadata().is_ok() {
-                link = parent.join(format!("{base} ({n}){ext}"));
-                n += 1;
-            }
-            if let Err(e) = leaf_sys::shortcut::create(&link, &target) {
-                log::warn!("shortcut: {e:#}");
+            let Some(parent) = target.parent() else { continue };
+            let link = crate::ops::shortcut_path(parent, &target);
+            match leaf_sys::shortcut::create(&link, &target) {
+                Ok(()) => made.push(link),
+                Err(e) => log::warn!("shortcut: {e:#}"),
             }
         }
+        if !made.is_empty() {
+            crate::undo::more::push_made(t!("Create shortcut"), made.clone());
+        }
+        let _ = tx.send(made);
     });
+    cx.spawn(async move |cx| {
+        let Ok(made) = rx.await else { return };
+        cx.update(|cx| crate::workspace::select_made(&made, cx));
+    })
+    .detach();
 }
 
 /// One of the user's own programs for a kind of file, and its icon when the shell gave one.
@@ -1480,7 +1512,8 @@ impl FolderView {
             menu.items.push(Item::Separator);
             menu.items.push(Item::action(t!("Refresh"), icon(L::RotateCw), act(&me, |v, _, cx| v.refresh(cx))).hint("Ctrl+R"));
         }
-        let menu_view = fluent_menu::show(menu, window.mouse_position(), window, cx);
+        let at = self.menu_point(window);
+        let menu_view = fluent_menu::show(menu, at, window, cx);
         let target = match items.as_slice() {
             [] => ShellTarget::Background(PathBuf::from(&parsing)),
             [one] => ShellTarget::One(one.clone()),

@@ -898,6 +898,7 @@ pub fn start_with_id(
                 }
                 if finished {
                     ops.ended_one();
+                    crate::workspace::files_changed(cx, &[]);
                     crate::transfer_view::release_retired(cx);
                     if ops.ops.iter().any(|o| o.id == id && matches!(o.phase, OpPhase::Failed(_))) && !ops.open {
                         ops.unseen_failure = true;
@@ -1040,6 +1041,11 @@ pub fn transfer(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, 
 /// Like [`transfer`], then `after` on the UI thread with the items that arrived at the top of
 /// `dest` (new copies, merged folders), e.g. to select them.
 pub fn transfer_then(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, after: impl FnOnce(Vec<std::path::PathBuf>, &mut App) + 'static) {
+    transfer_inner(cx, kind, sources, dest, true, Some(Box::new(move |_, arrived, cx| after(arrived, cx))));
+}
+
+/// [`transfer_then`] that also hands `after` whether the job ended successfully.
+pub fn transfer_ended(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, after: impl FnOnce(bool, Vec<std::path::PathBuf>, &mut App) + 'static) {
     transfer_inner(cx, kind, sources, dest, true, Some(Box::new(after)));
 }
 
@@ -1072,6 +1078,9 @@ pub fn paste_virtual(cx: &mut App, dest: std::path::PathBuf, after: impl FnOnce(
                 },
                 &t.cancel,
             )?;
+            if !got.arrived.is_empty() {
+                crate::undo::more::push_final(t!("Paste"));
+            }
             *out.lock().unwrap() = got.arrived;
             if got.failed > 0 {
                 anyhow::bail!("{unread} ({}): {}", got.failed, got.first_error.unwrap_or_default());
@@ -1087,7 +1096,7 @@ pub fn paste_virtual(cx: &mut App, dest: std::path::PathBuf, after: impl FnOnce(
 
 /// An undo's move back: not recorded; `after` runs when it has ended, however it ended.
 pub fn transfer_replay(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, after: impl FnOnce(&mut App) + 'static) {
-    transfer_inner(cx, kind, sources, dest, false, Some(Box::new(|_, cx| after(cx))));
+    transfer_inner(cx, kind, sources, dest, false, Some(Box::new(|_, _, cx| after(cx))));
 }
 
 /// `record = false` for undo/redo replays (they must not land on the undo stack again).
@@ -1102,7 +1111,7 @@ fn transfer_inner(
     sources: Vec<std::path::PathBuf>,
     dest: std::path::PathBuf,
     record: bool,
-    after: Option<Box<dyn FnOnce(Vec<std::path::PathBuf>, &mut App)>>,
+    after: Option<Box<dyn FnOnce(bool, Vec<std::path::PathBuf>, &mut App)>>,
 ) {
     // to another drive: the selection's size against the target's free space first (asks before starting when it will not fit)
     if crate::space_check::needed(&sources, &dest) {
@@ -1133,11 +1142,14 @@ fn transfer_run(
     sources: Vec<std::path::PathBuf>,
     dest: std::path::PathBuf,
     record: bool,
-    after: Option<Box<dyn FnOnce(Vec<std::path::PathBuf>, &mut App)>>,
+    after: Option<Box<dyn FnOnce(bool, Vec<std::path::PathBuf>, &mut App)>>,
 ) {
     // into a folder inside an archive: add to the archive (copy semantics; RAR/ISO refuse)
     if let Some((archive, inner)) = crate::archive_view::split(&dest) {
         crate::archive_view::add_into(cx, archive, inner, sources);
+        if kind == Transfer::Move {
+            crate::archive_view::say_originals_stay(cx);
+        }
         return;
     }
     let verb = match kind {
@@ -1160,13 +1172,13 @@ fn transfer_run(
     let own_id = std::rc::Rc::new(std::cell::Cell::new(0u64));
     let own_id_done = own_id.clone();
     let (retry_sources, retry_dest) = (sources.clone(), dest.clone());
-    let on_done: Option<OnDone> = Some(Box::new(move |_, cx: &mut App| {
+    let on_done: Option<OnDone> = Some(Box::new(move |ok, cx: &mut App| {
         if denied_seen.load(Ordering::Relaxed) {
             offer_admin(cx, own_id_done.get(), move |cx| crate::admin::retry_transfer(cx, kind, retry_sources.clone(), retry_dest.clone(), record));
         }
         crate::tags::follow(cx, &std::mem::take(&mut *tag_moves.lock().unwrap()));
         if let Some(f) = after {
-            f(std::mem::take(&mut *arrived.lock().unwrap()), cx);
+            f(ok, std::mem::take(&mut *arrived.lock().unwrap()), cx);
         }
     }));
     // the strip's sentence, what the finished card opens, and the mark that tells its "Geri al" which undo record is its own
@@ -1610,7 +1622,11 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
         }
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
-        match rf_archive::extract_with(&archive, &dest, &opts, &mut prog, &|| cancel.load(Ordering::Relaxed)) {
+        let undo = Extraction::before(&archive, &dest, &opts);
+        let done = rf_archive::extract_with(&archive, &dest, &opts, &mut prog, &|| cancel.load(Ordering::Relaxed));
+        // (a cancelled or failed one leaves what it had written)
+        undo.record();
+        match done {
             Ok(_) => {
                 crate::usage::bump(crate::usage::Counter::ArchivesExtracted, 1);
                 *made2.lock() = result;
@@ -1640,19 +1656,57 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
     start_with(cx, title, work, Some(done));
 }
 
+/// What an extraction can be undone by: the destination when it is new, else the top items it adds there. One that goes into
+/// something that was there cannot be taken back.
+struct Extraction {
+    new: Vec<std::path::PathBuf>,
+    merged: bool,
+}
+
+impl Extraction {
+    fn before(archive: &Path, dest: &Path, opts: &rf_archive::Options) -> Self {
+        if dest.symlink_metadata().is_err() {
+            return Self { new: vec![dest.to_path_buf()], merged: false };
+        }
+        let mut tops = std::collections::BTreeSet::new();
+        let listed = rf_archive::list_with(archive, opts);
+        for e in listed.iter().flatten() {
+            tops.extend(e.path.split(['/', '\\']).find(|p| !p.is_empty() && *p != ".").map(str::to_string));
+        }
+        let (merged, new): (Vec<_>, Vec<_>) = tops.into_iter().map(|n| dest.join(n)).partition(|p| p.symlink_metadata().is_ok());
+        Self { new, merged: !merged.is_empty() || listed.is_err() }
+    }
+
+    fn record(self) {
+        let made: Vec<_> = self.new.into_iter().filter(|p| p.symlink_metadata().is_ok()).collect();
+        if self.merged {
+            // (however it ended, files may have been written into what was there)
+            crate::undo::more::push_final(t!("Extract"));
+        } else if !made.is_empty() {
+            crate::undo::more::push_made(t!("Extract"), made);
+        }
+    }
+}
+
 /// Creates an archive with options: a password, a 7z dictionary size, parts of a given size.
 pub fn compress_opts(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, format: rf_archive::Format, level: u32, opts: rf_archive::CompressOptions) {
     crate::ext::kind_hint(crate::ext::OpKind::Compress);
     let title = format!("{} {} → {}", t!("Compressing:"), crate::i18n::items(sources.len()), short(&dest));
-    start(cx, title, move |t| {
+    start_compress(cx, title, move |t| {
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
         match rf_archive::compress_with(&sources, &dest, format, level, &opts, &mut prog, &|| cancel.load(Ordering::Relaxed)) {
-            Ok(_) => {
+            Ok(made) => {
+                // (parts of a split archive are not followed one by one)
+                if opts.volume_size.is_some() {
+                    crate::undo::more::push_final(t!("Compress"));
+                } else {
+                    crate::undo::more::push_made(t!("Compress"), vec![made.path.clone()]);
+                }
                 crate::usage::bump(crate::usage::Counter::ArchivesMade, 1);
-                Ok(true)
+                Ok(Some(made.path))
             },
-            Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
+            Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(None),
             Err(e) => Err(e),
         }
     });
@@ -1662,18 +1716,45 @@ pub fn compress_opts(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::
 pub fn compress_rar(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, level: u32, password: Option<String>) {
     crate::ext::kind_hint(crate::ext::OpKind::Compress);
     let title = format!("{} {} → {}", t!("Compressing:"), crate::i18n::items(sources.len()), short(&dest));
-    start(cx, title, move |t| {
+    start_compress(cx, title, move |t| {
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
+        let fresh = dest.symlink_metadata().is_err();
         match rf_archive::compress_rar(&sources, &dest, level, password.as_deref(), &mut prog, &|| cancel.load(Ordering::Relaxed)) {
             Ok(_) => {
+                if fresh && dest.is_file() {
+                    crate::undo::more::push_made(t!("Compress"), vec![dest.clone()]);
+                } else {
+                    crate::undo::more::push_final(t!("Compress"));
+                }
                 crate::usage::bump(crate::usage::Counter::ArchivesMade, 1);
-                Ok(true)
+                Ok(Some(dest))
             },
-            Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
+            Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(None),
             Err(e) => Err(e),
         }
     });
+}
+
+/// A compress job: the archive it made (`None`: cancelled) is selected in its folder.
+fn start_compress(cx: &mut App, title: String, work: impl FnOnce(Arc<Tracker>) -> anyhow::Result<Option<std::path::PathBuf>> + Send + 'static) {
+    let slot = Arc::new(std::sync::Mutex::new(None));
+    let made = slot.clone();
+    start_with(
+        cx,
+        title,
+        move |t| {
+            let path = work(t)?;
+            let ok = path.is_some();
+            *slot.lock().unwrap() = path;
+            Ok(ok)
+        },
+        Some(Box::new(move |_, cx| {
+            if let Some(path) = made.lock().unwrap().take() {
+                crate::workspace::select_made(&[path], cx);
+            }
+        })),
+    );
 }
 
 pub fn compress(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, format: rf_archive::Format) {
@@ -1684,15 +1765,16 @@ pub fn compress(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path:
 pub fn compress_level(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, format: rf_archive::Format, level: u32) {
     crate::ext::kind_hint(crate::ext::OpKind::Compress);
     let title = format!("{} {} → {}", t!("Compressing:"), crate::i18n::items(sources.len()), short(&dest));
-    start(cx, title, move |t| {
+    start_compress(cx, title, move |t| {
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
         match rf_archive::compress(&sources, &dest, format, level, &mut prog, &|| cancel.load(Ordering::Relaxed)) {
-            Ok(_) => {
+            Ok(made) => {
+                crate::undo::more::push_made(t!("Compress"), vec![made.path.clone()]);
                 crate::usage::bump(crate::usage::Counter::ArchivesMade, 1);
-                Ok(true)
+                Ok(Some(made.path))
             },
-            Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
+            Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(None),
             Err(e) => Err(e),
         }
     });
@@ -1945,6 +2027,9 @@ pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, 
         if record && !permanent && !pairs.is_empty() {
             *marker.lock().unwrap() = pairs.first().map(|(_, bin)| bin.clone());
             crate::undo::push(crate::undo::UndoOp::Recycled { pairs });
+        } else if record && pairs.is_empty() && crate::undo::more::gone_for_good(permanent && !matches!(r, Ok(true)), &paths) {
+            // (permanent, or a drive without a trash: Ctrl+Z must say so, not undo something older)
+            crate::undo::more::push_final(t!("Delete"));
         }
         r
     }, on_done);

@@ -320,7 +320,7 @@ pub struct MenuContext {
     pub image_mounted: bool,
     /// Nearby sharing is on.
     pub nearby: bool,
-    /// The sidebar's folder is pinned.
+    /// The folder the menu is about is pinned to the sidebar.
     pub pinned: bool,
     /// The sidebar's folder is the root of a drive.
     pub sidebar_root: bool,
@@ -364,7 +364,8 @@ pub static MENU_ONLY: &[MenuPlace] = &[
     place(K::Sort, "Sort", L::ArrowUpDown, T::BACKGROUND, S::View, 20).sub(),
     place(K::GroupBy, "Group by", L::ListTree, T::BACKGROUND, S::View, 30).sub(),
     place(K::New, "New", L::CirclePlus, T::BACKGROUND, S::Organize, 30).sub(),
-    place(K::Pin, "Pin to sidebar", L::Pin, T::BACKGROUND, S::Organize, 50),
+    place(K::Unpin, "Unpin from sidebar", L::PinOff, T::BACKGROUND, S::Organize, 50).when(|c| c.pinned),
+    place(K::Pin, "Pin to sidebar", L::Pin, T::BACKGROUND, S::Organize, 50).when(|c| !c.pinned),
     // ---- files and folders
     place(K::OpenNewTab, "Open in new tab", L::SquarePlus, T::FILE.or(T::FOLDER), S::Open, 20).switch(SW_NEW_TAB).when(|c| c.single_dir || c.single_archive),
     place(K::OpenNewWindow, "Open in new window", L::AppWindow, T::FILE.or(T::FOLDER), S::Open, 30).switch(SW_NEW_WINDOW).when(|c| c.single_dir || c.single_archive),
@@ -375,7 +376,8 @@ pub static MENU_ONLY: &[MenuPlace] = &[
     place(K::Shortcut, "Create shortcut", L::Link, T::ITEMS, S::Organize, 50).switch(SW_SHORTCUT).when(|c| !c.in_archive),
     place(K::FolderWithSelection, "New folder with selection", L::FolderInput, T::ITEMS, S::Organize, 60).when(|c| !c.in_search && !c.in_archive),
     place(K::DiskUsage, "Show disk usage", L::ChartPie, T::FOLDER, S::Organize, 70).when(|c| !c.archive_path && !c.ftp),
-    place(K::Pin, "Pin to sidebar", L::Pin, T::FOLDER, S::Organize, 100).switch(SW_PIN),
+    place(K::Unpin, "Unpin from sidebar", L::PinOff, T::FOLDER, S::Organize, 100).switch(SW_PIN).when(|c| c.pinned),
+    place(K::Pin, "Pin to sidebar", L::Pin, T::FOLDER, S::Organize, 100).switch(SW_PIN).when(|c| !c.pinned),
     place(K::Alias, "Add alias", L::AtSign, T::FOLDER, S::Organize, 110).when(|c| !c.archive_path),
     place(K::IndexOut, "Leave out of the search index", L::SearchSlash, T::FOLDER, S::Organize, 120).when(|c| c.name_index && !c.archive_path),
     place(K::Flatten, "Flatten folder", L::FolderTree, T::FOLDER, S::Organize, 130).when(|c| c.show_flatten && !c.in_archive),

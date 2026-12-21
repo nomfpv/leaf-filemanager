@@ -40,7 +40,22 @@ pub enum UndoOp {
     /// An operation an agent asked for through leaf-mcp (plan F9): undoable like any other, named with the agent in the undo
     /// list, and Ctrl+Z asks before undoing it.
     ByAgent { agent: String, op: Box<UndoOp> },
+    /// Something done that cannot be taken back (a change inside an archive, a paste from another PC, a move on a server):
+    /// Ctrl+Z says so and leaves what is older alone.
+    Final { what: &'static str },
+    /// "New folder with selection": the items moved into the folder made for them, as (old, new).
+    Gathered { folder: PathBuf, pairs: Vec<(PathBuf, PathBuf)> },
+    /// What an extraction, a compression or a shortcut command made, each with its [`more::stamp`]. Undo moves to the Trash what is
+    /// still as it was made. Not redone.
+    Made { what: &'static str, items: Vec<(PathBuf, u64)> },
+    /// A rename on a server.
+    RemoteRenamed { from: rf_core::vpath::VPath, to: rf_core::vpath::VPath },
+    /// A new, empty folder or file on a server: undo removes it while it is still empty.
+    RemoteCreated { path: rf_core::vpath::VPath, folder: bool },
 }
+
+/// The records of what cannot be undone, of leaf's own creations and of server items.
+pub(crate) mod more;
 
 static STACK: Mutex<Vec<UndoOp>> = Mutex::new(Vec::new());
 static REDO: Mutex<Vec<UndoOp>> = Mutex::new(Vec::new());
@@ -78,6 +93,10 @@ fn label(op: &UndoOp) -> &'static str {
         UndoOp::Reverted { .. } => t!("Revert"),
         UndoOp::Scrubbed { .. } => t!("Remove metadata"),
         UndoOp::ByAgent { op, .. } => label(op),
+        UndoOp::Final { what } | UndoOp::Made { what, .. } => what,
+        UndoOp::Gathered { .. } => t!("New folder with selection"),
+        UndoOp::RemoteRenamed { .. } => t!("Rename"),
+        UndoOp::RemoteCreated { .. } => t!("Create"),
     }
 }
 
@@ -96,8 +115,9 @@ pub fn next_labels() -> (Option<String>, Option<String>) {
 
 /// Reverses the most recent operation (in the background, through the Status Center).
 pub fn undo(cx: &mut App) {
-    let Some(op) = STACK.lock().pop() else { return };
+    let Some((op, older)) = more::pop_next(&mut STACK.lock()) else { return };
     match op {
+        UndoOp::Final { what } => more::refuse(what, older, cx),
         // an agent's operation is never undone without a word: asked once, and put back on the stack when the answer is no
         UndoOp::ByAgent { agent, op } => {
             let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) else {
@@ -246,6 +266,7 @@ fn undo_op(op: UndoOp, cx: &mut App) {
         UndoOp::ByAgent { op, .. } => *op,
         op => op,
     };
+    let Some(op) = more::undo(op, cx) else { return };
     // creating an item can't be replayed (its contents may have changed), everything else can
     // (a move and a restore from the bin record for Redo what they really took back, when they are done)
     let later = matches!(op, UndoOp::Recycled { .. } | UndoOp::Transferred { kind: Transfer::Move, .. });
@@ -337,6 +358,8 @@ fn undo_op(op: UndoOp, cx: &mut App) {
                 Ok(true)
             });
         }
+        // (taken by `more::undo` above)
+        UndoOp::Final { .. } | UndoOp::Gathered { .. } | UndoOp::Made { .. } | UndoOp::RemoteRenamed { .. } | UndoOp::RemoteCreated { .. } => {}
     }
 }
 
@@ -513,5 +536,9 @@ pub fn redo(cx: &mut App) {
         UndoOp::Organized { rec } => crate::organizer::redo_run(rec, cx),
         UndoOp::RemoteTrashed { home, items } => crate::remote::redo_trashed(home, items, cx),
         UndoOp::Reverted { .. } | UndoOp::Scrubbed { .. } => {}
+        UndoOp::Gathered { folder, pairs } => more::redo_gathered(folder, pairs, cx),
+        UndoOp::RemoteRenamed { from, to } => more::rename_remote(from, to, cx),
+        // (never on the redo stack)
+        UndoOp::Final { .. } | UndoOp::Made { .. } | UndoOp::RemoteCreated { .. } => {}
     }
 }

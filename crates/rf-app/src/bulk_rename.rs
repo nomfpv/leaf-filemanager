@@ -1310,6 +1310,13 @@ impl Render for BulkRename {
             .border_color(p.border)
             .shadow_lg()
             .text_color(p.text)
+            // Escape closes it, as every other dialog (not while the batch runs: see `apply`)
+            .on_key_down(cx.listener(|v, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" && !v.applying {
+                    cx.stop_propagation();
+                    cx.emit(BulkRenameEvent::Close);
+                }
+            }))
             .child(header)
             .child(presets)
             .child(rules)

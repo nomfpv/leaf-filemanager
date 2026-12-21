@@ -42,6 +42,7 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut TagStore)) {
 pub fn follow(cx: &mut App, pairs: &[(PathBuf, PathBuf)]) {
     crate::layouts::follow(cx, pairs); // a folder's saved sort/view moves with it
     crate::basket::follow(pairs); // so do the files of the context baskets
+    crate::workspace::files_changed(cx, pairs); // and the rows of search results, tag views and libraries
     if pairs.is_empty() || !cx.global::<Tags>().0.follows(pairs) {
         return;
     }
