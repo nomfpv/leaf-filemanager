@@ -369,6 +369,7 @@ impl FolderView {
                 items.push(Item::action(t!("Delete"), icon(L::Trash), act(&me, |v, window, cx| v.delete_selected(false, window, cx))).hint("Del"));
             }
             items.push(Item::action(t!("New folder"), icon(L::FolderPlus), act(&me, |v, _, cx| v.create_new(true, cx))).hint("Ctrl+Shift+N"));
+            items.push(Item::action(t!("New text document"), icon(L::FilePlus), act(&me, |v, _, cx| v.create_new(false, cx))));
         } else {
             for (label, l) in [(t!("Cut"), L::Scissors), (t!("Paste"), L::Clipboard), (t!("Rename"), L::PencilLine), (t!("Delete"), L::Trash)] {
                 items.push(Item::action(label, icon(l), |_, _| {}).enabled(false));
@@ -377,6 +378,8 @@ impl FolderView {
         }
         items.push(Item::Separator);
         items.push(Item::action(t!("Refresh"), icon(L::RefreshCw), act(&me, |v, _, cx| v.refresh(cx))));
+        let properties = act(&me, move |v, _, cx| if background { v.folder_properties(cx) } else { v.properties(cx) });
+        items.push(Item::action(t!("Properties"), icon(L::Wrench), properties).hint("Alt+Enter"));
         fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
     }
 
