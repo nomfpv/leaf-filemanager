@@ -12,6 +12,8 @@
 //!   while its (dev, ino, size, mtime, ctime) still match what was copied; folders go only when empty. Mounts inside the folder are
 //!   not moved. One item seen under two paths (same dev+ino) is never replaced nor removed. A cancelled, failed or partial move never
 //!   costs a source that was not copied.
+//! - Extended attributes (tags, comments, where a download came from, POSIX ACLs) are copied. A move keeps the original of anything
+//!   whose attributes the target would not take, and says so.
 //! - Cancel removes the partly written file; what was finished stays.
 //!
 //! Crash-safe (the journal format of `leaf_copy::journal`, as on Windows): every file is written to `.name.<tag>.rfpart` beside its
@@ -23,6 +25,7 @@
 //! the size and time it had (`leaf_copy::resume::decide`), else it starts over; a finished copy is checked and kept.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -443,6 +446,102 @@ fn set_times_path(p: &Path, m: &std::fs::Metadata, nofollow: bool) -> io::Result
     if unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), ts.as_ptr(), flags) } == 0 { Ok(()) } else { Err(last_err()) }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: act as a target that takes no extended attributes (FAT, exFAT, many shares).
+    static NO_XATTR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The extended attributes of `p` itself (a link is not followed), `system.` ones (the ACLs) last: once an ACL has taken the
+/// owner's write permission away, no `user.` attribute could be set any more. The SELinux label is not listed: the target's policy
+/// gives a new file its own.
+fn attr_names(p: &Path) -> io::Result<Vec<CString>> {
+    let c = cpath(p)?;
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        // SAFETY: `c` is NUL-terminated; the buffer is `buf.len()` bytes long (0 asks for the size needed).
+        let n = unsafe { libc::llistxattr(c.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            match last_err() {
+                e if e.raw_os_error() == Some(libc::EOPNOTSUPP) => return Ok(Vec::new()),
+                // (it grew between the two calls)
+                e if e.raw_os_error() == Some(libc::ERANGE) => buf.clear(),
+                e => return Err(e),
+            }
+        } else if buf.is_empty() && n > 0 {
+            buf.resize(n as usize, 0);
+        } else {
+            buf.truncate(n as usize);
+            break;
+        }
+    }
+    let mut names: Vec<CString> = buf.split(|&b| b == 0).filter(|n| !n.is_empty() && *n != b"security.selinux").filter_map(|n| CString::new(n).ok()).collect();
+    names.sort_by_key(|n| n.as_bytes().starts_with(b"system."));
+    Ok(names)
+}
+
+/// The value of attribute `name` of `p` itself.
+fn attr(p: &Path, name: &CString) -> io::Result<Vec<u8>> {
+    let c = cpath(p)?;
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        // SAFETY: both strings are NUL-terminated; the buffer is `buf.len()` bytes long (0 asks for the size needed).
+        let n = unsafe { libc::lgetxattr(c.as_ptr(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            match last_err() {
+                e if e.raw_os_error() == Some(libc::ERANGE) => buf.clear(),
+                e => return Err(e),
+            }
+        } else if buf.is_empty() && n > 0 {
+            buf.resize(n as usize, 0);
+        } else {
+            buf.truncate(n as usize);
+            return Ok(buf);
+        }
+    }
+}
+
+/// Copies the extended attributes of `src` to `dst`, as far as the target takes them ([`missing_attrs`] says what did not arrive).
+fn carry_attrs(src: &Path, dst: &Path) {
+    #[cfg(test)]
+    if NO_XATTR.with(|f| f.get()) {
+        return;
+    }
+    let (Ok(names), Ok(to)) = (attr_names(src), cpath(dst)) else { return };
+    for name in names {
+        let Ok(value) = attr(src, &name) else { continue };
+        // SAFETY: both strings are NUL-terminated, `value` is `value.len()` bytes long.
+        if unsafe { libc::lsetxattr(to.as_ptr(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0) } != 0 {
+            log::info!("copy: {} of {} not kept ({})", name.to_string_lossy(), dst.display(), last_err());
+        }
+    }
+}
+
+/// What of `src`'s extended attributes `dst` does not have: a move asks before it removes an original.
+fn missing_attrs(src: &Path, dst: &Path) -> Option<String> {
+    let names = match attr_names(src) {
+        Ok(n) => n,
+        Err(e) => return Some(format!("its extended attributes (unreadable: {e})")),
+    };
+    let lost: Vec<String> = names
+        .iter()
+        .filter(|n| !matches!((attr(src, n), attr(dst, n)), (Ok(a), Ok(b)) if a == b))
+        .map(|n| n.to_string_lossy().into_owned())
+        .collect();
+    (!lost.is_empty()).then(|| format!("its extended attributes ({})", lost.join(", ")))
+}
+
+/// [`missing_attrs`] before a move removes `src`: what is missing is reported and `false` keeps the original.
+fn attrs_arrived(job: &mut Job, src: &Path, dst: &Path) -> bool {
+    match missing_attrs(src, dst) {
+        None => true,
+        Some(what) => {
+            job.fail(src, format_args!("copied, but {what} could not be kept on the copy: the original was kept"));
+            false
+        }
+    }
+}
+
 /// The mode bits kept on a copy: permissions and the sticky bit; set-user-ID and set-group-ID are dropped (the copy belongs to us).
 fn kept_mode(m: &std::fs::Metadata) -> u32 {
     m.mode() & 0o1777
@@ -560,6 +659,8 @@ fn copy_file(job: &mut Job, src: &Path, dst: &Path, verify: Verify) -> io::Resul
             job.progress(n as u64, Some(src));
         }
 
+        // (before the mode: a read-only one would refuse them)
+        carry_attrs(src, dst);
         to.sync_all()?;
         // SAFETY: fchmod on a descriptor we hold.
         if unsafe { libc::fchmod(to.as_raw_fd(), kept_mode(&sm)) } != 0 {
@@ -754,6 +855,8 @@ fn copy_file_part(job: &mut Job, src: &Path, dst: &Path, verify: Verify, replace
             }
             job.progress(n as u64, Some(src));
         }
+        // (before the mode and the rename: a finished name has them)
+        carry_attrs(src, &part);
         to.sync_all()?;
         // SAFETY: fchmod on a descriptor we hold.
         if unsafe { libc::fchmod(to.as_raw_fd(), kept_mode(&sm)) } != 0 {
@@ -813,6 +916,9 @@ fn copy_tree(job: &mut Job, src: &Path, dst: &Path, verify: Verify, copied: &mut
                     return Ok(false);
                 }
             }
+            if job.stay_on.is_some() && !attrs_arrived(job, src, dst) {
+                return Ok(false);
+            }
             job.files.push((src.to_path_buf(), dst.to_path_buf()));
             if remove_now {
                 remove_source_file(job, src, &was);
@@ -824,6 +930,7 @@ fn copy_tree(job: &mut Job, src: &Path, dst: &Path, verify: Verify, copied: &mut
         Kind::Link => {
             let target = std::fs::read_link(src)?;
             std::os::unix::fs::symlink(&target, dst)?;
+            carry_attrs(src, dst);
             let _ = set_times_path(dst, &m, true);
             if job.stay_on.is_some() && sync_dir(parent_of(dst)).is_err() {
                 job.fail(src, "copied, but the copy could not be made durable, the original was kept");
@@ -833,6 +940,9 @@ fn copy_tree(job: &mut Job, src: &Path, dst: &Path, verify: Verify, copied: &mut
             let was = Ident::of(&m);
             if std::fs::symlink_metadata(src).map(|n| Ident::of(&n)).ok() != Some(was) {
                 job.fail(src, "changed during the copy");
+                return Ok(false);
+            }
+            if job.stay_on.is_some() && !attrs_arrived(job, src, dst) {
                 return Ok(false);
             }
             job.files.push((src.to_path_buf(), dst.to_path_buf()));
@@ -872,8 +982,13 @@ fn copy_tree(job: &mut Job, src: &Path, dst: &Path, verify: Verify, copied: &mut
                     }
                 }
             }
+            // (after the contents: a default ACL would be handed down to them)
+            carry_attrs(src, dst);
             let _ = std::fs::set_permissions(dst, std::os::unix::fs::PermissionsExt::from_mode(kept_mode(&m)));
             let _ = set_times_path(dst, &m, false);
+            if job.stay_on.is_some() && !attrs_arrived(job, src, dst) {
+                all = false;
+            }
             if all {
                 if remove_now {
                     remove_source_dir(job, src, (m.dev(), m.ino()));
@@ -972,10 +1087,12 @@ fn item(job: &mut Job, kind_of_job: Transfer, src: &Path, dst: &Path) -> io::Res
             // them now; a folder that was there before the job is left as a merge leaves it
             // SAFETY: geteuid has no preconditions.
             if job.resume.is_some() && dm.mode() & 0o7777 == 0o700 && dm.uid() == unsafe { libc::geteuid() } {
+                carry_attrs(src, &dst);
                 let _ = std::fs::set_permissions(&dst, std::os::unix::fs::PermissionsExt::from_mode(kept_mode(&sm)));
                 let _ = set_times_path(&dst, &sm, false);
             }
-            if kind_of_job == Transfer::Move {
+            // (the folder that was there is not written to: one that lacks what this one carries leaves this one in place)
+            if kind_of_job == Transfer::Move && attrs_arrived(job, src, &dst) {
                 // (only when it is empty now: what stayed behind keeps it)
                 let _ = std::fs::remove_dir(src);
             }
@@ -1027,7 +1144,9 @@ fn already_copied(job: &mut Job, kind_of_job: Transfer, src: &Path, sm: &std::fs
     job.tracker.results.lock().unwrap().push((src.to_path_buf(), dst.to_path_buf()));
     if kind_of_job == Transfer::Move {
         sync_dir(parent_of(dst))?;
-        remove_source_file(job, src, &Ident::of(sm));
+        if attrs_arrived(job, src, dst) {
+            remove_source_file(job, src, &Ident::of(sm));
+        }
     }
     Ok(())
 }
@@ -1068,7 +1187,9 @@ fn copy_new(job: &mut Job, kind_of_job: Transfer, src: &Path, sm: &std::fs::Meta
         job.tracker.results.lock().unwrap().push((src.to_path_buf(), dst.clone()));
         if kind_of_job == Transfer::Move {
             sync_dir(parent_of(&dst))?;
-            remove_source_file(job, src, &was);
+            if attrs_arrived(job, src, &dst) {
+                remove_source_file(job, src, &was);
+            }
         }
         return Ok(());
     }
@@ -1299,6 +1420,11 @@ pub(crate) fn copy_one_file(src: &Path, dst: &Path) -> io::Result<Ident> {
     let tracker = Tracker::new(Box::new(|_, _, _| {}), Default::default());
     let mut job = Job::new(&tracker, Verify::Quick, true, None);
     let was = copy_file(&mut job, src, dst, Verify::Quick)?;
+    // (the caller removes the source: not when the copy could not take all of it)
+    if let Some(what) = missing_attrs(src, dst) {
+        let _ = std::fs::remove_file(dst);
+        return Err(io::Error::other(format!("{what} could not be kept on the copy")));
+    }
     if let Err(e) = sync_dir(parent_of(dst)) {
         let _ = std::fs::remove_file(dst);
         return Err(e);
@@ -1572,6 +1698,56 @@ mod tests {
             assert_eq!(std::fs::read(root.join("a/x.txt")).unwrap(), b"only copy");
             assert_eq!(std::fs::read(root.join("b/x.txt")).unwrap(), b"only copy");
         }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_move_carries_extended_attributes_or_keeps_the_original() {
+        let root = std::env::temp_dir().join(format!("leaf-unix-fastcopy-xattr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src/d")).unwrap();
+        std::fs::create_dir_all(root.join("dest")).unwrap();
+        let name = CString::new("user.leaf-test").unwrap();
+        let tag = |p: &Path| {
+            let c = cpath(p).unwrap();
+            // SAFETY: both strings are NUL-terminated, the value is 3 bytes long.
+            unsafe { libc::lsetxattr(c.as_ptr(), name.as_ptr(), b"red".as_ptr().cast(), 3, 0) == 0 }
+        };
+        for f in ["src/a", "src/b", "src/d/c"] {
+            std::fs::write(root.join(f), b"x").unwrap();
+        }
+        if !tag(&root.join("src/a")) {
+            // (a temp folder on a file system without user attributes: nothing to show here)
+            return std::fs::remove_dir_all(&root).unwrap();
+        }
+        assert!(tag(&root.join("src/b")) && tag(&root.join("src/d/c")));
+        // the target takes them: they arrive and the original goes
+        assert!(run(Transfer::Move, &[root.join("src/a")], &root.join("dest"), quiet(), true, Start::New(None)).unwrap());
+        assert_eq!(attr(&root.join("dest/a"), &name).unwrap(), b"red");
+        assert!(!root.join("src/a").exists());
+        // it does not: the copies are made, the originals stay, and the job says why
+        NO_XATTR.with(|f| f.set(true));
+        let r = run(Transfer::Move, &[root.join("src/b"), root.join("src/d")], &root.join("dest"), quiet(), true, Start::New(None));
+        NO_XATTR.with(|f| f.set(false));
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("user.leaf-test") && e.contains("the original was kept"), "{e}");
+        for f in ["src/b", "src/d/c", "dest/b", "dest/d/c"] {
+            assert!(root.join(f).is_file(), "{f}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_cancelled_move_across_leaves_the_source_whole() {
+        let root = std::env::temp_dir().join(format!("leaf-unix-fastcopy-across-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a"), b"mine").unwrap();
+        let t = quiet();
+        t.cancel.store(true, Ordering::Relaxed);
+        assert!(move_across(&root.join("src"), &root.join("dst"), &t, 0, 4).is_err());
+        assert_eq!(std::fs::read(root.join("src/a")).unwrap(), b"mine");
+        assert!(!root.join("dst").exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
