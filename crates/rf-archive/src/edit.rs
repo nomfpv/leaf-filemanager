@@ -353,6 +353,9 @@ fn rewrite(
     let before = stamp(&target)?;
     let temp = TempFile::beside(&target).context("Couldn't create a temporary file beside the archive")?;
     let part = temp.path.clone();
+    // the new archive is the owner's alone while it is written (and stays so after a kill); the old mode is put back at the end
+    #[cfg(unix)]
+    fs::set_permissions(&part, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     let mut expected = Expected::new();
     let new_total: u64 = items.iter().map(|i| i.size).sum();
     let mut ctx = CompressCtx {
