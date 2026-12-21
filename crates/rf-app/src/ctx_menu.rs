@@ -341,7 +341,10 @@ impl FolderView {
         }
         if !chosen.is_empty() {
             let c = chosen.clone();
-            items.push(Item::action(t!("Copy"), icon(L::Copy), act(&me, move |_, _, cx| crate::remote::copy_to_clipboard(c.clone(), false, cx))).hint("Ctrl+C"));
+            items.push(Item::action(t!("Copy"), icon(L::Copy), act(&me, move |v, _, cx| {
+                v.note_links_left_out(cx);
+                crate::remote::copy_to_clipboard(c.clone(), false, cx)
+            })).hint("Ctrl+C"));
             let c = chosen.clone();
             items.push(Item::action(t!("Copy to..."), icon(L::FolderInput), act(&me, move |_, _, cx| cx.emit(FolderEvent::CopyRemoteTo(c.clone())))));
             if self.dual {

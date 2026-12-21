@@ -4518,13 +4518,48 @@ impl FolderView {
         v.into_iter().filter_map(|i| self.shell_items.get(i as usize).cloned()).collect()
     }
 
+    /// Follows a link on a server to the folder or file at its end, or says why that can't be done.
+    fn open_remote_link(&mut self, link: rf_core::vpath::VPath, cx: &mut Context<Self>) {
+        let (name, serial) = (link.name().to_string(), self.load_serial);
+        let work = cx.background_spawn(async move { follow_link(&link) });
+        cx.spawn(async move |this, cx| {
+            let found = work.await;
+            let _ = this.update(cx, |v, cx| {
+                // (the pane has gone elsewhere meanwhile: nothing opens over it)
+                if v.load_serial != serial {
+                    return;
+                }
+                match found {
+                    Ok((to, true, _)) => {
+                        let loc = Location::Remote(to);
+                        if cx.global::<crate::settings::Settings>().open_folders_in_new_tab {
+                            cx.emit(FolderEvent::OpenInNewTab(loc));
+                        } else {
+                            v.navigate(loc, cx);
+                        }
+                    }
+                    Ok((to, false, size)) => crate::remote::open_file(cx, to, size),
+                    Err(why) => say(cx, format!("{} {name}", t!("Open")), why),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Copying leaves the links of a server out of the selection: said, not done in silence.
+    pub(crate) fn note_links_left_out(&self, cx: &mut Context<Self>) {
+        if matches!(self.location(), Location::Remote(_)) && self.selected.iter().any(|&i| self.entries.get(i as usize).is_some_and(|e| e.link)) {
+            say(cx, t!("Copy").to_string(), t!("Links are left out: a link on a server can't be copied. Open it and copy what it points to.").to_string());
+        }
+    }
+
     pub(crate) fn open_entry(&mut self, ei: u32, cx: &mut Context<Self>) {
         if matches!(self.location(), Location::Shell { .. }) && self.open_shell_entry(ei, cx) {
             return;
         }
         if let Location::Remote(dir) = self.location() {
-            // a remote folder opens here (or in a new tab); a file is fetched to a cache copy and that is opened; links are not
-            // followed
+            // a remote folder opens here (or in a new tab); a file is fetched to a cache copy and that is opened; a link is
+            // asked where it leads first
             let e = &self.entries[ei as usize];
             if e.is_dir() && !e.link {
                 let loc = Location::Remote(dir.join(&e.name));
@@ -4535,6 +4570,9 @@ impl FolderView {
                 }
             } else if !e.link {
                 crate::remote::open_file(cx, dir.join(&e.name), e.size);
+            } else {
+                let link = dir.join(&e.name);
+                self.open_remote_link(link, cx);
             }
             return;
         }
@@ -6569,8 +6607,14 @@ impl Render for FolderView {
             }))
             .on_action(cx.listener(|this, _: &Properties, _, cx| this.properties(cx)))
             .on_action(cx.listener(|this, _: &OpenWith, _, _| this.open_with()))
-            .on_action(cx.listener(|this, _: &CopyItems, window, cx| this.copy_to_clipboard(leaf_sys::fileops::Transfer::Copy, window, cx)))
-            .on_action(cx.listener(|this, _: &CutItems, window, cx| this.copy_to_clipboard(leaf_sys::fileops::Transfer::Move, window, cx)))
+            .on_action(cx.listener(|this, _: &CopyItems, window, cx| {
+                this.note_links_left_out(cx);
+                this.copy_to_clipboard(leaf_sys::fileops::Transfer::Copy, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CutItems, window, cx| {
+                this.note_links_left_out(cx);
+                this.copy_to_clipboard(leaf_sys::fileops::Transfer::Move, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &PasteItems, window, cx| this.paste(window, cx)))
             .on_action(cx.listener(|this, _: &PasteIntoSelected, window, cx| this.paste_into_selected(window, cx)))
             .on_action(cx.listener(|this, _: &PasteShortcut, window, cx| this.paste_shortcuts(window, cx)))
@@ -7152,6 +7196,30 @@ fn remote_drop_row(row: Stateful<Div>, to: rf_core::vpath::VPath, view: WeakEnti
                 crate::remote::transfer(cx, d.0.clone(), dest.clone(), mv, Some(after));
             }
         })
+}
+
+/// A short message in the Status Center.
+fn say(cx: &mut App, title: String, why: String) {
+    crate::status_center::start(cx, title, move |_| Err(anyhow::anyhow!(why)));
+}
+
+/// What is at the end of a link on a server: (where, is a folder, the file's size), or why that can't be told.
+fn follow_link(link: &rf_core::vpath::VPath) -> Result<(rf_core::vpath::VPath, bool, u64), String> {
+    let fs = leaf_vfs::fs_for(link.scheme()).map_err(|e| e.to_string())?;
+    let mut at = link.clone();
+    for _ in 0..16 {
+        let m = fs.stat(&at).map_err(|e| e.to_string())?;
+        match m.kind {
+            leaf_vfs::Kind::Dir => return Ok((at, true, 0)),
+            leaf_vfs::Kind::File => return Ok((at, false, m.size)),
+            leaf_vfs::Kind::Link => {
+                let to = fs.details(&at).ok().and_then(|d| d.link_target).ok_or_else(|| t!("This server does not say where the link points.").to_string())?;
+                // (a relative target counts from the folder the link is in)
+                at = if to.starts_with('/') { at.with_path(&to) } else { at.parent().unwrap_or_else(|| at.root()).join(&to) };
+            }
+        }
+    }
+    Err(t!("The link leads in a circle, or through too many links.").to_string())
 }
 
 /// Use the rendered path, so a refresh during a drag cannot retarget it by shifting row indices.
