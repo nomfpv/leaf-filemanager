@@ -110,27 +110,74 @@ struct Plan {
     taken: HashSet<String>,
 }
 
-/// Whether two paths are the same file or folder (volume serial and file index).
-fn same_file(a: &Path, b: &Path) -> bool {
+/// What tells a file or folder apart from every other one.
+struct Identity {
+    serial: u32,
+    index: u64,
+    /// `\\?\Volume{...}`: known for local volumes only, a share has none.
+    volume: Option<String>,
+    /// The path the system itself gives it, lowercase.
+    name: Option<String>,
+    size: u64,
+    written: (u32, u32),
+}
+
+/// Volume serial and file index alone are not proof: a cloned disk or a copied virtual disk carries both, and its files were then
+/// neither asked about nor copied while the job said it was done.
+fn one_and_the_same(a: &Identity, b: &Identity) -> bool {
+    if (a.serial, a.index) != (b.serial, b.index) {
+        return false;
+    }
+    // (a server that gives no file ids: every file of it would be every other)
+    if a.index == 0 {
+        return a.name.is_some() && a.name == b.name;
+    }
+    match (&a.volume, &b.volume) {
+        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+        // two shares (or two names of one): the same file has the same size and time whichever way it is reached
+        (None, None) => a.name == b.name || (a.size, a.written) == (b.size, b.written),
+        // a local path and the same place through its share
+        _ => true,
+    }
+}
+
+fn identity(p: &Path) -> Option<Identity> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GETFINALPATHNAMEBYHANDLE_FLAGS, GetFileInformationByHandle, GetFinalPathNameByHandleW, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
+    };
     // (std opens long paths and resolves `..`; no access rights needed, folders too)
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    let id = |p: &Path| -> Option<(u32, u32, u32)> {
-        let f = std::fs::OpenOptions::new()
-            .access_mode(0)
-            .share_mode(7)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(verbatim(p))
-            .ok()?;
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut info) }.ok()?;
-        Some((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+    let f = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(7)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(verbatim(p))
+        .ok()?;
+    let h = HANDLE(f.as_raw_handle());
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(h, &mut info) }.ok()?;
+    let path = |flags: GETFINALPATHNAMEBYHANDLE_FLAGS| {
+        let mut buf = vec![0u16; 32 * 1024];
+        let n = unsafe { GetFinalPathNameByHandleW(h, &mut buf, flags) } as usize;
+        (n > 0 && n < buf.len()).then(|| String::from_utf16_lossy(&buf[..n]).to_lowercase())
     };
-    matches!((id(a), id(b)), (Some(x), Some(y)) if x == y)
+    Some(Identity {
+        serial: info.dwVolumeSerialNumber,
+        index: u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+        volume: path(VOLUME_NAME_GUID).and_then(|s| s.find('}').map(|end| s[..=end].to_string())),
+        name: path(VOLUME_NAME_DOS),
+        size: u64::from(info.nFileSizeHigh) << 32 | u64::from(info.nFileSizeLow),
+        written: (info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime),
+    })
+}
+
+/// Whether two paths are the same file or folder.
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((identity(a), identity(b)), (Some(x), Some(y)) if one_and_the_same(&x, &y))
 }
 
 fn key(p: &Path) -> String {
@@ -1510,6 +1557,31 @@ mod tests {
         let [a, b] = wsl_zone_files(Path::new(r"\\wsl.localhost\Ubuntu\a.jpg"));
         assert_eq!(a, Path::new(r"\\wsl.localhost\Ubuntu\a.jpg:Zone.Identifier"));
         assert_eq!(b.to_string_lossy(), "\\\\wsl.localhost\\Ubuntu\\a.jpg\u{F03A}Zone.Identifier");
+    }
+
+    /// A cloned disk has the serial and the file index of the one it was cloned from: its files are still other files.
+    #[test]
+    fn a_clone_of_a_disk_is_not_the_disk() {
+        let file = |volume: Option<&str>, name: &str, size: u64, index: u64| Identity {
+            serial: 7,
+            index,
+            volume: volume.map(str::to_string),
+            name: Some(name.to_string()),
+            size,
+            written: (1, 2),
+        };
+        let c = file(Some(r"\\?\volume{aaaa}"), r"\\?\c:\a.txt", 3, 5);
+        assert!(one_and_the_same(&c, &file(Some(r"\\?\volume{aaaa}"), r"\\?\c:\a.txt", 3, 5)));
+        assert!(!one_and_the_same(&c, &file(Some(r"\\?\volume{bbbb}"), r"\\?\d:\a.txt", 3, 5)));
+        // the same file through its share, which has no volume name
+        assert!(one_and_the_same(&c, &file(None, r"\\?\unc\pc\c$\a.txt", 3, 5)));
+        let nas = file(None, r"\\?\unc\nas\s\a.txt", 3, 5);
+        assert!(one_and_the_same(&nas, &file(None, r"\\?\unc\10.0.0.1\s\a.txt", 3, 5)));
+        assert!(!one_and_the_same(&nas, &file(None, r"\\?\unc\nas2\s\a.txt", 4, 5)));
+        // no file ids: only the same name is the same file
+        let none = file(None, r"\\?\unc\nas\s\a.txt", 3, 0);
+        assert!(!one_and_the_same(&none, &file(None, r"\\?\unc\nas\s\b.txt", 3, 0)));
+        assert!(one_and_the_same(&none, &file(None, r"\\?\unc\nas\s\a.txt", 3, 0)));
     }
 
     /// The same file by two spellings is one file; two files are two.
