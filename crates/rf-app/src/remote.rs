@@ -1718,26 +1718,20 @@ pub fn edit_file(cx: &mut App, v: VPath, size: u64) {
         return;
     }
     let local = edit_path(&v);
-    // already open for editing: the same copy again (what was saved is on the server already)
-    let open_already = EDITS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(l, e)| *l == local && e.remote == v);
-    if open_already {
-        if let Err(e) = leaf_sys::openrules::open(&local) {
-            log::warn!("edit {}: {e}", local.display());
-        }
+    // already open for editing: the same copy again, fetched anew when the server's file is no longer the one it was
+    let open_already = EDITS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(l, e)| *l == local && e.remote == v)
+        .map(|(_, e)| (e.fetched.clone(), e.stamp.clone(), e.saving.clone()));
+    if let Some((fetched, stamp, saving)) = open_already {
+        reopen_edit(cx, v, local, fetched, stamp, saving);
         return;
     }
     let tx = edit_channel(cx);
     let aside: Arc<Mutex<Option<PathBuf>>> = Arc::default();
-    let told = aside.clone();
-    let done: crate::status_center::OnDone = Box::new(move |_, cx| {
-        let Some(p) = told.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-        if let Some(w) = crate::workspace::main_windows(cx).first().copied() {
-            let msg = format!("{}
-
-{}", t!("An editing copy from before was never sent to the server. It is kept here:"), p.display());
-            let _ = w.update(cx, |_, window, cx| crate::prompt::notice(t!("Unsent edit kept"), msg, window, cx));
-        }
-    });
+    let done = tell_set_aside(aside.clone());
     crate::status_center::start_with(cx, format!("{} {name}", t!("Editing from the server:")), move |tr| {
         let cancel = tr.cancel.clone();
         let mut progress = |d: u64, total: u64| {
@@ -1790,6 +1784,78 @@ pub fn edit_file(cx: &mut App, v: VPath, size: u64) {
         }
         Ok(true)
     }, Some(done));
+}
+
+/// Says where an unsent editing copy went, when the job moved one aside.
+fn tell_set_aside(aside: Arc<Mutex<Option<PathBuf>>>) -> crate::status_center::OnDone {
+    Box::new(move |_, cx| {
+        let Some(p) = aside.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        if let Some(w) = crate::workspace::main_windows(cx).first().copied() {
+            let msg = format!("{}\n\n{}", t!("An editing copy from before was never sent to the server. It is kept here:"), p.display());
+            let _ = w.update(cx, |_, window, cx| crate::prompt::notice(t!("Unsent edit kept"), msg, window, cx));
+        }
+    })
+}
+
+/// "Edit" again on a file that is open for editing (see `leaf_remote::edit::refresh`). No save runs meanwhile.
+fn reopen_edit(
+    cx: &mut App,
+    v: VPath,
+    local: PathBuf,
+    fetched: Arc<Mutex<leaf_remote::edit::Fetched>>,
+    stamp: Arc<Mutex<Option<(u64, std::time::SystemTime)>>>,
+    saving: Arc<Mutex<()>>,
+) {
+    let aside: Arc<Mutex<Option<PathBuf>>> = Arc::default();
+    let done = tell_set_aside(aside.clone());
+    let title = format!("{} {}", t!("Editing from the server:"), v.name());
+    crate::status_center::start_with(
+        cx,
+        title,
+        move |tr| {
+            let _one = saving.lock().unwrap_or_else(|e| e.into_inner());
+            let cancelled = || tr.cancel.load(Ordering::Relaxed);
+            let mut progress = |d: u64, total: u64| {
+                tr.bytes.set(d, total);
+                (tr.on_progress)(total.max(1) as u32, d.min(u32::MAX as u64) as u32, None);
+            };
+            let before = *fetched.lock().unwrap_or_else(|e| e.into_inner());
+            let unsent = local_stamp(&local) != *stamp.lock().unwrap_or_else(|e| e.into_inner());
+            let r = leaf_vfs::fs_for(v.scheme()).and_then(|fs| leaf_remote::edit::refresh(&*fs, &v, &local, &before, unsent, OPEN_MAX, &cancelled, &mut progress));
+            let r = match r {
+                Ok(r) => r,
+                Err(FsError::Cancelled) => return Ok(false),
+                Err(e) => {
+                    // (the server cannot be asked: the copy as it is, and why it may be old)
+                    if let Err(e) = leaf_sys::openrules::open(&local) {
+                        log::warn!("edit {}: {e}", local.display());
+                    }
+                    return Err(anyhow_of(e));
+                }
+            };
+            *aside.lock().unwrap_or_else(|e| e.into_inner()) = r.aside;
+            if let Some(now) = r.fetched {
+                *fetched.lock().unwrap_or_else(|e| e.into_inner()) = now;
+                *stamp.lock().unwrap_or_else(|e| e.into_inner()) = local_stamp(&local);
+            }
+            if let Err(e) = leaf_sys::openrules::open(&local) {
+                log::warn!("edit {}: {e}", local.display());
+            }
+            Ok(true)
+        },
+        Some(done),
+    );
+}
+
+/// From now on the editing copy `local` is the server's file `to` (the user saved theirs as that copy): further saves go
+/// there, so none is refused for ever against the file someone else changed.
+fn follow_copy(local: &Path, to: VPath, meta: &leaf_vfs::Meta, sent: Option<(u64, std::time::SystemTime)>) {
+    let mut edits = EDITS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, e)) = edits.iter_mut().find(|(l, _)| l == local) {
+        e.remote = to;
+        *e.fetched.lock().unwrap_or_else(|e| e.into_inner()) = leaf_remote::edit::Fetched::of(meta);
+        *e.stamp.lock().unwrap_or_else(|e| e.into_inner()) = sent;
+    }
 }
 
 /// The editing copy `local` was saved: uploaded over the server's file (the old version kept as `name.leaf-bak`), or, when
@@ -1893,11 +1959,12 @@ fn ask_empty(remote: VPath, local: PathBuf, cx: &mut App) {
 fn offer_copy(remote: VPath, local: PathBuf, cx: &mut App) {
     use crate::prompt::{Button, Kind};
     let Some(w) = crate::workspace::main_windows(cx).first().copied() else { return };
+    let current = remote.clone();
     let _ = w.update(cx, |_, window, cx| {
         let msg = format!(
             "{}\n\n{}",
             remote.name(),
-            t!("Someone or something changed this file on the server after you opened it. leaf did not upload your version, so their change is kept. You can save yours next to it under a new name.")
+            t!("Someone or something changed this file on the server after you opened it. leaf did not upload your version, so their change is kept. You can save yours next to it under a new name (your next saves go there), or open the current version (yours is kept on this PC).")
         );
         crate::prompt::show(
             t!("The file changed on the server"),
@@ -1906,16 +1973,41 @@ fn offer_copy(remote: VPath, local: PathBuf, cx: &mut App) {
             vec![
                 Button::new(t!("Save as copy on server"), Kind::Primary, move |_, _, cx| {
                     let (remote, local) = (remote.clone(), local.clone());
-                    crate::status_center::start(cx, format!("{} {}", t!("Saving a copy on the server:"), remote.name()), move |tr| {
-                        match leaf_remote::edit::save_as_copy(&remote, &local, &|| tr.cancel.load(Ordering::Relaxed)) {
-                            Ok(to) => {
-                                log::info!("remote: the edit was saved as {}", to.name());
-                                Ok(true)
-                            }
-                            Err(FsError::Cancelled) => Ok(false),
-                            Err(e) => Err(anyhow_of(e)),
+                    let said: Arc<Mutex<Option<String>>> = Arc::default();
+                    let say = said.clone();
+                    let done: crate::status_center::OnDone = Box::new(move |_, cx| {
+                        let Some(name) = say.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+                        if let Some(w) = crate::workspace::main_windows(cx).first().copied() {
+                            let msg = format!("{name}\n\n{}", t!("Your version is on the server under this name. Further saves of the file you are editing go there."));
+                            let _ = w.update(cx, |_, window, cx| crate::prompt::notice(t!("Saved as a copy"), msg, window, cx));
                         }
                     });
+                    let title = format!("{} {}", t!("Saving a copy on the server:"), remote.name());
+                    crate::status_center::start_with(
+                        cx,
+                        title,
+                        move |tr| {
+                            let sent = local_stamp(&local);
+                            match leaf_remote::edit::save_as_copy(&remote, &local, &|| tr.cancel.load(Ordering::Relaxed)) {
+                                Ok(to) => {
+                                    log::info!("remote: the edit was saved as {}", to.name());
+                                    *said.lock().unwrap_or_else(|e| e.into_inner()) = Some(to.name().to_string());
+                                    // (unread: the edit stays on the old file, and the next save offers a copy again)
+                                    if let Ok(m) = leaf_vfs::fs_for(to.scheme()).and_then(|fs| fs.stat(&to)) {
+                                        follow_copy(&local, to, &m, sent);
+                                    }
+                                    Ok(true)
+                                }
+                                Err(FsError::Cancelled) => Ok(false),
+                                Err(e) => Err(anyhow_of(e)),
+                            }
+                        },
+                        Some(done),
+                    );
+                    Ok(())
+                }),
+                Button::new(t!("Open the current version"), Kind::Normal, move |_, _, cx| {
+                    edit_file(cx, current.clone(), 0);
                     Ok(())
                 }),
                 Button::cancel(),

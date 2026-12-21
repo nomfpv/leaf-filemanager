@@ -108,6 +108,49 @@ pub fn set_aside_unsent(local: &Path, server: &Meta) -> std::io::Result<Leftover
     Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
 }
 
+/// What [`refresh`] did.
+#[derive(Debug, Default)]
+pub struct Refreshed {
+    /// The server's version that is in the copy now (`None`: the copy was left as it is).
+    pub fetched: Option<Fetched>,
+    /// Where a copy with an unsent change was moved to.
+    pub aside: Option<std::path::PathBuf>,
+}
+
+/// "Edit" again on a file that is open for editing, `local` being its copy of `fetched`: when the server's file is another
+/// one now (or the copy is gone) it is fetched again; a copy with an `unsent` change is moved aside first.
+#[allow(clippy::too_many_arguments)]
+pub fn refresh(
+    fs: &dyn Fs,
+    v: &VPath,
+    local: &Path,
+    fetched: &Fetched,
+    unsent: bool,
+    max: u64,
+    cancelled: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<Refreshed, FsError> {
+    let server = fs.stat(v)?;
+    let mut out = Refreshed::default();
+    if fetched.same_as(&Fetched::of(&server)) && local.exists() {
+        return Ok(out);
+    }
+    if unsent {
+        match set_aside_unsent(local, &server)? {
+            // (the copy is the server's version already)
+            Leftover::Same => {
+                out.fetched = Some(Fetched::of(&server));
+                return Ok(out);
+            }
+            Leftover::SetAside(p) => out.aside = Some(p),
+            Leftover::None => {}
+        }
+    }
+    let m = leaf_vfs::copy::fetch_file(fs, v, local, max, None, cancelled, progress)?;
+    out.fetched = Some(Fetched::of(&m));
+    Ok(out)
+}
+
 /// The name of the one backup kept beside an edited file.
 pub fn backup_name(name: &str) -> String {
     format!("{name}.leaf-bak")

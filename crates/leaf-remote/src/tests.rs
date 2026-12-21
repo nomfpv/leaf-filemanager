@@ -1173,3 +1173,30 @@ fn empty_trash_removes_names_this_pc_cannot_have() {
     crate::trash::empty(&fs, &home, &|| false).unwrap();
     assert_eq!(fs.stat(&item).err(), Some(FsError::NotFound));
 }
+
+/// REM-5: "Edit" again takes the server's new version, and never over an unsent change.
+#[test]
+fn edit_again_fetches_a_changed_file_and_keeps_the_unsent_copy() {
+    use crate::edit::{Fetched, refresh};
+    let tmp = Temp::new("refresh");
+    let local = tmp.0.join("a.txt");
+    let fs = leaf_vfs::MemFs::new();
+    let v = VPath::parse("mem://h/a.txt").unwrap();
+    fs.put_file(&v, b"one".to_vec(), 1_000);
+    std::fs::write(&local, b"one").unwrap();
+    let old = Fetched::of(&fs.stat(&v).unwrap());
+    let run = |unsent| refresh(&fs, &v, &local, &old, unsent, 1 << 20, &|| false, &mut |_, _| {}).unwrap();
+    // unchanged on the server: the copy stays
+    let r = run(true);
+    assert!(r.fetched.is_none() && r.aside.is_none());
+    // changed there, nothing unsent: fetched again
+    fs.put_file(&v, b"two!".to_vec(), 5_000);
+    let r = run(false);
+    assert!(r.fetched.is_some() && r.aside.is_none());
+    assert_eq!(std::fs::read(&local).unwrap(), b"two!");
+    // changed there and here: ours is moved aside first
+    std::fs::write(&local, b"mine, unsent").unwrap();
+    let r = run(true);
+    assert_eq!(std::fs::read(r.aside.unwrap()).unwrap(), b"mine, unsent");
+    assert_eq!(std::fs::read(&local).unwrap(), b"two!");
+}
