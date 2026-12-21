@@ -1,7 +1,7 @@
 //! Linux backend of rf_win::look::decode. Status: REAL for pictures
 //!
 //! Pictures are decoded in this process: the `image` crate (PNG, JPEG, GIF incl. animation, WebP incl. animation, BMP, ICO, TIFF,
-//! TGA, QOI, EXR, HDR, DDS, PNM) and `leaf-decode` (JPEG XL, AVIF, HEIC, PSD, RAW: the embedded JPEG, developed from the sensor data when that is small). EXIF orientation is applied. Not here: SVG, design
+//! TGA, QOI, EXR, HDR, DDS, PNM), SVG through resvg, and `leaf-decode` (JPEG XL, AVIF, HEIC, PSD, RAW: the embedded JPEG, developed from the sensor data when that is small). EXIF orientation is applied. Not here: design
 //! files (each answers an error, and the viewer shows its "could not be opened" line).
 
 use std::io::Cursor;
@@ -136,11 +136,22 @@ fn ext_of(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
 }
 
+fn is_svg(ext: &str) -> bool {
+    matches!(ext, "svg" | "svgz")
+}
+
 /// The picture's size as shown (turned upright), from the file's header only; `None` when this backend cannot read it.
 pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     let ext = ext_of(path);
     if leaf_decode::handles_ext(&ext) {
         return leaf_decode::dimensions(path);
+    }
+    if is_svg(&ext) {
+        if std::fs::metadata(path).ok()?.len() > MAX_FILE {
+            return None;
+        }
+        let size = resvg::usvg::Tree::from_data(&std::fs::read(path).ok()?, &Default::default()).ok()?.size();
+        return Some((size.width().round() as u32, size.height().round() as u32));
     }
     let r = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
     let mut d = r.into_decoder().ok()?;
@@ -163,6 +174,14 @@ pub fn decode_full(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
         return Ok(Decoded { frames: vec![(crate::picture_fallback::bgra(img), 0)], orientation, exif, width, height });
     }
     let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
+    if is_svg(&ext) {
+        // (a small drawing is enlarged so that it looks sharp)
+        let natural = resvg::usvg::Tree::from_data(&bytes, &Default::default())?.size();
+        let side = (natural.width().max(natural.height()).ceil() as u32).max(1024).min(max_side.clamp(1, 4096));
+        let img = crate::icontheme::render_svg(&bytes, side).ok_or_else(|| anyhow!("svg"))?;
+        let (width, height) = (natural.width().round() as u32, natural.height().round() as u32);
+        return Ok(Decoded { frames: vec![(to_bgra(img), 0)], orientation: 1, exif: Vec::new(), width, height });
+    }
     with_image_crate(&bytes, max_side)
 }
 

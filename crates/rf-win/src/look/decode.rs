@@ -288,7 +288,6 @@ pub fn decode_full(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
             return Ok(d);
         }
     }
-    let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
     if ext == "svg" || ext == "svgz" {
         return svg(&read_picture(path)?, max_side);
     }
@@ -352,6 +351,13 @@ mod tests {
     }
 
     #[test]
+    fn a_long_animation_is_not_decoded_whole() {
+        let bytes = std::fs::read(data("look/anim.gif")).unwrap();
+        let gif = image::codecs::gif::GifDecoder::new(Cursor::new(&bytes[..])).unwrap();
+        assert!(frames_of(gif.into_frames(), 4096, 1).unwrap().is_empty());
+    }
+
+    #[test]
     fn exif_orientation_read() {
         let d = decode_full(&data("look/rot6.jpg"), 4096).unwrap();
         assert_eq!(d.orientation, 6);
@@ -361,13 +367,6 @@ mod tests {
     #[test]
     fn large_images_are_scaled_down() {
         let d = decode_full(&data("look/a.png"), 32).unwrap();
-    #[test]
-    fn a_long_animation_is_not_decoded_whole() {
-        let bytes = std::fs::read(data("look/anim.gif")).unwrap();
-        let gif = image::codecs::gif::GifDecoder::new(Cursor::new(&bytes[..])).unwrap();
-        assert!(frames_of(gif.into_frames(), 4096, 1).unwrap().is_empty());
-    }
-
         assert_eq!((d.frames[0].0.width, d.frames[0].0.height), (32, 24));
         assert_eq!((d.width, d.height), (64, 48));
     }
