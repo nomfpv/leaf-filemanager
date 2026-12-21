@@ -1375,6 +1375,7 @@ fn backdrop_card(p: &Palette, s: &Settings) -> AnyElement {
     };
     // (with materials the list shows the setting itself, "Theme default" included; without, the one material in use)
     let shown = if materials { s.backdrop } else { s.backdrop_in_use() };
+    let choices: Vec<_> = choices.into_iter().filter(|(v, _)| *v != BackdropPref::Glass || crate::settings::glass_available()).collect();
     let control = dropdown("backdrop", p, shown, choices, |s, v| s.backdrop = v);
     let mut notes: Vec<String> = Vec::new();
     if !crate::settings::materials_available() && s.backdrop_in_use() != BackdropPref::Solid {
@@ -3839,8 +3840,13 @@ fn about_base(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             if let Some(d) = settings::app_dir() {
                 std::thread::spawn(move || {
                     // the real Explorer, past our own folder verb (which would open it here again)
+                    #[cfg(windows)]
                     if !leaf_sys::default_fm::open_in_explorer(&d.to_string_lossy()) {
                         let _ = std::process::Command::new("explorer.exe").arg(d).spawn();
+                    }
+                    #[cfg(not(windows))]
+                    if let Err(e) = leaf_sys::shell::open(&d) {
+                        log::warn!("settings folder: {e:#}");
                     }
                 });
             }

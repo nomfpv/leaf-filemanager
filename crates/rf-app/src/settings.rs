@@ -1246,6 +1246,11 @@ pub fn main_window_only(b: BackdropPref) -> bool {
     matches!(b, BackdropPref::Acrylic | BackdropPref::Glass)
 }
 
+/// HyperGlass is drawn by the Windows engine only: elsewhere it is not offered, and a settings file that names it gets "Solid".
+pub fn glass_available() -> bool {
+    cfg!(windows)
+}
+
 /// Whether Windows gives windows a material (Mica, Mica Alt, Acrylic): from Windows 11 22H2 on (`leaf_sys::osver`, issue 24). Where it
 /// does not, every window is the "Solid" look and every popup paints itself: see `theme::window_material` and `theme::popup_fill`.
 /// `LEAF_NO_BACKDROP=1` answers "no" on any Windows, to look at that state on a developer's PC. Read once.
@@ -1392,6 +1397,7 @@ impl Settings {
         match self.backdrop {
             BackdropPref::Theme if materials_available() => crate::theme::material_pref(),
             BackdropPref::Theme => BackdropPref::Solid,
+            BackdropPref::Glass if !glass_available() => BackdropPref::Solid,
             b => b,
         }
     }

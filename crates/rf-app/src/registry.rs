@@ -139,6 +139,8 @@ impl Platforms {
     pub const WINDOWS: Platforms = Platforms(1);
     pub const LINUX: Platforms = Platforms(2);
     pub const ALL: Platforms = Platforms(1 | 2);
+    /// The system this build runs on.
+    pub const HERE: Platforms = if cfg!(windows) { Platforms::WINDOWS } else { Platforms::LINUX };
 
     pub const fn contains(self, other: Platforms) -> bool {
         self.0 & other.0 == other.0
@@ -214,7 +216,7 @@ impl CommandSpec {
     }
 
     pub fn available(&self, cx: &App) -> bool {
-        self.module_on(cx) && self.when.is_none_or(|w| w(cx))
+        self.platforms.contains(Platforms::HERE) && self.module_on(cx) && self.when.is_none_or(|w| w(cx))
     }
 
     /// The module this command belongs to (`modules.rs`), when it has one.
@@ -370,8 +372,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     c!(CopyBasketAsMentions, CopyPath, "Copy basket as @paths", "Copies the files of this project's context basket as @path mentions, one per line.", ShoppingBasket, [], keywords: &["ai", "llm", "prompt", "mention"]),
     c!(ToggleShelf, View, "Show/hide shelf", "Shows or hides the shelf.", Inbox, []),
     c!(ToggleFullscreen, Tabs, "Full screen", "Fills the screen with the window.", Maximize, [w("f11")]),
-    c!(ToggleAlwaysOnTop, Tabs, "Always on top", "Keeps the window above other windows.", Pin, [], keywords: &["pin"]),
-    c!(ToggleCompactOverlay, Tabs, "Compact overlay", "Turns the window into a small one that stays on top.", PictureInPicture2, [], keywords: &["mini", "picture in picture"]),
+    c!(ToggleAlwaysOnTop, Tabs, "Always on top", "Keeps the window above other windows.", Pin, [], keywords: &["pin"], platforms: Platforms::WINDOWS),
+    c!(ToggleCompactOverlay, Tabs, "Compact overlay", "Turns the window into a small one that stays on top.", PictureInPicture2, [], keywords: &["mini", "picture in picture"], platforms: Platforms::WINDOWS),
     c!(ToggleAddressFullPath, View, "Show full path in address bar", "Shows the path as text instead of the clickable parts.", TextCursorInput, [], keywords: &["breadcrumbs"]),
     c!(GoToFolderAlias, Navigation, "Go to folder alias", "Opens a folder by its short name: type @ and the name in the address bar.", AtSign, [], hint: "@", keywords: &["bookmark", "shortcut"]),
     c!(SearchFolderHistory, Navigation, "Search past folders", "Finds a folder you went to before.", Clock, [w("ctrl-p")], keywords: &["history", "recent", "jump"]),
@@ -579,7 +581,7 @@ pub fn unbind_defaults(id: &str, keep: &str) -> Vec<KeyBinding> {
 /// Every command for the shortcut editor: (title, default keys as shown, action id).
 pub fn shortcut_entries() -> Vec<(&'static str, String, String)> {
     // (the user's own actions are all here, even those the palette does not list: their shortcut is edited here)
-    COMMANDS.iter().filter(|c| c.places.contains(Places::PALETTE)).chain(custom()).map(|c| (c.title, c.built_in_keys(), c.id.to_string())).collect()
+    COMMANDS.iter().filter(|c| c.places.contains(Places::PALETTE) && c.platforms.contains(Platforms::HERE)).chain(custom()).map(|c| (c.title, c.built_in_keys(), c.id.to_string())).collect()
 }
 
 /// `FEATURES.md`: the listed commands grouped as on the page.

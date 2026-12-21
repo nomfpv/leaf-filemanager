@@ -102,7 +102,7 @@ pub static TOPICS: &[Topic] = &[
             "Press Ctrl+N for another leaf window.",
             "Press Ctrl+Alt+Enter to open the selected folder in a new window.",
             "Press F11 to fill the screen with the window, and F11 again to go back.",
-            "Press Ctrl+Shift+P and type \"Always on top\" to keep the window above others, or \"Compact overlay\" for a small window that stays on top.",
+            "Press Ctrl+Shift+P and type \"Always on top\" to keep the window above others, or \"Compact overlay\" for a small window that stays on top (both on Windows).",
         ],
         &["Ctrl+Alt+Shift+R closes leaf and starts it again with the same tabs."],
         Go::No,

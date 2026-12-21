@@ -178,6 +178,7 @@ fn appearance_menu(window: &mut Window, cx: &mut App) {
     let shown = if crate::settings::materials_available() { backdrop } else { s.backdrop_in_use() };
     let mut items: Vec<Item> = materials
         .into_iter()
+        .filter(|(v, _)| *v != BackdropPref::Glass || crate::settings::glass_available())
         .map(|(v, label)| Item::action(label, MenuIcon::None, move |_, cx: &mut App| crate::settings::update(cx, |s| s.backdrop = v)).checked(v == shown))
         .collect();
     let themes = crate::theme::data::list();
@@ -227,7 +228,10 @@ fn main_menu(window: &mut Window, cx: &mut App) {
         items.push(Item::action(t!("Sync jobs"), MenuIcon::Lucide(L::RefreshCw), run::<SyncJobs>()));
     }
     items.push(Item::action(t!("Full screen"), MenuIcon::Lucide(L::Maximize), run::<ToggleFullscreen>()).hint("F11"));
-    items.push(Item::action(t!("Always on top"), MenuIcon::Lucide(L::Pin), run::<ToggleAlwaysOnTop>()));
+    // (Wayland has no such request for a window: the command is not offered where it cannot work)
+    if cfg!(windows) {
+        items.push(Item::action(t!("Always on top"), MenuIcon::Lucide(L::Pin), run::<ToggleAlwaysOnTop>()));
+    }
     items.extend([
         Item::Separator,
         Item::action(t!("Settings"), MenuIcon::Lucide(L::Settings), run::<GoSettings>()).hint("Ctrl+,"),
