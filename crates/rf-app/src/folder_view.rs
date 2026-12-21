@@ -36,6 +36,9 @@ pub(crate) mod sort_ext;
 /// Ghost rows: files an agent session deleted since the last commit, shown faint under the list (display only).
 mod ghosts;
 
+mod update;
+use update::*;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
     Details,
@@ -2486,6 +2489,9 @@ impl FolderView {
             self.selected.iter().map(|&i| self.entries[i as usize].name.clone()).collect();
         let cursor_name = self.cursor.and_then(|c| self.visible.get(c)).map(|&i| self.entries[i as usize].name.clone());
         let renaming_name = self.renaming.as_ref().map(|(i, _)| self.entries[*i as usize].name.clone());
+        // (the rows as they stood: below, the view is built over the new entries, whose indices mean other items)
+        let old_cursor = self.cursor;
+        let anchor_name = self.anchor.and_then(|c| self.visible.get(c)).map(|&i| self.entries[i as usize].name.clone());
         // (a grouping by a property keeps each file's group by name until the groups are made again)
         self.props_before_swap();
         // (a patched order needs no carried ranks: it is installed as it is)
@@ -2522,7 +2528,7 @@ impl FolderView {
             );
         }
         // the cursor's file renamed or deleted in the background: keep the place, not lose it
-        let old_cursor = self.cursor;
+        self.anchor = anchor_name.and_then(|n| self.visible.iter().position(|&i| self.entries[i as usize].name == n));
         self.cursor = cursor_name
             .and_then(|n| self.visible.iter().position(|&i| self.entries[i as usize].name == n))
             .or_else(|| old_cursor.filter(|_| !self.visible.is_empty()).map(|c| c.min(self.visible.len() - 1)));
@@ -2609,6 +2615,10 @@ impl FolderView {
 
     fn install_view(&mut self, view: View) {
         // (installed only when it matches the current entries: see try_install_view)
+        // the cursor and the range anchor are rows: they go with their entry to its new row, or Enter would open whatever
+        // the sort, filter or grouping put where the selected file stood
+        let cursor_was = self.cursor.and_then(|c| self.visible.get(c).copied());
+        let anchor_was = self.anchor.and_then(|c| self.visible.get(c).copied());
         self.sorted_cache = Some((view.spec.1, self.entries_gen, view.sorted));
         self.rows = view.rows;
         self.row_of_vi = view.row_of_vi;
@@ -2638,11 +2648,8 @@ impl FolderView {
             let vis: HashSet<u32> = self.visible.iter().copied().collect();
             self.selected.retain(|e| vis.contains(e));
         }
-        if let Some(c) = self.cursor {
-            if c >= self.visible.len() {
-                self.cursor = None;
-            }
-        }
+        self.cursor = row_of(&self.visible, cursor_was);
+        self.anchor = row_of(&self.visible, anchor_was);
     }
 
     pub fn set_group(&mut self, g: GroupBy, cx: &mut Context<Self>) {
@@ -4664,10 +4671,7 @@ impl FolderView {
     }
 
     pub fn open_selected(&mut self, cx: &mut Context<Self>) {
-        let sel: Vec<u32> = match self.cursor.and_then(|c| self.visible.get(c)).copied() {
-            Some(c) if self.selected.len() <= 1 => vec![c],
-            _ => self.selected.iter().copied().collect(),
-        };
+        let sel = enter_targets(self.cursor, &self.visible, &self.selected);
         if sel.len() == 1 {
             self.open_entry(sel[0], cx);
         } else {
