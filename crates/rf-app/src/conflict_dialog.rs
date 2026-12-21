@@ -119,6 +119,14 @@ fn show_next(cx: &mut App) {
     }
 }
 
+/// The window with the dialog was closed. Its view goes with it, which answers "cancel", and the next question gets its turn.
+pub fn window_closed(id: WindowId, cx: &mut App) {
+    if cx.try_global::<Host>().and_then(|h| h.0.as_ref()).is_some_and(|(w, _, _)| w.window_id() == id) {
+        cx.set_global(Host(None));
+        cx.defer(show_next);
+    }
+}
+
 /// Takes the dialog away without answering, when it is the one showing `reply`'s question
 /// (somebody else answered from the strip or a card). A dialog showing another operation's
 /// question stays: closing it would answer that one "cancel".

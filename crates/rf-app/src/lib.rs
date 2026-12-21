@@ -993,6 +993,7 @@ pub fn run_with(ext: ext::Extensions) {
         cx.on_window_closed(move |cx, id| {
             setup::revert_preview(cx);
             workspace::save_closed_placement(id, cx);
+            conflict_dialog::window_closed(id, cx);
             last_window::settle(cx);
         })
         .detach();
