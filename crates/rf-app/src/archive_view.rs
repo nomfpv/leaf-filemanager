@@ -424,7 +424,8 @@ pub fn copy_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
 
 /// Copies extracted for leaf-look: (archive, mtime, inner) → file. Moving through an archive
 /// with the arrow keys must not extract the same member again and again.
-static LOOK_COPIES: Mutex<Option<HashMap<(PathBuf, i64, PathBuf), PathBuf>>> = Mutex::new(None);
+static LOOK_COPIES: Copies = Mutex::new(None);
+type Copies = Mutex<Option<HashMap<(PathBuf, i64, PathBuf), PathBuf>>>;
 
 /// Members bigger than this are not extracted just because the selection passed over them.
 const LOOK_FOLLOW_MAX: u64 = 64 << 20;
@@ -539,5 +540,18 @@ mod tests {
             let _ = std::fs::remove_dir_all(p);
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_copy_opened_from_an_archive_cannot_be_saved_over() {
+        let dir = std::env::temp_dir().join(format!("rf-av-ro-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let f = dir.join("sub/brief.txt");
+        std::fs::write(&f, b"old").unwrap();
+        set_read_only(&dir, true);
+        assert!(std::fs::write(&f, b"edit").is_err() || !cfg!(windows));
+        assert!(std::fs::metadata(&f).unwrap().permissions().readonly());
+        set_read_only(&dir, false);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
