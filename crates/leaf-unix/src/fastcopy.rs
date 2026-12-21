@@ -6,7 +6,7 @@
 //!   opened with `O_NONBLOCK` and checked with `fstat` before any byte is read, in case one was swapped in).
 //! - Nothing at the destination is replaced unless the user chose "Replace" for it through `Tracker.ask`; new items are made with
 //!   `O_EXCL` / `mkdir` / `RENAME_NOREPLACE`. A replace writes a temporary file in the destination folder, fsyncs and checks it, and
-//!   only then renames it over the old file. A file can never replace a folder (or the other way round): such a conflict is skipped.
+//!   only then renames it over the old file. A file can never replace a folder (or the other way round): both are kept then.
 //! - A move on the same device is a no-replace rename. A move across devices copies each file, fsyncs it and the folder holding its
 //!   name, verifies it (at least the size plus the first and last MiB read back), and right then removes that source file, but only
 //!   while its (dev, ino, size, mtime, ctime) still match what was copied; folders go only when empty. Mounts inside the folder are
@@ -956,14 +956,17 @@ fn item(job: &mut Job, kind_of_job: Transfer, src: &Path, dst: &Path) -> io::Res
             }
             return Ok(());
         }
-        match decision.unwrap_or(Resolve::KeepBoth) {
+        // "replace" never lets a file take a folder's place nor the reverse: both are kept, as on Windows
+        let decision = match decision.unwrap_or(Resolve::KeepBoth) {
+            Resolve::Replace if (sk == Kind::Dir) != (dk == Kind::Dir) => Resolve::KeepBoth,
+            r => r,
+        };
+        match decision {
             Resolve::Skip => return Ok(()),
             Resolve::KeepBoth => {
                 dst = keep_both_name(&dst);
                 job.note_kept(src, &dst);
             }
-            // a file never replaces a folder, nor a folder a file
-            Resolve::Replace if (sk == Kind::Dir) != (dk == Kind::Dir) => return Ok(()),
             Resolve::Replace => replace = true,
         }
     }
@@ -1750,6 +1753,24 @@ mod tests {
         assert_eq!(std::fs::read(root.join("dest/big.bin")).unwrap(), big);
         std::fs::remove_dir_all(&root).unwrap();
     }
+    /// "Replace" on a file that meets a folder (and the reverse) keeps both: nothing is dropped, nothing replaced.
+    #[test]
+    fn replace_on_a_file_folder_mismatch_keeps_both() {
+        let (root, _) = fresh("mismatch");
+        std::fs::write(root.join("src/x"), b"file").unwrap();
+        std::fs::create_dir_all(root.join("src/y")).unwrap();
+        std::fs::create_dir_all(root.join("dest/x")).unwrap();
+        std::fs::write(root.join("dest/y"), b"old").unwrap();
+        let mut t = Tracker::new(Box::new(|_, _, _| {}), Default::default());
+        t.ask = Some(Box::new(|c| Some(vec![Resolve::Replace; c.len()])));
+        assert!(transfer(Transfer::Copy, &[root.join("src/x"), root.join("src/y")], &root.join("dest"), Arc::new(t)).unwrap());
+        assert!(root.join("dest/x").is_dir());
+        assert_eq!(std::fs::read(root.join("dest/y")).unwrap(), b"old");
+        assert_eq!(std::fs::read(root.join("dest/x (2)")).unwrap(), b"file");
+        assert!(root.join("dest/y (2)").is_dir());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn a_second_resume_of_a_running_job_is_refused() {
         let (root, jobs) = fresh("twice");
