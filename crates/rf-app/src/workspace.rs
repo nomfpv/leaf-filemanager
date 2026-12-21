@@ -5477,6 +5477,26 @@ mod archiver_drop_tests {
     }
 }
 
+/// [`crate::archive_view::is_browsable_path`], asked once per path: for a `.001` file it opens the file, and the header is drawn
+/// every frame.
+fn header_shows_archive(path: &Path) -> bool {
+    thread_local! {
+        static KNOWN: std::cell::RefCell<std::collections::HashMap<PathBuf, bool>> = Default::default();
+    }
+    KNOWN.with_borrow_mut(|known| {
+        if let Some(&yes) = known.get(path) {
+            return yes;
+        }
+        // (a session that wandered far starts the list over)
+        if known.len() >= 256 {
+            known.clear();
+        }
+        let yes = crate::archive_view::is_browsable_path(path);
+        known.insert(path.to_path_buf(), yes);
+        yes
+    })
+}
+
 /// The header of a pane: its folder's name, how many items it has and what kind of place it is; the focused one of two panes carries
 /// the theme's marker (Stem: the stem under it, Index: a band on top; Canopy marks the whole pane instead). None for pages that are
 /// no folder (Home, Settings) and where the theme has no header.
@@ -5487,7 +5507,7 @@ fn pane_header(view: &Entity<FolderView>, marked: bool, dual: bool, p: &Palette,
     let v = view.read(cx);
     let loc = v.location();
     let place = match loc {
-        Location::Path(path) if crate::archive_view::is_browsable_path(path) => t!("Archive"),
+        Location::Path(path) if header_shows_archive(path) => t!("Archive"),
         Location::Path(path) if leaf_sys::network::server_root(path).is_some() => t!("Network"),
         Location::Path(_) => t!("Local"),
         Location::Search { .. } => t!("Search"),
