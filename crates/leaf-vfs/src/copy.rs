@@ -201,6 +201,11 @@ impl<'a> Copy<'a> {
                     continue;
                 }
             };
+            // (a name that is not valid text arrives with U+FFFD in it and names nothing: reported, not a failed copy)
+            if e.name.contains('\u{FFFD}') && matches!(self.from_fs.stat(&src), Err(FsError::NotFound)) {
+                self.report.refused.push((from.clone(), e.name.to_string(), "the name is not valid text"));
+                continue;
+            }
             let meta = Meta::from_entry(&e);
             self.item(&src, &meta, &dst)?;
         }

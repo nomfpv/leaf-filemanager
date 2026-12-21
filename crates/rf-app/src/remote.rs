@@ -1041,6 +1041,14 @@ pub fn refresh_when_done(view: WeakEntity<crate::folder_view::FolderView>) -> cr
 
 /// Local files and folders into the folder `dest` on a server (paste, a drop, Copy to other pane): a Status Center job.
 pub fn upload(cx: &mut App, paths: Vec<PathBuf>, dest: VPath, after: Option<crate::status_center::OnDone>) {
+    // a name that is not valid text (or, on Linux, has a `\` in it) has no address: said, not "not found"
+    let (paths, unsent): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| p.to_str().is_some_and(|s| cfg!(windows) || !s.contains('\\')));
+    if !unsent.is_empty() {
+        let names: Vec<String> = unsent.iter().map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
+        crate::status_center::start(cx, t!("Uploading").to_string(), move |_| {
+            Err(anyhow::anyhow!("{} {}", t!("Not sent, because a server cannot take these names; rename them first:"), names.join(", ")))
+        });
+    }
     let items: Vec<(VPath, bool)> = paths.iter().map(|p| (LocalFs::address(p), std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))).collect();
     transfer(cx, items, dest, false, after);
 }
