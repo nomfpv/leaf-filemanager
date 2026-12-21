@@ -386,6 +386,7 @@ impl FolderView {
         cx.spawn(async move |this, cx| {
             let Ok(Some((paths, _))) = rx.await else { return };
             let work = cx.background_spawn(async move {
+                let mut made = Vec::new();
                 for p in paths {
                     let stem = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Shortcut".into());
                     // never overwrite: "x.lnk", "x (2).lnk", …
@@ -396,9 +397,13 @@ impl FolderView {
                         link = dir.join(format!("{stem} ({n}){ext}"));
                         n += 1;
                     }
-                    if let Err(e) = leaf_sys::shortcut::create(&link, &p) {
-                        log::warn!("shortcut {link:?}: {e:#}");
+                    match leaf_sys::shortcut::create(&link, &p) {
+                        Ok(()) => made.push(link),
+                        Err(e) => log::warn!("shortcut {link:?}: {e:#}"),
                     }
+                }
+                if !made.is_empty() {
+                    crate::undo::more::push_made(t!("Paste shortcut"), made);
                 }
             });
             work.await;
@@ -730,12 +735,21 @@ impl FolderView {
         let name = t!("New folder").to_string();
         let task = cx.background_spawn(async move { fileops::new_folder(&dir, &name) });
         cx.spawn(async move |this, cx| {
-            if let Ok(folder) = task.await {
-                let name = folder.file_name().map(|n| n.to_string_lossy().into_owned());
-                let _ = this.update(cx, |v, cx| {
-                    crate::status_center::transfer(cx, Transfer::Move, items, folder.clone());
-                    v.expect_new_item(name, cx);
-                });
+            match task.await {
+                Ok(folder) => {
+                    let name = folder.file_name().map(|n| n.to_string_lossy().into_owned());
+                    let _ = this.update(cx, |v, cx| {
+                        // one undo step with the move (and the folder alone if nothing gets into it)
+                        crate::undo::push(crate::undo::UndoOp::Created { path: folder.clone() });
+                        let made = folder.clone();
+                        crate::status_center::transfer_then(cx, Transfer::Move, items, folder, move |_, _| crate::undo::more::gather(&made));
+                        v.expect_new_item(name, cx);
+                    });
+                }
+                Err(e) => {
+                    log::warn!("new folder: {e:#}");
+                    let _ = cx.update(|cx| crate::status_center::start(cx, t!("New folder").to_string(), move |_| Err(e)));
+                }
             }
         })
         .detach();

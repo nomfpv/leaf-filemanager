@@ -1151,6 +1151,7 @@ fn open_terminal(d: PathBuf, cx: &App) {
 fn create_shortcuts(items: Vec<PathBuf>) {
     std::thread::spawn(move || {
         leaf_sys::shell::ensure_com();
+        let mut made = Vec::new();
         for target in items {
             let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else { continue };
             let base = format!("{} - {}", name.to_string_lossy(), t!("Shortcut"));
@@ -1161,9 +1162,13 @@ fn create_shortcuts(items: Vec<PathBuf>) {
                 link = parent.join(format!("{base} ({n}){ext}"));
                 n += 1;
             }
-            if let Err(e) = leaf_sys::shortcut::create(&link, &target) {
-                log::warn!("shortcut: {e:#}");
+            match leaf_sys::shortcut::create(&link, &target) {
+                Ok(()) => made.push(link),
+                Err(e) => log::warn!("shortcut: {e:#}"),
             }
+        }
+        if !made.is_empty() {
+            crate::undo::more::push_made(t!("Create shortcut"), made);
         }
     });
 }

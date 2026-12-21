@@ -1068,6 +1068,9 @@ pub fn paste_virtual(cx: &mut App, dest: std::path::PathBuf, after: impl FnOnce(
                 },
                 &t.cancel,
             )?;
+            if !got.arrived.is_empty() {
+                crate::undo::more::push_final(t!("Paste"));
+            }
             *out.lock().unwrap() = got.arrived;
             if got.failed > 0 {
                 anyhow::bail!("{unread} ({}): {}", got.failed, got.first_error.unwrap_or_default());
@@ -1599,7 +1602,11 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
         }
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
-        match rf_archive::extract_with(&archive, &dest, &opts, &mut prog, &|| cancel.load(Ordering::Relaxed)) {
+        let undo = Extraction::before(&archive, &dest, &opts);
+        let done = rf_archive::extract_with(&archive, &dest, &opts, &mut prog, &|| cancel.load(Ordering::Relaxed));
+        // (a cancelled one leaves what it had written)
+        undo.record(done.as_ref().map_or_else(|e| e.downcast_ref::<rf_archive::Cancelled>().is_some(), |_| true));
+        match done {
             Ok(_) => {
                 crate::usage::bump(crate::usage::Counter::ArchivesExtracted, 1);
                 *made2.lock() = result;
@@ -1629,6 +1636,39 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
     start_with(cx, title, work, Some(done));
 }
 
+/// What an extraction can be undone by: the destination when it is new, else the top items it adds there. One that goes into
+/// something that was there cannot be taken back.
+struct Extraction {
+    new: Vec<std::path::PathBuf>,
+    merged: bool,
+}
+
+impl Extraction {
+    fn before(archive: &Path, dest: &Path, opts: &rf_archive::Options) -> Self {
+        if dest.symlink_metadata().is_err() {
+            return Self { new: vec![dest.to_path_buf()], merged: false };
+        }
+        let mut tops = std::collections::BTreeSet::new();
+        let listed = rf_archive::list_with(archive, opts);
+        for e in listed.iter().flatten() {
+            tops.extend(e.path.split(['/', '\\']).find(|p| !p.is_empty() && *p != ".").map(str::to_string));
+        }
+        let (merged, new): (Vec<_>, Vec<_>) = tops.into_iter().map(|n| dest.join(n)).partition(|p| p.symlink_metadata().is_ok());
+        Self { new, merged: !merged.is_empty() || listed.is_err() }
+    }
+
+    fn record(self, wrote: bool) {
+        let made: Vec<_> = self.new.into_iter().filter(|p| p.symlink_metadata().is_ok()).collect();
+        if self.merged || made.is_empty() {
+            if wrote {
+                crate::undo::more::push_final(t!("Extract"));
+            }
+        } else {
+            crate::undo::more::push_made(t!("Extract"), made);
+        }
+    }
+}
+
 /// Creates an archive with options: a password, a 7z dictionary size, parts of a given size.
 pub fn compress_opts(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, format: rf_archive::Format, level: u32, opts: rf_archive::CompressOptions) {
     crate::ext::kind_hint(crate::ext::OpKind::Compress);
@@ -1637,7 +1677,13 @@ pub fn compress_opts(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
         match rf_archive::compress_with(&sources, &dest, format, level, &opts, &mut prog, &|| cancel.load(Ordering::Relaxed)) {
-            Ok(_) => {
+            Ok(made) => {
+                // (parts of a split archive are not followed one by one)
+                if opts.volume_size.is_some() {
+                    crate::undo::more::push_final(t!("Compress"));
+                } else {
+                    crate::undo::more::push_made(t!("Compress"), vec![made.path]);
+                }
                 crate::usage::bump(crate::usage::Counter::ArchivesMade, 1);
                 Ok(true)
             },
@@ -1654,8 +1700,14 @@ pub fn compress_rar(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::p
     start(cx, title, move |t| {
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
+        let fresh = dest.symlink_metadata().is_err();
         match rf_archive::compress_rar(&sources, &dest, level, password.as_deref(), &mut prog, &|| cancel.load(Ordering::Relaxed)) {
             Ok(_) => {
+                if fresh && dest.is_file() {
+                    crate::undo::more::push_made(t!("Compress"), vec![dest.clone()]);
+                } else {
+                    crate::undo::more::push_final(t!("Compress"));
+                }
                 crate::usage::bump(crate::usage::Counter::ArchivesMade, 1);
                 Ok(true)
             },
@@ -1677,7 +1729,8 @@ pub fn compress_level(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std:
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
         match rf_archive::compress(&sources, &dest, format, level, &mut prog, &|| cancel.load(Ordering::Relaxed)) {
-            Ok(_) => {
+            Ok(made) => {
+                crate::undo::more::push_made(t!("Compress"), vec![made.path]);
                 crate::usage::bump(crate::usage::Counter::ArchivesMade, 1);
                 Ok(true)
             },

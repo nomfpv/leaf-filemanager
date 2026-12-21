@@ -119,7 +119,10 @@ pub fn add_into(cx: &mut gpui_kit::App, archive: PathBuf, inner: PathBuf, source
         let opts = options(&archive);
         let mut prog = crate::status_center::archive_progress_pub(&t);
         match rf_archive::add(&archive, &sources, &inner_dir, &opts, &mut prog, &|| cancel.load(std::sync::atomic::Ordering::Relaxed)) {
-            Ok(_) => Ok(true),
+            Ok(_) => {
+                crate::undo::more::push_final(t!("Add to archive"));
+                Ok(true)
+            }
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
             Err(e) => Err(e),
         }
@@ -134,7 +137,10 @@ pub fn rename_inside(cx: &mut gpui_kit::App, archive: PathBuf, inner: String, ne
         let opts = options(&archive);
         let mut prog = crate::status_center::archive_progress_pub(&t);
         match rf_archive::rename(&archive, &inner, &new_name, &opts, &mut prog, &|| cancel.load(std::sync::atomic::Ordering::Relaxed)) {
-            Ok(_) => Ok(true),
+            Ok(_) => {
+                crate::undo::more::push_final(t!("Rename in archive"));
+                Ok(true)
+            }
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
             Err(e) => Err(e),
         }
@@ -149,7 +155,10 @@ pub fn mkdir_inside(cx: &mut gpui_kit::App, archive: PathBuf, inner_dir: String,
         let opts = options(&archive);
         let mut prog = crate::status_center::archive_progress_pub(&t);
         match rf_archive::create_dir(&archive, &inner_dir, &name, &opts, &mut prog, &|| cancel.load(std::sync::atomic::Ordering::Relaxed)) {
-            Ok(_) => Ok(true),
+            Ok(_) => {
+                crate::undo::more::push_final(t!("New folder in archive"));
+                Ok(true)
+            }
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
             Err(e) => Err(e),
         }
@@ -177,7 +186,10 @@ pub fn delete_inside(cx: &mut gpui_kit::App, archive: PathBuf, inners: Vec<Strin
         let opts = options(&archive);
         let mut prog = crate::status_center::archive_progress_pub(&t);
         match rf_archive::delete(&archive, &inners, &opts, &mut prog, &|| cancel.load(std::sync::atomic::Ordering::Relaxed)) {
-            Ok(_) => Ok(true),
+            Ok(_) => {
+                crate::undo::more::push_final(t!("Delete from archive"));
+                Ok(true)
+            }
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
             Err(e) => Err(e),
         }

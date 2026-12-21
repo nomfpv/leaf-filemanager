@@ -800,7 +800,15 @@ pub fn download(cx: &mut App, items: Vec<(VPath, bool)>, dest: PathBuf, after: O
         })
     });
     let note = crate::xfer_history::Note::new(crate::xfer_history::Kind::Download, what.clone(), items.first().map(|(v, _)| v.to_string()).unwrap_or_default(), dest.to_string_lossy().into_owned());
-    let id = crate::status_center::start_with_id(cx, title, move |tr| download_work(&tr, &items, &dest, &arrived), done);
+    let work = move |tr: Arc<leaf_sys::fileops::Tracker>| {
+        let r = download_work(&tr, &items, &dest, &arrived);
+        // (not undone by Ctrl+Z, which must not reach past it to something older)
+        if !matches!(r, Ok(false)) {
+            crate::undo::more::push_final(t!("Download"));
+        }
+        r
+    };
+    let id = crate::status_center::start_with_id(cx, title, work, done);
     crate::status_center::set_pausable(cx, id);
     crate::status_center::set_transfer(cx, id, note);
 }
@@ -1109,7 +1117,16 @@ pub fn transfer(cx: &mut App, items: Vec<(VPath, bool)>, dest: VPath, mv: bool, 
         items[0].0.to_string(),
         dest.to_string(),
     );
-    let id = crate::status_center::start_with_id(cx, title, move |tr| transfer_work(&tr, &items, &dest, mv, &offer), Some(done));
+    let what_done = if mv { t!("Move") } else if items[0].0.scheme() == "file" { t!("Upload") } else { t!("Copy") };
+    let work = move |tr: Arc<leaf_sys::fileops::Tracker>| {
+        let r = transfer_work(&tr, &items, &dest, mv, &offer);
+        // nothing on a server is undone by Ctrl+Z, and it must not reach past this to something older
+        if !matches!(r, Ok(false)) {
+            crate::undo::more::push_final(what_done);
+        }
+        r
+    };
+    let id = crate::status_center::start_with_id(cx, title, work, Some(done));
     crate::status_center::set_pausable(cx, id);
     crate::status_center::set_transfer(cx, id, note);
 }
@@ -1366,7 +1383,10 @@ pub fn new_item(dir: VPath, folder: bool, view: WeakEntity<crate::folder_view::F
                         let fs = leaf_vfs::fs_for(to.scheme()).map_err(anyhow_of)?;
                         let made = if folder { fs.mkdir(&to) } else { fs.open_write(&to, leaf_vfs::WriteOpts::CREATE_NEW).and_then(|w| w.finish()) };
                         match made {
-                            Ok(()) => Ok(true),
+                            Ok(()) => {
+                                crate::undo::push(crate::undo::UndoOp::RemoteCreated { path: to.clone(), folder });
+                                Ok(true)
+                            }
                             Err(FsError::Exists) => Err(anyhow::anyhow!(t!("An item with this name already exists. Try another name."))),
                             Err(e) => Err(anyhow_of(e)),
                         }
@@ -1395,7 +1415,10 @@ pub fn rename(cx: &mut App, from: VPath, name: String, view: WeakEntity<crate::f
         move |_| {
             let fs = leaf_vfs::fs_for(from.scheme()).map_err(anyhow_of)?;
             match fs.rename(&from, &to, false) {
-                Ok(()) => Ok(true),
+                Ok(()) => {
+                    crate::undo::push(crate::undo::UndoOp::RemoteRenamed { from: from.clone(), to: to.clone() });
+                    Ok(true)
+                }
                 Err(FsError::Exists) => Err(anyhow::anyhow!(t!("An item with this name already exists. Try another name."))),
                 Err(e) => Err(anyhow_of(e)),
             }

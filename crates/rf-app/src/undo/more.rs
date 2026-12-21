@@ -1,0 +1,330 @@
+//! The newer records of [`super`]: actions that cannot be undone, "New folder with selection" as one step, what leaf made
+//! itself (an extraction, an archive, a shortcut) and items renamed or made on a server.
+
+use std::hash::{Hash as _, Hasher as _};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use gpui_kit::*;
+use leaf_sys::fileops::{self, Tracker, Transfer};
+use leaf_vfs::{Fs, FsError};
+use rf_core::vpath::VPath;
+
+use super::{REDO, STACK, UndoOp, named, push};
+use crate::t;
+
+/// Records an action Ctrl+Z cannot take back: the next Ctrl+Z says so instead of undoing something older.
+pub fn push_final(what: &'static str) {
+    push(UndoOp::Final { what });
+}
+
+/// The most recent record, taken off; for one that cannot be undone also the name of the record now on top.
+pub(super) fn pop_next(stack: &mut Vec<UndoOp>) -> Option<(UndoOp, Option<String>)> {
+    let op = stack.pop()?;
+    let older = matches!(op, UndoOp::Final { .. }).then(|| stack.last().map(named)).flatten();
+    Some((op, older))
+}
+
+/// Ctrl+Z met a record that cannot be undone: said, and nothing else happens.
+pub(super) fn refuse(what: &'static str, older: Option<String>, cx: &mut App) {
+    let mut msg = t!("{what} can't be undone.").replace("{what}", what);
+    if let Some(older) = older {
+        msg.push_str("\n\n");
+        msg.push_str(&t!("Press Ctrl+Z again to undo the action before it: {older}.").replace("{older}", &older));
+    }
+    // (deferred: Ctrl+Z comes from inside the window the question is asked in)
+    cx.defer(move |cx| {
+        if let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+            let _ = w.update(cx, |_, window, cx| crate::prompt::notice(t!("Undo"), msg, window, cx));
+        }
+    });
+}
+
+/// After "New folder with selection": the creation of `folder` and the move into it become one record.
+pub fn gather(folder: &Path) {
+    gather_in(&mut STACK.lock(), folder);
+}
+
+fn gather_in(stack: &mut Vec<UndoOp>, folder: &Path) {
+    let [.., UndoOp::Created { path }, UndoOp::Transferred { kind: Transfer::Move, pairs }] = stack.as_slice() else { return };
+    if path != folder || !pairs.iter().all(|(_, made)| made.starts_with(folder)) {
+        return;
+    }
+    let Some(UndoOp::Transferred { pairs, .. }) = stack.pop() else { return };
+    stack.pop();
+    stack.push(UndoOp::Gathered { folder: folder.to_path_buf(), pairs });
+}
+
+/// Renames within a drive; to another drive through the system's move (the item may then keep its name from the folder).
+fn move_back(from: &Path, to: &Path, t: &Arc<Tracker>) -> anyhow::Result<()> {
+    anyhow::ensure!(to.symlink_metadata().is_err(), "{}: {}", to.display(), t!("something else has this name now"));
+    let parent = to.parent().ok_or_else(|| anyhow::anyhow!("{}", to.display()))?;
+    std::fs::create_dir_all(parent)?;
+    if std::fs::rename(from, to).is_err() {
+        anyhow::ensure!(fileops::transfer_tracked(Transfer::Move, &[from.to_path_buf()], parent, t.clone())?, "{}", from.display());
+        if let Some(name) = from.file_name().filter(|n| Some(*n) != to.file_name()) {
+            std::fs::rename(parent.join(name), to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Undo of "New folder with selection": the items go back, then the folder goes if nothing else is in it.
+fn ungather(folder: &Path, pairs: &[(PathBuf, PathBuf)], t: &Arc<Tracker>) -> anyhow::Result<bool> {
+    let mut failed = Vec::new();
+    for (src, dst) in pairs.iter().rev() {
+        if let Err(e) = move_back(dst, src, t) {
+            failed.push(format!("{}: {e}", rf_core::history::display_name(dst)));
+        }
+    }
+    remove_empty(folder);
+    anyhow::ensure!(failed.is_empty(), "{} {}", t!("files could not be moved back"), failed.join("; "));
+    Ok(true)
+}
+
+/// Removes `dir` and the folders in it as far as they are empty (`remove_dir` removes nothing else).
+fn remove_empty(dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                remove_empty(&e.path());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
+fn regather(folder: &Path, pairs: &[(PathBuf, PathBuf)], t: &Arc<Tracker>) -> anyhow::Result<bool> {
+    std::fs::create_dir(folder)?;
+    let mut failed = Vec::new();
+    for (src, dst) in pairs {
+        if let Err(e) = move_back(src, dst, t) {
+            failed.push(format!("{}: {e}", rf_core::history::display_name(src)));
+        }
+    }
+    anyhow::ensure!(failed.is_empty(), "{} {}", t!("files could not be moved"), failed.join("; "));
+    Ok(true)
+}
+
+/// What tells that an item is still as it was made: for a file its size and time, for a folder those of everything in it.
+/// `None`: it is not there, or cannot be read.
+pub(crate) fn stamp(path: &Path) -> Option<u64> {
+    let mut entries = Vec::new();
+    let mut stack = vec![(path.to_path_buf(), path.symlink_metadata().ok()?)];
+    while let Some((p, m)) = stack.pop() {
+        let rel = p.strip_prefix(path).ok()?.to_path_buf();
+        if m.is_dir() {
+            for e in std::fs::read_dir(&p).ok()? {
+                let e = e.ok()?;
+                stack.push((e.path(), e.metadata().ok()?));
+            }
+            entries.push((rel, true, 0, None));
+        } else {
+            entries.push((rel, false, m.len(), m.modified().ok()));
+        }
+    }
+    entries.sort();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    entries.hash(&mut h);
+    Some(h.finish())
+}
+
+/// Records what leaf made, so Ctrl+Z moves it to the Trash. Reads the items (call it off the UI thread). With nothing that can be
+/// stamped the record says it cannot be undone.
+pub fn push_made(what: &'static str, items: Vec<PathBuf>) {
+    let items: Vec<(PathBuf, u64)> = items.into_iter().filter_map(|p| stamp(&p).map(|s| (p, s))).collect();
+    if items.is_empty() {
+        push_final(what);
+    } else {
+        push(UndoOp::Made { what, items });
+    }
+}
+
+/// The made items still as they were, and the names of those changed since (gone ones are neither).
+fn split_made(items: &[(PathBuf, u64)]) -> (Vec<PathBuf>, Vec<String>) {
+    let (mut same, mut changed) = (Vec::new(), Vec::new());
+    for (p, was) in items {
+        if p.symlink_metadata().is_err() {
+            continue;
+        }
+        if stamp(p) == Some(*was) {
+            same.push(p.clone());
+        } else {
+            changed.push(rf_core::history::display_name(p));
+        }
+    }
+    (same, changed)
+}
+
+fn unmake(what: &'static str, items: Vec<(PathBuf, u64)>, cx: &mut App) {
+    let unchanged = Arc::new(Mutex::new(Vec::new()));
+    let out = unchanged.clone();
+    crate::status_center::start_with(
+        cx,
+        format!("{}: {what}", t!("Undo")),
+        move |_| {
+            let (same, changed) = split_made(&items);
+            *out.lock().unwrap() = same;
+            anyhow::ensure!(changed.is_empty(), "{} {}", t!("Changed since, so left where it is:"), changed.join(", "));
+            Ok(true)
+        },
+        Some(Box::new(move |_, cx| {
+            let paths = std::mem::take(&mut *unchanged.lock().unwrap());
+            if !paths.is_empty() {
+                crate::status_center::delete_ex(cx, paths, false, false);
+            }
+        })),
+    );
+}
+
+fn server(v: &VPath) -> anyhow::Result<std::sync::Arc<dyn Fs>> {
+    leaf_vfs::fs_for(v.scheme()).map_err(|e| anyhow::anyhow!("{}", crate::i18n::td(&e.to_string())))
+}
+
+fn fs_error(e: FsError) -> anyhow::Error {
+    match e {
+        FsError::Exists => anyhow::anyhow!(t!("An item with this name already exists. Try another name.")),
+        e => anyhow::anyhow!("{}", crate::i18n::td(&e.to_string())),
+    }
+}
+
+/// Renames on a server, never over something that is there.
+pub(super) fn rename_remote(from: VPath, to: VPath, cx: &mut App) {
+    let title = format!("{} {} → {}", t!("Renaming"), from.name(), to.name());
+    crate::status_center::start(cx, title, move |_| {
+        server(&from)?.rename(&from, &to, false).map_err(fs_error)?;
+        Ok(true)
+    });
+}
+
+/// Removes an item leaf made on a server, only while it is still empty.
+fn remove_new(fs: &dyn Fs, path: &VPath, folder: bool) -> anyhow::Result<()> {
+    let empty = if folder {
+        fs.list(path, 1, &|| false, &mut |_| {}).map_err(fs_error)? == 0
+    } else {
+        fs.stat(path).map_err(fs_error)?.size == 0
+    };
+    anyhow::ensure!(empty, "{}: {}", path.name(), t!("it is no longer empty, so it is left where it is"));
+    fs.remove(path, false).map_err(fs_error)
+}
+
+/// Undoes the records of this file; any other record comes back for [`super::undo_op`].
+pub(super) fn undo(op: UndoOp, cx: &mut App) -> Option<UndoOp> {
+    match op {
+        // (asked about before it gets here)
+        UndoOp::Final { .. } => {}
+        UndoOp::Gathered { folder, pairs } => {
+            REDO.lock().push(UndoOp::Gathered { folder: folder.clone(), pairs: pairs.clone() });
+            let title = format!("{}: {}", t!("Undo"), t!("New folder with selection"));
+            let back: Vec<(PathBuf, PathBuf)> = pairs.iter().map(|(a, b)| (b.clone(), a.clone())).collect();
+            crate::status_center::start_with(cx, title, move |t| ungather(&folder, &pairs, &t), Some(Box::new(move |ok, cx| {
+                if ok {
+                    crate::tags::follow(cx, &back);
+                }
+            })));
+        }
+        UndoOp::Made { what, items } => unmake(what, items, cx),
+        UndoOp::RemoteRenamed { from, to } => {
+            REDO.lock().push(UndoOp::RemoteRenamed { from: from.clone(), to: to.clone() });
+            rename_remote(to, from, cx);
+        }
+        UndoOp::RemoteCreated { path, folder } => {
+            let title = format!("{}: {} {}", t!("Undo"), t!("Create"), path.name());
+            crate::status_center::start(cx, title, move |_| {
+                remove_new(&*server(&path)?, &path, folder)?;
+                Ok(true)
+            });
+        }
+        other => return Some(other),
+    }
+    None
+}
+
+pub(super) fn redo_gathered(folder: PathBuf, pairs: Vec<(PathBuf, PathBuf)>, cx: &mut App) {
+    let title = format!("{}: {}", t!("Redo"), t!("New folder with selection"));
+    let moved = pairs.clone();
+    crate::status_center::start_with(cx, title, move |t| regather(&folder, &pairs, &t), Some(Box::new(move |ok, cx| {
+        if ok {
+            crate::tags::follow(cx, &moved);
+        }
+    })));
+}
+
+#[cfg(test)]
+mod tests {
+    // (not `use super::*`: the toolkit's glob brings an attribute named `test` that shadows the real one)
+    use super::{Arc, PathBuf, Tracker, Transfer, UndoOp, gather_in, pop_next, remove_new, split_made, stamp, ungather};
+    use leaf_vfs::LocalFs;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rf-undo-more-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn tracker() -> Arc<Tracker> {
+        Tracker::new(Box::new(|_, _, _| {}), Arc::new(std::sync::atomic::AtomicBool::new(false)))
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_undone_leaves_the_older_one_for_the_next_time() {
+        let rename = UndoOp::Renamed { from: "a".into(), to: "b".into() };
+        let mut stack = vec![rename, UndoOp::Final { what: "Extract" }];
+        let (top, older) = pop_next(&mut stack).unwrap();
+        assert!(matches!(top, UndoOp::Final { what: "Extract" }));
+        assert_eq!(older.as_deref(), Some("Rename"));
+        assert!(matches!(pop_next(&mut stack), Some((UndoOp::Renamed { .. }, None))));
+        assert!(pop_next(&mut stack).is_none());
+    }
+
+    #[test]
+    fn new_folder_with_selection_is_one_step_and_goes_away_again() {
+        let dir = temp("gather");
+        let folder = dir.join("New folder");
+        std::fs::write(dir.join("a.txt"), b"a").unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub").join("b.txt"), b"b").unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let pairs = vec![(dir.join("a.txt"), folder.join("a.txt")), (dir.join("sub"), folder.join("sub"))];
+        for (from, to) in &pairs {
+            std::fs::rename(from, to).unwrap();
+        }
+        let mut stack = vec![UndoOp::Created { path: folder.clone() }, UndoOp::Transferred { kind: Transfer::Move, pairs }];
+        gather_in(&mut stack, &folder);
+        let [UndoOp::Gathered { folder: made, pairs }] = stack.as_slice() else { panic!("{stack:?}") };
+        assert!(ungather(made, pairs, &tracker()).unwrap());
+        assert!(dir.join("a.txt").is_file() && dir.join("sub").join("b.txt").is_file());
+        assert!(!folder.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_changed_since_it_was_made_is_not_taken_back() {
+        let dir = temp("made");
+        let (kept, touched) = (dir.join("kept"), dir.join("touched"));
+        for d in [&kept, &touched] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("x"), b"x").unwrap();
+        }
+        let items = vec![(kept.clone(), stamp(&kept).unwrap()), (touched.clone(), stamp(&touched).unwrap()), (dir.join("gone"), 0)];
+        std::fs::write(touched.join("new"), b"n").unwrap();
+        assert_eq!(split_made(&items), (vec![kept], vec!["touched".to_string()]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_item_on_a_server_is_removed_only_while_empty() {
+        let dir = temp("remote");
+        std::fs::create_dir(dir.join("empty")).unwrap();
+        std::fs::create_dir(dir.join("full")).unwrap();
+        std::fs::write(dir.join("full").join("x"), b"x").unwrap();
+        std::fs::write(dir.join("written"), b"x").unwrap();
+        let at = |name: &str| LocalFs::address(&dir.join(name));
+        remove_new(&LocalFs, &at("empty"), true).unwrap();
+        assert!(remove_new(&LocalFs, &at("full"), true).is_err());
+        assert!(remove_new(&LocalFs, &at("written"), false).is_err());
+        assert!(!dir.join("empty").exists() && dir.join("full").join("x").exists() && dir.join("written").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
