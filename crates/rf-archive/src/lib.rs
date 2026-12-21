@@ -933,7 +933,7 @@ impl<'a> Extractor<'a> {
         }
         let wanted = self.dest.join(rel);
         // this member is left out (and read past, as above) when its own name is the trouble
-        let mut leave_out = |stats: &mut ExtractStats, r: &mut dyn Read| -> Result<()> {
+        let leave_out = |stats: &mut ExtractStats, r: &mut dyn Read| -> Result<()> {
             stats.rejected.push(display.to_string());
             io::copy(r, &mut io::sink()).with_context(|| format!("Couldn't read the archive entry: {display}"))?;
             Ok(())

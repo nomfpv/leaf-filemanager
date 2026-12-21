@@ -763,7 +763,7 @@ fn tar_copy<W: Write, R: Read>(
         };
         let mut h = e.header().clone();
         if link {
-            let Some(mut to) = e.link_bytes().map(|l| l.into_owned()) else {
+            let Some(mut to) = e.link_name_bytes().map(|l| l.into_owned()) else {
                 bail!("{name} is a link without a target; editing would drop it, so nothing was changed");
             };
             if t.is_hard_link() {
