@@ -649,12 +649,12 @@ pub fn list_with(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
                 let e = e.context("Couldn't read a tar entry")?;
                 let h = e.header();
                 let t = h.entry_type();
-                if !(t.is_file() || t.is_dir() || t.is_contiguous()) {
+                if !(t.is_file() || t.is_dir() || t.is_contiguous() || t.is_gnu_sparse()) {
                     continue;
                 }
                 out.push(ArchiveEntry {
                     path: String::from_utf8_lossy(&e.path_bytes()).into_owned(),
-                    size: if t.is_dir() { 0 } else { h.size().unwrap_or(0) },
+                    size: if t.is_dir() { 0 } else { e.size() },
                     packed: 0,
                     is_dir: t.is_dir(),
                     modified_ms: h.mtime().ok().and_then(tar_mtime).map_or(0, mtime_ms),
@@ -1130,9 +1130,10 @@ fn extract_tar(
                 if let Some(rel) = sanitize(&name)? {
                     ex.dir(&rel, &name)?;
                 }
-            } else if t.is_file() || t.is_contiguous() {
+            } else if t.is_file() || t.is_contiguous() || t.is_gnu_sparse() {
                 let Some(rel) = sanitize(&name)? else { continue };
-                let size = e.header().size().unwrap_or(u64::MAX);
+                // (the size the file has: a sparse or a pax-sized member stores a different one in its header)
+                let size = e.size();
                 if !ex.only.wants(&rel) {
                     // not selected: the tar reader skips its data
                     continue;
