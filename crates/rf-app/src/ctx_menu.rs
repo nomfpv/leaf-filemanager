@@ -540,7 +540,7 @@ impl FolderView {
         let target = MenuContext::target_of(items.len(), single_dir);
         let ctx_dir = if single_dir { items[0].clone() } else { dir.to_path_buf() };
         let own = crate::custom_actions::menu_section(&self.selection_with_kind(), dir, false, cx);
-        let in_archive = items.iter().any(|p| crate::archive_view::split(p).is_some() && !p.exists());
+        let in_archive = crate::nav_touch::any_inside_archive(&crate::nav_touch::RealDisk, items);
         let prefs = cx.global::<crate::settings::Settings>();
         let image = items.len() == 1 && leaf_sys::fileactions::is_image(&items[0]);
         let ctx = MenuContext {
@@ -548,7 +548,7 @@ impl FolderView {
             count: items.len(),
             single_dir,
             // one archive that opens like a folder: it can open in a new tab or window too (Discord, 2026-11-20)
-            single_archive: items.len() == 1 && !single_dir && prefs.browse_archives && items[0].exists() && crate::archive_view::is_browsable(&items[0]),
+            single_archive: items.len() == 1 && !single_dir && prefs.browse_archives && !in_archive && crate::archive_view::is_browsable(&items[0]),
             has_files: !self.selected_is_single_dir() || items.len() > 1,
             in_archive,
             in_search: self.is_search(),
@@ -561,7 +561,7 @@ impl FolderView {
             archive_path: crate::archive_view::split(&ctx_dir).is_some(),
             ftp: crate::remote::is_address_path(&ctx_dir),
             organizer: false,
-            rotatable: !items.is_empty() && items.iter().all(|p| leaf_sys::rotate::can_rotate(p) && crate::archive_view::split(p).is_none()),
+            rotatable: !items.is_empty() && !in_archive && items.iter().all(|p| leaf_sys::rotate::can_rotate(p)),
             image,
             runnable: items.len() == 1 && !image && leaf_sys::fileactions::is_runnable(&items[0]),
             fonts: !items.is_empty() && items.iter().all(|p| leaf_sys::fileactions::is_font(p)),
@@ -1246,7 +1246,8 @@ fn send_to_fits(items: &[PathBuf], cx: &App) -> bool {
 fn send_to_fits_files(items: &[PathBuf]) -> bool {
     let Some(parent) = items.first().and_then(|p| p.parent()) else { return false };
     !crate::remote::is_address_path(parent)
-        && items.iter().all(|p| p.parent() == Some(parent) && !(crate::archive_view::split(p).is_some() && !p.exists()))
+        && items.iter().all(|p| p.parent() == Some(parent))
+        && !crate::nav_touch::any_inside_archive(&crate::nav_touch::RealDisk, items)
 }
 
 /// The "Send to" submenu: the SendTo folder's entries, then the removable and network drives, as Explorer's menu has them. A click

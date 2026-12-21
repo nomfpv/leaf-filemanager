@@ -1083,7 +1083,7 @@ impl FolderView {
         // Members of an archive: Windows' own ZIP folder would hand them over as virtual files, which our windows (and many programs)
         // cannot take, so a drop on the sidebar did nothing. Up to a size they are extracted first and dragged as real files, as WinRAR
         // and 7-Zip do; dropping them anywhere then copies them there.
-        if items.iter().any(|p| crate::archive_view::split(p).is_some() && !p.exists()) {
+        if crate::nav_touch::any_inside_archive(&crate::nav_touch::RealDisk, &items) {
             let bytes: u64 = self.selected.iter().filter_map(|&i| self.entries.get(i as usize)).map(|e| e.size).sum();
             if bytes <= DRAG_EXTRACT_MAX {
                 drag_archive_items_out(items);
