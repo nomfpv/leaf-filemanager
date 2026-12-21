@@ -864,6 +864,8 @@ fn download_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
     };
 
     let (mut base_bytes, mut base_files) = (0u64, 0u64);
+    let mut taken = std::collections::HashSet::new();
+    let mut left_out = 0usize;
     for (i, (v, is_dir)) in items.iter().enumerate() {
         let answer = answers.get(at[i]).copied();
         if answer == Some(Resolve::Skip) {
@@ -905,6 +907,8 @@ fn download_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
             }
         };
         let mut c = Copy::new(&*fs, &LocalFs, &stop, &mut on_progress, &mut on_conflict);
+        // (Windows takes `a.txt` and `A.txt` for one file)
+        c.taken = cfg!(windows).then_some(&mut taken);
         c.on_written = Some(&mut mark);
         let r = c.run(v, &LocalFs::address(&target));
         match r {

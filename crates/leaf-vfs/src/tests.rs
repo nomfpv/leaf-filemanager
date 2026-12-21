@@ -402,3 +402,21 @@ fn address_child_takes_server_names_and_stays_inside() {
         assert!(names::address_child(&d, bad).is_err(), "{bad:?}");
     }
 }
+
+/// REM-20: on a target that ignores case, `a.txt` and `A.txt` of one folder both arrive, also with "Replace".
+#[test]
+fn copy_keeps_both_names_that_differ_only_in_case() {
+    let src = MemFs::new();
+    let root = VPath::parse("mem://s/d").unwrap();
+    src.put_file(&root.join("a.txt"), b"small".to_vec(), 0);
+    src.put_file(&root.join("A.txt"), b"big".to_vec(), 0);
+    let dest = TempDir::new("case");
+    let to = LocalFs::address(&dest.0).join("d");
+    let mut progress = |_: &crate::copy::Progress| {};
+    let mut conflict = |_: &VPath, _: &Meta| Conflict::Replace;
+    let mut taken = std::collections::HashSet::new();
+    let mut c = Copy::new(&src, &LocalFs, &|| false, &mut progress, &mut conflict);
+    c.taken = Some(&mut taken);
+    c.run(&root, &to).unwrap();
+    assert_eq!(names(&LocalFs, &to).len(), 2);
+}

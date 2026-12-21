@@ -68,6 +68,9 @@ pub struct Copy<'a> {
     pub on_conflict: &'a mut dyn FnMut(&VPath, &Meta) -> Conflict,
     /// Called with the part file once its bytes are written, before it gets its name (the app marks downloads there).
     pub on_written: Option<&'a mut dyn FnMut(&VPath)>,
+    /// For a target that takes `a` and `A` for one name: what this job has written so far (the caller keeps it across its
+    /// runs). Such a second name never replaces or merges into the first one; it is kept beside it.
+    pub taken: Option<&'a mut std::collections::HashSet<String>>,
     report: CopyReport,
     depth: usize,
 }
@@ -108,7 +111,7 @@ impl<'a> Copy<'a> {
         on_progress: &'a mut dyn FnMut(&Progress),
         on_conflict: &'a mut dyn FnMut(&VPath, &Meta) -> Conflict,
     ) -> Copy<'a> {
-        Copy { from_fs, to_fs, opts: CopyOpts::default(), cancelled, on_progress, on_conflict, on_written: None, report: CopyReport::default(), depth: 0 }
+        Copy { from_fs, to_fs, opts: CopyOpts::default(), cancelled, on_progress, on_conflict, on_written: None, taken: None, report: CopyReport::default(), depth: 0 }
     }
 
     /// Copies `from` (a file or a folder) to `to` (the new item's own path, not the folder it goes into). A folder that is
@@ -120,6 +123,16 @@ impl<'a> Copy<'a> {
         let m = self.from_fs.stat(from)?;
         self.item(from, &m, to)?;
         Ok(self.report)
+    }
+
+    fn is_taken(&self, to: &VPath) -> bool {
+        self.taken.as_ref().is_some_and(|t| t.contains(&to.path().to_lowercase()))
+    }
+
+    fn take(&mut self, to: &VPath) {
+        if let Some(t) = self.taken.as_mut() {
+            t.insert(to.path().to_lowercase());
+        }
     }
 
     fn item(&mut self, from: &VPath, m: &Meta, to: &VPath) -> Result<(), FsError> {
@@ -150,6 +163,11 @@ impl<'a> Copy<'a> {
 
     fn dir_in(&mut self, from: &VPath, m: &Meta, to: &VPath) -> Result<(), FsError> {
         let to = match self.to_fs.stat(to) {
+            Ok(_) if self.is_taken(to) => {
+                let free = self.free_name(to)?;
+                self.to_fs.mkdir(&free)?;
+                free
+            }
             Ok(t) if t.is_dir() => to.clone(),
             Ok(t) => match (self.on_conflict)(to, &t) {
                 Conflict::Cancel => return Err(FsError::Cancelled),
@@ -170,6 +188,7 @@ impl<'a> Copy<'a> {
             }
             Err(e) => return Err(e),
         };
+        self.take(&to);
         self.report.dirs += 1;
         let mut children = Vec::new();
         self.from_fs.list(from, 1024, self.cancelled, &mut |b| children.extend(b))?;
@@ -195,6 +214,7 @@ impl<'a> Copy<'a> {
         // the permissions of a file that is replaced: the new version gets the same ones
         let mut old_mode = None;
         let (target, replace) = match self.to_fs.stat(to) {
+            Ok(_) if self.is_taken(to) => (self.free_name(to)?, false),
             Ok(t) => match (self.on_conflict)(to, &t) {
                 Conflict::Cancel => return Err(FsError::Cancelled),
                 Conflict::Skip => {
@@ -246,6 +266,7 @@ impl<'a> Copy<'a> {
             let _ = self.to_fs.remove(&part, false);
             return Err(e);
         }
+        self.take(&target);
         self.report.files += 1;
         Ok(())
     }
