@@ -63,52 +63,69 @@ fn gather_in(stack: &mut Vec<UndoOp>, folder: &Path) {
 
 /// Renames within a drive; to another drive through the system's move (the item may then keep its name from the folder).
 fn move_back(from: &Path, to: &Path, t: &Arc<Tracker>) -> anyhow::Result<()> {
-    anyhow::ensure!(to.symlink_metadata().is_err(), "{}: {}", to.display(), t!("something else has this name now"));
+    // (verbatim for the std calls: "a." must not be taken for "a" beside it)
+    let (real_from, real_to) = (fileops::verbatim(from), fileops::verbatim(to));
+    anyhow::ensure!(real_to.symlink_metadata().is_err(), "{}: {}", to.display(), t!("something else has this name now"));
     let parent = to.parent().ok_or_else(|| anyhow::anyhow!("{}", to.display()))?;
-    std::fs::create_dir_all(parent)?;
-    if std::fs::rename(from, to).is_err() {
+    std::fs::create_dir_all(fileops::verbatim(parent))?;
+    if std::fs::rename(&real_from, &real_to).is_err() {
         anyhow::ensure!(fileops::transfer_tracked(Transfer::Move, &[from.to_path_buf()], parent, t.clone())?, "{}", from.display());
         if let Some(name) = from.file_name().filter(|n| Some(*n) != to.file_name()) {
-            std::fs::rename(parent.join(name), to)?;
+            std::fs::rename(fileops::verbatim(&parent.join(name)), &real_to)?;
         }
     }
     Ok(())
 }
 
-/// Undo of "New folder with selection": the items go back, then the folder goes if nothing else is in it.
-fn ungather(folder: &Path, pairs: &[(PathBuf, PathBuf)], t: &Arc<Tracker>) -> anyhow::Result<bool> {
-    let mut failed = Vec::new();
-    for (src, dst) in pairs.iter().rev() {
-        if let Err(e) = move_back(dst, src, t) {
-            failed.push(format!("{}: {e}", rf_core::history::display_name(dst)));
-        }
-    }
-    remove_empty(folder);
-    anyhow::ensure!(failed.is_empty(), "{} {}", t!("files could not be moved back"), failed.join("; "));
-    Ok(true)
+/// The pairs of a half done step: those that went through and those that did not.
+#[derive(Default)]
+struct Moved {
+    done: Vec<(PathBuf, PathBuf)>,
+    stayed: Vec<(PathBuf, PathBuf)>,
+    errors: Vec<String>,
 }
 
-/// Removes `dir` and the folders in it as far as they are empty (`remove_dir` removes nothing else).
-fn remove_empty(dir: &Path) {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for e in entries.flatten() {
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
-                remove_empty(&e.path());
+/// Undo of "New folder with selection": the items go back, then the folder goes if it is empty. What could not go back stays in it.
+fn ungather(folder: &Path, pairs: &[(PathBuf, PathBuf)], t: &Arc<Tracker>) -> Moved {
+    let mut out = Moved::default();
+    for (src, dst) in pairs.iter().rev() {
+        match move_back(dst, src, t) {
+            Ok(()) => out.done.push((src.clone(), dst.clone())),
+            Err(e) => {
+                out.errors.push(format!("{}: {e}", rf_core::history::display_name(dst)));
+                out.stayed.push((src.clone(), dst.clone()));
             }
         }
     }
-    let _ = std::fs::remove_dir(dir);
+    // only the folder leaf made, and only while nothing is in it (`remove_dir` removes nothing else): what was put into it
+    // since, empty folders too, is the user's
+    if out.stayed.is_empty() && std::fs::remove_dir(fileops::verbatim(folder)).is_err() && fileops::verbatim(folder).is_dir() {
+        out.errors.push(format!("{}: {}", rf_core::history::display_name(folder), t!("it is no longer empty, so it is left where it is")));
+    }
+    out
 }
 
-fn regather(folder: &Path, pairs: &[(PathBuf, PathBuf)], t: &Arc<Tracker>) -> anyhow::Result<bool> {
-    std::fs::create_dir(folder)?;
-    let mut failed = Vec::new();
+fn regather(folder: &Path, pairs: &[(PathBuf, PathBuf)], t: &Arc<Tracker>) -> anyhow::Result<Moved> {
+    // (there already after an undo that left something in it)
+    if !fileops::verbatim(folder).is_dir() {
+        std::fs::create_dir(fileops::verbatim(folder))?;
+    }
+    let mut out = Moved::default();
     for (src, dst) in pairs {
-        if let Err(e) = move_back(src, dst, t) {
-            failed.push(format!("{}: {e}", rf_core::history::display_name(src)));
+        match move_back(src, dst, t) {
+            Ok(()) => out.done.push((src.clone(), dst.clone())),
+            Err(e) => {
+                out.errors.push(format!("{}: {e}", rf_core::history::display_name(src)));
+                out.stayed.push((src.clone(), dst.clone()));
+            }
         }
     }
-    anyhow::ensure!(failed.is_empty(), "{} {}", t!("files could not be moved"), failed.join("; "));
+    Ok(out)
+}
+
+/// The job's end for a step that may be half done: an error names what did not move.
+fn ended(out: &Moved, what: &'static str) -> anyhow::Result<bool> {
+    anyhow::ensure!(out.errors.is_empty(), "{what} {}", out.errors.join("; "));
     Ok(true)
 }
 
@@ -220,14 +237,8 @@ pub(super) fn undo(op: UndoOp, cx: &mut App) -> Option<UndoOp> {
         // (asked about before it gets here)
         UndoOp::Final { .. } => {}
         UndoOp::Gathered { folder, pairs } => {
-            REDO.lock().push(UndoOp::Gathered { folder: folder.clone(), pairs: pairs.clone() });
             let title = format!("{}: {}", t!("Undo"), t!("New folder with selection"));
-            let back: Vec<(PathBuf, PathBuf)> = pairs.iter().map(|(a, b)| (b.clone(), a.clone())).collect();
-            crate::status_center::start_with(cx, title, move |t| ungather(&folder, &pairs, &t), Some(Box::new(move |ok, cx| {
-                if ok {
-                    crate::tags::follow(cx, &back);
-                }
-            })));
+            step(title, t!("files could not be moved back"), folder, cx, move |folder, t| Ok(ungather(folder, &pairs, t)), true);
         }
         UndoOp::Made { what, items } => unmake(what, items, cx),
         UndoOp::RemoteRenamed { from, to } => {
@@ -248,18 +259,51 @@ pub(super) fn undo(op: UndoOp, cx: &mut App) -> Option<UndoOp> {
 
 pub(super) fn redo_gathered(folder: PathBuf, pairs: Vec<(PathBuf, PathBuf)>, cx: &mut App) {
     let title = format!("{}: {}", t!("Redo"), t!("New folder with selection"));
-    let moved = pairs.clone();
-    crate::status_center::start_with(cx, title, move |t| regather(&folder, &pairs, &t), Some(Box::new(move |ok, cx| {
-        if ok {
-            crate::tags::follow(cx, &moved);
-        }
-    })));
+    step(title, t!("files could not be moved"), folder, cx, move |folder, t| regather(folder, &pairs, t), false);
+}
+
+/// Runs an undo (`undo`) or redo of "New folder with selection" as a job. What moved goes onto the other stack, what stayed
+/// back onto this one, so a half done step can be tried again.
+fn step(
+    title: String,
+    failed: &'static str,
+    folder: PathBuf,
+    cx: &mut App,
+    work: impl FnOnce(&Path, &Arc<Tracker>) -> anyhow::Result<Moved> + Send + 'static,
+    undo: bool,
+) {
+    let out = Arc::new(Mutex::new(Moved::default()));
+    let filled = out.clone();
+    let dir = folder.clone();
+    crate::status_center::start_with(
+        cx,
+        title,
+        move |t| {
+            let moved = work(&dir, &t)?;
+            let r = ended(&moved, failed);
+            *filled.lock().unwrap() = moved;
+            r
+        },
+        Some(Box::new(move |_, cx| {
+            let Moved { done, stayed, .. } = std::mem::take(&mut *out.lock().unwrap());
+            let (mine, other) = if undo { (&STACK, &REDO) } else { (&REDO, &STACK) };
+            if !stayed.is_empty() {
+                mine.lock().push(UndoOp::Gathered { folder: folder.clone(), pairs: stayed });
+            }
+            if done.is_empty() {
+                return;
+            }
+            let follow: Vec<(PathBuf, PathBuf)> = if undo { done.iter().map(|(a, b)| (b.clone(), a.clone())).collect() } else { done.clone() };
+            other.lock().push(UndoOp::Gathered { folder, pairs: done });
+            crate::tags::follow(cx, &follow);
+        })),
+    );
 }
 
 #[cfg(test)]
 mod tests {
     // (not `use super::*`: the toolkit's glob brings an attribute named `test` that shadows the real one)
-    use super::{Arc, PathBuf, Tracker, Transfer, UndoOp, gather_in, pop_next, remove_new, split_made, stamp, ungather};
+    use super::{Arc, PathBuf, Tracker, Transfer, UndoOp, gather_in, pop_next, regather, remove_new, split_made, stamp, ungather};
     use leaf_vfs::LocalFs;
 
     fn temp(name: &str) -> PathBuf {
@@ -299,9 +343,36 @@ mod tests {
         let mut stack = vec![UndoOp::Created { path: folder.clone() }, UndoOp::Transferred { kind: Transfer::Move, pairs }];
         gather_in(&mut stack, &folder);
         let [UndoOp::Gathered { folder: made, pairs }] = stack.as_slice() else { panic!("{stack:?}") };
-        assert!(ungather(made, pairs, &tracker()).unwrap());
+        let undone = ungather(made, pairs, &tracker());
+        assert!(undone.errors.is_empty() && undone.stayed.is_empty() && undone.done.len() == 2);
         assert!(dir.join("a.txt").is_file() && dir.join("sub").join("b.txt").is_file());
         assert!(!folder.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_half_undone_new_folder_keeps_what_stayed_and_what_the_user_put_in_it() {
+        let dir = temp("half");
+        let folder = dir.join("New folder");
+        std::fs::create_dir(&folder).unwrap();
+        let pairs = vec![(dir.join("a"), folder.join("a")), (dir.join("b"), folder.join("b"))];
+        std::fs::write(folder.join("a"), b"a").unwrap();
+        std::fs::write(folder.join("b"), b"b").unwrap();
+        // something else has this name by now
+        std::fs::write(dir.join("b"), b"new").unwrap();
+        let undone = ungather(&folder, &pairs, &tracker());
+        assert_eq!((undone.done.len(), undone.stayed.len()), (1, 1));
+        assert!(folder.join("b").is_file() && dir.join("a").is_file());
+        assert_eq!(std::fs::read(dir.join("b")).unwrap(), b"new");
+        // an empty folder the user made in it since is not removed, and neither is the folder around it
+        std::fs::remove_file(dir.join("b")).unwrap();
+        std::fs::create_dir(folder.join("mine")).unwrap();
+        let undone = ungather(&folder, &undone.stayed, &tracker());
+        assert_eq!((undone.done.len(), undone.errors.len()), (1, 1));
+        assert!(folder.join("mine").is_dir() && dir.join("b").is_file());
+        // redo puts the items back into the folder that was left
+        let redone = regather(&folder, &pairs, &tracker()).unwrap();
+        assert_eq!(redone.done.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
