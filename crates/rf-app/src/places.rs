@@ -408,9 +408,23 @@ pub fn pins_follow(cx: &mut App, from: &std::path::Path, to: Option<&std::path::
     }
 }
 
+/// Which of `pins` went with a delete of `deleted`: those on or inside a deleted item that are `gone` now.
+fn pins_gone(pins: &[std::path::PathBuf], deleted: &[std::path::PathBuf], gone: impl Fn(&std::path::Path) -> bool) -> Vec<std::path::PathBuf> {
+    pins.iter().filter(|p| deleted.iter().any(|d| p.starts_with(d)) && gone(p)).cloned().collect()
+}
+
+/// After a delete of `deleted`, however it ended: the pins of what is really gone leave the sidebar. A folder that is still there
+/// (in use, cancelled) keeps its pin.
+pub fn pins_follow_deleted(cx: &mut App, deleted: &[std::path::PathBuf]) {
+    let Some(list) = cx.global::<crate::settings::Settings>().pinned.clone() else { return };
+    for p in pins_gone(&list, deleted, |p| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)) {
+        pins_follow(cx, &p, None);
+    }
+}
+
 #[cfg(test)]
 mod pins_follow_tests {
-    use super::pins_after;
+    use super::{pins_after, pins_gone};
     use std::path::{Path, PathBuf};
 
     #[test]
