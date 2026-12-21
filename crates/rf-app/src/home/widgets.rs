@@ -28,6 +28,14 @@ fn card(id: ElementId, p: &Palette) -> Stateful<Div> {
         .hover(|s| s.bg(p.tile_hover))
 }
 
+/// The right press on a tile: asks the window for the menu of what it shows.
+fn menu_of(path: std::path::PathBuf, is_dir: bool, cx: &mut Context<FolderView>) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static + use<> {
+    cx.listener(move |_, _: &MouseDownEvent, _, cx| {
+        cx.stop_propagation();
+        cx.emit(FolderEvent::HomeMenu(path.clone(), is_dir));
+    })
+}
+
 pub fn pinned(v: &mut FolderView, w: &WidgetCx, cx: &mut Context<FolderView>) -> Option<AnyElement> {
     let pinned = v.places.read(cx).pinned.clone();
     if pinned.is_empty() {
@@ -41,6 +49,7 @@ pub fn pinned(v: &mut FolderView, w: &WidgetCx, cx: &mut Context<FolderView>) ->
             card(("pin", i).into(), p)
                 .child(Icon::new(f.icon).size(px(28.)).text_color(p.accent))
                 .child(div().text_sm().overflow_hidden().text_ellipsis().whitespace_nowrap().child(crate::i18n::td(&f.title)))
+                .on_mouse_down(MouseButton::Right, menu_of(f.path.clone(), true, cx))
                 .on_click(cx.listener(move |this, _, _, cx| this.navigate(Location::Path(path.clone()), cx))),
         );
     }
@@ -403,6 +412,7 @@ pub fn drives(v: &mut FolderView, w: &WidgetCx, cx: &mut Context<FolderView>) ->
                                 .child(Icon::new(L::ChartPie).size(px(16.)).text_color(p.text_secondary)),
                         ),
                 )
+                .on_mouse_down(MouseButton::Right, menu_of(d.root.clone(), true, cx))
                 .on_click(cx.listener(move |this, _, _, cx| this.navigate(Location::Path(root.clone()), cx))),
         );
     }
@@ -532,6 +542,7 @@ pub fn recent(v: &mut FolderView, w: &WidgetCx, cx: &mut Context<FolderView>) ->
                     }
                 })
                 .child(div().w(px(130.)).flex_shrink_0().text_color(p.text_secondary).child(format::datetime(r.used_ms)))
+                .on_mouse_down(MouseButton::Right, menu_of(target.clone(), is_dir, cx))
                 // dragged out like a row of the list (the owner: "son kullanılanlarda ... drag drop ta olmuyor")
                 .on_mouse_down(MouseButton::Left, {
                     let target = target.clone();

@@ -1352,6 +1352,9 @@ impl Workspace {
                 });
             }
             FolderEvent::BulkRename(paths) => this.open_bulk_rename(paths.clone(), window, cx),
+            // a folder or drive has the sidebar's menu; a recent file a short one of its own
+            FolderEvent::HomeMenu(path, true) => this.sidebar_menu(path.clone(), window, cx),
+            FolderEvent::HomeMenu(path, false) => this.home_file_menu(path.clone(), window, cx),
             FolderEvent::AddToShelf(paths) => {
                 let paths = paths.clone();
                 this.shelf.update(cx, |s, cx| {
@@ -3273,6 +3276,36 @@ impl Workspace {
         let menu = crate::fluent_menu::show(menu_data, at, window, cx);
         let view = self.active_tab().downgrade();
         crate::ctx_menu::load_shell_more(menu.downgrade(), leaf_sys::ctxmenu::ShellTarget::One(path), view, cx);
+    }
+
+    /// The menu of a recent file on the Home page.
+    fn home_file_menu(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::fluent_menu::{Item, Menu, MenuIcon};
+        let me = cx.entity().downgrade();
+        let open = path.clone();
+        let locate = path.clone();
+        let copy = path.clone();
+        let properties = path.clone();
+        let items = vec![
+            Item::action(t!("Open"), MenuIcon::Lucide(L::ExternalLink), move |_, cx| crate::folder_view::open_in_background(open.clone(), cx)),
+            Item::action(t!("Open file location"), MenuIcon::Lucide(L::FolderOpen), {
+                let me = me.clone();
+                move |window: &mut Window, cx: &mut App| {
+                    let (Some(dir), Some(name)) = (locate.parent(), locate.file_name()) else { return };
+                    let (dir, name) = (dir.to_path_buf(), name.to_string_lossy().into_owned());
+                    let _ = me.update(cx, |ws, cx| {
+                        ws.navigate(Location::Path(dir), window, cx);
+                        ws.with_tab(cx, |v, cx| v.select_when_listed(vec![name], cx));
+                    });
+                }
+            }),
+            Item::action(t!("Copy path"), MenuIcon::Lucide(L::ClipboardCopy), move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.display().to_string()))),
+            Item::action(t!("Properties"), MenuIcon::Lucide(L::Wrench), move |_, cx| {
+                let p = properties.clone();
+                let _ = me.update(cx, |ws, cx| crate::properties_view::open(vec![p], ws.images.clone(), cx));
+            }),
+        ];
+        crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
     }
 
     /// Renames a folder of the sidebar or the folder tree (its menu's Rename, issue 53): asks the new name, renames it off the

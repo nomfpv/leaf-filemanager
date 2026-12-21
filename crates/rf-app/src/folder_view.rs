@@ -253,6 +253,8 @@ struct Marquee {
 pub enum FolderEvent {
     OpenInNewTab(Location),
     BulkRename(Vec<PathBuf>),
+    /// Right-click on a tile or row of the Home page (`true`: a folder or drive).
+    HomeMenu(PathBuf, bool),
     AddToShelf(Vec<PathBuf>),
     /// Dual pane: copy/move the items into the other pane's folder.
     ToOtherPane(leaf_sys::fileops::Transfer, Vec<PathBuf>),
