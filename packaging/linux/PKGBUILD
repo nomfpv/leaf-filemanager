@@ -1,7 +1,7 @@
 # Maintainer: leaf contributors
 # AUR package that builds leaf from the repository's default branch (a -git package: pkgver follows the commits).
 pkgname=leaf-git
-pkgver=0.9.4.r0.g0000000
+pkgver=0.10.0.r0.g0000000
 pkgrel=1
 pkgdesc='A fast, keyboard-friendly dual-pane file manager (GPUI)'
 arch=('x86_64' 'aarch64')
@@ -35,6 +35,10 @@ build() {
   cd "$pkgname"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
+  # no personal paths in the programs (panic messages, C code); flags already set stay, the last matching remap wins
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=home --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo --remap-path-prefix=$srcdir/$pkgname=leaf"
+  export CFLAGS="${CFLAGS:-} -ffile-prefix-map=$HOME=home -ffile-prefix-map=$srcdir/$pkgname=leaf"
+  export CXXFLAGS="${CXXFLAGS:-} -ffile-prefix-map=$HOME=home -ffile-prefix-map=$srcdir/$pkgname=leaf"
   cargo build --release --frozen -p rf-app -p leaf-nmhost -p leaf-helper -p leaf-mcp
 }
 

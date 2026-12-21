@@ -269,7 +269,7 @@ mod tests {
     #[test]
     fn paths_are_ranked_by_folder_and_equal_folders_share_a_rank() {
         let folders = [r"D:\b", r"C:\z", r"C:\a\sub", r"D:\b", r"C:\a", r"C:\z"];
-        // distinct, in order: C: 0, C:\sub 1, C:\z 2, D: 3
+        // distinct, in order: C:\a 0, C:\a\sub 1, C:\z 2, D:\b 3
         assert_eq!(rank_paths(folders), vec![3, 2, 1, 3, 0, 2]);
         assert!(rank_paths(std::iter::empty::<&str>()).is_empty());
     }

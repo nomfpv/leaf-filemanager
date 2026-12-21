@@ -640,6 +640,8 @@ pub struct Settings {
     /// The version whose "What's new" page the user has opened (empty: never); the Settings entry carries a dot until it is the
     /// running version.
     pub whats_new_seen: String,
+    /// The version the "what changed" card was last shown for (`news_popup`); empty: never.
+    pub news_seen: String,
     /// Custom shortcuts: keystroke → action, e.g. `"ctrl-k" = "NewFolder"` (names as in the
     /// command palette's actions; `leaf::` prefix optional). Applied at startup.
     pub keybindings: std::collections::BTreeMap<String, String>,
@@ -1048,6 +1050,7 @@ impl Default for Settings {
             system_icons: false,
             icon_pack: String::new(),
             whats_new_seen: String::new(),
+            news_seen: String::new(),
             keybindings: Default::default(),
             window: None,
             window_display: None,

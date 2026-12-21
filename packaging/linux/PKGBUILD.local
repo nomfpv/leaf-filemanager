@@ -4,7 +4,7 @@
 # The Rust toolchain may come from rustup instead of the rust/cargo packages, so they are not listed as makedepends here;
 # it must be on PATH (rustc new enough for mail-parser 1.0.1).
 pkgname=leaf-git
-pkgver=0.9.4
+pkgver=0.10.0
 pkgrel=1
 pkgdesc='A fast, keyboard-friendly dual-pane file manager (GPUI)'
 arch=('x86_64' 'aarch64')
@@ -36,6 +36,10 @@ prepare() {
 build() {
   cd "$srcdir/leaf"
   export CARGO_TARGET_DIR=target
+  # no personal paths in the programs (panic messages, C code); flags already set stay, the last matching remap wins
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=home --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo --remap-path-prefix=$srcdir/leaf=leaf"
+  export CFLAGS="${CFLAGS:-} -ffile-prefix-map=$HOME=home -ffile-prefix-map=$srcdir/leaf=leaf"
+  export CXXFLAGS="${CXXFLAGS:-} -ffile-prefix-map=$HOME=home -ffile-prefix-map=$srcdir/leaf=leaf"
   cargo build --release --frozen -p rf-app -p leaf-nmhost -p leaf-helper -p leaf-mcp
 }
 

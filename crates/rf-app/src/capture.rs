@@ -286,7 +286,7 @@ pub const BROWSER_PAGES: [(&str, &str); 4] =
 
 /// The folder that holds the loadable extension builds (`chromium` and `firefox` inside): `extension/dist` beside the installed
 /// program, or, running from a source tree (`target/debug`, `target/release`), the one in the repository. `None` when neither has
-/// been built (`extensionuild.ps1` writes it).
+/// been built (`extension\build.ps1` writes it).
 pub fn extension_folder() -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
     exe.ancestors().skip(1).take(4).map(|d| d.join("extension").join("dist")).find(|d| d.join("chromium").join("manifest.json").is_file())

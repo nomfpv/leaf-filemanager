@@ -444,6 +444,12 @@ fn workspace_of(window: AnyWindowHandle, cx: &App) -> Option<Entity<Workspace>> 
     cx.try_global::<OpenWorkspaces>()?.0.iter().find(|(h, _)| h.window_id() == window.window_id())?.1.upgrade()
 }
 
+/// The oldest main window that is still open, with its workspace.
+pub(crate) fn first_main_window(cx: &App) -> Option<(AnyWindowHandle, Entity<Workspace>)> {
+    let open = cx.windows();
+    cx.try_global::<OpenWorkspaces>()?.0.iter().filter(|(h, _)| open.iter().any(|w| w.window_id() == h.window_id())).find_map(|(h, ws)| Some((*h, ws.upgrade()?)))
+}
+
 /// The open main windows (not Settings, leaf-look or popups).
 pub fn main_windows(cx: &App) -> Vec<AnyWindowHandle> {
     let open = cx.windows();
@@ -2126,6 +2132,16 @@ impl Workspace {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// Something of the window's own lies over the list (the palette, bulk rename, Quick Look).
+    pub(crate) fn overlay_up(&self) -> bool {
+        self.palette.is_some() || self.bulk.is_some() || self.quick_look.is_some()
+    }
+
+    /// Settings in the tab the user works in (the "what changed" card's "All changes").
+    pub(crate) fn show_settings_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(Location::Settings, window, cx);
     }
 
     fn navigate(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
@@ -7136,6 +7152,8 @@ impl Render for Workspace {
             .children(ext_scene)
             .children(self.palette.clone())
             .children(crate::fluent_menu::current(window, cx))
+            // (under the questions: one that comes while the card is up goes first)
+            .children(crate::news_popup::render(&p, window, cx))
             .children(crate::prompt::current(window, cx))
             .children(crate::prop_chooser::overlay(window, cx))
             .children(crate::conflict_dialog::current(window, cx))
