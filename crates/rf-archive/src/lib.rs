@@ -70,6 +70,7 @@ use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
@@ -550,6 +551,21 @@ fn sanitize(name: &str) -> Result<Option<PathBuf>> {
 
 // ---------------------------------------------------------------- readers
 
+/// A stream that ends in an error once `stop` is set (skipping a huge member reads all of it).
+struct Stoppable<'a, R> {
+    inner: R,
+    stop: &'a AtomicBool,
+}
+
+impl<R: Read> Read for Stoppable<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(io::Error::other("cancelled"));
+        }
+        self.inner.read(buf)
+    }
+}
+
 struct Counting<R> {
     inner: R,
     n: Rc<Cell<u64>>,
@@ -643,6 +659,11 @@ pub fn list(path: &Path) -> Result<Vec<ArchiveEntry>> {
 /// [`list`] with options (password). Zip names are never encrypted, so a zip lists without a
 /// password; a 7z with encrypted headers fails with [`PasswordError`] when none / a wrong one is given.
 pub fn list_with(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
+    list_while(path, opts, &AtomicBool::new(false))
+}
+
+/// [`list_with`] that stops (with [`Cancelled`]) once `stop` is set, for the formats that are listed by reading through them.
+pub fn list_while(path: &Path, opts: &Options, stop: &AtomicBool) -> Result<Vec<ArchiveEntry>> {
     let kind = kind_of(path).with_context(|| format!("Unsupported archive type: {}", path.display()))?;
     match kind {
         Kind::Zip if rarchive::Archive::open(path).is_ok() => {
@@ -698,9 +719,12 @@ pub fn list_with(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
         k if is_tar(k) => {
             let mut out = Vec::new();
             let counter = Rc::new(Cell::new(0));
-            let stream = open_stream(k, path, counter)?;
+            let stream = Stoppable { inner: open_stream(k, path, counter)?, stop };
             let mut ar = tar::Archive::new(stream);
             for e in ar.entries().context("Couldn't read the tar file")? {
+                if stop.load(Ordering::Relaxed) {
+                    return Err(Cancelled.into());
+                }
                 let e = e.context("Couldn't read a tar entry")?;
                 let h = e.header();
                 let t = h.entry_type();

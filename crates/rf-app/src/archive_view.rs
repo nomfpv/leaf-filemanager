@@ -248,7 +248,7 @@ fn mtime_ms(p: &Path) -> i64 {
         .unwrap_or(0)
 }
 
-fn listing(archive: &Path) -> anyhow::Result<Listing> {
+fn listing(archive: &Path, stop: &std::sync::atomic::AtomicBool) -> anyhow::Result<Listing> {
     let m = mtime_ms(archive);
     {
         let g = LISTINGS.lock().unwrap();
@@ -258,7 +258,7 @@ fn listing(archive: &Path) -> anyhow::Result<Listing> {
             }
         }
     }
-    let l: Listing = Arc::new(crate::guarded_result(|| rf_archive::list_with(archive, &options(archive)))?);
+    let l: Listing = Arc::new(crate::guarded_result(|| rf_archive::list_while(archive, &options(archive), stop))?);
     let mut g = LISTINGS.lock().unwrap();
     let c = g.get_or_insert_with(HashMap::new);
     if c.len() > 32 {
@@ -270,7 +270,12 @@ fn listing(archive: &Path) -> anyhow::Result<Listing> {
 
 /// The entries directly inside `inner` (folders implied by deeper paths included).
 pub fn list_inside(archive: &Path, inner: &Path) -> anyhow::Result<Vec<Entry>> {
-    let l = listing(archive)?;
+    list_inside_while(archive, inner, &std::sync::atomic::AtomicBool::new(false))
+}
+
+/// [`list_inside`] that gives up once `stop` is set.
+pub fn list_inside_while(archive: &Path, inner: &Path, stop: &std::sync::atomic::AtomicBool) -> anyhow::Result<Vec<Entry>> {
+    let l = listing(archive, stop)?;
     let prefix: String = inner.to_string_lossy().replace('\\', "/").trim_matches('/').to_string();
     let mut out: BTreeMap<String, Entry> = BTreeMap::new();
     for e in l.iter() {
@@ -455,6 +460,7 @@ const LOOK_FOLLOW_MAX: u64 = 64 << 20;
 /// Sends a leaf-look message for `path`. An item inside an archive is extracted first (in the
 /// background) and leaf-look gets the real file; `follow` (selection moved) skips big members.
 pub fn look_send(path: PathBuf, size: u64, follow: bool) {
+    use std::sync::atomic::Ordering;
     use crate::look::ipc::{Msg, send};
     let msg = move |p: PathBuf| if follow { Msg::Follow(p) } else { Msg::Toggle(p) };
     // the newest request wins: a slow extraction that ends after the selection moved on is dropped
@@ -464,7 +470,6 @@ pub fn look_send(path: PathBuf, size: u64, follow: bool) {
     if path.exists() || split(&path).is_none() || (follow && size > LOOK_FOLLOW_MAX) {
         send(msg(path), !follow);
         return;
-    use std::sync::atomic::Ordering;
     }
     std::thread::spawn(move || {
         let real = view_copy(&path);

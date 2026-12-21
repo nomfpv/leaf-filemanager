@@ -39,6 +39,8 @@ pub struct Preview {
     media: Option<(PathBuf, Vec<(&'static str, String)>)>,
     _media_task: Option<Task<()>>,
     size_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Stops the archive listing for the selection that was left.
+    list_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     images: Entity<ImageCache>,
     _task: Option<Task<()>>,
     /// Extension → a Windows preview handler exists (looked up off the UI thread).
@@ -106,7 +108,17 @@ impl Drop for Preview {
 enum Extra {
     /// (name, is folder, size) of the top-level entries, and how many there are in total.
     Archive(Vec<(String, bool, u64)>, usize),
+    /// A compressed tar so large that listing it would take minutes.
+    ArchiveTooLarge,
     Shortcut { target: String, args: String, dir: String },
+}
+
+/// A compressed tar has no table of contents: listing it unpacks all of it. Larger ones are not listed by selecting them.
+const LIST_STREAM_MAX: u64 = 512 << 20;
+
+fn is_compressed_tar(name: &str) -> bool {
+    let n = name.to_lowercase();
+    [".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.zst", ".tzst", ".tar.bz2", ".tbz2", ".tbz"].iter().any(|s| n.ends_with(s))
 }
 
 fn is_markdown(e: &Entry) -> bool {
@@ -133,6 +145,7 @@ impl Preview {
             media: None,
             _media_task: None,
             size_cancel: Default::default(),
+            list_cancel: Default::default(),
             images,
             _task: None,
             handlers: Default::default(),
@@ -332,6 +345,13 @@ impl Preview {
         self.occluded = occluded;
     }
 
+    /// The pane was closed (or a full Quick Look took over): nothing would be left to stop its sound with.
+    pub fn stop_hidden_playback(&mut self) {
+        if self.player.is_some() {
+            self.stop_player();
+        }
+    }
+
     /// The window moved: re-send the host position on the next frame.
     pub fn invalidate_host(&mut self) {
         if let Some((_, r)) = &mut self.host {
@@ -345,13 +365,6 @@ impl Preview {
         if self.target.as_ref().is_some_and(|(p, _)| crate::workspace::on_drive(p, letter)) {
             self.hide_host();
             self.set_target(None, cx);
-    /// The pane was closed (or a full Quick Look took over): nothing would be left to stop its sound with.
-    pub fn stop_hidden_playback(&mut self) {
-        if self.player.is_some() {
-            self.stop_player();
-        }
-    }
-
             cx.notify();
         }
     }
@@ -762,14 +775,20 @@ impl Preview {
         self._media_task = None;
         self.extra = None;
         self._extra_task = None;
+        self.list_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some((path, e)) = &self.target {
             let p = path.clone();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            self.list_cancel = stop.clone();
+            let too_large = e.size > LIST_STREAM_MAX && is_compressed_tar(&e.name);
             let work: Option<Task<Option<Extra>>> = if e.is_dir() || e.is_cloud_placeholder() {
                 None
+            } else if crate::archive_view::is_browsable(path) && too_large {
+                Some(Task::ready(Some(Extra::ArchiveTooLarge)))
             } else if crate::archive_view::is_browsable(path) {
                 Some(cx.background_spawn(async move {
                     // (the listing itself is guarded in archive_view)
-                    let all = crate::archive_view::list_inside(&p, Path::new("")).ok()?;
+                    let all = crate::archive_view::list_inside_while(&p, Path::new(""), &stop).ok()?;
                     let total = all.len();
                     let mut v: Vec<(String, bool, u64)> = all.into_iter().map(|e| (e.name.to_string(), e.is_dir(), e.size)).collect();
                     v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
@@ -1035,6 +1054,7 @@ fn render_extra(p: &Palette, x: &Extra) -> AnyElement {
 /// `tall`: the block fills the height of its box (the pane at the bottom) instead of stopping at 300 px.
 fn render_extra_sized(p: &Palette, x: &Extra, tall: bool) -> AnyElement {
     match x {
+        Extra::ArchiveTooLarge => div().text_xs().text_color(p.text_secondary).child(t!("Too large to preview. Open it to see what is inside.")).into_any_element(),
         Extra::Archive(list, total) => {
             let rows = list.iter().map(|(name, dir, size)| {
                 h_flex()
