@@ -161,6 +161,17 @@ fn path_text(mut selected: Vec<String>, folder: Option<String>, quoted: bool) ->
     (!selected.is_empty()).then(|| selected.join("\r\n"))
 }
 
+/// The paths grouped by the folder each lies in (a drive's root has none and is left out).
+fn by_parent(paths: Vec<PathBuf>) -> std::collections::BTreeMap<PathBuf, Vec<PathBuf>> {
+    let mut groups: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> = Default::default();
+    for p in paths {
+        if let Some(dir) = p.parent().map(std::path::Path::to_path_buf) {
+            groups.entry(dir).or_default().push(p);
+        }
+    }
+    groups
+}
+
 fn bg(name: &'static str, f: impl FnOnce() -> anyhow::Result<bool> + Send + 'static) {
     std::thread::Builder::new()
         .name(format!("rf-op-{name}"))
@@ -494,29 +505,30 @@ impl FolderView {
         if self.shell_read_only(cx) {
             return;
         }
-        let Some(dir) = self.current_dir() else { return };
-        if crate::remote::is_address_path(&dir) || crate::archive_view::split(&dir).is_some() {
-            return;
-        }
         let paths = self.selection_paths();
-        if paths.is_empty() {
-            return;
-        }
-        let this = cx.entity().downgrade();
-        let here = dir.clone();
-        crate::status_center::transfer_then(cx, Transfer::Copy, paths, dir, move |arrived, cx| {
-            let mut names: Vec<String> = arrived.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
-            let _ = this.update(cx, |v, cx| {
-                if v.current_dir().as_deref() != Some(here.as_path()) {
-                    return;
-                }
-                if names.len() == 1 {
-                    v.expect_new_item(names.pop(), cx);
-                } else {
-                    v.select_when_listed(names, cx);
-                }
+        let single = paths.len() == 1;
+        // beside each original: in search results, a tag or a library the selected items lie in many folders, and the folder
+        // the view stands for (the search's root, the library's save folder) is not theirs
+        for (dir, paths) in by_parent(paths) {
+            if crate::remote::is_address_path(&dir) || crate::archive_view::split(&dir).is_some() {
+                continue;
+            }
+            let this = cx.entity().downgrade();
+            let here = dir.clone();
+            crate::status_center::transfer_then(cx, Transfer::Copy, paths, dir, move |arrived, cx| {
+                let mut names: Vec<String> = arrived.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
+                let _ = this.update(cx, |v, cx| {
+                    if !matches!(v.location(), rf_core::Location::Path(p) if *p == here) {
+                        return;
+                    }
+                    if single && names.len() == 1 {
+                        v.expect_new_item(names.pop(), cx);
+                    } else {
+                        v.select_when_listed(names, cx);
+                    }
+                });
             });
-        });
+        }
     }
 
     /// The selection into the other pane of a split tab (issue 152); nothing in a tab that is not split or inside an archive.
@@ -1305,7 +1317,7 @@ impl FolderView {
 #[cfg(test)]
 mod tests {
     // not `super::*`: gpui's `test` macro would shadow the built-in one
-    use super::{Flattened, fileops, flatten, path_text, reflatten, unflatten};
+    use super::{Flattened, by_parent, fileops, flatten, path_text, reflatten, unflatten};
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
@@ -1343,6 +1355,16 @@ mod tests {
         assert_eq!(path_text(Vec::new(), None, true), None);
         assert_eq!(path_text(Vec::new(), Some("sftp://host/a".into()), false), Some("sftp://host/a".into()));
         assert_eq!(path_text(vec!["a".into(), "b".into()], Some("d".into()), true), Some("\"a\"\r\n\"b\"".into()));
+    }
+
+    #[test]
+    fn duplicate_goes_beside_each_original() {
+        let root = std::path::Path::new("root");
+        let hits = vec![root.join("a").join("x.txt"), root.join("b").join("deep").join("y.txt"), root.join("a").join("z.txt")];
+        let groups = by_parent(hits.clone());
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[&root.join("a")], [hits[0].clone(), hits[2].clone()]);
+        assert_eq!(groups[&root.join("b").join("deep")], [hits[1].clone()]);
     }
 
     #[test]
