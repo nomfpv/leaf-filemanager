@@ -240,6 +240,11 @@ impl LookManager {
         Self::report_windows(cx);
     }
 
+    /// Reads the shown file again (what may be read of it has changed).
+    pub(crate) fn reload(cx: &mut App) {
+        Self::with_active(cx, |v, w, cx| v.reload(w, cx));
+    }
+
     pub fn is_visible(cx: &mut App) -> bool {
         Self::with_active(cx, |_, _, _| ()).is_some()
     }

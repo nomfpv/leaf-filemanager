@@ -2,6 +2,7 @@
 //! Bilgi kartı en son. Eşit öncelikte kayıt sırası geçerli (arşiv metinden önce).
 
 pub mod archive;
+mod card;
 pub mod csv;
 pub mod document;
 pub mod edit;
@@ -27,6 +28,7 @@ use super::viewer::Viewer;
 
 pub fn all() -> Vec<Box<dyn Viewer>> {
     vec![
+        Box::new(card::CardViewer::default()),
         Box::new(image::ImageViewer::default()),
         Box::new(video::VideoViewer::default()),
         Box::new(pdf::PdfViewer::default()),
@@ -40,6 +42,11 @@ pub fn all() -> Vec<Box<dyn Viewer>> {
         Box::new(hex::HexViewer::default()),
         Box::new(text::TextViewer::default()),
     ]
+}
+
+/// Whether nothing of `path` may be read until the user asks for it (see `card`).
+pub(crate) fn card_holds_back(path: &std::path::Path) -> bool {
+    card::held_back(path)
 }
 
 pub(crate) fn file_name(p: &std::path::Path) -> String {

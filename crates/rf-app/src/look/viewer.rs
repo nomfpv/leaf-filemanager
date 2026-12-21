@@ -35,7 +35,8 @@ impl Probe {
         let meta = if virtual_item { None } else { std::fs::metadata(path).ok() };
         let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
         let mut head = Vec::new();
-        if meta.as_ref().is_some_and(|m| m.is_file()) {
+        // (reading the first bytes of an online-only file would download it)
+        if meta.as_ref().is_some_and(|m| m.is_file()) && !super::viewers::card_holds_back(path) {
             if let Ok(f) = std::fs::File::open(path) {
                 let _ = f.take(HEAD_LEN as u64).read_to_end(&mut head);
             }
