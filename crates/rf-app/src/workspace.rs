@@ -937,6 +937,9 @@ impl Workspace {
                 this.schedule_behind_sample(window, cx);
             }
             let focused = window.is_window_active();
+            if focused {
+                crate::agents::came_to_front(cx);
+            }
             crate::ext::emit(cx, || crate::ext::Event::WindowFocus { focused });
             crate::ext::note_minimized(window, cx);
         })

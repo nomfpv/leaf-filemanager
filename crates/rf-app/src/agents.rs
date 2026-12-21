@@ -4,12 +4,14 @@
 //!
 //! Everything is behind `Settings::ai_layer`: off, nothing is read, no thread or timer runs and every question here answers "no".
 //! Refreshed when the agents' folders change (watched, at most every 2 s) and at a slow tick (10 s while a session is open, 30 s
-//! otherwise): the tick finds programs that start or stop without touching a file. Prompt text is only held for the Agents page.
+//! otherwise): the tick finds programs that start or stop without touching a file. With leaf not in front the tick is 60 s and
+//! 120 s, with no window there is none; coming to the front looks at once when the last look is older than the front tick.
+//! Prompt text is only held for the Agents page.
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use gpui_kit::*;
@@ -23,6 +25,22 @@ const RECENT: Duration = Duration::from_secs(3 * 24 * 3600);
 const MAX_SESSIONS: usize = 200;
 const TICK_OPEN: Duration = Duration::from_secs(10);
 const TICK_QUIET: Duration = Duration::from_secs(30);
+/// The same while another program is in front.
+const TICK_OPEN_BEHIND: Duration = Duration::from_secs(60);
+const TICK_QUIET_BEHIND: Duration = Duration::from_secs(120);
+
+/// How old a look may get before the next one; `None`: no tick at all (no window to show anything in).
+fn look_after(any_open: bool, in_front: bool, windows: bool) -> Option<Duration> {
+    if !windows {
+        return None;
+    }
+    Some(match (any_open, in_front) {
+        (true, true) => TICK_OPEN,
+        (false, true) => TICK_QUIET,
+        (true, false) => TICK_OPEN_BEHIND,
+        (false, false) => TICK_QUIET_BEHIND,
+    })
+}
 
 #[derive(Default)]
 pub struct AgentsState {
@@ -33,6 +51,8 @@ pub struct AgentsState {
     generation: u64,
     running: bool,
     _watch: Option<leaf_agents::Watch>,
+    /// Wakes the loop to think about its tick again.
+    front: Option<futures::channel::mpsc::UnboundedSender<()>>,
 }
 
 impl Global for AgentsState {}
@@ -53,6 +73,13 @@ pub fn restart(cx: &mut App) {
 
 fn on(cx: &App) -> bool {
     cx.try_global::<Settings>().is_some_and(|s| s.ai_layer)
+}
+
+/// A window of leaf came to the front: what is shown may be as old as the slow tick behind allows, so it is looked at again.
+pub fn came_to_front(cx: &App) {
+    if let Some(tx) = cx.try_global::<AgentsState>().and_then(|s| s.front.as_ref()) {
+        let _ = tx.unbounded_send(());
+    }
 }
 
 /// Starts or stops the layer to match the setting. Cheap when nothing changed.
@@ -83,11 +110,19 @@ pub fn apply(cx: &mut App) {
     let adapters: Arc<Vec<Box<dyn leaf_agents::Adapter>>> = Arc::new(leaf_agents::adapters());
     let roots: Vec<_> = adapters.iter().flat_map(|a| a.watch_roots()).collect();
     let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+    // (kept by the loop: with no folder to watch the watch's sender is dropped at once, and a closed channel would answer every wait
+    // at once, so the loop would scan without end)
+    let keep = tx.clone();
     let watch = leaf_agents::Watch::start(&roots, move || {
         let _ = tx.unbounded_send(());
     });
-    cx.update_global::<AgentsState, _>(|s, _| s._watch = watch);
+    let (front_tx, mut front_rx) = futures::channel::mpsc::unbounded::<()>();
+    cx.update_global::<AgentsState, _>(|s, _| {
+        s._watch = watch;
+        s.front = Some(front_tx);
+    });
     cx.spawn(async move |cx| {
+        let _keep = keep;
         loop {
             let a = adapters.clone();
             let got = cx.background_executor().spawn(async move { leaf_agents::snapshot(&a, RECENT, MAX_SESSIONS) }).await;
@@ -108,11 +143,42 @@ pub fn apply(cx: &mut App) {
             });
             let Some(any_open) = alive else { return };
             // the next look: a change in the agents' folders, or the slow tick
-            let wait = cx.background_executor().timer(if any_open { TICK_OPEN } else { TICK_QUIET });
-            futures::future::select(Box::pin(rx.next()), Box::pin(wait)).await;
+            let looked = Instant::now();
+            loop {
+                let (in_front, windows) = cx.update(|cx| (cx.active_window().is_some(), !cx.windows().is_empty()));
+                let left = look_after(any_open, in_front, windows).map(|every| every.saturating_sub(looked.elapsed()));
+                if left.is_some_and(|l| l.is_zero()) {
+                    break;
+                }
+                let timer = cx.background_executor().timer(left.unwrap_or(Duration::from_secs(24 * 3600)));
+                let woken = futures::future::select(rx.next(), front_rx.next());
+                match futures::future::select(woken, Box::pin(timer)).await {
+                    // (a change in the folders: look at once)
+                    futures::future::Either::Left((futures::future::Either::Left((Some(()), _)), _)) => break,
+                    // (the switch went off: both senders are gone)
+                    futures::future::Either::Left((futures::future::Either::Right((None, _)), _)) => return,
+                    // (leaf came to the front, or the time is up: asked again above)
+                    _ => {}
+                }
+            }
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tick_tests {
+    use super::*;
+
+    #[test]
+    fn the_tick_is_slower_behind_and_stops_without_a_window() {
+        for open in [true, false] {
+            assert!(look_after(open, false, true) > look_after(open, true, true));
+            assert_eq!(look_after(open, true, false), None);
+        }
+        assert_eq!(look_after(true, true, true), Some(TICK_OPEN));
+        assert_eq!(look_after(false, true, true), Some(TICK_QUIET));
+    }
 }
 
 fn active_map(sessions: &[Session]) -> HashMap<String, State> {
