@@ -5444,14 +5444,17 @@ fn hold_archiver_drop(sources: Vec<PathBuf>, temp: &Path) -> Vec<PathBuf> {
         return sources;
     }
     let base = temp.join("leaf-drops");
-    // (the drops of earlier days: whatever a transfer left there, links that cost no room, or copies)
-    if let Ok(old) = std::fs::read_dir(&base) {
+    // (the drops of earlier days: whatever a transfer left there, links that cost no room, or copies. On a thread of their own:
+    // this drop does not wait for them. Keeping what was just dropped cannot move off: the archiver deletes it when we return.)
+    let old_drops = base.clone();
+    std::thread::spawn(move || {
+        let Ok(old) = std::fs::read_dir(&old_drops) else { return };
         for e in old.flatten() {
             if e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a > std::time::Duration::from_secs(24 * 3600))) {
                 let _ = std::fs::remove_dir_all(e.path());
             }
         }
-    }
+    });
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let here = base.join(stamp.to_string());
     let mut held = Vec::with_capacity(sources.len());
