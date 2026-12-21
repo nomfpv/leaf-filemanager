@@ -3994,8 +3994,7 @@ impl FolderView {
         };
         for k in 0..n {
             let vi = (start + k) % n;
-            let name = rf_core::entry::fold_case(self.entries[self.visible[vi] as usize].shown());
-            if name.starts_with(&needle) {
+            if starts_with_folded(self.entries[self.visible[vi] as usize].shown(), &needle) {
                 self.select_only(vi);
                 let row = if self.view_mode == ViewMode::Grid { self.grid_line_of(vi) } else { self.list_row(vi) };
                 self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);

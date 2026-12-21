@@ -14,6 +14,12 @@ pub(super) fn carry_by_name(held: &HashSet<u32>, old: &[Entry], new: &[Entry]) -
     new.iter().enumerate().filter(|(_, e)| names.contains_key(&*e.name)).map(|(i, _)| i as u32).collect()
 }
 
+/// `rf_core::entry::fold_case(name).starts_with(folded)`, without a string made for every name of the folder on every key.
+pub(super) fn starts_with_folded(name: &str, folded: &str) -> bool {
+    let mut have = name.chars().flat_map(char::to_lowercase).filter(|&c| c != '\u{307}').map(|c| if c == 'ı' { 'i' } else { c });
+    folded.chars().all(|c| have.next() == Some(c))
+}
+
 /// The row entry `ei` has in `visible`.
 pub(super) fn row_of(visible: &[u32], ei: Option<u32>) -> Option<usize> {
     let ei = ei?;
@@ -33,10 +39,20 @@ pub(super) fn enter_targets(cursor: Option<usize>, visible: &[u32], selected: &H
 mod tests {
     // (not `use super::super::*`: that brings gpui's `test` attribute macro into scope and #[test] then loops)
     use super::super::{GroupBy, compute_view};
-    use super::{carry_by_name, enter_targets, row_of};
+    use super::{carry_by_name, enter_targets, row_of, starts_with_folded};
     use rf_core::entry::Filter;
     use rf_core::{Entry, EntryKind, SortKey, SortSpec};
     use std::collections::HashSet;
+
+    #[test]
+    fn typing_finds_names_as_folding_them_did() {
+        for name in ["İşlem.txt", "ılık", "IMG_1.jpg", "Şeker", "a"] {
+            for typed in ["i", "iş", "ilik", "img", "ş", "se", "a", "ab", ""] {
+                let want = rf_core::entry::fold_case(typed);
+                assert_eq!(starts_with_folded(name, &want), rf_core::entry::fold_case(name).starts_with(&want), "{name} {typed}");
+            }
+        }
+    }
 
     #[test]
     fn a_rubber_band_across_a_reload_holds_no_index_of_the_old_listing() {
