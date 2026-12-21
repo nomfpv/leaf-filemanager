@@ -2864,8 +2864,14 @@ impl FolderView {
             self.set_ignored(None, 0, cx);
             return;
         };
-        let items: Vec<(String, bool)> = self.entries.iter().map(|e| (e.name.to_string(), e.is_dir())).collect();
-        let work = cx.background_spawn(async move { leaf_dev::gitignore::ignored_among(&dir, &items) });
+        // (the names are copied, matched and folded off the UI thread; back come the folded set and the ignored entries alone)
+        let entries = self.entries.clone();
+        let work = cx.background_spawn(async move {
+            let items: Vec<(String, bool)> = entries.iter().map(|e| (e.name.to_string(), e.is_dir())).collect();
+            let set: HashSet<String> = leaf_dev::gitignore::ignored_among(&dir, &items)?.iter().map(|n| rf_core::pathkey::fold(n)).collect();
+            let hit: Vec<Entry> = entries.iter().filter(|e| set.contains(&rf_core::pathkey::fold(&e.name))).cloned().collect();
+            Some((set, hit))
+        });
         self._ignore_task = Some(cx.spawn(async move |this, cx| {
             let got = work.await;
             let _ = this.update(cx, |v, cx| {
@@ -2873,10 +2879,9 @@ impl FolderView {
                     return;
                 }
                 match got {
-                    Some(names) if !names.is_empty() => {
-                        let set: HashSet<String> = names.iter().map(|n| rf_core::pathkey::fold(n)).collect();
+                    Some((set, hit)) if !set.is_empty() => {
                         let plain = Filter { hide: None, ..v.filter.clone() };
-                        let n = v.entries.iter().filter(|e| set.contains(&rf_core::pathkey::fold(&e.name)) && plain.accepts(e)).count();
+                        let n = hit.iter().filter(|e| plain.accepts(e)).count();
                         v.set_ignored(Some(Arc::new(set)), n, cx);
                     }
                     _ => v.set_ignored(None, 0, cx),
