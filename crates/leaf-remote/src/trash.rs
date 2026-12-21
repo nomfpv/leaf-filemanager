@@ -235,10 +235,7 @@ pub fn empty(fs: &dyn Fs, home: &VPath, cancelled: &dyn Fn() -> bool) -> Result<
         if !within(&child, &trash) || child == trash {
             continue;
         }
-        match fs.remove(&child, true) {
-            Ok(()) | Err(FsError::NotFound) => {}
-            Err(e) => return Err(e),
-        }
+        delete_for_good(fs, &child)?;
     }
     let _ = fs.remove(&trash, false);
     Ok(())

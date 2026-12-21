@@ -1212,6 +1212,10 @@ fn delete_for_good_reports_a_folder_that_stays() {
     fs.0.put_dir(&dir, 0);
     assert_eq!(crate::trash::delete_for_good(&fs, &dir), Err(FsError::NotFound));
     assert_eq!(crate::trash::delete_for_good(&fs, &dir.join("gone")), Ok(()));
+    // "Empty server trash" says it too
+    let home = VPath::parse("mem://h/home").unwrap();
+    fs.0.put_dir(&crate::trash::root(&home).join("stamp"), 0);
+    assert_eq!(crate::trash::empty(&fs, &home, &|| false), Err(FsError::NotFound));
 }
 
 /// REM-5: "Edit" again takes the server's new version, and never over an unsent change.
