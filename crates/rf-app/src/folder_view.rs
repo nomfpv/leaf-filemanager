@@ -987,6 +987,7 @@ impl FolderView {
         let from = self.location().clone();
         if self.history.back().is_some() {
             self.select_where_i_came_from(&from, cx);
+            self.filter.query.clear();
             self.load(cx);
         }
     }
@@ -1004,6 +1005,7 @@ impl FolderView {
 
     pub fn forward(&mut self, cx: &mut Context<Self>) {
         if self.history.forward().is_some() {
+            self.filter.query.clear();
             self.load(cx);
         }
     }
@@ -1016,6 +1018,7 @@ impl FolderView {
             if back {
                 self.select_where_i_came_from(&from, cx);
             }
+            self.filter.query.clear();
             self.load(cx);
         }
     }
