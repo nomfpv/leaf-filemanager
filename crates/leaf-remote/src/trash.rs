@@ -191,7 +191,7 @@ pub fn usage(fs: &dyn Fs, home: &VPath, cancelled: &dyn Fn() -> bool) -> Result<
         let mut children = Vec::new();
         fs.list(&dir, 1024, cancelled, &mut |b| children.extend(b))?;
         for e in children {
-            let Ok(child) = leaf_vfs::names::vchild(&dir, &e.name) else { continue };
+            let Ok(child) = leaf_vfs::names::address_child(&dir, &e.name) else { continue };
             if e.is_dir() && !e.link {
                 todo.push((child, depth + 1));
             } else {
@@ -222,7 +222,7 @@ pub fn empty(fs: &dyn Fs, home: &VPath, cancelled: &dyn Fn() -> bool) -> Result<
         if cancelled() {
             return Err(FsError::Cancelled);
         }
-        let Ok(child) = leaf_vfs::names::vchild(&trash, &e.name) else { continue };
+        let Ok(child) = leaf_vfs::names::address_child(&trash, &e.name) else { continue };
         if !within(&child, &trash) || child == trash {
             continue;
         }

@@ -1319,7 +1319,7 @@ pub fn new_item(dir: VPath, folder: bool, view: WeakEntity<crate::folder_view::F
         vec![
             Button::new(t!("Create"), Kind::Primary, move |text, _, cx| {
                 let name = text.unwrap_or_default().trim().to_string();
-                let to = leaf_vfs::names::vchild(&dir, &name).map_err(|why| format!("{} ({why})", t!("This name cannot be used")))?;
+                let to = leaf_vfs::names::address_child(&dir, &name).map_err(|why| format!("{} ({why})", t!("This name cannot be used")))?;
                 let title = format!("{} {name}", t!("Creating"));
                 let (view, done_name) = (view.clone(), name.clone());
                 let done: crate::status_center::OnDone = Box::new(move |_, cx| {
@@ -1353,7 +1353,7 @@ pub fn new_item(dir: VPath, folder: bool, view: WeakEntity<crate::folder_view::F
 
 /// Renames `from` to `name` in the same folder on a server (never over something that is there).
 pub fn rename(cx: &mut App, from: VPath, name: String, view: WeakEntity<crate::folder_view::FolderView>) {
-    let Ok(to) = leaf_vfs::names::vchild(&from.parent().unwrap_or_else(|| from.root()), &name) else {
+    let Ok(to) = leaf_vfs::names::address_child(&from.parent().unwrap_or_else(|| from.root()), &name) else {
         crate::status_center::start(cx, format!("{} {}", t!("Rename"), from.name()), |_| Err(anyhow::anyhow!(t!("This name cannot be used"))));
         return;
     };

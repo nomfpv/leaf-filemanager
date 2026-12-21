@@ -1162,3 +1162,14 @@ fn cfg_forget(fs: &SftpFs, store: &Arc<crate::secrets::MemoryStore>, id: &crate:
     crate::secrets::Vault::new(store.clone()).forget(id).unwrap();
     assert!(!store.saved.lock().unwrap().contains_key(id));
 }
+
+/// REM-3: "Empty server trash" takes names this PC could not have as files.
+#[test]
+fn empty_trash_removes_names_this_pc_cannot_have() {
+    let fs = leaf_vfs::MemFs::new();
+    let home = VPath::parse("mem://h/home/u").unwrap();
+    let item = crate::trash::root(&home).join("stamp:1");
+    fs.put_file(&item, b"x".to_vec(), 0);
+    crate::trash::empty(&fs, &home, &|| false).unwrap();
+    assert_eq!(fs.stat(&item).err(), Some(FsError::NotFound));
+}

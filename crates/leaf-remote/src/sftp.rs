@@ -272,8 +272,9 @@ impl SftpFs {
         let mut children = Vec::new();
         self.list(dir, 1024, &|| false, &mut |b| children.extend(b))?;
         for e in children {
-            // (the listing left out names that are not one part of an address)
-            let child = leaf_vfs::names::vchild(dir, &e.name).map_err(|why| FsError::Other(format!("A name in the folder cannot be used ({why})")))?;
+            // (a name that stays on the server: what this PC takes as a file name does not matter; `address_child` still
+            // refuses everything that would name a place outside `dir`)
+            let child = leaf_vfs::names::address_child(dir, &e.name).map_err(|why| FsError::Other(format!("A name in the folder cannot be used ({why})")))?;
             let dir_now = !e.link && e.is_dir() && self.stat(&child)?.kind == Kind::Dir;
             if dir_now {
                 self.remove_tree(&child, depth + 1)?;

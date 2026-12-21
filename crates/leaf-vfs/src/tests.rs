@@ -310,3 +310,14 @@ fn registry_and_test_servers() {
         assert_eq!(LocalFs::native(&VPath::parse("file://server/share/d").unwrap()), std::path::Path::new(r"\\server\share\d"));
     }
 }
+
+#[test]
+fn address_child_takes_server_names_and_stays_inside() {
+    let d = VPath::parse("sftp://h/a/b").unwrap();
+    for ok in ["backup-12:00.tar", "what?", "x.", "CON", "a b "] {
+        assert_eq!(names::address_child(&d, ok).unwrap().parent().as_ref(), Some(&d), "{ok}");
+    }
+    for bad in ["", ".", "..", "a/b", "../x", "a\\b", "a\0b"] {
+        assert!(names::address_child(&d, bad).is_err(), "{bad:?}");
+    }
+}

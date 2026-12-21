@@ -166,7 +166,7 @@ pub(crate) fn save_as_copy_with(fs: &SftpFs, v: &VPath, local: &Path, cancelled:
     };
     for n in 1..1000 {
         let cand = if n == 1 { format!("{stem} (edited){ext}") } else { format!("{stem} (edited {n}){ext}") };
-        let to = leaf_vfs::names::vchild(&parent, &cand).map_err(|why| FsError::Other(why.into()))?;
+        let to = leaf_vfs::names::address_child(&parent, &cand).map_err(|why| FsError::Other(why.into()))?;
         match fs.open_write(&to, WriteOpts::CREATE_NEW) {
             Ok(w) => {
                 send(local, w, cancelled).map(|_| ())?;
