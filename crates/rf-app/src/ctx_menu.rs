@@ -659,8 +659,16 @@ impl FolderView {
 
     /// F2 from the menu: bulk rename for several items, inline for one.
     pub(crate) fn rename_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selection_paths().len() > 1 {
-            cx.emit(FolderEvent::BulkRename(self.selection_paths()));
+        let paths = self.selection_paths();
+        if paths.len() > 1 {
+            // where the menu has no "Bulk rename", the key and the button say why
+            if self.is_search() {
+                crate::prompt::notice(t!("Bulk rename"), t!("Search results can only be renamed one at a time. Open the folder to rename several.").to_string(), window, cx);
+            } else if paths.iter().any(|p| crate::archive_view::split(p).is_some() && !p.exists()) {
+                crate::prompt::notice(t!("Bulk rename"), t!("Items inside an archive can only be renamed one at a time. Extract them to rename several.").to_string(), window, cx);
+            } else {
+                cx.emit(FolderEvent::BulkRename(paths));
+            }
         } else {
             self.begin_rename(window, cx);
         }
