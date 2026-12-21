@@ -347,9 +347,11 @@ pub(crate) fn temp_root() -> PathBuf {
 }
 
 /// Extracts the given items (paths inside archives) into a new temp folder per archive and
-/// returns where each one landed, in order. Only the selected members are decoded; paths that
-/// exist on disk pass through unchanged.
-pub fn extract_items(paths: &[PathBuf], cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(rf_archive::Progress)) -> anyhow::Result<Vec<PathBuf>> {
+/// returns where each one landed, in order, and what was left out of the folders among them
+/// (to be said: the folder that arrives looks complete). Only the selected members are
+/// decoded; paths that exist on disk pass through unchanged.
+pub fn extract_items(paths: &[PathBuf], cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(rf_archive::Progress)) -> anyhow::Result<(Vec<PathBuf>, rf_archive::ExtractStats)> {
+    let mut left = rf_archive::ExtractStats::default();
     let mut out: Vec<PathBuf> = paths.to_vec();
     // archive → (indexes into `paths`, inner paths)
     let mut groups: Vec<(PathBuf, Vec<usize>, Vec<PathBuf>)> = Vec::new();
@@ -392,8 +394,10 @@ pub fn extract_items(paths: &[PathBuf], cancelled: &dyn Fn() -> bool, progress: 
             };
             out[i] = p;
         }
+        left.skipped += stats.skipped;
+        left.rejected.extend(stats.rejected);
     }
-    Ok(out)
+    Ok((out, left))
 }
 
 /// Deletes extraction folders older than two days (an app may still have a newer one open).
@@ -418,11 +422,14 @@ pub fn open_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
         return;
     }
     let title = format!("{} {}", t!("Opening from archive:"), names(&paths));
-    crate::status_center::start(cx, title, move |t| {
+    crate::status_center::start_extracting(cx, title, move |t, left| {
         let cancel = t.cancel.clone();
         let mut prog = crate::status_center::archive_progress_pub(&t);
         let real = match extract_items(&paths, &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
-            Ok(r) => r,
+            Ok((r, out)) => {
+                *left.lock() = Some(out);
+                r
+            }
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
             Err(e) => return Err(e),
         };
@@ -450,12 +457,15 @@ pub fn copy_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
         let _ = tx.send(leaf_sys::clipboard::sequence());
     });
     let title = format!("{} {}", t!("Copying from archive:"), names(&paths));
-    crate::status_center::start(cx, title, move |t| {
+    crate::status_center::start_extracting(cx, title, move |t, left| {
         let seq = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or(0);
         let cancel = t.cancel.clone();
         let mut prog = crate::status_center::archive_progress_pub(&t);
         let real = match extract_items(&paths, &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
-            Ok(r) => r,
+            Ok((r, out)) => {
+                *left.lock() = Some(out);
+                r
+            }
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
             Err(e) => return Err(e),
         };
@@ -547,7 +557,7 @@ fn cached_copy(copies: &Copies, path: &Path) -> Option<PathBuf> {
         return Some(p);
     }
     match extract_items(&[path.to_path_buf()], &|| false, &mut |_| {}) {
-        Ok(mut v) => {
+        Ok((mut v, _)) => {
             let p = v.pop()?;
             let mut g = copies.lock().unwrap();
             let m = g.get_or_insert_with(HashMap::new);
@@ -597,6 +607,31 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_copied_out_of_an_archive_says_what_is_missing_from_it() {
+        let base = std::env::temp_dir().join(format!("rf-av-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("proje");
+        std::fs::create_dir_all(src.join("zz")).unwrap();
+        std::fs::write(src.join("a.txt"), b"a").unwrap();
+        std::fs::write(src.join("zz").join("x"), b"x").unwrap();
+        let zip = base.join("arsiv.zip");
+        rf_archive::compress(&[src], &zip, rf_archive::Format::Zip, 0, &mut |_| {}, &|| false).unwrap();
+        // one member gets a name that is written nowhere (the same length, so the zip stays whole)
+        let mut bytes = std::fs::read(&zip).unwrap();
+        let (from, to) = (b"proje/zz/x", b"proje/../x");
+        while let Some(at) = bytes.windows(from.len()).position(|w| w == from) {
+            bytes[at..at + to.len()].copy_from_slice(to);
+        }
+        std::fs::write(&zip, bytes).unwrap();
+
+        let (got, left) = extract_items(&[zip.join("proje")], &|| false, &mut |_| {}).unwrap();
+        assert!(got[0].join("a.txt").is_file());
+        assert_eq!(left.rejected, ["proje/../x"]);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(got[0].parent().unwrap());
+    }
+
+    #[test]
     fn extracts_just_the_items_asked_for() {
         let base = std::env::temp_dir().join(format!("rf-av-items-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -611,7 +646,7 @@ mod tests {
         let outside = base.join("dis.txt");
         std::fs::write(&outside, b"x").unwrap();
         let asked = vec![zip.join("proje").join("alt").join("b.txt"), outside.clone(), zip.join("proje").join("a.txt")];
-        let got = extract_items(&asked, &|| false, &mut |_| {}).unwrap();
+        let got = extract_items(&asked, &|| false, &mut |_| {}).unwrap().0;
         assert_eq!(std::fs::read(&got[0]).unwrap(), b"bbb");
         assert_eq!(got[1], outside); // real files pass through
         assert_eq!(std::fs::read(&got[2]).unwrap(), b"a");
@@ -621,7 +656,7 @@ mod tests {
         assert!(!root.join("proje").join("buyuk.bin").exists());
 
         // asking again gives a fresh copy (the first may be open in an app)
-        let again = extract_items(&asked[..1], &|| false, &mut |_| {}).unwrap();
+        let again = extract_items(&asked[..1], &|| false, &mut |_| {}).unwrap().0;
         assert_ne!(again[0], got[0]);
         assert!(extract_items(&[zip.join("yok.txt")], &|| false, &mut |_| {}).is_err());
 

@@ -141,17 +141,26 @@ impl Only {
             }
             Ok(rel) => rel,
             Err(_) => {
-                rejected.push(name.to_string());
+                // (one outside what was asked for was not left out of anything)
+                if self.asks(name) {
+                    rejected.push(name.to_string());
+                }
                 None
             }
         }
     }
 
     pub(crate) fn wants(&self, rel: &Path) -> bool {
+        self.0.is_empty() || self.asks(&rel.to_string_lossy())
+    }
+
+    /// Whether a member of this stored name is one of those asked for, or below one.
+    pub(crate) fn asks(&self, name: &str) -> bool {
         if self.0.is_empty() {
             return true;
         }
-        let p = only_norm(&rel.to_string_lossy());
+        let p = only_norm(name);
+        let p = p.trim_start_matches("./");
         self.0.iter().any(|s| p == *s || (p.len() > s.len() && p.starts_with(s.as_str()) && p.as_bytes()[s.len()] == b'/'))
     }
 }
@@ -1089,7 +1098,7 @@ fn extract_zip(
         let Some(rel) = only.rel(&name, &mut ex.stats.rejected) else { continue };
         let encrypted = f.encrypted();
         let r = if f.is_symlink() {
-            ex.stats.skipped += 1;
+            ex.stats.skipped += u64::from(only.wants(&rel));
             Ok(())
         } else if f.is_dir() {
             ex.dir(&rel, &name)
@@ -1200,7 +1209,7 @@ fn extract_7z(
                 return Ok(());
             };
             if e.has_windows_attributes && e.windows_attributes & REPARSE_POINT != 0 {
-                ex.stats.skipped += 1;
+                ex.stats.skipped += u64::from(only.wants(&rel));
             } else if e.is_directory {
                 ex.dir(&rel, &name)?;
             } else {
@@ -1272,7 +1281,7 @@ fn extract_tar(
                 }
             } else if !t.is_pax_global_extensions() {
                 // links, pipes, devices
-                ex.stats.skipped += 1;
+                ex.stats.skipped += u64::from(only.asks(&name));
             }
             // pax / GNU metadata entries are consumed by the tar crate itself.
         }
@@ -2161,6 +2170,25 @@ mod tests {
         }
         assert_eq!(sanitize("./a//b/").unwrap().unwrap(), PathBuf::from("a").join("b"));
         assert_eq!(sanitize("./").unwrap(), None);
+    }
+
+    #[test]
+    fn extracting_one_folder_names_only_what_was_left_out_of_it() {
+        let out = tmp("left-out");
+        let arch = out.join("x.zip");
+        {
+            let mut zw = zip::ZipWriter::new(File::create(&arch).unwrap());
+            for name in ["d/ok.txt", "d/sub/../bad", "other/../bad"] {
+                zw.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                zw.write_all(b"x").unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let opts = Options { only: vec!["d".into()], ..Default::default() };
+        let stats = extract_with(&arch, &out.join("to"), &opts, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(stats.rejected, ["d/sub/../bad"]);
+        assert!(out.join("to/d/ok.txt").is_file());
+        let _ = fs::remove_dir_all(&out);
     }
 
     #[test]

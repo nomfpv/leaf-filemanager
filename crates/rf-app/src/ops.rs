@@ -1245,18 +1245,23 @@ pub(crate) fn drag_archive_items_out(items: Vec<PathBuf>, cx: &mut App) {
     let ui_thread = leaf_sys::input::current_thread_id();
     leaf_sys::input::release_capture();
     let work = cx.background_spawn(async move {
-        let real = crate::archive_view::extract_items(&items, &|| false, &mut |_| {})?;
+        let (real, left) = crate::archive_view::extract_items(&items, &|| false, &mut |_| {})?;
         leaf_sys::sta::run(move |owner| {
             if let Err(e) = leaf_sys::dnd::drag_out_copy_only(owner, ui_thread, &real) {
                 log::warn!("drag: {e:#}");
             }
         });
-        anyhow::Ok(())
+        anyhow::Ok(left)
     });
     cx.spawn(async move |cx| {
         // a damaged member, a wrong password, a full disk: said in the Status Center, as "Open" does
-        if let Err(e) = work.await {
-            let _ = cx.update(|cx| crate::status_center::start(cx, t!("Dragging from the archive").to_string(), move |_| Err(e)));
+        match work.await {
+            Ok(left) => {
+                let _ = cx.update(|cx| crate::status_center::say_left_out(cx, &left));
+            }
+            Err(e) => {
+                let _ = cx.update(|cx| crate::status_center::start(cx, t!("Dragging from the archive").to_string(), move |_| Err(e)));
+            }
         }
     })
     .detach();

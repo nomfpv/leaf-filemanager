@@ -1656,11 +1656,10 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
         if let Some(info) = told.lock().take() {
             crate::ext::emit(cx, || crate::ext::Event::ArchiveExtracted { info, result: if ok { crate::ext::OpResult::Done } else { crate::ext::OpResult::Failed(String::new()) } });
         }
-        if let Some(msg) = left.lock().take().filter(|_| ok).and_then(|s| left_out_message(&s)) {
+        if let Some(s) = left.lock().take().filter(|_| ok)
+            && say_left_out(cx, &s)
+        {
             set_result(cx, id_done.load(Ordering::Relaxed), Some(format!("{done_title} · {}", t!("not everything was extracted"))), None);
-            if let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) {
-                let _ = w.update(cx, |_, window, cx| crate::prompt::notice(t!("Not everything was extracted"), msg, window, cx));
-            }
         }
         let dir = made.lock().take();
         if let (true, Some(dir), true) = (ok, dir, cx.global::<crate::settings::Settings>().open_after_extract) {
@@ -1670,6 +1669,34 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
         }
     });
     id.store(start_with_id(cx, title, work, Some(done)), Ordering::Relaxed);
+}
+
+/// Shows what an extraction left out; false when everything came out.
+pub(crate) fn say_left_out(cx: &mut App, stats: &rf_archive::ExtractStats) -> bool {
+    let Some(msg) = left_out_message(stats) else { return false };
+    if let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+        // (deferred: this may run inside that window's own update)
+        cx.defer(move |cx| {
+            let _ = w.update(cx, |_, window, cx| crate::prompt::notice(t!("Not everything was extracted"), msg, window, cx));
+        });
+    }
+    true
+}
+
+/// [`start`] for a job that extracts: what `work` puts into the slot as left out is said when it ends.
+pub(crate) fn start_extracting(
+    cx: &mut App,
+    title: String,
+    work: impl FnOnce(Arc<Tracker>, &parking_lot::Mutex<Option<rf_archive::ExtractStats>>) -> anyhow::Result<bool> + Send + 'static,
+) {
+    let left: Arc<parking_lot::Mutex<Option<rf_archive::ExtractStats>>> = Arc::default();
+    let left_w = left.clone();
+    let done: OnDone = Box::new(move |ok, cx| {
+        if let Some(s) = left.lock().take().filter(|_| ok) {
+            say_left_out(cx, &s);
+        }
+    });
+    start_with(cx, title, move |t| work(t, &left_w), Some(done));
 }
 
 /// Links and names an extraction left out, in words; None when everything came out.
