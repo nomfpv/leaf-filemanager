@@ -6613,6 +6613,20 @@ impl Render for FolderView {
             .on_action(cx.listener(|this, _: &PageUp, _, cx| this.move_cursor(-20, false, cx)))
             .on_action(cx.listener(|this, _: &SelectFirst, _, cx| this.move_cursor(isize::MIN / 2, false, cx)))
             .on_action(cx.listener(|this, _: &SelectLast, _, cx| this.move_cursor(isize::MAX / 2, false, cx)))
+            .on_action(cx.listener(|this, _: &ExtendPageDown, _, cx| this.move_cursor(20, true, cx)))
+            .on_action(cx.listener(|this, _: &ExtendPageUp, _, cx| this.move_cursor(-20, true, cx)))
+            .on_action(cx.listener(|this, _: &ExtendFirst, _, cx| this.move_cursor(isize::MIN / 2, true, cx)))
+            .on_action(cx.listener(|this, _: &ExtendLast, _, cx| this.move_cursor(isize::MAX / 2, true, cx)))
+            .on_action(cx.listener(|this, _: &ExtendLeft, _, cx| {
+                if this.view_mode == ViewMode::Grid {
+                    this.move_cursor(-1, true, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ExtendRight, _, cx| {
+                if this.view_mode == ViewMode::Grid {
+                    this.move_cursor(1, true, cx)
+                }
+            }))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
                 this.selected = this.visible.iter().copied().collect();
                 cx.notify();
