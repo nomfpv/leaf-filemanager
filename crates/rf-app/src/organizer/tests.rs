@@ -59,7 +59,8 @@ fn the_starter_is_the_downloads_to_pictures_example_and_is_not_saved() {
     assert!(!r.auto && !r.subfolders && r.enabled);
     assert!(matches!(&r.conditions[..], [Condition::Kind { kinds }] if kinds == &[FileKind::Image]));
     let Action::MoveToTemplate { template } = &r.action else { panic!("{:?}", r.action) };
-    assert!(template.ends_with(r"{year}\{month}"), "{template}");
+    assert!(template.ends_with(&format!("{{year}}{}{{month}}", std::path::MAIN_SEPARATOR)), "{template}");
+    assert!(rf_core::organize::rule::check_template(template, true).is_ok(), "{template}");
     let b = blank_rule(PathBuf::from(r"D:\x"));
     assert_eq!(b.folder, PathBuf::from(r"D:\x"));
     assert!(b.conditions.is_empty() && !b.auto);
@@ -105,7 +106,7 @@ fn the_plan_of_a_real_folder_uses_the_apps_kinds_and_labels() {
     let mut r = blank_rule(dir.clone());
     r.name = "tür".into();
     r.conditions = vec![Condition::Kind { kinds: vec![FileKind::Image, FileKind::Document] }];
-    r.action = Action::MoveToTemplate { template: format!(r"{}\{{kind}}", dir.display()) };
+    r.action = Action::MoveToTemplate { template: dir.join("{kind}").to_string_lossy().into_owned() };
     let plan = make_plan(&[r], &Source::Scan { root: dir.clone(), subfolders: false }, &Default::default(), &ProtectedPaths::default(), &|| false);
     let mut dests: Vec<String> = plan
         .steps
@@ -119,7 +120,7 @@ fn the_plan_of_a_real_folder_uses_the_apps_kinds_and_labels() {
     // (the folder names are in whatever language another test has switched to; what matters is
     // that the two kinds go to two different folders and keep their names)
     assert_eq!(dests.len(), 2, "{dests:?}");
-    let split: Vec<(&str, &str)> = dests.iter().filter_map(|d| d.split_once('\\')).collect();
+    let split: Vec<(&str, &str)> = dests.iter().filter_map(|d| d.split_once(std::path::MAIN_SEPARATOR)).collect();
     assert_eq!(split.len(), 2, "{dests:?}");
     assert_ne!(split[0].0, split[1].0, "{dests:?}");
     let mut files: Vec<&str> = split.iter().map(|s| s.1).collect();

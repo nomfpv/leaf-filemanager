@@ -288,7 +288,7 @@ pub fn starter_rule() -> Rule {
         name: t!("Downloads: images go to Pictures").to_string(),
         folder: dirs::download_dir().or_else(|| home().map(|h| h.join("Downloads"))).unwrap_or_default(),
         conditions: vec![Condition::Kind { kinds: vec![FileKind::Image] }],
-        action: Action::MoveToTemplate { template: pictures.join(r"{year}\{month}").to_string_lossy().into_owned() },
+        action: Action::MoveToTemplate { template: pictures.join("{year}").join("{month}").to_string_lossy().into_owned() },
         ..Rule::default()
     }
 }
