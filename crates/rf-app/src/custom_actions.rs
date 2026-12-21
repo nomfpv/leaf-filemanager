@@ -1,6 +1,6 @@
 //! Custom actions (B2): the user's own commands from `actions.toml` in the config folder. The file's format, the placeholders and
 //! where an action is offered are `rf_core::actions` (pure); this file is the rest: reading the file at start and when it
-//! changes (looked at every two seconds), the rows in the command registry (`registry::custom`), the keys, the "Your actions"
+//! changes (its folder is watched), the rows in the command registry (`registry::custom`), the keys, the "Your actions"
 //! part of the right-click menu, and running one.
 //!
 //! A file that cannot be read is logged and ignored (the actions already loaded stay); it is kept aside as `actions.toml.corrupt-<ms>`
@@ -48,19 +48,56 @@ fn stamp_of(p: &Path) -> Option<(SystemTime, u64)> {
     std::fs::metadata(p).ok().map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()))
 }
 
-/// Reads the file at start and then looks at it every two seconds.
+/// Reads the file at start and again whenever it changes.
 pub fn init(cx: &mut App) {
     cx.set_global(State::default());
     reload(cx);
+    if !watch(cx) {
+        poll(cx);
+    }
+}
+
+/// Watches the file's folder, so that nothing wakes while nothing is written. False where that cannot tell of a change: no
+/// folder, no watcher, or a file that is a link (what it points at is written elsewhere).
+fn watch(cx: &mut App) -> bool {
+    let Some(p) = path() else { return true };
+    let (Some(dir), Some(name)) = (p.parent(), p.file_name().map(|n| n.to_string_lossy().into_owned())) else { return false };
+    if p.is_symlink() || std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+    // (the folder holds the settings too: only this file's name, or a lost report, wakes the app)
+    let watch = leaf_sys::watch::watch_dir_changes(dir, Duration::from_millis(150), move |c| {
+        if c.rescan || c.names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+            let _ = tx.unbounded_send(());
+        }
+    });
+    let Ok(watch) = watch else { return false };
+    cx.spawn(async move |cx| {
+        use futures::StreamExt;
+        let _watch = watch;
+        while rx.next().await.is_some() {
+            cx.update(look);
+        }
+    })
+    .detach();
+    // (written between the read above and the watch)
+    look(cx);
+    true
+}
+
+fn look(cx: &mut App) {
+    let now = path().and_then(|p| stamp_of(&p));
+    if cx.global::<State>().stamp != now {
+        reload(cx);
+    }
+}
+
+fn poll(cx: &mut App) {
     cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(Duration::from_secs(2)).await;
-            let _ = cx.update(|cx| {
-                let now = path().and_then(|p| stamp_of(&p));
-                if cx.global::<State>().stamp != now {
-                    reload(cx);
-                }
-            });
+            cx.update(look);
         }
     })
     .detach();
