@@ -762,6 +762,12 @@ fn tar_copy<W: Write, R: Read>(
             None => tar_path(&path)?,
         };
         let mut h = e.header().clone();
+        // (the new path is written over `name` alone when it fits there: an old `prefix` would stay in front of it)
+        if !norm(&name).is_empty()
+            && let Some(u) = h.as_ustar_mut()
+        {
+            u.prefix.fill(0);
+        }
         if link {
             let Some(mut to) = e.link_name_bytes().map(|l| l.into_owned()) else {
                 bail!("{name} is a link without a target; editing would drop it, so nothing was changed");
@@ -1076,6 +1082,26 @@ mod tests {
         extract_with(&arch, &out.join("x"), &opts(None), &mut |_| {}, &|| false).unwrap();
         assert_eq!((fs::read(out.join("x/a")).unwrap(), fs::read(out.join("x/c")).unwrap()), (data[0].clone(), data[2].clone()));
         assert!(!out.join("x/b").exists());
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    /// A path over 100 bytes is split into `prefix` and `name`; the shorter new one must not keep the old front.
+    #[test]
+    fn renaming_the_folder_of_a_long_ustar_path_leaves_no_old_prefix() {
+        let out = tmp("prefix");
+        let arch = out.join("x.tar");
+        let long = "o".repeat(90);
+        let mut tb = tar::Builder::new(fs::File::create(&arch).unwrap());
+        let mut h = tar::Header::new_ustar();
+        h.set_size(1);
+        h.set_mode(0o644);
+        tb.append_data(&mut h, format!("{long}/sub/file.txt"), &b"x"[..]).unwrap();
+        tb.into_inner().unwrap();
+        assert!(h.as_ustar().unwrap().prefix[0] != 0, "the test needs a split path");
+
+        crate::rename(&arch, &long, "d", &opts(None), &mut |_| {}, &|| false).unwrap();
+        let names: Vec<String> = list_with(&arch, &opts(None)).unwrap().into_iter().map(|e| e.path).collect();
+        assert_eq!(names, ["d/sub/file.txt"]);
         let _ = fs::remove_dir_all(&out);
     }
 }
