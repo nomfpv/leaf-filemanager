@@ -376,6 +376,8 @@ pub fn clean_temp() {
         let Ok(m) = e.metadata() else { continue };
         let age = m.created().or_else(|_| m.modified()).ok().and_then(|t| t.elapsed().ok());
         if m.is_dir() && age.is_some_and(|a| a > old) {
+            #[cfg(windows)]
+            set_read_only(&e.path(), false);
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
@@ -397,6 +399,8 @@ pub fn open_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
             Err(e) => return Err(e),
         };
         for p in real {
+            // a save must not end in a throwaway copy while the archive stays as it was
+            set_read_only(&p, true);
             leaf_sys::openrules::open(&p)?;
         }
         Ok(true)
@@ -461,7 +465,7 @@ pub fn look_send(path: PathBuf, size: u64, follow: bool) {
         return;
     }
     std::thread::spawn(move || {
-        if let Some(real) = real_copy(&path) {
+        if let Some(real) = view_copy(&path) {
             send(msg(real), !follow);
         }
     });
@@ -470,15 +474,45 @@ pub fn look_send(path: PathBuf, size: u64, follow: bool) {
 /// A real file for an item inside an archive: extracted once (blocking), then reused while the
 /// archive is unchanged. `None` when it isn't in an archive or can't be extracted.
 pub fn real_copy(path: &Path) -> Option<PathBuf> {
+    cached_copy(&LOOK_COPIES, path)
+}
+
+/// The copy the Space viewer is given: read-only, so its editor says so instead of saving into a throwaway file. (Its own
+/// cache: what installs or copies a `real_copy` must not get a read-only file.)
+fn view_copy(path: &Path) -> Option<PathBuf> {
+    static VIEW_COPIES: Copies = std::sync::Mutex::new(None);
+    let copy = cached_copy(&VIEW_COPIES, path)?;
+    set_read_only(&copy, true);
+    Some(copy)
+}
+
+/// Sets or clears the read-only mark of a file, or of every file under a folder.
+fn set_read_only(path: &Path, on: bool) {
+    let Ok(m) = std::fs::symlink_metadata(path) else { return };
+    if m.is_dir() {
+        for e in std::fs::read_dir(path).into_iter().flatten().flatten() {
+            set_read_only(&e.path(), on);
+        }
+    } else if m.is_file() {
+        let mut p = m.permissions();
+        // (clearing is for Windows, where a read-only file may stop the clean-up)
+        p.set_readonly(on);
+        if let Err(e) = std::fs::set_permissions(path, p) {
+            log::warn!("read-only {path:?}: {e}");
+        }
+    }
+}
+
+fn cached_copy(copies: &Copies, path: &Path) -> Option<PathBuf> {
     let (archive, inner) = split(path)?;
     let key = (archive.clone(), mtime_ms(&archive), inner);
-    if let Some(p) = LOOK_COPIES.lock().unwrap().as_ref().and_then(|m| m.get(&key).cloned()).filter(|p| p.exists()) {
+    if let Some(p) = copies.lock().unwrap().as_ref().and_then(|m| m.get(&key).cloned()).filter(|p| p.exists()) {
         return Some(p);
     }
     match extract_items(&[path.to_path_buf()], &|| false, &mut |_| {}) {
         Ok(mut v) => {
             let p = v.pop()?;
-            let mut g = LOOK_COPIES.lock().unwrap();
+            let mut g = copies.lock().unwrap();
             let m = g.get_or_insert_with(HashMap::new);
             if m.len() > 256 {
                 m.clear();
