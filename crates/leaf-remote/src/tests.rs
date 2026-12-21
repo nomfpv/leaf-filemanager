@@ -1280,3 +1280,82 @@ fn edit_again_keeps_a_save_made_during_the_download() {
     assert_eq!(std::fs::read(&local).unwrap(), b"two!");
     assert_eq!(names_in(&tmp.0).len(), 2);
 }
+
+/// `mem://` with Unix permissions, as an SFTP host has them.
+#[derive(Default)]
+struct Modes {
+    mem: leaf_vfs::MemFs,
+    modes: Mutex<std::collections::HashMap<VPath, u32>>,
+    refuse: bool,
+}
+
+impl Fs for Modes {
+    fn caps(&self) -> leaf_vfs::Caps {
+        leaf_vfs::Caps { permissions: true, ..self.mem.caps() }
+    }
+    fn list(&self, d: &VPath, b: usize, c: &dyn Fn() -> bool, on: &mut dyn FnMut(Vec<leaf_vfs::Entry>)) -> Result<usize, FsError> {
+        self.mem.list(d, b, c, on)
+    }
+    fn stat(&self, p: &VPath) -> Result<leaf_vfs::Meta, FsError> {
+        Ok(leaf_vfs::Meta { mode: self.modes.lock().unwrap().get(p).copied(), ..self.mem.stat(p)? })
+    }
+    fn open_read(&self, p: &VPath, o: u64) -> Result<Box<dyn std::io::Read + Send>, FsError> {
+        self.mem.open_read(p, o)
+    }
+    fn open_write(&self, p: &VPath, o: leaf_vfs::WriteOpts) -> Result<Box<dyn leaf_vfs::WriteSink>, FsError> {
+        self.mem.open_write(p, o)
+    }
+    fn mkdir(&self, p: &VPath) -> Result<(), FsError> {
+        self.mem.mkdir(p)
+    }
+    fn rename(&self, a: &VPath, b: &VPath, r: bool) -> Result<(), FsError> {
+        self.mem.rename(a, b, r)?;
+        let mut m = self.modes.lock().unwrap();
+        match m.remove(a) {
+            Some(x) => m.insert(b.clone(), x),
+            None => m.remove(b),
+        };
+        Ok(())
+    }
+    fn remove(&self, p: &VPath, r: bool) -> Result<(), FsError> {
+        self.mem.remove(p, r)
+    }
+    fn set_meta(&self, p: &VPath, c: &leaf_vfs::MetaChange) -> Result<(), FsError> {
+        let Some(mode) = c.mode else { return Ok(()) };
+        if self.refuse {
+            return Err(FsError::Denied);
+        }
+        self.modes.lock().unwrap().insert(p.clone(), mode);
+        Ok(())
+    }
+}
+
+/// REM-2, paste within one server: the replaced file's mode stays; when it cannot be set, the old file stays.
+#[test]
+fn server_copy_replace_keeps_the_mode() {
+    use crate::server_copy::{Tool, copy_with};
+    let from = VPath::parse("mem://h/public").unwrap();
+    let to = VPath::parse("mem://h/.env").unwrap();
+    for refuse in [false, true] {
+        let fs = Modes { refuse, ..Modes::default() };
+        fs.mem.put_file(&from, b"new".to_vec(), 1);
+        fs.mem.put_file(&to, b"old".to_vec(), 1);
+        fs.modes.lock().unwrap().extend([(from.clone(), 0o644), (to.clone(), 0o600)]);
+        // `cp -a`: the part arrives with the source's mode
+        let mut run = |_: &str, part: &VPath| {
+            fs.mem.put_file(part, b"new".to_vec(), 1);
+            fs.modes.lock().unwrap().insert(part.clone(), 0o644);
+            Ok(())
+        };
+        let r = copy_with(&fs, Tool::Cp, "/home/u", &from, &to, true, &mut run);
+        assert_eq!(r.is_err(), refuse);
+        assert_eq!(fs.stat(&to).unwrap().mode, Some(0o600));
+        assert_eq!(fs.stat(&to).unwrap().size, 3);
+        let mut body = Vec::new();
+        std::io::Read::read_to_end(&mut fs.open_read(&to, 0).unwrap(), &mut body).unwrap();
+        assert_eq!(body, if refuse { b"old" } else { b"new" });
+        let mut names = Vec::new();
+        fs.list(&to.parent().unwrap(), 10, &|| false, &mut |b| names.extend(b)).unwrap();
+        assert_eq!(names.len(), 2, "no part file left");
+    }
+}
