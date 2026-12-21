@@ -7520,7 +7520,10 @@ fn overlay_full_due(items: usize, changed: &HashSet<Arc<str>>, since_full: Durat
 
 #[cfg(test)]
 mod overlay_tests {
-    use super::*;
+    use super::{OVERLAY_FULL_EVERY, overlay_full_due};
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     #[test]
     fn a_large_folder_under_writes_asks_only_about_what_changed() {

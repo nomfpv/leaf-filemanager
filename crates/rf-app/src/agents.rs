@@ -168,7 +168,7 @@ pub fn apply(cx: &mut App) {
 
 #[cfg(test)]
 mod tick_tests {
-    use super::*;
+    use super::{TICK_OPEN, TICK_QUIET, look_after};
 
     #[test]
     fn the_tick_is_slower_behind_and_stops_without_a_window() {
