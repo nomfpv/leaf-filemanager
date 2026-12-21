@@ -712,6 +712,14 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
     crate::open_main_window_made(start, None, None, cx)
 }
 
+/// The folder "Search in ..." looks through: the one shown, or the one of the search shown. `None`: nothing to walk.
+fn search_root(loc: &Location) -> Option<PathBuf> {
+    match loc {
+        Location::Search { root, .. } => Some(root.clone()),
+        l => l.path().map(Path::to_path_buf),
+    }
+}
+
 /// Puts a search at the front of the remembered ones (once, whatever its case; ten are kept).
 fn remember_search(history: &mut Vec<String>, q: &str) {
     let q = q.trim();
@@ -2280,10 +2288,7 @@ impl Workspace {
 
     /// Searches the active tab's folder and its subfolders for `q`, and remembers the search.
     fn run_search(&mut self, q: String, window: &mut Window, cx: &mut Context<Self>) {
-        let root = match self.active_tab().read(cx).location() {
-            Location::Search { root, .. } => Some(root.clone()),
-            l => l.path().map(Path::to_path_buf),
-        };
+        let root = search_root(self.active_tab().read(cx).location());
         let (false, Some(root)) = (q.is_empty(), root) else { return };
         crate::settings::update(cx, |s| remember_search(&mut s.search_history, &q));
         self.active_tab().clone().update(cx, |v, cx| v.navigate(Location::Search { root, query: q }, cx));
@@ -2294,6 +2299,35 @@ impl Workspace {
     fn render_search_history(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.search_mode {
             return None;
+        }
+        // where Enter cannot search, the box says so instead of offering chips and earlier searches that do nothing
+        let loc = self.active_tab().read(cx).location();
+        if search_root(loc).is_none() {
+            let filters = matches!(loc, Location::Remote(_) | Location::Library { .. } | Location::Tag(_) | Location::Shell { .. });
+            let text = if filters { t!("Subfolders cannot be searched here. Typing filters this list.") } else { t!("This page cannot be searched.") };
+            let note = v_flex().absolute().top(px(38.)).left_0().right_0().py_1().rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(p.border).shadow_lg();
+            let note = note.child(div().px_3().py_1().text_sm().text_color(p.text_secondary).child(text)).when(!filters, |d| {
+                d.child(
+                    h_flex()
+                        .id("search-everywhere")
+                        .mx_1()
+                        .px_2()
+                        .h(px(28.))
+                        .gap_2()
+                        .items_center()
+                        .rounded(theme::RADIUS_SM)
+                        .text_sm()
+                        .hover(|s| s.bg(p.hover))
+                        .cursor_pointer()
+                        .child(Icon::new(L::Search).size(px(14.)).text_color(p.text_secondary))
+                        .child(t!("Search everywhere"))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                            crate::quick_search::toggle(cx);
+                        }),
+                )
+            });
+            return Some(deferred(note).with_priority(2).into_any_element());
         }
         let value = self.search.read(cx).value().to_string();
         let history = if value.trim().is_empty() { cx.global::<crate::settings::Settings>().search_history.clone() } else { Vec::new() };
@@ -3605,6 +3639,15 @@ impl Workspace {
     }
 
     fn enter_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // the Trash page has a search box of its own, which is what filters it
+        let bin = {
+            let v = self.active_tab().read(cx);
+            matches!(v.location(), Location::RecycleBin).then(|| v.recycle_view()).flatten()
+        };
+        if let Some(bin) = bin {
+            bin.update(cx, |b, cx| b.focus_search(window, cx));
+            return;
+        }
         self.search_mode = true;
         self.editing_address = false;
         self.clear_suggestions();

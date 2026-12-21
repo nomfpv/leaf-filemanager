@@ -166,6 +166,13 @@ impl RecycleView {
         cx.notify();
     }
 
+    /// Ctrl+F on the Trash page.
+    pub(crate) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(s) = &self.search {
+            s.update(cx, |s, cx| s.focus(window, cx));
+        }
+    }
+
     pub(crate) fn restore_selected(&mut self, cx: &mut Context<Self>) {
         // (only rows that are shown: the same rule as the deletion's)
         let items: Vec<RecycleItem> = rf_core::recycle_bin::command_targets(&self.order, &self.selected).into_iter().filter_map(|i| self.items.get(i).cloned()).collect();
