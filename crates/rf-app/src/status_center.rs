@@ -1624,8 +1624,8 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
         let mut prog = archive_progress(&t);
         let undo = Extraction::before(&archive, &dest, &opts);
         let done = rf_archive::extract_with(&archive, &dest, &opts, &mut prog, &|| cancel.load(Ordering::Relaxed));
-        // (a cancelled one leaves what it had written)
-        undo.record(done.as_ref().map_or_else(|e| e.downcast_ref::<rf_archive::Cancelled>().is_some(), |_| true));
+        // (a cancelled or failed one leaves what it had written)
+        undo.record();
         match done {
             Ok(_) => {
                 crate::usage::bump(crate::usage::Counter::ArchivesExtracted, 1);
@@ -1677,13 +1677,12 @@ impl Extraction {
         Self { new, merged: !merged.is_empty() || listed.is_err() }
     }
 
-    fn record(self, wrote: bool) {
+    fn record(self) {
         let made: Vec<_> = self.new.into_iter().filter(|p| p.symlink_metadata().is_ok()).collect();
-        if self.merged || made.is_empty() {
-            if wrote {
-                crate::undo::more::push_final(t!("Extract"));
-            }
-        } else {
+        if self.merged {
+            // (however it ended, files may have been written into what was there)
+            crate::undo::more::push_final(t!("Extract"));
+        } else if !made.is_empty() {
             crate::undo::more::push_made(t!("Extract"), made);
         }
     }
