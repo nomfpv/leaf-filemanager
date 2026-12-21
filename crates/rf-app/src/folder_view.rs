@@ -616,6 +616,8 @@ pub struct FolderView {
     load_serial: u64,
     /// Entries of an in-flight background refresh (swapped in atomically when complete).
     soft_pending: Option<Vec<Entry>>,
+    /// Changes reported while a listing was running.
+    held: HeldChanges,
     /// Why the last re-read of the folder failed; the list shown is the one from before it.
     reread_error: Option<String>,
     /// When Space opened Quick Look (a long press closes it again on release).
@@ -666,6 +668,8 @@ pub struct FolderView {
     sel_stats: Option<(u64, Option<Arc<crate::selection_stats::Stats>>)>,
     _fresh_tick: Option<Task<()>>,
     _sel_stats_task: Option<Task<()>>,
+    /// The selected folders whose size the status line still waits for.
+    sel_measuring: Vec<PathBuf>,
     /// Video lengths for the Grid's badge ("1:08"), asked of Windows' property system for the tiles shown; None while asking or
     /// when it has none.
     video_lengths: std::collections::HashMap<PathBuf, Option<SharedString>>,
@@ -692,6 +696,12 @@ pub struct FolderView {
     overlay_cancel: Arc<AtomicBool>,
     _overlay_task: Option<Task<()>>,
     overlay_soon: Option<Task<()>>,
+    /// The names that changed since the marks were last asked for, when all of them were last asked for, and the pass over all
+    /// of them that is still owed.
+    overlay_names: HashSet<Arc<str>>,
+    overlay_full_at: Instant,
+    overlay_later: Option<Task<()>>,
+    _overlay_part: Option<Task<()>>,
     /// When git status was last asked for, and a later ask waiting (changes coming in fast).
     git_last: Option<Instant>,
     git_soon: Option<Task<()>>,
@@ -861,6 +871,7 @@ impl FolderView {
             first_click: None,
             load_serial: 0,
             soft_pending: None,
+            held: HeldChanges::default(),
             reread_error: None,
             space_hold: None,
             soft_started: Instant::now(),
@@ -896,6 +907,7 @@ impl FolderView {
             sel_stats: None,
             _fresh_tick: None,
             _sel_stats_task: None,
+            sel_measuring: Vec::new(),
             video_lengths: Default::default(),
             adaptive_pending: false,
             layout_seeded: false,
@@ -912,6 +924,10 @@ impl FolderView {
             overlay_cancel: Arc::new(AtomicBool::new(false)),
             _overlay_task: None,
             overlay_soon: None,
+            overlay_names: HashSet::new(),
+            overlay_full_at: Instant::now(),
+            overlay_later: None,
+            _overlay_part: None,
             git_last: None,
             git_soon: None,
             shown: false,
@@ -1011,13 +1027,22 @@ impl FolderView {
             _ => {}
         }
         self.history.navigate(to);
+        self.forget_pending_selection();
         self.filter.query.clear();
         self.load(cx);
+    }
+
+    /// Leaving a folder: a rename box that waits for its new item, and pasted files still to be selected, stay behind.
+    fn forget_pending_selection(&mut self) {
+        self.rename_after_load = false;
+        self.pending_rename = false;
+        self.reselect_many = None;
     }
 
     pub fn back(&mut self, cx: &mut Context<Self>) {
         let from = self.location().clone();
         if self.history.back().is_some() {
+            self.forget_pending_selection();
             self.select_where_i_came_from(&from, cx);
             self.filter.query.clear();
             self.load(cx);
@@ -1037,6 +1062,7 @@ impl FolderView {
 
     pub fn forward(&mut self, cx: &mut Context<Self>) {
         if self.history.forward().is_some() {
+            self.forget_pending_selection();
             self.filter.query.clear();
             self.load(cx);
         }
@@ -1047,6 +1073,7 @@ impl FolderView {
         let from = self.location().clone();
         let moved = if back { self.history.back_n(n) } else { self.history.forward_n(n) };
         if moved {
+            self.forget_pending_selection();
             if back {
                 self.select_where_i_came_from(&from, cx);
             }
@@ -1418,6 +1445,10 @@ impl FolderView {
         const MOST: usize = 5_000;
         self.overlay_cancel.store(true, Ordering::Relaxed);
         self.overlay_cancel = Arc::new(AtomicBool::new(false));
+        self.overlay_full_at = Instant::now();
+        self.overlay_names.clear();
+        self.overlay_later = None;
+        self._overlay_part = None;
         let dir = self.location().path().map(|p| p.to_path_buf()).filter(|d| {
             #[cfg(windows)]
             let plain = {
@@ -1458,9 +1489,51 @@ impl FolderView {
             cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
             let _ = this.update(cx, |v, cx| {
                 v.overlay_soon = None;
-                v.refresh_overlays(cx);
+                v.refresh_changed_overlays(cx);
             });
         }));
+    }
+
+    /// After changes on the disk: the marks of the changed names alone, and of everything at most every [`OVERLAY_FULL_EVERY`]
+    /// (a large folder that is being written to asked for thousands of names a second and a half after every change).
+    fn refresh_changed_overlays(&mut self, cx: &mut Context<Self>) {
+        let names = std::mem::take(&mut self.overlay_names);
+        let since = self.overlay_full_at.elapsed();
+        let (Some(dir), Some(_)) = (self.location().path().map(|p| p.to_path_buf()), &self.overlays) else {
+            self.refresh_overlays(cx);
+            return;
+        };
+        if overlay_full_due(self.entries.len(), &names, since) || !cx.global::<crate::settings::Settings>().show_overlays {
+            self.refresh_overlays(cx);
+            return;
+        }
+        let ask: Vec<String> = self.entries.iter().filter(|e| !e.link && names.contains(&e.name)).map(|e| e.name.to_string()).collect();
+        let cancel = self.overlay_cancel.clone();
+        let stop = cancel.clone();
+        let work = cx.background_spawn(async move { leaf_sys::overlays::indexes(&dir, ask, stop) });
+        self._overlay_part = Some(cx.spawn(async move |this, cx| {
+            let got = work.await;
+            let _ = this.update(cx, |v, cx| {
+                // (another folder, or a pass over everything, has taken over)
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let Some(old) = v.overlays.as_ref() else { return };
+                let mut map = (**old).clone();
+                map.retain(|n, _| !names.contains(n));
+                map.extend(got.into_iter().map(|(n, i)| (Arc::from(n), i)));
+                if **old != map {
+                    v.overlays = Some(Arc::new(map));
+                    cx.notify();
+                }
+            });
+        }));
+        if self.overlay_later.is_none() {
+            self.overlay_later = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(OVERLAY_FULL_EVERY.saturating_sub(since)).await;
+                let _ = this.update(cx, |v, cx| v.refresh_overlays(cx));
+            }));
+        }
     }
 
     /// The overlay picture over item `ei`'s icon drawn `size` wide, when another program marks it.
@@ -1514,6 +1587,9 @@ impl FolderView {
         self.overlays = None;
         self._overlay_task = None;
         self.overlay_soon = None;
+        self.overlay_later = None;
+        self._overlay_part = None;
+        self.overlay_names.clear();
         self.renaming = None;
         self._rename_sub = None;
         self.renamed = None;
@@ -1617,7 +1693,12 @@ impl FolderView {
     /// Re-lists the current folder in the background and swaps the result in, keeping
     /// selection and scroll position (used by the folder watcher and after file operations).
     pub fn soft_reload(&mut self, cx: &mut Context<Self>) {
-        if self.loading || self.location().path().is_none() || self.is_search() {
+        if self.location().path().is_none() || self.is_search() {
+            return;
+        }
+        // (asked for while the first listing runs: once more when it is in)
+        if self.loading {
+            self.held.add(None);
             return;
         }
         if self.git.is_some() {
@@ -1674,15 +1755,36 @@ impl FolderView {
                 return;
             }
             while let Some(patch) = rx.next().await {
-                let r = this.update(cx, |v, cx| match patch {
-                    Some(p) if !v.loading && v.soft_pending.is_none() && !v.is_search() => v.apply_patch(p, cx),
-                    _ => v.soft_reload(cx),
-                });
+                let r = this.update(cx, |v, cx| v.folder_changed(patch, cx));
                 if r.is_err() {
                     break;
                 }
             }
         }));
+    }
+
+    /// The watcher's report: the changed names, or `None` for "list it again". While the folder is being listed it is kept and
+    /// applied once the listing is in: a listing started over at every change never finished in a large folder that was written
+    /// to, and a change that came during the first listing was lost.
+    fn folder_changed(&mut self, patch: Option<Vec<(String, Option<Entry>)>>, cx: &mut Context<Self>) {
+        if !self.is_search() && (self.loading || self.soft_pending.is_some()) {
+            self.held.add(patch);
+            return;
+        }
+        match patch {
+            Some(p) if !self.is_search() => self.apply_patch(p, cx),
+            _ => self.soft_reload(cx),
+        }
+    }
+
+    /// The changes that came while the folder was being listed, now that the listing is in.
+    fn apply_held(&mut self, cx: &mut Context<Self>) {
+        let held = std::mem::take(&mut self.held);
+        if held.relist {
+            self.soft_reload(cx);
+        } else if !held.patches.is_empty() {
+            self.apply_patch(held.patches, cx);
+        }
     }
 
     pub(crate) fn selected_is_single_dir(&self) -> bool {
@@ -1694,6 +1796,8 @@ impl FolderView {
         self.cancel = Arc::new(AtomicBool::new(false));
         self.generation += 1;
         self._load_task = None;
+        // (what was held for the listing that is being started over is in the new one)
+        self.held = HeldChanges::default();
         // a soft reload (watcher) keeps sizes and running walks; a real load starts over
         if !soft {
             self.props_reset();
@@ -2352,6 +2456,9 @@ impl FolderView {
             self.apply_reselect(cx);
             // a sort by tag or path makes its ranks now that the listing is complete
             self.sortx_ensure(cx);
+            if self.error.is_none() {
+                self.apply_held(cx);
+            }
         }
         cx.notify();
     }
@@ -2461,6 +2568,7 @@ impl FolderView {
         self.error = None;
         self.reread_error = None;
         self.swap_in(Change::Relist(new_entries, view), cx);
+        self.apply_held(cx);
     }
 
     /// Changed entries read from the disk (the folder watcher): `found` is each changed name
@@ -2473,6 +2581,7 @@ impl FolderView {
             self.refresh_git_soon(std::time::Duration::from_secs(if only_git { 5 } else { 2 }), cx);
         }
         self.soft_started = Instant::now();
+        self.overlay_names.extend(found.iter().map(|(n, _)| Arc::<str>::from(n.as_str())));
         self.swap_in(Change::Patch(found), cx);
     }
 
@@ -2887,8 +2996,14 @@ impl FolderView {
             self.set_ignored(None, 0, cx);
             return;
         };
-        let items: Vec<(String, bool)> = self.entries.iter().map(|e| (e.name.to_string(), e.is_dir())).collect();
-        let work = cx.background_spawn(async move { leaf_dev::gitignore::ignored_among(&dir, &items) });
+        // (the names are copied, matched and folded off the UI thread; back come the folded set and the ignored entries alone)
+        let entries = self.entries.clone();
+        let work = cx.background_spawn(async move {
+            let items: Vec<(String, bool)> = entries.iter().map(|e| (e.name.to_string(), e.is_dir())).collect();
+            let set: HashSet<String> = leaf_dev::gitignore::ignored_among(&dir, &items)?.iter().map(|n| rf_core::pathkey::fold(n)).collect();
+            let hit: Vec<Entry> = entries.iter().filter(|e| set.contains(&rf_core::pathkey::fold(&e.name))).cloned().collect();
+            Some((set, hit))
+        });
         self._ignore_task = Some(cx.spawn(async move |this, cx| {
             let got = work.await;
             let _ = this.update(cx, |v, cx| {
@@ -2896,10 +3011,9 @@ impl FolderView {
                     return;
                 }
                 match got {
-                    Some(names) if !names.is_empty() => {
-                        let set: HashSet<String> = names.iter().map(|n| rf_core::pathkey::fold(n)).collect();
+                    Some((set, hit)) if !set.is_empty() => {
                         let plain = Filter { hide: None, ..v.filter.clone() };
-                        let n = v.entries.iter().filter(|e| set.contains(&rf_core::pathkey::fold(&e.name)) && plain.accepts(e)).count();
+                        let n = hit.iter().filter(|e| plain.accepts(e)).count();
                         v.set_ignored(Some(Arc::new(set)), n, cx);
                     }
                     _ => v.set_ignored(None, 0, cx),
@@ -4118,26 +4232,23 @@ impl FolderView {
     /// Selection details for the status line: what was read for the selected files (None while it is being read) and whether a
     /// selected folder is still being measured (its size is not in the total yet). Starts the reading when the selection changed.
     pub(crate) fn selection_details(&mut self, cx: &mut Context<Self>) -> (Option<Arc<crate::selection_stats::Stats>>, bool) {
-        use std::hash::{Hash, Hasher};
-        let mut ids: Vec<u32> = self.selected.iter().copied().collect();
-        ids.sort_unstable();
-        let mut files = Vec::new();
-        let mut pending = false;
-        for &i in &ids {
-            let Some(e) = self.entries.get(i as usize) else { continue };
-            let (is_dir, size, cat) = (e.is_dir(), e.size, crate::icons::category(e));
-            let Some(path) = self.path_of(i) else { continue };
-            if is_dir {
-                pending |= !matches!(self.folder_size(path.clone(), cx), DirSize::Done(_));
-                files.push(crate::selection_stats::Picked { path, cat, size: 0 });
-            } else {
-                files.push(crate::selection_stats::Picked { path, cat, size });
-            }
-        }
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (ids, self.entries.len()).hash(&mut h);
-        let key = h.finish();
+        // (asked at every redraw: the key is made from the selection alone, without sorting it or building a path)
+        let key = selection_key(self.selected.iter().copied(), (self.load_serial, self.entries_gen, self.entries.len()));
         if self.sel_stats.as_ref().is_none_or(|(k, _)| *k != key) {
+            let mut ids: Vec<u32> = self.selected.iter().copied().collect();
+            ids.sort_unstable();
+            let mut files = Vec::new();
+            let mut dirs = Vec::new();
+            for &i in &ids {
+                let Some(e) = self.entries.get(i as usize) else { continue };
+                let (is_dir, size, cat) = (e.is_dir(), e.size, crate::icons::category(e));
+                let Some(path) = self.path_of(i) else { continue };
+                if is_dir {
+                    dirs.push(path.clone());
+                }
+                files.push(crate::selection_stats::Picked { path, cat, size: if is_dir { 0 } else { size } });
+            }
+            self.sel_measuring = dirs;
             self.sel_stats = Some((key, None));
             self._sel_stats_task = Some(cx.spawn(async move |this, cx| {
                 let st = cx.background_spawn(async move { crate::selection_stats::compute(files) }).await;
@@ -4149,6 +4260,11 @@ impl FolderView {
                 });
             }));
         }
+        // (only the selected folders whose size is still being measured are looked at again)
+        let mut measuring = std::mem::take(&mut self.sel_measuring);
+        measuring.retain(|p| !matches!(self.folder_size(p.clone(), cx), DirSize::Done(_)));
+        let pending = !measuring.is_empty();
+        self.sel_measuring = measuring;
         (self.sel_stats.as_ref().and_then(|(_, s)| s.clone()), pending)
     }
 
@@ -7450,6 +7566,114 @@ fn valid_item_drop(sources: &[PathBuf], target: &std::path::Path, is_dir: bool) 
         !leaf_sys::dnd::is_invalid_drop(sources, target)
     } else {
         !sources.iter().any(|p| rf_core::pathkey::name_eq(&p.to_string_lossy(), &target.to_string_lossy()))
+    }
+}
+
+/// What tells one selection of one listing from another: the items in any order, mixed so that two different sets do not add up
+/// to the same number.
+fn selection_key(ids: impl Iterator<Item = u32>, listing: impl std::hash::Hash) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let (mut n, mut sum, mut xor) = (0u64, 0u64, 0u64);
+    for i in ids {
+        let mut m = (u64::from(i) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        m = (m ^ (m >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        m ^= m >> 27;
+        (n, sum, xor) = (n + 1, sum.wrapping_add(m), xor ^ m.rotate_left(29));
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (n, sum, xor, listing).hash(&mut h);
+    h.finish()
+}
+
+#[cfg(test)]
+mod selection_key_tests {
+    use super::selection_key;
+
+    #[test]
+    fn a_selection_is_the_same_in_any_order_and_another_one_is_not() {
+        let k = |ids: &[u32], gen_: u64| selection_key(ids.iter().copied(), gen_);
+        assert_eq!(k(&[1, 2, 3], 7), k(&[3, 1, 2], 7));
+        assert_ne!(k(&[1, 4], 7), k(&[2, 3], 7));
+        assert_ne!(k(&[0], 7), k(&[], 7));
+        assert_ne!(k(&[1, 2], 7), k(&[1, 2], 8));
+    }
+}
+
+/// More held names than this and listing the folder once more is cheaper.
+const MAX_HELD: usize = 1_000;
+
+/// What the watcher reported while a listing was running.
+#[derive(Default)]
+struct HeldChanges {
+    patches: Vec<(String, Option<Entry>)>,
+    relist: bool,
+}
+
+impl HeldChanges {
+    /// Takes one report in: of a name reported twice the newer word counts; `None` (or too many names) means "list it again".
+    fn add(&mut self, patch: Option<Vec<(String, Option<Entry>)>>) {
+        match patch {
+            Some(new) if !self.relist => {
+                self.patches.retain(|(n, _)| !new.iter().any(|(m, _)| m == n));
+                self.patches.extend(new);
+                self.relist = self.patches.len() > MAX_HELD;
+            }
+            _ => self.relist = true,
+        }
+        if self.relist {
+            self.patches.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+mod held_changes_tests {
+    use super::{HeldChanges, MAX_HELD};
+    use rf_core::{Entry, EntryKind};
+
+    #[test]
+    fn changes_during_a_listing_are_kept_with_the_newest_word_for_a_name() {
+        let there = |n: &str| (n.to_string(), Some(Entry::new(n, EntryKind::File, 1, 0, 0, 0)));
+        let mut h = HeldChanges::default();
+        h.add(Some(vec![there("a"), there("b")]));
+        h.add(Some(vec![("a".into(), None)]));
+        assert!(!h.relist);
+        assert_eq!(h.patches.iter().map(|(n, e)| (n.as_str(), e.is_some())).collect::<Vec<_>>(), [("b", true), ("a", false)]);
+        h.add(None);
+        assert!(h.relist && h.patches.is_empty());
+        h.add(Some(vec![there("c")]));
+        assert!(h.relist && h.patches.is_empty());
+        let mut many = HeldChanges::default();
+        many.add(Some((0..=MAX_HELD).map(|i| there(&i.to_string())).collect()));
+        assert!(many.relist && many.patches.is_empty());
+    }
+}
+
+/// How often the marks of everything in a folder under changes are asked for at most.
+const OVERLAY_FULL_EVERY: Duration = Duration::from_secs(10);
+
+/// Whether a change asks for every item's mark again: a small folder, a list read anew (no names), a repository that moved
+/// (`.git`: any file's mark may follow), or the last full pass long enough ago.
+fn overlay_full_due(items: usize, changed: &HashSet<Arc<str>>, since_full: Duration) -> bool {
+    items <= 200 || changed.is_empty() || changed.contains(".git") || since_full >= OVERLAY_FULL_EVERY
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::{OVERLAY_FULL_EVERY, overlay_full_due};
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn a_large_folder_under_writes_asks_only_about_what_changed() {
+        let names = |n: &[&str]| n.iter().map(|s| Arc::<str>::from(*s)).collect::<HashSet<_>>();
+        let second = Duration::from_secs(1);
+        assert!(!overlay_full_due(5_000, &names(&["a.log"]), second));
+        assert!(overlay_full_due(50, &names(&["a.log"]), second));
+        assert!(overlay_full_due(5_000, &names(&[".git"]), second));
+        assert!(overlay_full_due(5_000, &names(&[]), second));
+        assert!(overlay_full_due(5_000, &names(&["a.log"]), OVERLAY_FULL_EVERY));
     }
 }
 

@@ -54,6 +54,14 @@ pub fn archive_split(disk: &dyn Disk, path: &Path) -> Option<(PathBuf, PathBuf)>
     Some((a.to_path_buf(), inner))
 }
 
+/// Whether any of `items` is a member of an archive (no file of its own on the disk). The items were listed, so they are not asked
+/// about one by one: only the folders they lie in are, each once, and only where a name there looks like an archive. A menu over
+/// five hundred zip files on a slow share waited for several round trips per file.
+pub fn any_inside_archive(disk: &dyn Disk, items: &[PathBuf]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    items.iter().filter_map(|p| p.parent()).filter(|d| seen.insert(*d)).any(|d| archive_split(disk, d).is_some())
+}
+
 /// The ancestors of `path` (itself first) whose name is that of an archive file. A drive root or anything of three characters or
 /// fewer ends the walk. Reads the first bytes of a `.001` file (`is_browsable`): call it only for a path that [`may_hold_archive`],
 /// and not on the UI thread.
@@ -269,6 +277,19 @@ mod tests {
         let got = label_paths(Path::new(r"\\wsl.localhost\Ubuntu\home"));
         assert!(got.contains(&PathBuf::from(r"\\wsl.localhost\Ubuntu\home")));
         assert_eq!(label_paths(Path::new("")), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_menu_over_many_archives_asks_only_about_their_folders() {
+        let disk = SlowDisk::new(0);
+        let many: Vec<PathBuf> = (0..500).map(|i| PathBuf::from(format!(r"\\server\share\{i}.zip"))).collect();
+        assert!(!any_inside_archive(&disk, &many));
+        assert_eq!(disk.asked(), 0);
+        // members of an archive are told apart from the archive itself
+        let disk = SlowDisk::new(0).with_file(r"C:\data\x.zip");
+        let inside = [PathBuf::from(r"C:\data\x.zip\a.txt"), PathBuf::from(r"C:\data\x.zip\b.txt")];
+        assert!(any_inside_archive(&disk, &inside));
+        assert!(!any_inside_archive(&disk, &[PathBuf::from(r"C:\data\x.zip")]));
     }
 
     /// The tokens by which the text of a function shows that it asks the disk (or the shell) by itself: the plain calls, and the

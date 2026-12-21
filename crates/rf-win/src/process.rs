@@ -40,3 +40,12 @@ pub fn cpu_times() -> Option<(u64, u64)> {
     let n = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
     Some((n(idle), n(kernel) + n(user)))
 }
+
+/// The calling thread runs below normal priority from here on (work that must not be in the user's way).
+pub fn lower_priority() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    // SAFETY: the pseudo handle of the calling thread.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}

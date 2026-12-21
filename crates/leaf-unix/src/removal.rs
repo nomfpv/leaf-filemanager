@@ -13,6 +13,11 @@ use std::sync::mpsc::Sender;
 /// Nothing asks the app to release a volume on Linux, so `on_query_remove` is never called.
 pub fn start(_on_query_remove: impl Fn(char, Sender<()>) + Send + 'static) {}
 
+/// Devices plugged in or taken away: nothing tells here (and `shellfolder::devices` has nothing to list).
+pub fn device_changes() -> u64 {
+    0
+}
+
 fn which(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(name)).find(|p| p.is_file())
 }

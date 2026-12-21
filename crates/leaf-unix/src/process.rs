@@ -88,3 +88,11 @@ mod tests {
         assert!(t.elapsed() < std::time::Duration::from_secs(1));
     }
 }
+
+/// The calling thread runs below normal priority from here on (work that must not be in the user's way).
+pub fn lower_priority() {
+    // SAFETY: plain system call; on Linux a nice value set for "process 0" is the calling thread's alone.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+    }
+}
