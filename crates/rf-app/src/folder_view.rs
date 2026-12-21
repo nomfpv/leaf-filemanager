@@ -4516,7 +4516,7 @@ impl FolderView {
 
     /// Shell folders (phones…): opens what only the shell can open. Returns false for items
     /// that are real files or folders (they go the ordinary way through `path_of`).
-    fn open_shell_entry(&mut self, ei: u32, cx: &mut Context<Self>) -> bool {
+    fn open_shell_entry(&mut self, ei: u32, in_tab: bool, cx: &mut Context<Self>) -> bool {
         let Some(child) = self.shell_items.get(ei as usize).cloned() else { return true };
         let loc = if child.is_folder {
             match &child.fs_path {
@@ -4541,7 +4541,7 @@ impl FolderView {
             });
             return true;
         };
-        if cx.global::<crate::settings::Settings>().open_folders_in_new_tab {
+        if in_tab || cx.global::<crate::settings::Settings>().open_folders_in_new_tab {
             cx.emit(FolderEvent::OpenInNewTab(loc));
         } else {
             self.navigate(loc, cx);
@@ -4557,7 +4557,7 @@ impl FolderView {
     }
 
     /// Follows a link on a server to the folder or file at its end, or says why that can't be done.
-    fn open_remote_link(&mut self, link: rf_core::vpath::VPath, cx: &mut Context<Self>) {
+    fn open_remote_link(&mut self, link: rf_core::vpath::VPath, in_tab: bool, cx: &mut Context<Self>) {
         let (name, serial) = (link.name().to_string(), self.load_serial);
         let work = cx.background_spawn(async move { follow_link(&link) });
         cx.spawn(async move |this, cx| {
@@ -4570,7 +4570,7 @@ impl FolderView {
                 match found {
                     Ok((to, true, _)) => {
                         let loc = Location::Remote(to);
-                        if cx.global::<crate::settings::Settings>().open_folders_in_new_tab {
+                        if in_tab || cx.global::<crate::settings::Settings>().open_folders_in_new_tab {
                             cx.emit(FolderEvent::OpenInNewTab(loc));
                         } else {
                             v.navigate(loc, cx);
@@ -4592,7 +4592,13 @@ impl FolderView {
     }
 
     pub(crate) fn open_entry(&mut self, ei: u32, cx: &mut Context<Self>) {
-        if matches!(self.location(), Location::Shell { .. }) && self.open_shell_entry(ei, cx) {
+        self.open_entry_in(ei, false, cx)
+    }
+
+    /// [`Self::open_entry`]; `in_tab`: one of several things opened together, so a folder gets a tab of its own instead of
+    /// taking this view away from the others.
+    fn open_entry_in(&mut self, ei: u32, in_tab: bool, cx: &mut Context<Self>) {
+        if matches!(self.location(), Location::Shell { .. }) && self.open_shell_entry(ei, in_tab, cx) {
             return;
         }
         if let Location::Remote(dir) = self.location() {
@@ -4601,7 +4607,7 @@ impl FolderView {
             let e = &self.entries[ei as usize];
             if e.is_dir() && !e.link {
                 let loc = Location::Remote(dir.join(&e.name));
-                if cx.global::<crate::settings::Settings>().open_folders_in_new_tab {
+                if in_tab || cx.global::<crate::settings::Settings>().open_folders_in_new_tab {
                     cx.emit(FolderEvent::OpenInNewTab(loc));
                 } else {
                     self.navigate(loc, cx);
@@ -4610,7 +4616,7 @@ impl FolderView {
                 crate::remote::open_file(cx, dir.join(&e.name), e.size);
             } else {
                 let link = dir.join(&e.name);
-                self.open_remote_link(link, cx);
+                self.open_remote_link(link, in_tab, cx);
             }
             return;
         }
@@ -4626,7 +4632,7 @@ impl FolderView {
         } else if browse && archive_to == crate::settings::ArchiveOpen::NewTab {
             cx.emit(FolderEvent::OpenInNewTab(Location::Path(path)));
         } else if e.is_dir() || browse {
-            if cx.global::<crate::settings::Settings>().open_folders_in_new_tab {
+            if in_tab || cx.global::<crate::settings::Settings>().open_folders_in_new_tab {
                 cx.emit(FolderEvent::OpenInNewTab(Location::Path(path)));
             } else {
                 self.navigate(Location::Path(path), cx);
@@ -4636,7 +4642,7 @@ impl FolderView {
         } else if crate::torrent::is_torrent(&path) && crate::modules::enabled(cx, crate::modules::Module::Torrent) {
             crate::torrent::open_torrent(path, cx);
         } else if is_lnk(&path) {
-            self.open_shortcut(path, cx);
+            self.open_shortcut(path, in_tab, cx);
         } else {
             open_in_background(path, cx);
         }
@@ -4644,7 +4650,7 @@ impl FolderView {
 
     /// A `.lnk` file: one that points at a folder opens that folder here, as a folder would (a user on Discord, 2026-11-20: it opened
     /// in Explorer); any other goes to the shell as before. The link is read off the UI thread (COM, and a target that has to wake up).
-    fn open_shortcut(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    fn open_shortcut(&mut self, path: PathBuf, in_tab: bool, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let link = path.clone();
             let folder = cx
@@ -4652,7 +4658,7 @@ impl FolderView {
                 .spawn(async move { leaf_sys::shortcut::resolve(&link).ok().map(|i| i.target).filter(|t| !t.as_os_str().is_empty() && t.is_dir()) })
                 .await;
             let _ = this.update(cx, |this, cx| match folder {
-                Some(dir) if cx.global::<crate::settings::Settings>().open_folders_in_new_tab => cx.emit(FolderEvent::OpenInNewTab(Location::Path(dir))),
+                Some(dir) if in_tab || cx.global::<crate::settings::Settings>().open_folders_in_new_tab => cx.emit(FolderEvent::OpenInNewTab(Location::Path(dir))),
                 Some(dir) => this.navigate(Location::Path(dir), cx),
                 None => open_in_background(path, cx),
             });
@@ -4660,26 +4666,52 @@ impl FolderView {
         .detach();
     }
 
-    pub fn open_selected(&mut self, cx: &mut Context<Self>) {
+    /// Enter and "Open": one item as a double click would, several all of them (more than [`ASK_ABOVE`] only after asking).
+    pub fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let sel = enter_targets(self.cursor, &self.visible, &self.selected);
         if sel.len() == 1 {
             self.open_entry(sel[0], cx);
-        } else {
-            let mut in_archive = Vec::new();
-            for i in sel {
-                if !self.entries[i as usize].is_dir() {
-                    if let Some(p) = self.path_of(i) {
-                        if crate::nav_touch::may_hold_archive(&p) && !p.exists() && crate::archive_view::split(&p).is_some() {
-                            // extracted together, one Status Center entry
-                            in_archive.push(p);
-                        } else {
-                            open_in_background(p, cx);
-                        }
-                    }
-                }
-            }
-            crate::archive_view::open_items(cx, in_archive);
+            return;
         }
+        let (all, ask) = open_several(&self.visible, &self.selected);
+        if !ask {
+            self.open_all(all, cx);
+            return;
+        }
+        let me = cx.entity().downgrade();
+        crate::prompt::show(
+            t!("Open"),
+            Some(format!("{} {}", t!("Open all of these?"), crate::i18n::items(all.len()))),
+            None,
+            vec![
+                crate::prompt::Button::new(t!("Open all"), crate::prompt::Kind::Primary, move |_, _, cx| {
+                    // (the selection as it is now: the list may have been read again while the question stood)
+                    let _ = me.update(cx, |v, cx| v.open_all(open_several(&v.visible, &v.selected).0, cx));
+                    Ok(())
+                }),
+                crate::prompt::Button::cancel(),
+            ],
+            window,
+            cx,
+        );
+    }
+
+    fn open_all(&mut self, items: Vec<u32>, cx: &mut Context<Self>) {
+        let mut in_archive = Vec::new();
+        for i in items {
+            if !self.entries[i as usize].is_dir()
+                && let Some(p) = self.path_of(i)
+                && crate::nav_touch::may_hold_archive(&p)
+                && !p.exists()
+                && crate::archive_view::split(&p).is_some()
+            {
+                // extracted together, one Status Center entry
+                in_archive.push(p);
+            } else {
+                self.open_entry_in(i, true, cx);
+            }
+        }
+        crate::archive_view::open_items(cx, in_archive);
     }
 
     // ---------- rendering ----------
@@ -6641,7 +6673,7 @@ impl Render for FolderView {
                 if this.renaming.is_some() {
                     this.commit_rename(window, cx)
                 } else {
-                    this.open_selected(cx)
+                    this.open_selected(window, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenInNewWindow, _, cx| {

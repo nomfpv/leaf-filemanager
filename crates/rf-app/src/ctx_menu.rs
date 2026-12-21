@@ -138,7 +138,7 @@ fn build_item(p: &MenuPlace, b: &Build) -> Item {
             git_items.push(Item::action(t!("Clone repository…"), icon(L::GitFork), move |w, cx| crate::git_ui::clone_dialog(m.clone(), d.clone(), w, cx)));
             Item::sub(label, ic, git_items)
         }
-        Slot::Open => Item::action(label, ic, act(me, |v, _, cx| v.open_selected(cx))),
+        Slot::Open => Item::action(label, ic, act(me, |v, w, cx| v.open_selected(w, cx))),
         Slot::OpenNewTab | Slot::OpenNewWindow => {
             // (one archive that opens like a folder opens itself; a folder, the selected one)
             let opened = if b.ctx.single_archive { b.items[0].clone() } else { d };

@@ -237,14 +237,36 @@ pub(super) fn enter_targets(cursor: Option<usize>, visible: &[u32], selected: &H
     cursor.and_then(|c| visible.get(c).copied()).filter(|ei| selected.contains(ei)).or_else(|| selected.iter().next().copied()).into_iter().collect()
 }
 
+/// Opening more items at once than this asks first.
+pub(super) const ASK_ABOVE: usize = 15;
+
+/// What Enter or "Open" on several selected items opens (files and folders alike, in list order), and whether to ask first.
+pub(super) fn open_several(visible: &[u32], selected: &HashSet<u32>) -> (Vec<u32>, bool) {
+    let all: Vec<u32> = visible.iter().copied().filter(|i| selected.contains(i)).collect();
+    let ask = all.len() > ASK_ABOVE;
+    (all, ask)
+}
+
 #[cfg(test)]
 mod tests {
     // (not `use super::super::*`: that brings gpui's `test` attribute macro into scope and #[test] then loops)
     use super::super::{GroupBy, compute_view};
-    use super::{Carried, GONE, Patched, Stamp, carried, drag_moves, drops_into, enter_targets, patch_entries, patch_entries_as, patch_order, pick, remap_by_name, row_of, starts_with_folded};
+    use super::{Carried, GONE, Patched, Stamp, carried, drag_moves, drops_into, enter_targets, open_several, patch_entries, patch_entries_as, patch_order, pick, remap_by_name, row_of, starts_with_folded};
     use rf_core::entry::Filter;
     use rf_core::{Entry, EntryKind, SortKey, SortSpec};
     use std::collections::HashSet;
+
+    #[test]
+    fn several_selected_items_are_all_opened_folders_among_them() {
+        // entry 0 is a folder, 1 and 2 files; the list shows them as 2, 0, 1
+        let visible = [2, 0, 1];
+        let selected: HashSet<u32> = [0, 1, 2].into();
+        assert_eq!(open_several(&visible, &selected), (vec![2, 0, 1], false));
+        let many: Vec<u32> = (0..16).collect();
+        let fifteen: HashSet<u32> = (0..15).collect();
+        assert!(!open_several(&many, &fifteen).1);
+        assert!(open_several(&many, &many.iter().copied().collect()).1);
+    }
 
     #[test]
     fn typing_finds_names_as_folding_them_did() {
