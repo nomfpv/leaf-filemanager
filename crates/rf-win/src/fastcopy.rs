@@ -914,6 +914,7 @@ fn finish_pairs(kind: Transfer, dest_dir: &Path, tracker: &Arc<Tracker>, out: Ou
         (m, _) => m,
     };
     let bad = check(&out.copied, mode, tracker);
+    wait_while_paused(tracker);
     if tracker.cancel.load(Ordering::Relaxed) {
         return Ok(false);
     }
@@ -1309,6 +1310,13 @@ pub const NOT_VERIFIED: &str = "Files that failed verification";
 /// Shown while copies are read back.
 pub const VERIFYING: &str = "Verifying…";
 
+/// Holds while the job is paused; a cancel ends the wait.
+fn wait_while_paused(tracker: &Tracker) {
+    while tracker.paused.load(Ordering::Relaxed) && !tracker.cancel.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Sources whose copy doesn't match.
 fn check(pairs: &[(PathBuf, PathBuf)], mode: Verify, tracker: &Tracker) -> Vec<PathBuf> {
     if mode == Verify::Off || pairs.is_empty() {
@@ -1324,6 +1332,7 @@ fn check(pairs: &[(PathBuf, PathBuf)], mode: Verify, tracker: &Tracker) -> Vec<P
         for _ in 0..threads {
             s.spawn(|| {
                 loop {
+                    wait_while_paused(tracker);
                     if tracker.cancel.load(Ordering::Relaxed) {
                         return;
                     }
@@ -2104,6 +2113,26 @@ mod tests {
         let long = "ü".repeat(130);
         let part = part_name(&Path::new(r"C:\x").join(&long), "123-456-7");
         assert!(part.file_name().unwrap().len() <= 255, "{part:?}");
+    }
+
+    /// Paused after the copy: a move removes nothing; a cancel ends it there.
+    #[test]
+    fn a_paused_move_keeps_its_sources() {
+        let b = base("move-paused");
+        let (src, dst) = (b.join("f"), b.join("d"));
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(&src, b"x").unwrap();
+        let t = Arc::new(tracker());
+        let (out, _) = execute(Transfer::Move, std::slice::from_ref(&src), &dst, &t, 2, false);
+        t.paused.store(true, Ordering::Relaxed);
+        let (t2, d2) = (t.clone(), dst.clone());
+        let h = std::thread::spawn(move || finish(Transfer::Move, &d2, &t2, out).unwrap());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(src.exists(), "nothing goes while paused");
+        t.cancel.store(true, Ordering::Relaxed);
+        assert!(!h.join().unwrap());
+        assert!(src.exists());
+        let _ = std::fs::remove_dir_all(&b);
     }
 
     #[test]
