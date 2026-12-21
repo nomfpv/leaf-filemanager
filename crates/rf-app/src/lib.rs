@@ -117,6 +117,8 @@ mod vpn_page;
 mod transfer_view;
 mod tags;
 mod terminal;
+#[cfg(test)]
+mod test_paths;
 mod titlebar_prefs;
 mod undo;
 mod preview;

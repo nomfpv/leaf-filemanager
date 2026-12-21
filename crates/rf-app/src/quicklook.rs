@@ -163,6 +163,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)] // (a named pipe and the user's SID; QuickLook is a Windows program)
     fn the_pipe_is_named_after_the_user() {
         let p = pipe().expect("the user's SID");
         assert!(p.starts_with(r"\\.\pipe\QuickLook.App.Pipe.S-1-5-"), "{p}");

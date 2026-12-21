@@ -4,6 +4,7 @@
 //! with a choice per item and both versions' size and date. The copy thread waits for it.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::time::SystemTime;
@@ -38,10 +39,41 @@ pub struct ConflictView {
 struct Host(Option<(AnyWindowHandle, Entity<ConflictView>, Option<FocusHandle>)>);
 impl Global for Host {}
 
+/// A question that came while another one's dialog was open.
+struct Waiting {
+    list: Vec<Conflict>,
+    reply: Rc<RefCell<Option<Reply>>>,
+    window: Option<AnyWindowHandle>,
+}
+
+#[derive(Default)]
+struct Line(VecDeque<Waiting>);
+impl Global for Line {}
+
 /// Shows the dialog in `window` (or the active window, or any). No window: both are kept. The
 /// reply can be answered by something else too (the strip or card of the Status Center):
 /// whoever takes it first answers, and the other finds it gone.
+///
+/// One dialog at a time: while another operation's question is up this one waits in line, and its turn comes when that one is
+/// answered. Neither answers or cancels the other.
 pub fn show_shared(list: Vec<Conflict>, reply: Rc<RefCell<Option<Reply>>>, window: Option<AnyWindowHandle>, cx: &mut App) {
+    // answered from a strip or a card meanwhile
+    if reply.borrow().is_none() {
+        return;
+    }
+    if let Some((handle, view, _)) = cx.try_global::<Host>().and_then(|h| h.0.clone()) {
+        if handle.update(cx, |_, window, _| window.activate_window()).is_ok() {
+            if !Rc::ptr_eq(&view.read(cx).reply, &reply) {
+                let line = &mut cx.default_global::<Line>().0;
+                if !line.iter().any(|w| Rc::ptr_eq(&w.reply, &reply)) {
+                    line.push_back(Waiting { list, reply, window });
+                }
+            }
+            return;
+        }
+        // its window is gone, and the question with it (the view answers "cancel" as it drops)
+        cx.set_global(Host(None));
+    }
     let target = window.or_else(|| cx.active_window()).or_else(|| cx.windows().first().copied());
     let Some(target) = target else {
         if let Some(r) = reply.borrow_mut().take() {
@@ -51,10 +83,6 @@ pub fn show_shared(list: Vec<Conflict>, reply: Rc<RefCell<Option<Reply>>>, windo
     };
     let r2 = reply.clone();
     let shown = target.update(cx, move |_, window, cx| {
-        // one at a time: an older question still open is answered "cancel"
-        if let Some(Some((_, old, _))) = cx.try_global::<Host>().map(|h| h.0.clone()) {
-            old.update(cx, |v, _| v.send(None));
-        }
         let restore = window.focused(cx);
         let n = list.len();
         let view = cx.new(|cx| ConflictView { list, choice: vec![Resolve::KeepBoth; n], each: false, hl: 0, reply: r2, focus: cx.focus_handle() });
@@ -66,6 +94,19 @@ pub fn show_shared(list: Vec<Conflict>, reply: Rc<RefCell<Option<Reply>>>, windo
     // the window is gone: the copy takes "no reply" as "cancel"
     if shown.is_err() {
         drop(reply.borrow_mut().take());
+        show_next(cx);
+    }
+}
+
+/// The next question still waiting for an answer gets the dialog.
+fn show_next(cx: &mut App) {
+    while let Some(next) = cx.default_global::<Line>().0.pop_front() {
+        if next.reply.borrow().is_some() {
+            // (the window it began in may be closed by now: then whichever is in front)
+            let window = next.window.filter(|w| cx.windows().contains(w));
+            show_shared(next.list, next.reply, window, cx);
+            break;
+        }
     }
 }
 
@@ -79,6 +120,7 @@ pub fn dismiss_if(reply: &Rc<RefCell<Option<Reply>>>, cx: &mut App) {
     }
     if handle.update(cx, |_, window, cx| close(window, cx)).is_err() {
         cx.set_global(Host(None));
+        show_next(cx);
     }
 }
 
@@ -94,6 +136,8 @@ fn close(window: &mut Window, cx: &mut App) {
         window.focus(&f, cx);
     }
     window.refresh();
+    // (not now: the next dialog may open in this very window, which is being updated)
+    cx.defer(show_next);
 }
 
 fn ms(t: Option<SystemTime>) -> Option<i64> {

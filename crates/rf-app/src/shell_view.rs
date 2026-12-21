@@ -209,7 +209,8 @@ fn copy_to_temp(items: &[ShellChild]) -> anyhow::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-#[cfg(test)]
+// (Windows' shell folders: a zip read through the shell, made by PowerShell)
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 

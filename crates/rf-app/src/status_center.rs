@@ -1990,10 +1990,6 @@ pub fn revert_with_trash(
 }
 
 pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, record: bool) {
-    // a pinned folder that is deleted leaves the sidebar (its question was answered before this)
-    for p in &paths {
-        crate::places::pins_follow(cx, p, None);
-    }
     let title = if permanent {
         format!("{} {}", t!("Permanently deleting:"), crate::i18n::items(paths.len()))
     } else {
@@ -2011,6 +2007,7 @@ pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, 
     let own_id = std::rc::Rc::new(std::cell::Cell::new(0u64));
     let own_id_done = own_id.clone();
     let retry_paths = paths.clone();
+    let asked = paths.clone();
     let done_paths = crate::ext::active().then(|| paths.clone());
     // (as administrator nothing goes to the Recycle Bin: a bin delete is offered again as a permanent one, asked first)
     let offer_retry = true;
@@ -2022,6 +2019,8 @@ pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, 
         (names, sizes, paths.len())
     });
     let on_done: Option<OnDone> = Some(Box::new(move |ok, cx: &mut App| {
+        // a pinned folder that was deleted leaves the sidebar, only now: a failed or cancelled delete keeps it
+        crate::places::pins_follow_deleted(cx, &asked);
         if ok && let Some(done) = done_paths && let Some((_, sizes, _)) = &gone {
             let bytes = sizes.iter().sum();
             crate::ext::emit(cx, || crate::ext::Event::DeleteCompleted { paths: done, permanent, bytes });

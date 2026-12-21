@@ -269,9 +269,11 @@ fn drive_letter_names_stay_inside() {
         // what the unchecked join did: a prefixed name replaces the base path
         assert!(!dest.join("D:evil.txt").starts_with(dest));
     }
-    for bad in ["D:evil.txt", "C:", "C:x", "..", "a\\..\\..\\b", "NUL", ""] {
+    for bad in ["D:evil.txt", "C:", "C:x", "..", "a\\..\\..\\b", ""] {
         assert!(names::local_child(dest, bad).is_err(), "{bad:?}");
     }
+    // a device's name is taken on Windows only; elsewhere it is a file name like any other
+    assert_eq!(names::local_child(dest, "NUL").is_err(), cfg!(windows));
     assert_eq!(names::local_child(dest, "fine.txt").unwrap(), dest.join("fine.txt"));
     assert!(names::vchild(&tmp.addr(), "C:").is_err());
 

@@ -911,7 +911,7 @@ mod tests {
         assert_eq!(index.row_selection, index.accent, "a solid accent selection");
         assert_eq!(index.row_selection_text, index.accent_text);
         assert_eq!(index.on_row_selection().text, index.accent_text);
-        assert!(index.mono_numbers && index.font_ui == "Bahnschrift" && index.row_height == 22.0);
+        assert!(index.mono_numbers && index.font_ui == crate::platform::fonts::resolve("Bahnschrift") && index.row_height == 22.0);
         assert!(index.stripe.a > 0.0 && index.status_bg.a == 1.0);
         assert_eq!(index.for_status().text, index.status_text);
         // the other two keep the text on their selection

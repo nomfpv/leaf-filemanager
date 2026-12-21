@@ -130,9 +130,17 @@ impl RecycleView {
     fn read(&mut self, cx: &mut Context<Self>) {
         self.seen = bin_epoch();
         self.loading = true;
-        let work = cx.background_spawn(async move {
+        let listed = cx.background_spawn(async move {
             leaf_sys::shell::ensure_com();
-            leaf_sys::recycle::list().unwrap_or_default()
+            leaf_sys::recycle::list()
+        });
+        // a bin that cannot be read is said so: it is not an empty one
+        let work = cx.spawn(async move |this, cx| {
+            listed.await.unwrap_or_else(|e| {
+                log::warn!("recycle list: {e:#}");
+                let _ = this.update(cx, |v, _| v.status = Some((format!("{}: {e:#}", t!("The Trash could not be read")), true)));
+                Vec::new()
+            })
         });
         self._task = Some(cx.spawn(async move |this, cx| {
             let items = work.await;
@@ -174,13 +182,18 @@ impl RecycleView {
         self.busy = true;
         let work = cx.background_spawn(async move {
             leaf_sys::shell::ensure_com();
-            if let Err(e) = f() {
-                log::warn!("recycle: {e:#}");
-            }
+            f()
         });
         cx.spawn(async move |this, cx| {
-            work.await;
-            let _ = this.update(cx, |v, cx| v.reload(cx));
+            let done = work.await;
+            let _ = this.update(cx, |v, cx| {
+                // (a restore or an emptying that failed looks like nothing happened unless it is said)
+                if let Err(e) = done {
+                    log::warn!("recycle: {e:#}");
+                    v.status = Some((format!("{e:#}"), true));
+                }
+                v.reload(cx)
+            });
         })
         .detach();
         cx.notify();
@@ -590,7 +603,7 @@ impl Render for RecycleView {
                 .justify_center()
                 .gap_2()
                 .child(Icon::new(L::Trash).size(px(40.)).text_color(p.text_tertiary))
-                .child(div().text_color(p.text_secondary).child(t!("The Trash is empty")))
+                .child(div().text_color(p.text_secondary).child(if self.status.as_ref().is_some_and(|s| s.1) { t!("Nothing to show") } else { t!("The Trash is empty") }))
                 .into_any_element()
         } else if self.order.is_empty() {
             div().p_6().text_sm().text_color(p.text_secondary).child(t!("No matching items")).into_any_element()

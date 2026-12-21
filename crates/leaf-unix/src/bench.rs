@@ -1,10 +1,11 @@
 ﻿//! Linux backend of rf_win::bench. Status: PARTIAL (`machine` is read from /proc and os-release; the comparison with Windows file managers does not apply: `detect` finds none)
 
-use leaf_common::{stub, stub_err};
+use leaf_common::stub_err;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 
 /// This PC for the result card: the CPU's model name (`/proc/cpuinfo`), logical cores, installed memory in GB (`/proc/meminfo`), the
@@ -59,18 +60,47 @@ mod machine_tests {
     }
 }
 
-/// Runs `f` (its result is real), but nothing is measured: every number is NaN, not a time of 0 ms.
+/// Runs `f` and reports [`InProcess`] for it: its time, the CPU time of this process meanwhile and the most private memory taken above
+/// what it had at the start. Twin of rf-win's `bench::measure_in_process`.
 pub fn measure_in_process<T>(f: impl FnOnce() -> T) -> (T, InProcess) {
-    // STUB(linux): InProcess has no Default; NaN says "not measured"
-    stub::hit("bench::measure_in_process");
-    (
-        f(),
-        InProcess {
-            ms: f64::NAN,
-            cpu_ms: f64::NAN,
-            extra_mb: f64::NAN,
-        },
-    )
+    let start_mem = private_bytes();
+    let start_cpu = cpu_ms();
+    let done = Arc::new(AtomicBool::new(false));
+    let peak = Arc::new(AtomicU64::new(start_mem));
+    let sampler = {
+        let (done, peak) = (done.clone(), peak.clone());
+        std::thread::spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                peak.fetch_max(private_bytes(), Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+    };
+    let t = Instant::now();
+    let out = f();
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    done.store(true, Ordering::Relaxed);
+    let _ = sampler.join();
+    let end_cpu = cpu_ms();
+    peak.fetch_max(private_bytes(), Ordering::Relaxed);
+    let extra = peak.load(Ordering::Relaxed).saturating_sub(start_mem);
+    (out, InProcess { ms, cpu_ms: (end_cpu - start_cpu).max(0.0), extra_mb: extra as f64 / 1048576.0 })
+}
+
+fn private_bytes() -> u64 {
+    process_memory(std::process::id()).map_or(0, |m| m.1)
+}
+
+/// User and system time of all threads of this process.
+fn cpu_ms() -> f64 {
+    // SAFETY: an all-zero rusage is a valid value, and getrusage only writes into the one it is given
+    let u = unsafe {
+        let mut u: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_SELF, &mut u);
+        u
+    };
+    let ms = |t: libc::timeval| t.tv_sec as f64 * 1000.0 + t.tv_usec as f64 / 1000.0;
+    ms(u.ru_utime) + ms(u.ru_stime)
 }
 
 // TYPE-COPY(rf-win src/bench.rs:45)

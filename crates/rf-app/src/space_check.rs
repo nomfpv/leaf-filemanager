@@ -25,6 +25,12 @@ fn same_drive(a: &Path, b: &Path) -> bool {
 
 /// `Some((needed, free))` when the selection is bigger than the room at `dest`; on a worker (it walks the folders).
 pub fn shortfall(sources: &[PathBuf], dest: &Path) -> Option<(u64, u64)> {
+    // on one file system a move is a rename: nothing to measure, nothing to warn about (Windows tells by the drive letter, in
+    // [`needed`]; here it takes a look at the disk, so it is done on this worker)
+    #[cfg(not(windows))]
+    if sources.iter().all(|s| leaf_sys::fileops::same_device(s, dest)) {
+        return None;
+    }
     let free = leaf_sys::fileattr::free_space(dest);
     if free == 0 {
         return None;

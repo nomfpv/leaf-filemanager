@@ -380,13 +380,31 @@ mod tests {
         Entry::new(name, EntryKind::File, 1, 1, 1, 0)
     }
 
+    use crate::test_paths::{os, osp};
+
+    /// The store's key of a path of this system.
+    fn key_of(path: &str) -> String {
+        rf_core::pathkey::path_key(Path::new(path))
+    }
+
+    /// The key of a path written as a Windows one.
+    fn k(windows: &str) -> String {
+        key_of(&os(windows))
+    }
+
+    /// report.txt as the list shows it: on Windows in a case other than the stored one.
+    fn report(windows: &'static str) -> &'static str {
+        if cfg!(windows) { windows } else { "Report.txt" }
+    }
+
     fn store() -> TagStore {
         let mut s = TagStore { defs: Vec::new(), items: Default::default(), next_id: 10 };
         // the user's list: blue first, red second (ids are not positions)
         s.defs.push(TagDef { id: 7, name: "Blue".into(), color: 1 });
         s.defs.push(TagDef { id: 3, name: "Red".into(), color: 2 });
         let mut add = |path: &str, tags: &[u32]| {
-            s.items.insert(path.to_lowercase(), Tagged { path: path.into(), tags: tags.to_vec() });
+            let path = os(path);
+            s.items.insert(key_of(&path), Tagged { path: path.into(), tags: tags.to_vec() });
         };
         add(r"C:\Docs\Report.txt", &[3]);
         add(r"C:\Docs\both.txt", &[3, 7]);
@@ -397,8 +415,8 @@ mod tests {
     #[test]
     fn the_tag_table_holds_the_lowest_position_of_each_tagged_path() {
         let t = tag_table(&store());
-        assert_eq!(t.get(r"c:\docs\report.txt"), Some(&1));
-        assert_eq!(t.get(r"c:\docs\both.txt"), Some(&0));
+        assert_eq!(t.get(&k(r"C:\Docs\Report.txt")), Some(&1));
+        assert_eq!(t.get(&k(r"C:\Docs\both.txt")), Some(&0));
         // a tag the list does not know leaves the item out of the table (it counts as untagged)
         assert!(!t.contains_key(r"c:\docs\gone.txt"));
         assert_eq!(t.len(), 2);
@@ -448,24 +466,25 @@ mod tests {
     fn the_table_of_a_plain_folder_holds_only_the_tagged_items_directly_in_it() {
         let mut s = store();
         let mut add = |path: &str| {
-            s.items.insert(path.to_lowercase(), Tagged { path: path.into(), tags: vec![3] });
+            let path = os(path);
+            s.items.insert(key_of(&path), Tagged { path: path.into(), tags: vec![3] });
         };
         add(r"C:\Docs\Sub\deep.txt"); // a subfolder's item
         add(r"C:\DocsX\near.txt"); // a folder whose name starts the same
         add(r"D:\Docs\other.txt");
         add(r"C:\Doc\before.txt");
-        let t = tag_table_in(&s, Path::new(r"C:\Docs"));
+        let t = tag_table_in(&s, &osp(r"C:\Docs"));
         let mut keys: Vec<&String> = t.keys().collect();
         keys.sort();
         // report.txt and both.txt (gone.txt has a tag the list does not know)
-        assert_eq!(keys, vec![r"c:\docs\both.txt", r"c:\docs\report.txt"]);
-        assert_eq!(t[r"c:\docs\both.txt"], 0);
+        assert_eq!(keys, vec![&k(r"C:\Docs\both.txt"), &k(r"C:\Docs\Report.txt")]);
+        assert_eq!(t[&k(r"C:\Docs\both.txt")], 0);
         // a trailing separator and a drive root work the same
-        assert_eq!(tag_table_in(&s, Path::new(r"C:\Docs\")), t);
-        assert_eq!(tag_table_in(&s, Path::new(r"C:\")).len(), 0);
+        assert_eq!(tag_table_in(&s, &osp(r"C:\Docs\")), t);
+        assert_eq!(tag_table_in(&s, &osp(r"C:\")).len(), 0);
         let mut root = store();
-        root.items.insert(r"c:\top.txt".into(), Tagged { path: r"C:\top.txt".into(), tags: vec![7] });
-        assert_eq!(tag_table_in(&root, Path::new(r"C:\")).keys().collect::<Vec<_>>(), vec![r"c:\top.txt"]);
+        root.items.insert(k(r"C:\top.txt"), Tagged { path: os(r"C:\top.txt").into(), tags: vec![7] });
+        assert_eq!(tag_table_in(&root, &osp(r"C:\")).keys().collect::<Vec<_>>(), vec![&k(r"C:\top.txt")]);
         // the plain folder's table and the whole table agree on every item in the folder
         for (k, v) in &t {
             assert_eq!(tag_table(&s)[k], *v);
@@ -475,11 +494,11 @@ mod tests {
     #[test]
     fn tag_ranks_are_found_by_the_lower_cased_path_of_each_entry() {
         let t = tag_table(&store());
-        let es = vec![file("REPORT.txt"), file("other.txt"), file("both.txt"), file("gone.txt")];
-        let r = make_ranks(SortKey::Tag, &es, &Folders::Same(PathBuf::from(r"C:\Docs")), &t);
+        let es = vec![file(report("REPORT.txt")), file("other.txt"), file("both.txt"), file("gone.txt")];
+        let r = make_ranks(SortKey::Tag, &es, &Folders::Same(osp(r"C:\Docs")), &t);
         assert_eq!(r, vec![1, NO_RANK, 0, NO_RANK]);
         // search hits: each entry has its own folder
-        let each = Folders::Each(vec![Path::new(r"C:\Docs").into(), Path::new(r"D:\Elsewhere").into(), Path::new(r"C:\Docs").into(), Path::new(r"C:\Docs").into()]);
+        let each = Folders::Each(vec![osp(r"C:\Docs").into(), osp(r"D:\Elsewhere").into(), osp(r"C:\Docs").into(), osp(r"C:\Docs").into()]);
         assert_eq!(make_ranks(SortKey::Tag, &es, &each, &t), vec![1, NO_RANK, 0, NO_RANK]);
     }
 
@@ -508,7 +527,7 @@ mod tests {
         let mut s = store();
         for i in 0..1000 {
             let p = format!(r"C:\Big\file{i:06}.txt");
-            s.items.insert(p.to_lowercase(), Tagged { path: p.into(), tags: vec![3] });
+            s.items.insert(rf_core::pathkey::path_key(Path::new(&p)), Tagged { path: p.into(), tags: vec![3] });
         }
         let t0 = std::time::Instant::now();
         let table = tag_table(&s);
@@ -523,8 +542,8 @@ mod tests {
     #[test]
     fn a_sort_by_tag_made_from_the_table_puts_the_users_first_tag_first() {
         let t = tag_table(&store());
-        let es = vec![file("zeta.txt"), file("report.txt"), file("both.txt"), file("alpha.txt")];
-        let ranks = make_ranks(SortKey::Tag, &es, &Folders::Same(PathBuf::from(r"C:\Docs")), &t);
+        let es = vec![file("zeta.txt"), file(report("report.txt")), file("both.txt"), file("alpha.txt")];
+        let ranks = make_ranks(SortKey::Tag, &es, &Folders::Same(osp(r"C:\Docs")), &t);
         let mut idx: Vec<u32> = (0..4).collect();
         SortSpec { key: SortKey::Tag, ..SortSpec::default() }.sort_indices_ranked(&es, &ranks, &mut idx);
         // both (blue), report (red), then the untagged by name

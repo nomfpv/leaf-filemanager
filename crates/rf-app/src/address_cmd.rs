@@ -334,17 +334,18 @@ mod tests {
     #[test]
     fn a_relative_name_is_read_against_the_open_folder_only_and_dots_are_folded() {
         use super::place_readings;
+        use crate::test_paths::osp;
         use std::path::Path;
-        let open = Path::new(r"C:\a\b");
+        let open: &Path = &osp(r"C:\a\b");
         // the folder of the process is not a second reading (a cmd.exe there must not hide the program)
-        assert_eq!(place_readings(Path::new("cmd.exe"), Some(open)), vec![PathBuf::from(r"C:\a\b\cmd.exe")]);
-        assert_eq!(place_readings(Path::new(".."), Some(open)), vec![PathBuf::from(r"C:\a")]);
-        assert_eq!(place_readings(Path::new(r"..\c"), Some(open)), vec![PathBuf::from(r"C:\a\c")]);
-        assert_eq!(place_readings(Path::new(r"docs\"), Some(open)), place_readings(Path::new("docs"), Some(open)));
+        assert_eq!(place_readings(Path::new("cmd.exe"), Some(open)), vec![osp(r"C:\a\b\cmd.exe")]);
+        assert_eq!(place_readings(Path::new(".."), Some(open)), vec![osp(r"C:\a")]);
+        assert_eq!(place_readings(&osp(r"..\c"), Some(open)), vec![osp(r"C:\a\c")]);
+        assert_eq!(place_readings(&osp(r"docs\"), Some(open)), place_readings(Path::new("docs"), Some(open)));
         // no folder open: the text is read as it always was
         assert_eq!(place_readings(Path::new("cmd.exe"), None), vec![PathBuf::from("cmd.exe")]);
         // an absolute path ignores the open folder
-        assert_eq!(place_readings(Path::new(r"D:\x\..\y"), Some(open)), vec![PathBuf::from(r"D:\y")]);
+        assert_eq!(place_readings(&osp(r"D:\x\..\y"), Some(open)), vec![osp(r"D:\y")]);
     }
 
     #[test]
