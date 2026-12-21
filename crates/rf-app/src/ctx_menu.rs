@@ -526,7 +526,8 @@ impl FolderView {
             Quick::new(L::Copy, t!("Copy  (Ctrl+C)"), true, act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))),
             Quick::new(
                 L::ClipboardPaste,
-                t!("Paste  (Ctrl+V)"),
+                // (on a selected folder it pastes into that folder, which is the other key)
+                if self.selected_is_single_dir() { t!("Paste into folder  (Ctrl+Shift+V)") } else { t!("Paste  (Ctrl+V)") },
                 paste_ok,
                 act(me, |v, w, cx| if v.selected_is_single_dir() { v.paste_into_selected(w, cx) } else { v.paste(w, cx) }),
             ),
