@@ -564,12 +564,20 @@ impl FolderView {
         }
     }
 
-    /// The selection into the other pane of a split tab (issue 152); nothing in a tab that is not split or inside an archive.
+    /// The folder on disk that "Copy / Move to other pane" puts files in when this view is the other pane: the folder shown, or a
+    /// library's save folder, as paste uses. A folder on a server is `remote_writable_dir`.
+    pub(crate) fn pane_target(&self) -> Option<PathBuf> {
+        match self.location() {
+            rf_core::Location::Path(p) if !crate::remote::is_address_path(p) && leaf_sys::network::server_root(p).is_none() => Some(p.clone()),
+            rf_core::Location::Library { .. } => self.current_dir(),
+            _ => None,
+        }
+    }
+
+    /// The selection into the other pane of a split tab (issue 152); nothing in a tab that is not split. What cannot be sent is said
+    /// by the workspace.
     pub fn to_other_pane(&mut self, kind: Transfer, cx: &mut Context<Self>) {
         if !self.dual || self.renaming.is_some() {
-            return;
-        }
-        if self.current_dir().is_some_and(|d| crate::archive_view::split(&d).is_some()) {
             return;
         }
         if matches!(self.location(), rf_core::Location::Remote(_)) {

@@ -1189,10 +1189,12 @@ impl Workspace {
         let sub = cx.subscribe_in(&tab, window, |this, emitter, ev: &FolderEvent, window, cx| match ev {
             FolderEvent::ToOtherPane(kind, paths) => {
                 if let Some(other) = this.other_pane(emitter) {
-                    let dest = match other.read(cx).location() {
-                        Location::Path(p) if !crate::remote::is_address_path(p) && leaf_sys::network::server_root(p).is_none() => Some(p.clone()),
-                        _ => None,
-                    };
+                    let title = if *kind == leaf_sys::fileops::Transfer::Move { t!("Move to other pane") } else { t!("Copy to other pane") };
+                    if paths.iter().any(|p| crate::archive_view::split_inside(p).is_some() && !p.exists()) {
+                        crate::prompt::notice(title, t!("Items inside an archive cannot be sent to the other pane. Copy them and paste them there.").to_string(), window, cx);
+                        return;
+                    }
+                    let dest = other.read(cx).pane_target();
                     if let Some(dest) = dest {
                         crate::status_center::transfer(cx, *kind, paths.clone(), dest);
                     } else if let Some(dir) = other.read(cx).remote_writable_dir() {
@@ -1203,6 +1205,8 @@ impl Workspace {
                             let after = crate::remote::refresh_when_done(other.downgrade());
                             crate::remote::upload(cx, paths.clone(), dir, Some(after));
                         }
+                    } else {
+                        crate::prompt::notice(title, t!("The other pane shows no folder leaf can copy into.").to_string(), window, cx);
                     }
                 }
             }
@@ -3645,6 +3649,14 @@ impl Workspace {
         // a phone's folder is read-only here: changing commands are greyed out, not refused later
         let writable_sel = has_sel && !matches!(tab.location(), Location::Shell { .. }) && (!remote || server_writable);
         let split = self.tabs.get(self.active).is_some_and(|t| t.right.is_some());
+        // "To other pane" is off when the other pane takes nothing, or the items are inside an archive (the disk is only asked for
+        // a name that looks like one)
+        let can_send = split
+            && self.other_pane(self.active_tab()).is_some_and(|o| {
+                let o = o.read(cx);
+                o.pane_target().is_some() || o.remote_writable_dir().is_some()
+            })
+            && !tab.current_dir().is_some_and(|d| crate::nav_touch::may_hold_archive(&d) && crate::archive_view::split(&d).is_some());
         let mode = tab.view_mode;
         let sort_asc = tab.sort.dir == rf_core::SortDir::Asc;
         let sort_label: &'static str = match tab.sort.key {
@@ -3850,7 +3862,7 @@ impl Workspace {
             .children((on("cut") && split).then(|| {
                 // (its name from 1400 px on: in a narrower window the bar keeps the search field whole, the mockups', and this button
                 // its arrow and tooltip)
-                cmd("cb-to-pane", L::MoveRight, (self.viewport_w >= 1400.).then_some("To other pane"), "Move to other pane  (Shift+F6)", writable_sel, cx, |_, w, cx| {
+                cmd("cb-to-pane", L::MoveRight, (self.viewport_w >= 1400.).then_some("To other pane"), "Move to other pane  (Shift+F6)", writable_sel && can_send, cx, |_, w, cx| {
                     w.dispatch_action(Box::new(crate::actions::MoveToOtherPane), cx)
                 })
             }))
