@@ -244,10 +244,9 @@ fn build_page(page: Page, p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyEle
         Page::Advanced => {
             let mut v = advanced(p, s, cx);
             v.push(section(p, t!("Developer tools")));
-            // (the developer-tools module off: one line with a "Turn on" button)
-            if crate::modules::enabled_in(s, crate::modules::Module::Dev) {
-                v.extend(dev(p, s, cx));
-            } else {
+            v.extend(dev(p, s, cx));
+            // (the developer-tools module off: its own cards are left out above, and one line has the "Turn on" button)
+            if !crate::modules::enabled_in(s, crate::modules::Module::Dev) {
                 v.push(crate::setup::off_card(p, crate::modules::Module::Dev));
             }
             v
@@ -286,6 +285,11 @@ fn module_page(page: Page, p: &Palette, s: &Settings, cx: &mut App, build: impl 
 /// strip that cancels the page's gap.
 fn agents_only(s: &Settings, card: AnyElement) -> AnyElement {
     if crate::modules::enabled_in(s, crate::modules::Module::Agents) { card } else { div().h_0().mt(px(-8.)).into_any_element() }
+}
+
+/// A card of the developer-tools module: gone while it is off (the one "Turn on" line is under the section).
+fn dev_only(s: &Settings, card: AnyElement) -> AnyElement {
+    if crate::modules::enabled_in(s, crate::modules::Module::Dev) { card } else { div().h_0().mt(px(-8.)).into_any_element() }
 }
 
 /// A card of a module: itself when the module is on, else its one line with the "Turn on" button.
@@ -906,11 +910,15 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 &pp,
                 t!("Specific pages"),
                 Some(t!("Opens when \"Open specific pages\" is selected.")),
-                button("sp-use", &pp, t!("Use currently open tabs"), |_, cx| {
-                    settings::update(cx, |s| {
-                        s.startup_pages = s.session_tabs.clone();
-                        s.startup = StartupPref::Pages;
-                    })
+                button("sp-use", &pp, t!("Use currently open tabs"), |window, cx| {
+                    // (not the session as saved: it has this settings page, as Home, where the folder was)
+                    let tabs = crate::workspace::open_folders(window.window_handle(), cx);
+                    if !tabs.is_empty() {
+                        settings::update(cx, |s| {
+                            s.startup_pages = tabs;
+                            s.startup = StartupPref::Pages;
+                        })
+                    }
                 }),
             ));
             rows
@@ -2828,13 +2836,13 @@ fn dev(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             Some(t!("A small lock after the name of a file that looks like it holds a secret: .env, private keys, credentials, password stores. Copy as context never takes these in.")),
             sw("secret-marks", p, s.secret_marks, |s, v| s.secret_marks = v),
         ),
-        card(
+        dev_only(s, card(
             p,
             L::GitCompare,
             t!("Git marks after names"),
             Some(t!("Inside a git repository, a small letter after the name of what changed: M changed, A added, ? new and not tracked, U in conflict, D deleted, R renamed. Folders show it when something inside changed.")),
             sw("git-marks", p, s.git_marks, |s, v| s.git_marks = v),
-        ),
+        )),
         card(
             p,
             L::Hash,
@@ -2918,7 +2926,7 @@ fn dev(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             Some(t!("The status line adds the lines of the selected text files, the play time of audio and video and the pixels of pictures; a click on it shows the breakdown by type. Read in the background, with a limit for big selections.")),
             sw("selection-details", p, s.selection_details, |s, v| s.selection_details = v),
         ),
-        card(
+        dev_only(s, card(
             p,
             L::FileText,
             t!("Copy as context: biggest file"),
@@ -2930,8 +2938,8 @@ fn dev(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 [64u32, 128, 256, 512, 1024].into_iter().map(|k| (k, kb_text(k))).collect(),
                 |s, v| s.context_max_file_kb = v,
             ),
-        ),
-        card(
+        )),
+        dev_only(s, card(
             p,
             L::FileText,
             t!("Copy as context: most text"),
@@ -2943,8 +2951,8 @@ fn dev(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 [512u32, 1024, 2048, 4096, 8192].into_iter().map(|k| (k, kb_text(k))).collect(),
                 |s, v| s.context_max_total_kb = v,
             ),
-        ),
-        card(
+        )),
+        dev_only(s, card(
             p,
             L::FolderClock,
             t!("Checkpoints to keep"),
@@ -2956,8 +2964,8 @@ fn dev(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 [5u32, 10, 20, 50, 100].into_iter().map(|n| (n, n.to_string())).collect(),
                 |s, v| s.checkpoint_keep = v,
             ),
-        ),
-        card(
+        )),
+        dev_only(s, card(
             p,
             L::FolderClock,
             t!("Checkpoint size limit"),
@@ -2969,7 +2977,7 @@ fn dev(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 [256u32, 512, 1024, 2048, 4096, 8192, 16384].into_iter().map(|m| (m, if m >= 1024 { format!("{} GB", m / 1024) } else { format!("{m} MB") })).collect(),
                 |s, v| s.checkpoint_cap_mb = v,
             ),
-        ),
+        )),
     ]);
     cards
 }

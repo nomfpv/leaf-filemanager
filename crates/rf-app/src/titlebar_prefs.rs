@@ -22,7 +22,9 @@ pub fn width(cx: &App) -> f32 {
 
 /// The VPN dot is there once a Mullvad account is signed in (or while a tunnel runs): a PC without one has no use for it.
 fn vpn_shown(cx: &App) -> bool {
-    cx.global::<crate::settings::Settings>().vpn_signed_in || !matches!(leaf_vpn::state(), leaf_vpn::State::Off)
+    // (the module off: no dot, whose menu could start a tunnel)
+    crate::modules::enabled(cx, crate::modules::Module::Vpn)
+        && (cx.global::<crate::settings::Settings>().vpn_signed_in || !matches!(leaf_vpn::state(), leaf_vpn::State::Off))
 }
 
 /// A 32 x 28 icon button of the group (the mockup's `.prefs button`).
@@ -195,7 +197,10 @@ fn appearance_menu(window: &mut Window, cx: &mut App) {
             })
             .collect(),
     ));
-    items.push(Item::action(t!("Appearance settings"), MenuIcon::Lucide(L::Settings), |w, cx| w.dispatch_action(Box::new(crate::actions::GoSettings), cx)));
+    items.push(Item::action(t!("Appearance settings"), MenuIcon::Lucide(L::Settings), |w, cx| {
+        crate::settings_view::open_page(crate::settings_view::Page::Appearance, cx);
+        w.dispatch_action(Box::new(crate::actions::GoSettings), cx)
+    }));
     crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
 }
 
@@ -217,9 +222,13 @@ fn main_menu(window: &mut Window, cx: &mut App) {
     items.extend([
         Item::Separator,
         Item::action(t!("Command palette"), MenuIcon::Lucide(L::Command), run::<ToggleCommandPalette>()).hint("Ctrl+Shift+P"),
-        Item::action(t!("Sync jobs"), MenuIcon::Lucide(L::RefreshCw), run::<SyncJobs>()),
-        Item::action(t!("Full screen"), MenuIcon::Lucide(L::Maximize), run::<ToggleFullscreen>()).hint("F11"),
-        Item::action(t!("Always on top"), MenuIcon::Lucide(L::Pin), run::<ToggleAlwaysOnTop>()),
+    ]);
+    if crate::modules::enabled(cx, crate::modules::Module::Sync) {
+        items.push(Item::action(t!("Sync jobs"), MenuIcon::Lucide(L::RefreshCw), run::<SyncJobs>()));
+    }
+    items.push(Item::action(t!("Full screen"), MenuIcon::Lucide(L::Maximize), run::<ToggleFullscreen>()).hint("F11"));
+    items.push(Item::action(t!("Always on top"), MenuIcon::Lucide(L::Pin), run::<ToggleAlwaysOnTop>()));
+    items.extend([
         Item::Separator,
         Item::action(t!("Settings"), MenuIcon::Lucide(L::Settings), run::<GoSettings>()).hint("Ctrl+,"),
         Item::action(t!("Guide"), MenuIcon::Lucide(L::CircleQuestionMark), run::<ShowGuide>()).hint("F1"),
