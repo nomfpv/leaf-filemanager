@@ -60,6 +60,12 @@ To write it again: `LEAF_WRITE_FEATURES=1 cargo test -p rf-app features_md`.
 | Extend selection up | Adds the item above to the selection. | `Shift+↑` |
 | Page down | Moves the selection down by a screenful. | `Pagedown` |
 | Page up | Moves the selection up by a screenful. | `Pageup` |
+| Extend selection to the first item | Adds everything up to the first item to the selection. | `Shift+Home` |
+| Extend selection to the last item | Adds everything down to the last item to the selection. | `Shift+End` |
+| Extend selection a page down | Adds a screenful below to the selection. | `Shift+Pagedown` |
+| Extend selection a page up | Adds a screenful above to the selection. | `Shift+Pageup` |
+| Extend selection to the left | Adds the item on the left to the selection in the grid. | `Shift+←` |
+| Extend selection to the right | Adds the item on the right to the selection in the grid. | `Shift+→` |
 | Clear selection | Selects nothing. | `Escape` |
 
 ## Files and folders
