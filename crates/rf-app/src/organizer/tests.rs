@@ -2,7 +2,7 @@
 use super::{Problem, Source, blank_rule, classify, editor, from_outcome, kind_labels, make_plan, mark_undone, plural, refusal, result_title, rules_of_folder, starter_rule, was_undone};
 use rf_core::organize::store::RulesFile;
 use rf_core::organize::{Action, Condition, FileKind, ProtectedPaths};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use crate::test_paths::{os, osp};
 
 /// Every user-facing text of the engine and the runner (marked `T!("...")` / `tx("...")` there)

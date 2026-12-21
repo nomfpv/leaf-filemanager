@@ -7155,7 +7155,7 @@ mod tests {
     use crate::test_paths::osp;
     use crate::workspace::tab_terminal_dir;
     use rf_core::Location;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
     #[test]
     fn crumbs() {
