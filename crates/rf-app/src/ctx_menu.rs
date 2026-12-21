@@ -377,6 +377,8 @@ impl FolderView {
             items.push(Item::action(crate::i18n::td(crate::remote::NOT_WIRED), icon(L::Info), |_, _| {}).enabled(false));
         }
         items.push(Item::Separator);
+        // the addresses of the chosen items, or of this folder
+        items.push(Item::action(t!("Copy path"), icon(L::ClipboardCopy), act(&me, |v, _, cx| v.copy_path(cx))).hint("Ctrl+Shift+C"));
         items.push(Item::action(t!("Refresh"), icon(L::RefreshCw), act(&me, |v, _, cx| v.refresh(cx))));
         let properties = act(&me, move |v, _, cx| if background { v.folder_properties(cx) } else { v.properties(cx) });
         items.push(Item::action(t!("Properties"), icon(L::Wrench), properties).hint("Alt+Enter"));

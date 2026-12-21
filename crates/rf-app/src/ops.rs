@@ -149,6 +149,18 @@ pub(crate) fn reflatten(rec: &Flattened) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+/// What "Copy path" puts on the clipboard: the selected items' paths, one per line, or the folder's when nothing is selected.
+/// `None` when there is neither (Home, the Trash): the clipboard is then left alone.
+fn path_text(mut selected: Vec<String>, folder: Option<String>, quoted: bool) -> Option<String> {
+    if selected.is_empty() {
+        selected.extend(folder);
+    }
+    if quoted {
+        selected.iter_mut().for_each(|s| *s = format!("\"{s}\""));
+    }
+    (!selected.is_empty()).then(|| selected.join("\r\n"))
+}
+
 fn bg(name: &'static str, f: impl FnOnce() -> anyhow::Result<bool> + Send + 'static) {
     std::thread::Builder::new()
         .name(format!("rf-op-{name}"))
@@ -230,14 +242,15 @@ impl FolderView {
     }
 
     pub fn copy_path_with(&mut self, quoted: bool, cx: &mut Context<Self>) {
-        let paths = self.selection_paths();
-        let q = |s: String| if quoted { format!("\"{s}\"") } else { s };
-        let text = if paths.is_empty() {
-            self.current_dir().map(|d| q(d.to_string_lossy().into_owned())).unwrap_or_default()
-        } else {
-            paths.iter().map(|p| q(p.display().to_string())).collect::<Vec<_>>().join("\r\n")
+        // a server's items have an address, not a path
+        let (selected, folder) = match self.location() {
+            rf_core::Location::Remote(dir) => (self.selection_remote_all().iter().map(|(v, _)| v.to_string()).collect(), Some(dir.to_string())),
+            _ => (self.selection_paths().iter().map(|p| p.display().to_string()).collect(), self.current_dir().map(|d| d.to_string_lossy().into_owned())),
         };
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        // (nothing to copy: the clipboard keeps what it holds)
+        if let Some(text) = path_text(selected, folder, quoted) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
     }
 
     /// "Copy as context": the selected files and folders (this folder when nothing is selected) as one text block, after a dialog.
@@ -255,6 +268,9 @@ impl FolderView {
         let mut paths = self.selection_paths();
         if paths.is_empty() {
             paths.extend(self.current_dir());
+        }
+        if paths.is_empty() {
+            return;
         }
         let items: Vec<(String, Option<String>)> = paths
             .iter()
@@ -1289,7 +1305,7 @@ impl FolderView {
 #[cfg(test)]
 mod tests {
     // not `super::*`: gpui's `test` macro would shadow the built-in one
-    use super::{Flattened, fileops, flatten, reflatten, unflatten};
+    use super::{Flattened, fileops, flatten, path_text, reflatten, unflatten};
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
@@ -1319,6 +1335,14 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    #[test]
+    fn copy_path_never_writes_an_empty_text() {
+        assert_eq!(path_text(Vec::new(), None, false), None);
+        assert_eq!(path_text(Vec::new(), None, true), None);
+        assert_eq!(path_text(Vec::new(), Some("sftp://host/a".into()), false), Some("sftp://host/a".into()));
+        assert_eq!(path_text(vec!["a".into(), "b".into()], Some("d".into()), true), Some("\"a\"\r\n\"b\"".into()));
     }
 
     #[test]
