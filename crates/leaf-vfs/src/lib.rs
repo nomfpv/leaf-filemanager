@@ -223,6 +223,14 @@ pub trait Fs: Send + Sync {
     /// Writes the file (its folder must exist).
     fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn WriteSink>, FsError>;
 
+    /// `open_write` of a file that must not be more open than `mode` (Unix permission bits) from its first byte on. A place
+    /// that cannot make it so right away sets the mode on the still empty file; it fails when that does.
+    fn open_write_with_mode(&self, p: &VPath, o: WriteOpts, mode: u32) -> Result<Box<dyn WriteSink>, FsError> {
+        let w = self.open_write(p, o)?;
+        self.set_meta(p, &MetaChange { modified_ms: None, mode: Some(mode) })?;
+        Ok(w)
+    }
+
     /// One folder; its parent must exist. `Exists` when something has the name.
     fn mkdir(&self, p: &VPath) -> Result<(), FsError>;
 

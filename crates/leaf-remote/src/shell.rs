@@ -990,6 +990,11 @@ impl ShellFs {
     /// (`0666 & ~umask`). Replacing through a link writes the file the link leads to (as the local editor does), and the link
     /// stays; a server that cannot tell where it leads gets a refusal, never the link replaced by a file.
     pub(crate) fn writer(&self, p: &VPath, mode: WriteMode, backup: Option<&str>) -> Result<Box<dyn WriteSink>, FsError> {
+        self.writer_with(p, mode, backup, None)
+    }
+
+    /// `perm`: the mode a part file ends with instead of the server's default (it is 0600 while it is written).
+    fn writer_with(&self, p: &VPath, mode: WriteMode, backup: Option<&str>, perm: Option<u32>) -> Result<Box<dyn WriteSink>, FsError> {
         if p.is_root() {
             return Err(FsError::Denied);
         }
@@ -1045,7 +1050,11 @@ impl ShellFs {
                         return Err(FsError::Exists);
                     }
                     // (the copy's own part file takes the real name with a plain rename later: it gets its final mode here)
-                    (new_file(&target, "chmod \"$(printf %o $((0666 & ~0$M)))\" -- \"$P\" || exit 1; ")?, 0, None)
+                    let end = match perm {
+                        Some(m) => format!("chmod {:o} -- \"$P\" || exit 1; ", m & 0o7777),
+                        None => "chmod \"$(printf %o $((0666 & ~0$M)))\" -- \"$P\" || exit 1; ".to_string(),
+                    };
+                    (new_file(&target, &end)?, 0, None)
                 } else {
                     if existing.as_ref().is_some_and(|r| r.kind == Kind::Link) {
                         let real = self.resolve(&target)?;
@@ -1272,6 +1281,10 @@ impl Fs for ShellFs {
 
     fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn WriteSink>, FsError> {
         self.writer(p, o.mode, None)
+    }
+
+    fn open_write_with_mode(&self, p: &VPath, o: WriteOpts, mode: u32) -> Result<Box<dyn WriteSink>, FsError> {
+        self.writer_with(p, o.mode, None, Some(mode))
     }
 
     fn mkdir(&self, p: &VPath) -> Result<(), FsError> {

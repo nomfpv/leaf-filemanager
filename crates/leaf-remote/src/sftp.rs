@@ -196,10 +196,11 @@ impl SftpFs {
         if let Some(sh) = self.shell(p, &|| false)? {
             return sh.writer(p, leaf_vfs::WriteMode::Replace, Some(backup));
         }
-        self.writer(p, leaf_vfs::WriteMode::Replace, Some(backup))
+        self.writer(p, leaf_vfs::WriteMode::Replace, Some(backup), None)
     }
 
-    fn writer(&self, p: &VPath, mode: leaf_vfs::WriteMode, backup: Option<&str>) -> Result<Box<dyn WriteSink>, FsError> {
+    /// `perm`: the mode a new file is made with (else the one of the file it replaces, else the server's default).
+    fn writer(&self, p: &VPath, mode: leaf_vfs::WriteMode, backup: Option<&str>, perm: Option<u32>) -> Result<Box<dyn WriteSink>, FsError> {
         use leaf_vfs::WriteMode;
         if p.is_root() {
             return Err(FsError::Denied);
@@ -243,7 +244,7 @@ impl SftpFs {
                     return Err(FsError::Other("There is no file on the server to keep a backup of".into()));
                 }
                 // a new version keeps the mode bits of the file it replaces (a script stays executable)
-                let attrs = FileAttributes { permissions: existing.as_ref().and_then(|m| m.mode), ..FileAttributes::empty() };
+                let attrs = FileAttributes { permissions: perm.or(existing.as_ref().and_then(|m| m.mode)), ..FileAttributes::empty() };
                 if is_part_name(p.name()) && backup.is_none() {
                     // the generic copy's own temporary file (a new name per job): written in place, created exclusively, so
                     // nothing that is there (another job's part file, a planted link) is ever truncated or written through
@@ -571,7 +572,14 @@ impl Fs for SftpFs {
         if let Some(sh) = self.shell(p, &|| false)? {
             return sh.open_write(p, o);
         }
-        self.writer(p, o.mode, None)
+        self.writer(p, o.mode, None, None)
+    }
+
+    fn open_write_with_mode(&self, p: &VPath, o: WriteOpts, mode: u32) -> Result<Box<dyn WriteSink>, FsError> {
+        if let Some(sh) = self.shell(p, &|| false)? {
+            return sh.open_write_with_mode(p, o, mode);
+        }
+        self.writer(p, o.mode, None, Some(mode))
     }
 
     fn mkdir(&self, p: &VPath) -> Result<(), FsError> {

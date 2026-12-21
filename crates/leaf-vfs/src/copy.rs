@@ -192,6 +192,8 @@ impl<'a> Copy<'a> {
     }
 
     fn file(&mut self, from: &VPath, m: &Meta, to: &VPath) -> Result<(), FsError> {
+        // the permissions of a file that is replaced: the new version gets the same ones
+        let mut old_mode = None;
         let (target, replace) = match self.to_fs.stat(to) {
             Ok(t) => match (self.on_conflict)(to, &t) {
                 Conflict::Cancel => return Err(FsError::Cancelled),
@@ -199,7 +201,10 @@ impl<'a> Copy<'a> {
                     self.report.skipped.push((from.clone(), "skipped"));
                     return Ok(());
                 }
-                Conflict::Replace if t.kind == Kind::File => (to.clone(), true),
+                Conflict::Replace if t.kind == Kind::File => {
+                    old_mode = t.mode.filter(|_| self.to_fs.caps().permissions).map(|m| m & 0o7777);
+                    (to.clone(), true)
+                }
                 Conflict::Replace => {
                     self.report.skipped.push((from.clone(), "skipped"));
                     return Ok(());
@@ -211,14 +216,29 @@ impl<'a> Copy<'a> {
         };
         let parent = target.parent().ok_or(FsError::Denied)?;
         let part = parent.join(&part_name(target.name()));
-        let r = self.write_part(from, m, &part);
+        let r = self.write_part(from, m, &part, old_mode);
         let r = r.and_then(|_| {
             // (before the time is set: writing a stream may touch it)
             if let Some(f) = self.on_written.as_mut() {
                 f(&part);
             }
-            if self.opts.keep_mtime && self.to_fs.caps().set_times && m.modified_ms > 0 {
-                self.to_fs.set_meta(&part, &MetaChange { modified_ms: Some(m.modified_ms), mode: None })?;
+            // (a server that refuses to set times still has the whole file)
+            if self.opts.keep_mtime
+                && self.to_fs.caps().set_times
+                && m.modified_ms > 0
+                && let Err(e) = self.to_fs.set_meta(&part, &MetaChange { modified_ms: Some(m.modified_ms), mode: None })
+            {
+                log::warn!("copy: the time of a file could not be set ({e})");
+            }
+            if let Some(mode) = old_mode
+                && let Err(e) = self.to_fs.set_meta(&part, &MetaChange { modified_ms: None, mode: Some(mode) })
+            {
+                // someone was not allowed to read the old file: it is not replaced by one they might read, or one whose
+                // permissions are unknown
+                if mode & 0o044 != 0o044 {
+                    return Err(e);
+                }
+                log::warn!("copy: the permissions of a replaced file could not be kept ({e})");
             }
             self.to_fs.rename(&part, &target, replace)
         });
@@ -230,9 +250,13 @@ impl<'a> Copy<'a> {
         Ok(())
     }
 
-    fn write_part(&mut self, from: &VPath, m: &Meta, part: &VPath) -> Result<(), FsError> {
+    fn write_part(&mut self, from: &VPath, m: &Meta, part: &VPath, mode: Option<u32>) -> Result<(), FsError> {
         let mut src = self.from_fs.open_read(from, 0)?;
-        let mut sink = self.to_fs.open_write(part, WriteOpts::CREATE_NEW)?;
+        let mut sink = match mode {
+            // (writable by the owner while it is written)
+            Some(mode) => self.to_fs.open_write_with_mode(part, WriteOpts::CREATE_NEW, mode & 0o777 | 0o600)?,
+            None => self.to_fs.open_write(part, WriteOpts::CREATE_NEW)?,
+        };
         let mut buf = vec![0u8; self.opts.chunk.max(1)];
         let mut done = 0u64;
         loop {
