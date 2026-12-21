@@ -216,6 +216,12 @@ pub(super) fn pick(selected: &mut HashSet<u32>, visible: &[u32], anchor: usize, 
     }
 }
 
+/// `rf_core::entry::fold_case(name).starts_with(folded)`, without a string made for every name of the folder on every key.
+pub(super) fn starts_with_folded(name: &str, folded: &str) -> bool {
+    let mut have = name.chars().flat_map(char::to_lowercase).filter(|&c| c != '\u{307}').map(|c| if c == 'ı' { 'i' } else { c });
+    folded.chars().all(|c| have.next() == Some(c))
+}
+
 /// The row entry `ei` has in `visible`.
 pub(super) fn row_of(visible: &[u32], ei: Option<u32>) -> Option<usize> {
     let ei = ei?;

@@ -314,10 +314,6 @@ struct View {
     sorted: Arc<Vec<u32>>,
     rows: Vec<Row>,
     row_of_vi: Vec<usize>,
-    /// The view as it was before folded groups were taken out of it (`None`: nothing is folded).
-    unfolded: Option<(Vec<u32>, Vec<Row>)>,
-    /// `Stamp::rows` of the rows the last frame painted.
-    painted_rows: u64,
     /// What it was computed with (discarded if the user changed any of these meanwhile).
     spec: (Filter, SortSpec, GroupBy),
     len: usize,
@@ -530,6 +526,10 @@ pub struct FolderView {
     rows: Vec<Row>,
     /// visible index → row index (grouping only).
     row_of_vi: Vec<usize>,
+    /// The view as it was before folded groups were taken out of it (`None`: nothing is folded).
+    unfolded: Option<(Vec<u32>, Vec<Row>)>,
+    /// `Stamp::rows` of the rows the last frame painted.
+    painted_rows: u64,
     pub filter: Filter,
     pub(crate) selected: HashSet<u32>,
     /// Columns for Windows properties: nothing is allocated or started until one is chosen.
