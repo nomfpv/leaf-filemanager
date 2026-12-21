@@ -143,7 +143,7 @@ struct Session {
     windows: bool,
     /// The server lists `SITE CHMOD` in its HELP SITE (asked once, when first needed).
     site_chmod: Option<bool>,
-    /// Without MLST: whether `LIST -a <folder>` lists the folder, dot files included (`None`: not found out yet).
+    /// Whether `LIST -a <folder>` lists the folder, dot files included (`None`: not found out yet).
     list_a: Option<bool>,
     /// A listing of this server has shown a dot name: a dot file that is not listed is not there.
     shows_dots: bool,
@@ -1075,8 +1075,6 @@ fn list_items(l: &mut Lease, path: &str, use_list: bool) -> Result<Vec<Item>, Fa
             }
             Err(e) => return Err(e),
         }
-    } else if l.mlsx() {
-        read_listing(l, "LIST", path)?
     } else {
         list_all(l, path)?
     };
@@ -1102,7 +1100,7 @@ fn list_items(l: &mut Lease, path: &str, use_list: bool) -> Result<Vec<Item>, Fa
     Ok(out)
 }
 
-/// LIST of a server without MLST, with the dot files where the server can. A server may take `-a` for part of the path (an
+/// LIST, with the dot files where the server can (a link with a dot name must not be missed, MLST or not). A server may take `-a` for part of the path (an
 /// error, an empty listing, a listing of something else), so it is first compared with the plain LIST: it must hold every name
 /// of that one and add only dot names. The answer is remembered for the connection.
 fn list_all(l: &mut Lease, path: &str) -> Result<Vec<String>, Fail> {
@@ -1184,9 +1182,22 @@ fn unlisted(l: &mut Lease, path: &str) -> Result<Option<Item>, Fail> {
     ))))
 }
 
-/// The names in folder `path` that LIST marks as links (`l`): MLSD shows many links as what they point to.
-fn links_in(l: &mut Lease, path: &str) -> Result<HashSet<String>, Fail> {
-    Ok(list_items(l, path, true)?.into_iter().filter(|i| i.kind == Kind::Link).map(|i| i.name).collect())
+/// Removes what no LIST shows, which may be a link whatever MLSD calls it: unlinked (DELE) or, an empty folder, removed
+/// (RMD). Never entered: what it leads to would be emptied.
+fn remove_unentered(l: &mut Lease, path: &str) -> Result<(), Fail> {
+    match l.s().rm(path).ftp() {
+        Ok(()) => return Ok(()),
+        Err(lost @ Fail::Lost(_)) => return Err(lost),
+        Err(Fail::Fs(_)) => {}
+    }
+    match l.s().rmdir(path).ftp() {
+        Err(Fail::Fs(_)) => Err(Fail::Fs(unclear(base_name(path)))),
+        r => r,
+    }
+}
+
+fn unclear(name: &str) -> FsError {
+    FsError::Other(format!("The server's listing does not show {name}, so leaf cannot tell whether it is a folder or a link and does not delete what is in it"))
 }
 
 /// What is at `path` (a server path), `None` when nothing is. MLST where the server has it, else the parent's listing and,
@@ -1234,11 +1245,16 @@ fn lstat_on(l: &mut Lease, path: &str) -> Result<Option<Item>, Fail> {
     let (dir, name) = split(path);
     let listed = match list_items(l, dir, true) {
         Ok(items) => items.into_iter().find(|i| i.name == name),
-        // (a parent the user cannot list: what MLST said)
-        Err(Fail::Fs(FsError::NotFound | FsError::Denied)) => return Ok(it),
+        // (a parent the user cannot list: what MLST said, and nothing says it is no link)
+        Err(Fail::Fs(FsError::NotFound | FsError::Denied)) => return Ok(it.map(|i| Item { unlisted: true, ..i })),
         Err(e) => return Err(e),
     };
     Ok(match (it, listed) {
+        // (only MLST knows it: it may be a link)
+        (Some(mut it), None) => {
+            it.unlisted = true;
+            Some(it)
+        }
         (Some(mut it), Some(li)) if li.kind == Kind::Link => {
             it.kind = Kind::Link;
             Some(it)
@@ -1386,10 +1402,14 @@ impl FtpFs {
             return Err(Fail::Fs(leaf_vfs::copy::too_deep()));
         }
         let items = list_items(l, dir, false)?;
-        let links = if l.mlsx() { links_in(l, dir)? } else { items.iter().filter(|i| i.kind == Kind::Link).map(|i| i.name.clone()).collect() };
+        // what LIST shows of it, and whether that is a link (MLSD shows many links as what they point to)
+        let listed: HashMap<String, bool> = if l.mlsx() { list_items(l, dir, true)? } else { items.clone() }.into_iter().map(|i| (i.name, i.kind == Kind::Link)).collect();
         for it in items {
             let path = child(dir, &it.name);
-            if it.kind == Kind::Dir && !links.contains(&it.name) && really_folder(l, &path)? {
+            let link = listed.get(&it.name);
+            if it.kind == Kind::Dir && link.is_none() {
+                remove_unentered(l, &path)?;
+            } else if it.kind == Kind::Dir && link == Some(&false) && really_folder(l, &path)? {
                 self.remove_tree(l, &path, depth + 1)?;
             } else {
                 // a file, or a link (DELE unlinks it; its target stays)
@@ -1621,6 +1641,15 @@ impl Fs for FtpFs {
             if norm.is_empty() || norm == home || home.starts_with(&format!("{norm}/")) {
                 return Err(Fail::Fs(FsError::Denied));
             }
+            // nor through a dot folder that no LIST shows: it may be a link (our own part file is removed all the same)
+            if !is_part_name(base_name(&sp)) {
+                for (i, _) in sp.match_indices('/').skip(1) {
+                    let above = &sp[..i];
+                    if base_name(above).starts_with('.') && lstat_on(l, above)?.is_some_and(|a| a.unlisted) {
+                        return Err(Fail::Fs(unclear(base_name(above))));
+                    }
+                }
+            }
             let it = match lstat_on(l, &sp)? {
                 Some(it) => it,
                 None if is_part_name(base_name(&sp)) => return l.s().rm(sp.as_str()).ftp(),
@@ -1629,8 +1658,9 @@ impl Fs for FtpFs {
             match it.kind {
                 // DELE unlinks a link (its target stays) and removes a file
                 Kind::Link | Kind::File => l.s().rm(sp.as_str()).ftp(),
-                // (a folder no listing shows may be a link: only removed when empty)
-                Kind::Dir if recursive && !it.unlisted => {
+                // (a folder no listing shows may be a link: never entered)
+                Kind::Dir if recursive && it.unlisted => remove_unentered(l, &sp),
+                Kind::Dir if recursive => {
                     if !really_folder(l, &sp)? {
                         return l.s().rm(sp.as_str()).ftp();
                     }

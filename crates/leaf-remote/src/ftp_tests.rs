@@ -34,6 +34,8 @@ struct Knobs {
     cut_after_rnto: Option<&'static str>,
     /// A server like vsftpd: no MLST, and a plain LIST leaves dot files out.
     old: bool,
+    /// MLSD and MLST, but the same plain LIST (pure-ftpd, proftpd).
+    list_hides: bool,
     /// ... which takes `-a` for part of the path instead of a flag.
     a_is_a_path: bool,
     /// ... and has no SIZE.
@@ -243,11 +245,11 @@ fn session(c: TcpStream, st: Shared) -> std::io::Result<()> {
             "MLSD" | "LIST" => {
                 let (old, a_is_a_path) = {
                     let s = lock(&st);
-                    (s.knobs.old, s.knobs.a_is_a_path)
+                    (s.knobs.old || s.knobs.list_hides, s.knobs.a_is_a_path)
                 };
                 let (all, arg) = match arg.strip_prefix("-a ") {
                     Some(rest) if old && !a_is_a_path => (true, rest),
-                    _ => (!old, arg),
+                    _ => (!old || cmd == "MLSD", arg),
                 };
                 let target = if arg.is_empty() { cwd.clone() } else { abs(&cwd, arg) };
                 let lines: Option<Vec<String>> = {
@@ -650,4 +652,45 @@ fn ftp_hidden_dot_files_are_not_overwritten() {
         let Some(Node::Dir(m)) = st.get("/site", false) else { panic!("{case}") };
         assert_eq!(m.keys().collect::<Vec<_>>(), vec![".env", "index.html", "new.txt"], "{case}");
     }
+}
+
+/// A dot link to a folder, on a server with MLSD whose plain LIST leaves dot names out: MLSD calls it a folder and PWD
+/// keeps its path. A delete never goes into it, with `LIST -a` or without.
+#[test]
+fn ftp_hidden_dot_link_is_never_entered_by_a_delete() {
+    for a_is_a_path in [false, true] {
+        let tree = || {
+            dir(vec![
+                ("data", dir(vec![("keep.txt", file("precious"))])),
+                ("site", dir(vec![(".shared", Node::Link("/data".into())), ("page", file("x"))])),
+            ])
+        };
+        let s = start(tree());
+        {
+            let mut st = lock(&s.state);
+            (st.knobs.list_hides, st.knobs.a_is_a_path) = (true, a_is_a_path);
+        }
+        let fs = fs_for(Arc::new(Answers::default()));
+        let kept = |s: &Server| assert!(matches!(lock(&s.state).get("/data/keep.txt", false), Some(Node::File(_))), "-a taken as a path: {a_is_a_path}");
+        // the parent, then the link itself
+        fs.remove(&addr(&s, "/site"), true).unwrap();
+        kept(&s);
+        assert!(lock(&s.state).get("/site", false).is_none());
+        lock(&s.state).root = tree();
+        fs.remove(&addr(&s, "/site/.shared"), true).unwrap();
+        kept(&s);
+        assert!(lock(&s.state).get("/site/.shared", false).is_none());
+    }
+    // a real dot folder that no LIST shows: not entered either, and the error says why
+    let s = start(dir(vec![("site", dir(vec![(".cache", dir(vec![("a", file("x"))]))]))]));
+    {
+        let mut st = lock(&s.state);
+        (st.knobs.list_hides, st.knobs.a_is_a_path) = (true, true);
+    }
+    let fs = fs_for(Arc::new(Answers::default()));
+    for p in ["/site", "/site/.cache/a"] {
+        let e = fs.remove(&addr(&s, p), true).unwrap_err();
+        assert!(matches!(&e, FsError::Other(m) if m.contains("folder or a link")), "{e:?}");
+    }
+    assert!(lock(&s.state).get("/site/.cache/a", false).is_some());
 }
