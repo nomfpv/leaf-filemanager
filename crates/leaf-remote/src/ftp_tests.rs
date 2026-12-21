@@ -32,6 +32,12 @@ struct Knobs {
     deles: usize,
     /// An RNTO whose target has this in it is done, then the connection is closed before the answer.
     cut_after_rnto: Option<&'static str>,
+    /// A server like vsftpd: no MLST, and a plain LIST leaves dot files out.
+    old: bool,
+    /// ... which takes `-a` for part of the path instead of a flag.
+    a_is_a_path: bool,
+    /// ... and has no SIZE.
+    no_size: bool,
 }
 
 struct State {
@@ -207,6 +213,12 @@ fn session(c: TcpStream, st: Shared) -> std::io::Result<()> {
                 return Ok(());
             }
             _ if !logged => say(&mut out, "530 Please login with USER and PASS.")?,
+            "FEAT" if lock(&st).knobs.old => out.write_all(b"211-Features:\r\n UTF8\r\n211 End\r\n")?,
+            "MLST" | "MLSD" if lock(&st).knobs.old => say(&mut out, "500 Unknown command")?,
+            "SIZE" if !lock(&st).knobs.no_size => match lock(&st).get(&path, true) {
+                Some(Node::File(b)) => say(&mut out, &format!("213 {}", b.len()))?,
+                _ => say(&mut out, "550 Could not get file size")?,
+            },
             "FEAT" => {
                 out.write_all(b"211-Features:\r\n MLST type*;size*;modify*;\r\n UTF8\r\n211 End\r\n")?;
             }
@@ -229,11 +241,19 @@ fn session(c: TcpStream, st: Shared) -> std::io::Result<()> {
                 say(&mut out, &format!("227 Entering Passive Mode (127,0,0,1,{},{})", p >> 8, p & 0xff))?;
             }
             "MLSD" | "LIST" => {
-                let target = if arg.is_empty() { cwd.clone() } else { path.clone() };
+                let (old, a_is_a_path) = {
+                    let s = lock(&st);
+                    (s.knobs.old, s.knobs.a_is_a_path)
+                };
+                let (all, arg) = match arg.strip_prefix("-a ") {
+                    Some(rest) if old && !a_is_a_path => (true, rest),
+                    _ => (!old, arg),
+                };
+                let target = if arg.is_empty() { cwd.clone() } else { abs(&cwd, arg) };
                 let lines: Option<Vec<String>> = {
                     let s = lock(&st);
                     match s.get(&target, true) {
-                        Some(Node::Dir(m)) => Some(m.iter().map(|(k, n)| if cmd == "MLSD" { mlsx_line(&s, k, n, "") } else { ls_line(k, n) }).collect()),
+                        Some(Node::Dir(m)) => Some(m.iter().filter(|(k, _)| all || !k.starts_with('.')).map(|(k, n)| if cmd == "MLSD" { mlsx_line(&s, k, n, "") } else { ls_line(k, n) }).collect()),
                         _ => None,
                     }
                 };
@@ -594,4 +614,40 @@ fn ftp_leaf_trash_that_is_a_link_is_never_entered_or_emptied() {
     drop(st);
     lock(&s.state).root = dir(vec![("dangling", Node::Link("/nowhere".into()))]);
     assert_eq!(fs.stat(&addr(&s, "/dangling")).unwrap().kind, leaf_vfs::Kind::Link);
+}
+
+/// REM-1, REM-4: on a server that hides dot files a hidden file is never taken for "nothing there", and a copy's own part
+/// file (a dot file) is found again.
+#[test]
+fn ftp_hidden_dot_files_are_not_overwritten() {
+    use leaf_vfs::copy::{Conflict, Copy};
+    for (a_is_a_path, no_size) in [(false, false), (true, false), (true, true)] {
+        let case = format!("-a taken as a path: {a_is_a_path}, no SIZE: {no_size}");
+        let s = start(dir(vec![("site", dir(vec![(".env", file("secret")), ("index.html", file("page"))]))]));
+        {
+            let mut st = lock(&s.state);
+            (st.knobs.old, st.knobs.a_is_a_path, st.knobs.no_size) = (true, a_is_a_path, no_size);
+        }
+        let fs = fs_for(Arc::new(Answers::default()));
+        let env = addr(&s, "/site/.env");
+        assert!(fs.open_write(&env, WriteOpts::CREATE_NEW).is_err(), "{case}");
+        assert!(fs.rename(&addr(&s, "/site/index.html"), &env, false).is_err(), "{case}");
+        {
+            let st = lock(&s.state);
+            assert!(matches!(st.get("/site/.env", false), Some(Node::File(b)) if b == b"secret"), "{case}");
+            assert!(st.get("/site/index.html", false).is_some(), "{case}");
+        }
+        // an upload through the generic copy: the part file takes the name, nothing is left behind
+        let mem = leaf_vfs::MemFs::new();
+        let from = VPath::parse("mem://t/new.txt").unwrap();
+        mem.put_file(&from, b"new".to_vec(), 0);
+        let mut progress = |_: &leaf_vfs::copy::Progress| {};
+        let mut conflict = |_: &VPath, _: &leaf_vfs::Meta| Conflict::Replace;
+        for _ in 0..2 {
+            Copy::new(&mem, &fs, &|| false, &mut progress, &mut conflict).run(&from, &addr(&s, "/site/new.txt")).unwrap_or_else(|e| panic!("{case}: {e}"));
+        }
+        let st = lock(&s.state);
+        let Some(Node::Dir(m)) = st.get("/site", false) else { panic!("{case}") };
+        assert_eq!(m.keys().collect::<Vec<_>>(), vec![".env", "index.html", "new.txt"], "{case}");
+    }
 }
