@@ -1154,6 +1154,9 @@ pub fn discard(journal: &Path) {
 /// Error text for a resume whose sources are away.
 const SOURCE_MISSING: &str = "The source is not there";
 
+/// Error text for a resume of an older version's job (which wrote straight to the final name).
+const MAYBE_HALF: &str = "These files may be incomplete, the whole copy is beside each under a new name";
+
 /// Carries an interrupted job on with its original plan: no conflict is asked again. A file is
 /// skipped only when the journal says it finished, or its copy matches the source (size and
 /// time; byte for byte when the job verifies fully: that happens in `finish` for every file,
@@ -1183,6 +1186,18 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
         }
     }
     let (jobs, finished) = jobs_of(&l.records);
+    // a journal without "M" records is an older version's, which wrote plain copies straight to their names: a file there that
+    // does not match may be the half the cut left. Both are kept, and the user is told which (earlier resumes' included).
+    let old = !l.records.iter().any(|r| r[0] == "M");
+    let listed: Vec<&Vec<String>> = l.records.iter().filter(|r| r[0] == "J" && r.len() == 6).collect();
+    let mut half: Vec<PathBuf> = l
+        .records
+        .iter()
+        .filter(|r| old && r[0] == "R" && r.len() == 3)
+        .filter_map(|r| listed.get(r[1].parse::<usize>().ok()?))
+        .filter(|j| j[1] == "c" && j[2] == "0")
+        .map(|j| PathBuf::from(&j[5]))
+        .collect();
     p.taken = jobs.iter().map(|j| key(&j.dst)).chain(p.dirs.iter().map(|d| key(d))).collect();
     let lstat = |p: &Path| std::fs::symlink_metadata(verbatim(p)).ok();
     // a move took it there itself: the only way a source may be gone
@@ -1229,6 +1244,9 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
             }
             if !answered {
                 let _ = crate::fastdelete::remove_file(&tmp);
+                if old && j.op == Op::Copy && !j.replace && !d.is_dir() {
+                    half.push(j.dst.clone());
+                }
                 j.dst = p.free_name(&j.dst, lstat(&j.src).is_some_and(|m| m.is_dir()));
                 p.taken.insert(key(&j.dst));
                 j.replace = false;
@@ -1264,6 +1282,14 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     } else if r.is_ok() {
         jr.close();
     }
+    // (the job is done then, this is what is left to look at)
+    let r = r.and_then(|ok| {
+        if half.is_empty() || tracker.cancel.load(Ordering::Relaxed) {
+            return Ok(ok);
+        }
+        let names: Vec<String> = half.iter().take(5).map(|p| p.display().to_string()).collect();
+        Err(anyhow::anyhow!("{}: {} ({})", MAYBE_HALF, half.len(), names.join(", ")))
+    });
     for s in &l.info.sources {
         if let Some(p) = s.parent() {
             crate::shell::notify_updated(p);
@@ -2041,6 +2067,30 @@ mod tests {
         assert!(resume(&journal, Arc::new(tracker())).unwrap());
         assert_eq!(std::fs::read(dst.join("f")).unwrap(), b"new");
         assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// A journal of the version before (no "M" records), its copy cut half-way at the real name: both are kept and the half
+    /// one is named.
+    #[test]
+    fn an_older_journals_half_file_is_named() {
+        let b = base("resume-old");
+        let (src, dst) = (b.join("s"), b.join("d"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("video.mp4"), b"the whole video").unwrap();
+        std::fs::write(dst.join("video.mp4"), b"the wh").unwrap();
+        let journal = b.join("old.jrn");
+        let mut w = crate::journal::Writer::create(&journal).unwrap();
+        w.record(&["B", "c", "0", "0", &ps(&dst), &ps(&src.join("video.mp4"))]).unwrap();
+        w.record(&["J", "c", "0", "15", &ps(&src.join("video.mp4")), &ps(&dst.join("video.mp4"))]).unwrap();
+        w.record(&["P"]).unwrap();
+        w.sync().unwrap();
+        drop(w);
+        let e = resume(&journal, Arc::new(tracker())).unwrap_err().to_string();
+        assert!(e.starts_with(MAYBE_HALF) && e.contains("video.mp4"), "{e}");
+        assert_eq!(std::fs::read(dst.join("video.mp4")).unwrap(), b"the wh");
+        assert_eq!(std::fs::read(dst.join("video (2).mp4")).unwrap(), b"the whole video");
         let _ = std::fs::remove_dir_all(&b);
     }
 
