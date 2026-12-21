@@ -579,6 +579,10 @@ impl Inner {
                     }
                     break;
                 }
+                // a 530 for another reason (too many connections, TLS asked for): the password is kept and not asked again
+                Err(FtpError::UnexpectedResponse(r)) if r.status.code() == 530 && !about_password(&reply_text(&r)) => {
+                    return Err(FsError::Other(format!("The server did not take the login. Details: {}", reply_text(&r))));
+                }
                 Err(FtpError::UnexpectedResponse(r)) if matches!(r.status.code(), 530 | 331 | 332) => {
                     lock(&self.shared.passwords).remove(&t.key);
                     if !anonymous {
@@ -762,6 +766,12 @@ fn io_words(io: &std::io::Error) -> String {
         K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe | K::UnexpectedEof | K::NotConnected => "the connection was closed".into(),
         _ => format!("the connection failed ({io})"),
     }
+}
+
+/// Whether a 530 reply's text can be about the user name or password (not about a limit or the kind of connection).
+fn about_password(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    !["too many", "limit", "maximum", "connections", "busy", "later", "tls", "ssl", "encryption"].iter().any(|w| t.contains(w))
 }
 
 fn reply_text(r: &suppaftp::types::Response) -> String {
