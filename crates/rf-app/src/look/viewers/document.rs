@@ -17,6 +17,7 @@ pub struct DocumentViewer {
 }
 
 struct DocView {
+    path: std::path::PathBuf,
     /// None while the file is being read.
     doc: Option<Result<Doc, String>>,
 }
@@ -29,8 +30,8 @@ impl Render for DocView {
         match &self.doc {
             None => div().size_full().p_6().text_sm().text_color(p.text_secondary).child(t!("Opening…")).into_any_element(),
             Some(Err(e)) => div().size_full().p_4().text_color(p.danger).child(crate::i18n::td(e)).into_any_element(),
-            Some(Ok(Doc::Markdown(md))) => page.child(TextView::markdown("dl-doc", SharedString::from(md.clone()))).into_any_element(),
-            Some(Ok(Doc::Html(html))) => page.child(TextView::html("dl-doc", SharedString::from(html.clone()))).into_any_element(),
+            Some(Ok(Doc::Markdown(md))) => page.child(TextView::markdown("dl-doc", SharedString::from(md.clone())).image_source(crate::md_images::source(&self.path))).into_any_element(),
+            Some(Ok(Doc::Html(html))) => page.child(TextView::html("dl-doc", SharedString::from(html.clone())).image_source(crate::md_images::source(&self.path))).into_any_element(),
         }
     }
 }
@@ -69,7 +70,7 @@ impl Viewer for DocumentViewer {
                 })
                 .detach();
             }
-            DocView { doc: None }
+            DocView { doc: None, path: f.path.clone() }
         }));
         Prepared::new((900.0, 760.0), super::file_name(&f.path))
     }

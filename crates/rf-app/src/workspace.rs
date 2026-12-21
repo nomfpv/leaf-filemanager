@@ -6208,7 +6208,7 @@ impl Render for Workspace {
         }
         if let Some(path) = bg_image {
             backdrop_layers.push(
-                img(path)
+                img(crate::md_images::file(path))
                     .absolute()
                     .inset_0()
                     .size_full()

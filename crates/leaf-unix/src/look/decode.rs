@@ -150,7 +150,7 @@ pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
         if std::fs::metadata(path).ok()?.len() > MAX_FILE {
             return None;
         }
-        let size = resvg::usvg::Tree::from_data(&std::fs::read(path).ok()?, &Default::default()).ok()?.size();
+        let size = resvg::usvg::Tree::from_data(&std::fs::read(path).ok()?, &crate::icontheme::svg_options()).ok()?.size();
         return Some((size.width().round() as u32, size.height().round() as u32));
     }
     let r = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
@@ -176,7 +176,7 @@ pub fn decode_full(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
     let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
     if is_svg(&ext) {
         // (a small drawing is enlarged so that it looks sharp)
-        let natural = resvg::usvg::Tree::from_data(&bytes, &Default::default())?.size();
+        let natural = resvg::usvg::Tree::from_data(&bytes, &crate::icontheme::svg_options())?.size();
         let side = (natural.width().max(natural.height()).ceil() as u32).max(1024).min(max_side.clamp(1, 4096));
         let img = crate::icontheme::render_svg(&bytes, side).ok_or_else(|| anyhow!("svg"))?;
         let (width, height) = (natural.width().round() as u32, natural.height().round() as u32);

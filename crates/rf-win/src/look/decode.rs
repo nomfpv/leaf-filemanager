@@ -135,9 +135,16 @@ pub(crate) fn with_image_crate(bytes: &[u8], max_side: u32) -> anyhow::Result<De
     Ok(Decoded { frames: vec![(to_bgra(shrink(img.into_rgba8(), max_side)), 0)], orientation, exif, width, height })
 }
 
+/// How leaf parses an SVG: it names no file or `\\server` path leaf would open for it (that alone signs in there).
+pub(crate) fn svg_options() -> resvg::usvg::Options<'static> {
+    let mut opt = resvg::usvg::Options::default();
+    opt.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    opt
+}
+
 pub(crate) fn svg(bytes: &[u8], max_side: u32) -> anyhow::Result<Decoded> {
     use resvg::{tiny_skia, usvg};
-    let mut opt = usvg::Options::default();
+    let mut opt = svg_options();
     // sistem yazı tipleri yalnız metin içeren SVG'de gerekir; yüklemesi pahalı, bir kez yapılır
     if bytes.windows(5).any(|w| w == b"<text") {
         static FONTS: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
@@ -248,7 +255,7 @@ pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     }
     if ext == "svg" || ext == "svgz" {
         let bytes = read_picture(path).ok()?;
-        let tree = resvg::usvg::Tree::from_data(&bytes, &resvg::usvg::Options::default()).ok()?;
+        let tree = resvg::usvg::Tree::from_data(&bytes, &svg_options()).ok()?;
         return Some((tree.size().width().round() as u32, tree.size().height().round() as u32));
     }
     if !leaf_decode::is_raw_ext(&ext) {

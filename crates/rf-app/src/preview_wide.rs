@@ -185,7 +185,7 @@ impl Preview {
                     .border_color(p.border)
                     .text_xs()
                     .when(!md, |d| d.font_family(crate::platform::fonts::mono()).text_color(p.text_secondary).child(text_body(&path, &text, &self.text_marks)))
-                    .when(md, |d| d.child(gpui_kit::component::text::TextView::markdown("pv-md", text.clone())))
+                    .when(md, |d| d.child(gpui_kit::component::text::TextView::markdown("pv-md", text.clone()).image_source(crate::md_images::source(&path))))
                     .into_any_element(),
             )
         } else {
