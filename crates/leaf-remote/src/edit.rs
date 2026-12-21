@@ -118,14 +118,16 @@ pub struct Refreshed {
 }
 
 /// "Edit" again on a file that is open for editing, `local` being its copy of `fetched`: when the server's file is another
-/// one now (or the copy is gone) it is fetched again; a copy with an `unsent` change is moved aside first.
+/// one now (or the copy is gone) it is fetched again, beside the copy. Only once it is all there is the copy looked at
+/// (`unsent`: it has a change the server never got, a save made during the download too), moved aside if so, and the new
+/// file put in its place. A download that fails or is cancelled moves nothing.
 #[allow(clippy::too_many_arguments)]
 pub fn refresh(
     fs: &dyn Fs,
     v: &VPath,
     local: &Path,
     fetched: &Fetched,
-    unsent: bool,
+    unsent: &dyn Fn() -> bool,
     max: u64,
     cancelled: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(u64, u64),
@@ -135,19 +137,29 @@ pub fn refresh(
     if fetched.same_as(&Fetched::of(&server)) && local.exists() {
         return Ok(out);
     }
-    if unsent {
-        match set_aside_unsent(local, &server)? {
-            // (the copy is the server's version already)
-            Leftover::Same => {
-                out.fetched = Some(Fetched::of(&server));
-                return Ok(out);
-            }
-            Leftover::SetAside(p) => out.aside = Some(p),
-            Leftover::None => {}
-        }
-    }
-    let m = leaf_vfs::copy::fetch_file(fs, v, local, max, None, cancelled, progress)?;
+    let name = local.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let new = local.with_file_name(leaf_vfs::copy::part_name(&name));
+    let m = leaf_vfs::copy::fetch_file(fs, v, &new, max, None, cancelled, progress)?;
     out.fetched = Some(Fetched::of(&m));
+    let placed = (|| -> std::io::Result<()> {
+        if unsent() {
+            match set_aside_unsent(local, &m)? {
+                // (the copy is the server's version already)
+                Leftover::Same => return std::fs::remove_file(&new),
+                Leftover::SetAside(p) => out.aside = Some(p),
+                Leftover::None => {}
+            }
+        }
+        std::fs::rename(&new, local)
+    })();
+    if let Err(e) = placed {
+        let _ = std::fs::remove_file(&new);
+        return Err(match &out.aside {
+            // the user must learn where their change went
+            Some(p) => FsError::Other(format!("The new version could not be put in place ({e}). Your unsent change is kept at {}", p.display())),
+            None => e.into(),
+        });
+    }
     Ok(out)
 }
 

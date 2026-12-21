@@ -1225,7 +1225,7 @@ fn edit_again_fetches_a_changed_file_and_keeps_the_unsent_copy() {
     fs.put_file(&v, b"one".to_vec(), 1_000);
     std::fs::write(&local, b"one").unwrap();
     let old = Fetched::of(&fs.stat(&v).unwrap());
-    let run = |unsent| refresh(&fs, &v, &local, &old, unsent, 1 << 20, &|| false, &mut |_, _| {}).unwrap();
+    let run = |unsent: bool| refresh(&fs, &v, &local, &old, &|| unsent, 1 << 20, &|| false, &mut |_, _| {}).unwrap();
     // unchanged on the server: the copy stays
     let r = run(true);
     assert!(r.fetched.is_none() && r.aside.is_none());
@@ -1255,4 +1255,28 @@ fn sftp_rename_that_changes_only_the_case() {
     let root = server.addr("/");
     fs.rename(&root.join("a.txt"), &root.join("A.txt"), false).unwrap();
     assert_eq!(names_in(&served.0), ["A.txt"]);
+}
+
+/// The editor saves while the new version downloads: that save is kept; a cancelled download moves nothing.
+#[test]
+fn edit_again_keeps_a_save_made_during_the_download() {
+    use crate::edit::{Fetched, refresh};
+    let tmp = Temp::new("refresh-race");
+    let local = tmp.0.join("a.txt");
+    let fs = leaf_vfs::MemFs::new();
+    let v = VPath::parse("mem://h/a.txt").unwrap();
+    fs.put_file(&v, b"one".to_vec(), 1_000);
+    let old = Fetched::of(&fs.stat(&v).unwrap());
+    fs.put_file(&v, b"two!".to_vec(), 5_000);
+    std::fs::write(&local, b"one").unwrap();
+    let changed = || std::fs::read(&local).unwrap() != b"one";
+    // cancelled after the first bytes: the copy stays where it is, nothing new beside it
+    let stop = std::cell::Cell::new(false);
+    let r = refresh(&fs, &v, &local, &old, &changed, 1 << 20, &|| stop.get(), &mut |_, _| stop.set(true));
+    assert_eq!(r.err(), Some(FsError::Cancelled));
+    assert_eq!(names_in(&tmp.0), ["a.txt"]);
+    let r = refresh(&fs, &v, &local, &old, &changed, 1 << 20, &|| false, &mut |_, _| std::fs::write(&local, b"typed meanwhile").unwrap()).unwrap();
+    assert_eq!(std::fs::read(r.aside.unwrap()).unwrap(), b"typed meanwhile");
+    assert_eq!(std::fs::read(&local).unwrap(), b"two!");
+    assert_eq!(names_in(&tmp.0).len(), 2);
 }

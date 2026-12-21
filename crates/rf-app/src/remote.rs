@@ -1851,14 +1851,17 @@ fn reopen_edit(
                 (tr.on_progress)(total.max(1) as u32, d.min(u32::MAX as u64) as u32, None);
             };
             let before = *fetched.lock().unwrap_or_else(|e| e.into_inner());
-            let unsent = local_stamp(&local) != *stamp.lock().unwrap_or_else(|e| e.into_inner());
-            let r = leaf_vfs::fs_for(v.scheme()).and_then(|fs| leaf_remote::edit::refresh(&*fs, &v, &local, &before, unsent, OPEN_MAX, &cancelled, &mut progress));
+            // (asked once the new version is there: the editor is still open and may save while it downloads)
+            let unsent = || local_stamp(&local) != *stamp.lock().unwrap_or_else(|e| e.into_inner());
+            let r = leaf_vfs::fs_for(v.scheme()).and_then(|fs| leaf_remote::edit::refresh(&*fs, &v, &local, &before, &unsent, OPEN_MAX, &cancelled, &mut progress));
             let r = match r {
                 Ok(r) => r,
                 Err(FsError::Cancelled) => return Ok(false),
                 Err(e) => {
                     // (the server cannot be asked: the copy as it is, and why it may be old)
-                    if let Err(e) = leaf_sys::openrules::open(&local) {
+                    if local.exists()
+                        && let Err(e) = leaf_sys::openrules::open(&local)
+                    {
                         log::warn!("edit {}: {e}", local.display());
                     }
                     return Err(anyhow_of(e));
