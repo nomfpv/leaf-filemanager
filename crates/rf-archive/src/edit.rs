@@ -484,8 +484,15 @@ fn rewrite_zip(
         }
     }
     ctx.total += keep_bytes;
+    // two entries of one name: the zip library sees only one of them, so the other would be gone after the rewrite
+    if rarchive::Archive::open(archive).is_ok_and(|a| a.entries().len() > za.len()) {
+        bail!("The zip holds two entries with the same name, and editing would drop one, so nothing was changed");
+    }
     let pw = if encrypted { opts.pw() } else { None };
     let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(CHUNK, File::create(part)?));
+    if !za.comment().is_empty() {
+        zw.set_raw_comment(za.comment().into()).context("Couldn't write the zip comment")?;
+    }
     let mut n_removed = 0u64;
     for i in 0..za.len() {
         check(ctx)?;
@@ -559,6 +566,10 @@ fn rewrite_7z(
     if encrypted && opts.pw().is_none() {
         return Err(PasswordError::Required.into());
     }
+    // (an "anti item" tells an incremental restore to delete a file; the writer can't write one back)
+    if ar.files.iter().any(|e| e.is_anti_item && !removed(&e.name)) {
+        bail!("The 7z holds deletion markers (an incremental backup), which editing would drop, so nothing was changed");
+    }
     let mut keep = 0u64;
     for e in &ar.files {
         if !e.is_anti_item && !e.is_directory && !removed(&e.name) {
@@ -573,6 +584,10 @@ fn rewrite_7z(
     let mut n_removed = 0u64;
     let mut failure: Option<anyhow::Error> = None;
     let res = reader.for_each_entries(|e, r| {
+        // (`false` only ends the current block)
+        if failure.is_some() {
+            return Ok(false);
+        }
         if e.is_anti_item {
             return Ok(true);
         }
@@ -1016,6 +1031,51 @@ mod tests {
         // deleting it is fine
         delete(&arch, &["disk.img".into()], &opts(None), &mut |_| {}, &|| false).unwrap();
         assert_eq!(names(&arch, &opts(None)), ["a.txt"]);
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn unflagged_utf8_names_survive_an_edit() {
+        let out = tmp("names");
+        let arch = out.join("mac.zip");
+        let mut zw = zip::ZipWriter::new(File::create(&arch).unwrap());
+        let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for name in ["größe.txt", "日本.txt", "weg.txt"] {
+            zw.start_file(name, stored).unwrap();
+            zw.write_all(b"x").unwrap();
+        }
+        zw.set_comment("from a friend").unwrap();
+        zw.finish().unwrap();
+        // as macOS and Info-ZIP write them: UTF-8 bytes without the flag that says so
+        let mut bytes = fs::read(&arch).unwrap();
+        for i in 0..bytes.len() - 10 {
+            let flags = match bytes[i..i + 4] {
+                [b'P', b'K', 3, 4] => i + 6,
+                [b'P', b'K', 1, 2] => i + 8,
+                _ => continue,
+            };
+            bytes[flags + 1] &= !0x08;
+        }
+        fs::write(&arch, bytes).unwrap();
+        delete(&arch, &["weg.txt".into()], &opts(None), &mut |_| {}, &|| false).unwrap();
+        assert_eq!(names(&arch, &opts(None)), ["größe.txt", "日本.txt"]);
+        assert_eq!(zip::ZipArchive::new(File::open(&arch).unwrap()).unwrap().comment(), b"from a friend");
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn a_delete_from_a_solid_7z_keeps_the_rest() {
+        let out = tmp("solid");
+        let arch = out.join("s.7z");
+        let data: Vec<Vec<u8>> = (0..3u8).map(|i| vec![b'a' + i; 100_000]).collect();
+        let mut sw = sevenz_rust2::ArchiveWriter::create(&arch).unwrap();
+        let entries = ["a", "b", "c"].iter().map(|n| sevenz_rust2::ArchiveEntry::new_file(n)).collect();
+        sw.push_archive_entries(entries, data.iter().map(|d| sevenz_rust2::SourceReader::new(&d[..])).collect()).unwrap();
+        sw.finish().unwrap();
+        delete(&arch, &["b".into()], &opts(None), &mut |_| {}, &|| false).unwrap();
+        extract_with(&arch, &out.join("x"), &opts(None), &mut |_| {}, &|| false).unwrap();
+        assert_eq!((fs::read(out.join("x/a")).unwrap(), fs::read(out.join("x/c")).unwrap()), (data[0].clone(), data[2].clone()));
+        assert!(!out.join("x/b").exists());
         let _ = fs::remove_dir_all(&out);
     }
 }
