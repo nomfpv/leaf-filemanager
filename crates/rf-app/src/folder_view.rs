@@ -1232,7 +1232,20 @@ impl FolderView {
         }
         // folders whose size was asked for are measured again, not forgotten
         let measured: Vec<PathBuf> = self.folder_sizes.keys().cloned().collect();
-        self.load(cx);
+        // a folder that is listed is read again behind the list, which keeps the selection and the scroll; anything else (a
+        // server, a search, a folder that would not open) is loaded from the start
+        if self.location().path().is_some() && !self.is_search() && !self.loading && self.error.is_none() {
+            self.git = None;
+            self.refresh_git(false, cx);
+            self.child_counts.clear();
+            for p in &measured {
+                self.folder_sizes.remove(p);
+            }
+            self.load_inner(true, cx);
+            self.start_watch(cx);
+        } else {
+            self.load(cx);
+        }
         for p in measured {
             self.folder_size(p, cx);
         }
