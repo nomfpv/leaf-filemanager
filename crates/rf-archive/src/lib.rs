@@ -1577,12 +1577,19 @@ pub fn compress_with(
 /// A free name for an archive that may be split: neither `x.zip` nor `x.zip.001` exists
 /// (`x (2).zip` and so on otherwise).
 fn unique_split_path(p: &Path) -> PathBuf {
-    let first = |p: &Path| {
-        let mut s = p.as_os_str().to_os_string();
-        s.push(".001");
-        PathBuf::from(s)
+    // any `name.NNN` counts: a stale later part would stop the split after all the packing
+    let has_part = |p: &Path| {
+        let fold = |s: &std::ffi::OsStr| {
+            let s = s.to_string_lossy().into_owned();
+            if cfg!(windows) { s.to_lowercase() } else { s }
+        };
+        let Some(name) = p.file_name().map(|n| format!("{}.", fold(n))) else { return false };
+        let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
+            fold(&e.file_name()).strip_prefix(&name).is_some_and(|n| n.len() >= 3 && n.bytes().all(|b| b.is_ascii_digit()))
+        })
     };
-    let free = |p: &Path| fs::symlink_metadata(p).is_err() && fs::symlink_metadata(first(p)).is_err();
+    let free = |p: &Path| fs::symlink_metadata(p).is_err() && !has_part(p);
     if free(p) {
         return p.to_path_buf();
     }
@@ -2188,6 +2195,15 @@ mod tests {
         let stats = extract_with(&arch, &out.join("to"), &opts, &mut |_| {}, &|| false).unwrap();
         assert_eq!(stats.rejected, ["d/sub/../bad"]);
         assert!(out.join("to/d/ok.txt").is_file());
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn a_leftover_later_part_takes_the_name() {
+        let out = tmp("stale-part");
+        fs::write(out.join("x.zip.002"), b"old").unwrap();
+        assert_eq!(unique_split_path(&out.join("x.zip")), out.join("x (2).zip"));
+        assert_eq!(unique_split_path(&out.join("y.zip")), out.join("y.zip"));
         let _ = fs::remove_dir_all(&out);
     }
 
