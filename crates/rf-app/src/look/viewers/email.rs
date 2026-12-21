@@ -4,7 +4,7 @@
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
-use crate::look::viewer::{Prepared, Probe, Viewer};
+use crate::look::viewer::{Loaded, Prepared, Probe, Viewer};
 use crate::t;
 
 const READ_MAX: u64 = 32 << 20;
@@ -13,6 +13,15 @@ const READ_MAX: u64 = 32 << 20;
 pub struct EmailViewer {
     mail: Option<Mail>,
     error: Option<String>,
+    loaded: Option<Result<Mail, String>>,
+}
+
+fn read_mail(path: &std::path::Path) -> Result<Mail, String> {
+    use std::io::Read;
+    let failed = || t!("Couldn't read the e-mail").to_string();
+    let mut buf = Vec::new();
+    std::fs::File::open(path).and_then(|file| file.take(READ_MAX).read_to_end(&mut buf)).map_err(|e| e.to_string())?;
+    crate::guarded(|| parse(&buf), || None).ok_or_else(failed)
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -66,15 +75,17 @@ impl Viewer for EmailViewer {
     fn can_handle(&self, f: &Probe) -> bool {
         f.is_file() && f.ext == "eml"
     }
+    fn loader(&self) -> Option<fn(&Probe) -> Loaded> {
+        // (off the UI thread on a slow share)
+        Some(|f| Box::new(read_mail(&f.path)))
+    }
+    fn take_loaded(&mut self, loaded: Loaded) {
+        self.loaded = loaded.downcast().ok().map(|b| *b);
+    }
     fn prepare(&mut self, f: &Probe, _cx: &mut App) -> Prepared {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        match std::fs::File::open(&f.path).and_then(|file| file.take(READ_MAX).read_to_end(&mut buf)) {
-            Ok(_) => match parse(&buf) {
-                Some(m) => self.mail = Some(m),
-                None => self.error = Some(t!("Couldn't read the e-mail").to_string()),
-            },
-            Err(e) => self.error = Some(e.to_string()),
+        match self.loaded.take().unwrap_or_else(|| read_mail(&f.path)) {
+            Ok(m) => self.mail = Some(m),
+            Err(e) => self.error = Some(e),
         }
         Prepared::new((860.0, 760.0), super::file_name(&f.path))
     }

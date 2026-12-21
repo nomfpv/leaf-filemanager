@@ -273,6 +273,13 @@ pub fn slow_to_read(path: &std::path::Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.file_attributes() & (0x1000 | 0x4_0000 | 0x40_0000) != 0)
 }
 
+/// Whether `path` is a cloud file whose data is not on this PC (OneDrive "online-only"): reading it downloads it.
+pub fn is_cloud_placeholder(path: &std::path::Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    // FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+    std::fs::metadata(path).is_ok_and(|m| m.file_attributes() & (0x1000 | 0x4_0000 | 0x40_0000) != 0)
+}
+
 /// Bitmask of present drive letters (cheap; poll it to notice USB plug/unplug).
 pub fn drive_mask() -> u32 {
     unsafe { GetLogicalDrives() }

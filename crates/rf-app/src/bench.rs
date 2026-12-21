@@ -545,9 +545,14 @@ mod tests {
         std::fs::create_dir_all(&scratch).unwrap();
         let s = [src.clone()];
         let v = versus(1, &scratch, &|d| our_copy(&s, d), &|d| leaf_sys::bench::shell_copy_quiet(&s, d), &AtomicBool::new(false));
-        assert!(v.ours_ms.is_some() && v.windows_ms.is_some(), "{v:?}");
-        assert!(v.ours_cpu_ms.is_some_and(|c| c >= 0.0) && v.windows_cpu_ms.is_some_and(|c| c > 0.0), "{v:?}");
-        assert!(v.ours_mb.is_some_and(|m| m >= 0.0) && v.windows_mb.is_some_and(|m| m >= 0.0), "{v:?}");
+        assert!(v.ours_ms.is_some_and(|m| m >= 0.0), "{v:?}");
+        assert!(v.ours_cpu_ms.is_some_and(|c| c >= 0.0), "{v:?}");
+        assert!(v.ours_mb.is_some_and(|m| m >= 0.0), "{v:?}");
+        // the other side is Windows' own copy engine: elsewhere there is none to compare with
+        assert_eq!(v.windows_ms.is_some(), cfg!(windows), "{v:?}");
+        if cfg!(windows) {
+            assert!(v.windows_cpu_ms.is_some_and(|c| c > 0.0) && v.windows_mb.is_some_and(|m| m >= 0.0), "{v:?}");
+        }
         eprintln!("{v:?}");
         let _ = std::fs::remove_dir_all(&root);
     }

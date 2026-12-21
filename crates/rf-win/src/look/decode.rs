@@ -77,13 +77,22 @@ fn orient(img: DynamicImage, o: u8) -> DynamicImage {
     }
 }
 
-fn frames_of<'a>(frames: image::Frames<'a>, max_side: u32) -> anyhow::Result<Vec<(Bgra, u32)>> {
+/// The most an animation's decoded frames take; a longer one shows its first frame as a still picture.
+const ANIMATION_BYTES: usize = 512 << 20;
+
+fn frames_of<'a>(frames: image::Frames<'a>, max_side: u32, budget: usize) -> anyhow::Result<Vec<(Bgra, u32)>> {
     let mut out = Vec::new();
+    let mut bytes = 0usize;
     for f in frames {
         let f = f?;
         let (n, d) = f.delay().numer_denom_ms();
         let ms = if d == 0 { 100 } else { (n / d).max(20) };
-        out.push((to_bgra(shrink(f.into_buffer(), max_side)), ms));
+        let frame = to_bgra(shrink(f.into_buffer(), max_side));
+        bytes = bytes.saturating_add(frame.data.len());
+        if bytes > budget {
+            return Ok(Vec::new());
+        }
+        out.push((frame, ms));
     }
     Ok(out)
 }
@@ -92,20 +101,20 @@ fn frames_of<'a>(frames: image::Frames<'a>, max_side: u32) -> anyhow::Result<Vec
 fn animated(bytes: &[u8], format: image::ImageFormat, max_side: u32) -> Option<Vec<(Bgra, u32)>> {
     use image::codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder};
     let frames = match format {
-        image::ImageFormat::Gif => frames_of(GifDecoder::new(Cursor::new(bytes)).ok()?.into_frames(), max_side).ok()?,
+        image::ImageFormat::Gif => frames_of(GifDecoder::new(Cursor::new(bytes)).ok()?.into_frames(), max_side, ANIMATION_BYTES).ok()?,
         image::ImageFormat::Png => {
             let d = PngDecoder::new(Cursor::new(bytes)).ok()?;
             if !d.is_apng().ok()? {
                 return None;
             }
-            frames_of(d.apng().ok()?.into_frames(), max_side).ok()?
+            frames_of(d.apng().ok()?.into_frames(), max_side, ANIMATION_BYTES).ok()?
         }
         image::ImageFormat::WebP => {
             let d = WebPDecoder::new(Cursor::new(bytes)).ok()?;
             if !d.has_animation() {
                 return None;
             }
-            frames_of(d.into_frames(), max_side).ok()?
+            frames_of(d.into_frames(), max_side, ANIMATION_BYTES).ok()?
         }
         _ => return None,
     };
@@ -126,9 +135,16 @@ pub(crate) fn with_image_crate(bytes: &[u8], max_side: u32) -> anyhow::Result<De
     Ok(Decoded { frames: vec![(to_bgra(shrink(img.into_rgba8(), max_side)), 0)], orientation, exif, width, height })
 }
 
+/// How leaf parses an SVG: it names no file or `\\server` path leaf would open for it (that alone signs in there).
+pub(crate) fn svg_options() -> resvg::usvg::Options<'static> {
+    let mut opt = resvg::usvg::Options::default();
+    opt.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    opt
+}
+
 pub(crate) fn svg(bytes: &[u8], max_side: u32) -> anyhow::Result<Decoded> {
     use resvg::{tiny_skia, usvg};
-    let mut opt = usvg::Options::default();
+    let mut opt = svg_options();
     // sistem yazı tipleri yalnız metin içeren SVG'de gerekir; yüklemesi pahalı, bir kez yapılır
     if bytes.windows(5).any(|w| w == b"<text") {
         static FONTS: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
@@ -218,6 +234,17 @@ pub(crate) fn bgra_within(img: RgbaImage, max_side: u32) -> Bgra {
     to_bgra(shrink(img, max_side))
 }
 
+/// Larger files than this are not read into memory for a picture.
+const MAX_FILE: u64 = 400 * 1024 * 1024;
+
+fn read_picture(path: &Path) -> anyhow::Result<Vec<u8>> {
+    let len = std::fs::metadata(path).with_context(|| path.display().to_string())?.len();
+    if len > MAX_FILE {
+        bail!("file too large for a picture: {len} bytes");
+    }
+    std::fs::read(path).with_context(|| path.display().to_string())
+}
+
 /// Resmin (EXIF yönüne göre döndürülmüş) boyutu; yalnız başlık okunur, hızlıdır.
 pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -227,8 +254,8 @@ pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
         }
     }
     if ext == "svg" || ext == "svgz" {
-        let bytes = std::fs::read(path).ok()?;
-        let tree = resvg::usvg::Tree::from_data(&bytes, &resvg::usvg::Options::default()).ok()?;
+        let bytes = read_picture(path).ok()?;
+        let tree = resvg::usvg::Tree::from_data(&bytes, &svg_options()).ok()?;
         return Some((tree.size().width().round() as u32, tree.size().height().round() as u32));
     }
     if !leaf_decode::is_raw_ext(&ext) {
@@ -268,13 +295,12 @@ pub fn decode_full(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
             return Ok(d);
         }
     }
-    let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
     if ext == "svg" || ext == "svgz" {
-        return svg(&bytes, max_side);
+        return svg(&read_picture(path)?, max_side);
     }
-    let raw = leaf_decode::is_raw_ext(&ext);
-    if !raw {
-        if let Ok(d) = with_image_crate(&bytes, max_side) {
+    // (a RAW file is not read here: WIC and the fallback read what they need of it)
+    if !leaf_decode::is_raw_ext(&ext) {
+        if let Ok(d) = with_image_crate(&read_picture(path)?, max_side) {
             return Ok(d);
         }
     }
@@ -329,6 +355,13 @@ mod tests {
         let d = decode_full(&data("look/anim.gif"), 4096).unwrap();
         assert_eq!(d.frames.len(), 3);
         assert_eq!(d.frames[0].1, 100);
+    }
+
+    #[test]
+    fn a_long_animation_is_not_decoded_whole() {
+        let bytes = std::fs::read(data("look/anim.gif")).unwrap();
+        let gif = image::codecs::gif::GifDecoder::new(Cursor::new(&bytes[..])).unwrap();
+        assert!(frames_of(gif.into_frames(), 4096, 1).unwrap().is_empty());
     }
 
     #[test]

@@ -185,7 +185,8 @@ opt-level = 2
 opt-level = 3
 lto = "thin"
 codegen-units = 4
-panic = "abort"
+# (a panic on one odd file ends that job, caught where the job runs, not the whole app)
+panic = "unwind"
 strip = true
 debug = false
 

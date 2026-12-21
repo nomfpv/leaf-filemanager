@@ -317,9 +317,16 @@ fn load(path: &Path, size: u32) -> Option<Bgra> {
     Some(Bgra { width, height, data })
 }
 
+/// How leaf parses an SVG: it names no file or mounted share leaf would open for it.
+pub(crate) fn svg_options() -> resvg::usvg::Options<'static> {
+    let mut opt = resvg::usvg::Options::default();
+    opt.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    opt
+}
+
 pub(crate) fn render_svg(bytes: &[u8], size: u32) -> Option<image::RgbaImage> {
     use resvg::{tiny_skia, usvg};
-    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default()).ok()?;
+    let tree = usvg::Tree::from_data(bytes, &svg_options()).ok()?;
     let s = tree.size();
     let f = size as f32 / s.width().max(s.height()).max(1.0);
     let (w, h) = (((s.width() * f).round() as u32).max(1), ((s.height() * f).round() as u32).max(1));

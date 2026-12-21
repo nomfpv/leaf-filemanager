@@ -39,11 +39,25 @@ pub fn rotate(path: &Path, clockwise: bool) -> Result<()> {
         leaf_common::exif_orient::rotate_jpeg(&src, clockwise)?
     } else {
         let fmt = pixel_format(&real).context("This file type can't be rotated")?;
+        use leaf_common::picture_keep;
+        anyhow::ensure!(!picture_keep::has_more_pictures(&src), "Multi-page or animated images can't be rotated");
+        if matches!(fmt, image::ImageFormat::Tiff | image::ImageFormat::WebP)
+            && let Some(what) = picture_keep::unkept_metadata(&src)
+        {
+            anyhow::bail!("This picture holds {what}, which rotating would lose, so it was left as it is");
+        }
         let img = image::load_from_memory_with_format(&src, fmt)?;
         let img = if clockwise { img.rotate90() } else { img.rotate270() };
         let mut buf = std::io::Cursor::new(Vec::new());
         img.write_to(&mut buf, fmt)?;
-        buf.into_inner()
+        let mut out = buf.into_inner();
+        if fmt == image::ImageFormat::Png {
+            out = picture_keep::keep_png_chunks(&src, &out)?;
+        }
+        // the original goes only for a picture that decodes
+        let back = image::load_from_memory_with_format(&out, fmt).context("The turned picture didn't read back, so the original was kept")?;
+        anyhow::ensure!((back.width(), back.height()) == (img.width(), img.height()), "The turned picture didn't read back, so the original was kept");
+        out
     };
     replace(&real, &meta, &out, |a, b| std::fs::rename(a, b))
 }
@@ -53,8 +67,9 @@ pub fn rotate(path: &Path, clockwise: bool) -> Result<()> {
 fn replace(real: &Path, meta: &std::fs::Metadata, out: &[u8], rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> Result<()> {
     let name = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = real.with_file_name(format!(".{name}.leaf-rotate-{}", std::process::id()));
+    // (made new: a file that is already there is not ours to remove either)
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     let write = || -> Result<()> {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(out)?;
         f.set_permissions(meta.permissions())?;
         if let Ok(m) = meta.modified() {
@@ -121,6 +136,19 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         rotate(&f, true).unwrap();
         assert_eq!(image::open(&f).unwrap().dimensions(), (3, 6));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_multi_page_tiff_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("leaf-rot-pages-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.tif");
+        // two (empty) directories are enough to be refused before any decoding
+        let two = b"II*\0\x08\0\0\0\0\0\x0e\0\0\0\0\0\0\0\0\0";
+        std::fs::write(&f, two).unwrap();
+        assert!(rotate(&f, true).is_err());
+        assert_eq!(std::fs::read(&f).unwrap(), two);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

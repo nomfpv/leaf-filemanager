@@ -130,7 +130,9 @@ impl Pool<'_> {
                     d = self.room.wait(d).unwrap();
                 }
             };
-            let r = pack(&self.items[i].path, self.level);
+            // (a panic here would leave `take` waiting for this item for ever)
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pack(&self.items[i].path, self.level)))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Couldn't compress the file: {}", self.items[i].path.display())));
             self.done.lock().unwrap().insert(i, r);
             self.ready.notify_all();
         }

@@ -18,7 +18,7 @@ use parking_lot::RwLock;
 use rf_core::textload::TextFile;
 
 use super::edit::{EditView, Leave, Offer};
-use crate::look::viewer::{MoreItem, Prepared, Probe, Viewer, looks_like_text};
+use crate::look::viewer::{Loaded, MoreItem, Prepared, Probe, Viewer, looks_like_text};
 use crate::look::config::LookSettings;
 use crate::t;
 
@@ -45,6 +45,7 @@ pub struct TextViewer {
     /// Whether the file may be edited, and whether it is being edited: the "More" menu reads them (it gets no `App`).
     offer: Rc<RefCell<Offer>>,
     editing: Rc<Cell<bool>>,
+    loaded: Option<std::io::Result<TextFile>>,
 }
 
 impl TextViewer {
@@ -197,6 +198,10 @@ impl Viewer for TextViewer {
         if !f.is_file() {
             return false;
         }
+        // `.ts` is also MPEG-TS video: its bytes are not text, whether or not a viewer here can play it
+        if f.ext == "ts" && rf_core::tssource::is_transport_stream(&f.head) {
+            return false;
+        }
         if EXTENSIONS.contains(&f.ext.as_str()) {
             return true;
         }
@@ -207,13 +212,21 @@ impl Viewer for TextViewer {
         let small = std::fs::metadata(&f.path).map_or(true, |m| m.len() <= SNIFF_MAX);
         small && !f.head.is_empty() && looks_like_text(&f.head)
     }
+    fn loader(&self) -> Option<fn(&Probe) -> Loaded> {
+        // (off the UI thread on a slow share)
+        Some(|f| Box::new(TextFile::open(&f.path)))
+    }
+    fn take_loaded(&mut self, loaded: Loaded) {
+        self.loaded = loaded.downcast().ok().map(|b| *b);
+    }
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
+        let opened = self.loaded.take().unwrap_or_else(|| TextFile::open(&f.path));
         let name = super::file_name(&f.path);
         let path = f.path.clone();
         self.offer = Rc::new(RefCell::new(Offer::Checking));
         self.editing = Rc::new(Cell::new(false));
         let (offer, editing) = (self.offer.clone(), self.editing.clone());
-        self.view = Some(cx.new(|cx| TextView::new(&path, offer, editing, cx)));
+        self.view = Some(cx.new(|cx| TextView::new(&path, opened, offer, editing, cx)));
         Prepared::new((900.0, 700.0), name)
     }
     fn render(&mut self, _window: &mut Window, _cx: &mut App) -> AnyElement {
@@ -373,7 +386,7 @@ pub(crate) fn syntax_highlight(path: &Path, text: &str, dark: bool) -> Option<Sp
 }
 
 impl TextView {
-    fn new(path: &Path, offer: Rc<RefCell<Offer>>, editing: Rc<Cell<bool>>, cx: &mut Context<Self>) -> Self {
+    fn new(path: &Path, opened: std::io::Result<TextFile>, offer: Rc<RefCell<Offer>>, editing: Rc<Cell<bool>>, cx: &mut Context<Self>) -> Self {
         let list = ListState::new(0, ListAlignment::Top, px(400.));
         let mut v = Self {
             file: None,
@@ -398,7 +411,7 @@ impl TextView {
             _note_task: None,
         };
         v.check_offer(cx);
-        match TextFile::open(path) {
+        match opened {
             Ok(f) => {
                 let f = Arc::new(f);
                 v.file = Some(f.clone());
@@ -414,31 +427,42 @@ impl TextView {
 
     /// Satır başlarını arka planda dizinler; liste büyüdükçe güncellenir.
     fn index(&mut self, f: Arc<TextFile>, cx: &mut Context<Self>) {
-        let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+        // (false: the indexing failed)
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<bool>();
         let worker = f.clone();
         std::thread::Builder::new()
             .name("look-textindex".into())
             .spawn(move || {
-                let mut last = std::time::Instant::now();
-                let mut first = true;
-                while worker.index_chunk() {
-                    if first || last.elapsed() > Duration::from_millis(120) {
-                        first = false;
-                        last = std::time::Instant::now();
-                        if tx.unbounded_send(()).is_err() {
-                            return;
+                let ok = crate::guarded(
+                    || {
+                        let mut last = std::time::Instant::now();
+                        let mut first = true;
+                        while worker.index_chunk() {
+                            if first || last.elapsed() > Duration::from_millis(120) {
+                                first = false;
+                                last = std::time::Instant::now();
+                                if tx.unbounded_send(true).is_err() {
+                                    break;
+                                }
+                            }
                         }
-                    }
-                }
-                let _ = tx.unbounded_send(());
+                        true
+                    },
+                    || false,
+                );
+                let _ = tx.unbounded_send(ok);
             })
             .ok();
         self.sync_count();
         self._tasks.push(cx.spawn(async move |this, cx| {
             use futures::StreamExt;
-            while rx.next().await.is_some() {
+            while let Some(ok) = rx.next().await {
                 if this
                     .update(cx, |v, cx| {
+                        if !ok {
+                            v.file = None;
+                            v.error = Some(t!("Couldn't read this file").to_string());
+                        }
                         v.sync_count();
                         cx.notify();
                     })
@@ -539,9 +563,14 @@ impl TextView {
         let spans = self.spans.clone();
         let dark = cx.window_appearance_dark();
         let task = cx.background_spawn(async move {
-            let bytes = std::fs::read(&path).ok()?;
-            let (text, _) = rf_core::textload::detect_and_decode(&bytes);
-            syntax_highlight(&path, &text, dark)
+            crate::guarded(
+                || {
+                    let bytes = std::fs::read(&path).ok()?;
+                    let (text, _) = rf_core::textload::detect_and_decode(&bytes);
+                    syntax_highlight(&path, &text, dark)
+                },
+                || None,
+            )
         });
         self._tasks.push(cx.spawn(async move |this, cx| {
             if let Some(s) = task.await {

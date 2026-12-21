@@ -16,6 +16,8 @@ pub const MONO: &str = "'Cascadia Mono', Consolas, 'DejaVu Sans Mono', 'Liberati
 
 static OPTIONS: LazyLock<usvg::Options<'static>> = LazyLock::new(|| {
     let mut o = usvg::Options::default();
+    // an SVG names no file leaf opens for it: a `\\server` path would sign in there
+    o.image_href_resolver.resolve_string = Box::new(|_, _| None);
     let db = o.fontdb_mut();
     db.load_system_fonts();
     if cfg!(windows) {
@@ -46,6 +48,16 @@ pub fn draw_svg(svg: &str, w: u32, h: u32) -> Option<Pixmap> {
     let mut pix = Pixmap::new(w, h)?;
     resvg::render(&tree, Transform::identity(), &mut pix.as_mut());
     Some(pix)
+}
+
+/// An SVG somebody else wrote as PNG bytes, its long side at most 2048; None when it isn't one.
+pub(crate) fn svg_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    let tree = usvg::Tree::from_data(bytes, &OPTIONS).ok()?;
+    let s = tree.size();
+    let f = (2048.0 / s.width().max(s.height())).min(1.0);
+    let mut pix = Pixmap::new(((s.width() * f).round() as u32).max(1), ((s.height() * f).round() as u32).max(1))?;
+    resvg::render(&tree, Transform::from_scale(f, f), &mut pix.as_mut());
+    png(&pix)
 }
 
 /// Lays the leaf logo over the picture, `size` pixels square with its top left corner at (`x`, `y`).

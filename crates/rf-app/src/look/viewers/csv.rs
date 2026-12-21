@@ -6,7 +6,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::text::EditSwitch;
-use crate::look::viewer::{MoreItem, Prepared, Probe, Viewer};
+use crate::look::viewer::{Loaded, MoreItem, Prepared, Probe, Viewer};
 
 const EXTENSIONS: &[&str] = &["csv", "tsv"];
 const ROWS_MAX: usize = 2000;
@@ -19,6 +19,7 @@ pub struct CsvViewer {
     path: std::path::PathBuf,
     /// E: the text viewer's editor on this file; when it ends the file is read again.
     edit: EditSwitch,
+    loaded: Option<std::io::Result<Table>>,
 }
 
 struct Table {
@@ -120,10 +121,14 @@ fn load(path: &std::path::Path) -> std::io::Result<Table> {
     Ok(Table { rows, widths, more })
 }
 
+fn read_table(path: &std::path::Path) -> std::io::Result<Table> {
+    crate::guarded(|| load(path), || Err(std::io::Error::other(crate::i18n::t("Couldn't read this file"))))
+}
+
 impl CsvViewer {
     fn show(&mut self) {
         self.error = None;
-        match load(&self.path) {
+        match self.loaded.take().unwrap_or_else(|| read_table(&self.path)) {
             Ok(t) => self.table = Some(std::rc::Rc::new(t)),
             Err(e) => {
                 self.table = None;
@@ -142,6 +147,13 @@ impl Viewer for CsvViewer {
     }
     fn can_handle(&self, f: &Probe) -> bool {
         f.is_file() && EXTENSIONS.contains(&f.ext.as_str())
+    }
+    fn loader(&self) -> Option<fn(&Probe) -> Loaded> {
+        // (off the UI thread on a slow share)
+        Some(|f| Box::new(read_table(&f.path)))
+    }
+    fn take_loaded(&mut self, loaded: Loaded) {
+        self.loaded = loaded.downcast().ok().map(|b| *b);
     }
     fn prepare(&mut self, f: &Probe, _cx: &mut App) -> Prepared {
         self.path = f.path.clone();

@@ -2,7 +2,7 @@
 //! (leaf-look's messages carry paths): `hdstream:\<the stream's URL in hex>\<the file's name>`. The name gives the window its title
 //! and the viewer the file's kind; the URL is where the bytes come from.
 
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
 const PREFIX: &str = "hdstream:\\";
 
@@ -11,13 +11,14 @@ pub fn path(url: &str, name: &str) -> PathBuf {
     let hex: String = url.bytes().map(|b| format!("{b:02x}")).collect();
     // (a name with a path separator in it keeps only its last part)
     let name = name.rsplit(['\\', '/']).next().unwrap_or(name);
-    PathBuf::from(format!("{PREFIX}{hex}\\{name}"))
+    // (the system's separator before the name, so that the path's file name is the file's name)
+    PathBuf::from(format!("{PREFIX}{hex}{MAIN_SEPARATOR}{name}"))
 }
 
 /// The stream's URL and the file's name, when `path` is one.
 pub fn parse(path: &Path) -> Option<(String, String)> {
     let s = path.to_str()?.strip_prefix(PREFIX)?;
-    let (hex, name) = s.split_once('\\')?;
+    let (hex, name) = s.split_once(MAIN_SEPARATOR)?;
     if hex.len() % 2 != 0 {
         return None;
     }

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 
-use super::{Cancelled, ExtractStats, PasswordError, Progress, names, sanitize, timeconv};
+use super::{Cancelled, ExtractStats, PasswordError, Progress, names, timeconv};
 
 /// rarchive's password answers as [`PasswordError`]; anything else as a message for the user.
 pub(crate) fn map_err(e: rarchive::Error) -> anyhow::Error {
@@ -62,7 +62,7 @@ fn unsupported(what: &str) -> String {
 /// The member's name: for ZIP names without the UTF-8 flag, decoded with the user's legacy
 /// OEM code page (what Explorer does) instead of rarchive's code page 437.
 pub(crate) fn display_name(e: &rarchive::Entry) -> String {
-    names::entry_name(&e.raw_name, Cow::Borrowed(&e.name)).into_owned()
+    crate::slashes(&names::entry_name(&e.raw_name, Cow::Borrowed(&e.name)))
 }
 
 /// Modification time: the absolute one when stored, else the DOS local time.
@@ -179,11 +179,7 @@ impl rarchive::Sink for DiskSink<'_> {
         self.check_cancel()?;
         let _io = IoPriority::raise();
         let name = display_name(e);
-        let rel = match sanitize(&name) {
-            Ok(Some(r)) => r,
-            Ok(None) => return Ok(false),
-            Err(x) => return Err(self.fail(x)),
-        };
+        let Some(rel) = self.sh.only.rel(&name, &mut self.sh.stats.lock().unwrap().rejected) else { return Ok(false) };
         if !self.sh.only.wants(&rel) {
             return Ok(false);
         }
@@ -192,15 +188,28 @@ impl rarchive::Sink for DiskSink<'_> {
             return Ok(false);
         }
         let wanted = self.sh.dest.join(&rel);
+        // one member's name is the trouble: it is left out, the others go on
+        let leave_out = || -> io::Result<bool> {
+            self.sh.stats.lock().unwrap().rejected.push(name.clone());
+            Ok(false)
+        };
         if e.is_dir {
-            std::fs::create_dir_all(&wanted)
-                .map_err(|x| self.fail(anyhow::Error::new(x).context(format!("Couldn't create the folder: {}", wanted.display()))))?;
+            if let Err(x) = std::fs::create_dir_all(&wanted) {
+                if crate::name_problem(&x) || wanted.is_file() {
+                    return leave_out();
+                }
+                return Err(self.fail(anyhow::Error::new(x).context(format!("Couldn't create the folder: {}", wanted.display()))));
+            }
             self.sh.stats.lock().unwrap().dirs += 1;
             return Ok(false);
         }
-        if let Some(parent) = wanted.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|x| self.fail(anyhow::Error::new(x).context(format!("Couldn't create the folder: {}", parent.display()))))?;
+        if let Some(parent) = wanted.parent()
+            && let Err(x) = std::fs::create_dir_all(parent)
+        {
+            if crate::name_problem(&x) || parent.ancestors().any(std::path::Path::is_file) {
+                return leave_out();
+            }
+            return Err(self.fail(anyhow::Error::new(x).context(format!("Couldn't create the folder: {}", parent.display()))));
         }
         // Never overwrite: pick a free name; create_new closes the race window (other
         // threads may be creating files in the same folder).
@@ -209,6 +218,7 @@ impl rarchive::Sink for DiskSink<'_> {
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&target) {
                 Ok(f) => break f,
                 Err(x) if x.kind() == io::ErrorKind::AlreadyExists => target = super::unique_path(&wanted, true),
+                Err(x) if crate::name_problem(&x) => return leave_out(),
                 Err(x) => {
                     return Err(self.fail(anyhow::Error::new(x).context(format!("Couldn't create the file: {}", target.display()))));
                 }
@@ -276,10 +286,10 @@ pub(crate) fn extract(
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
-    // Validate every name before writing anything.
     let mut total = 0u64;
     for e in a.entries() {
-        let rel = sanitize(&display_name(e))?;
+        // (a name left out is noted when its turn comes)
+        let rel = only.rel(&display_name(e), &mut Vec::new());
         if !e.is_dir && rel.as_deref().is_some_and(|r| only.wants(r)) {
             total += e.size;
         }
@@ -303,7 +313,9 @@ pub(crate) fn extract(
         let (tx, rx) = std::sync::mpsc::channel();
         let (a, sh) = (&a, &sh);
         s.spawn(move || {
-            let r = a.extract_parallel(rarchive::threads(), || DiskSink { sh, open: None });
+            // (a panicking decoder ends the extraction as failed; the sinks remove their unfinished files)
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a.extract_parallel(rarchive::threads(), || DiskSink { sh, open: None })))
+                .unwrap_or(Err(rarchive::Error::Corrupt("the archive couldn't be decoded")));
             let _ = tx.send(r);
         });
         loop {

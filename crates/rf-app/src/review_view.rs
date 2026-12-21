@@ -1106,7 +1106,7 @@ impl ReviewView {
                         .p_2()
                         .child(div().text_xs().text_color(p.text_secondary).child(label))
                         .child(match pic {
-                            Some(pth) => div().flex_1().min_h_0().child(img(pth).size_full().object_fit(ObjectFit::Contain)).into_any_element(),
+                            Some(pth) => div().flex_1().min_h_0().child(img(crate::md_images::file(pth)).size_full().object_fit(ObjectFit::Contain)).into_any_element(),
                             None => div().flex_1().flex().items_center().justify_center().text_xs().text_color(p.text_tertiary).child(t!("(none)")).into_any_element(),
                         })
                 };

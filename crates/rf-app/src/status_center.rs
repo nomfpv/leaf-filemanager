@@ -794,7 +794,8 @@ pub fn start_with_id(
         .spawn(move || {
             leaf_sys::shell::ensure_com();
             // (a failure the shell's absence causes gets a sentence that says so: shellless.rs)
-            let r = work(tracker).map_err(|e| crate::shellless::op_failure_text(&e));
+            // (a panic on a file's data ends the job as failed, with a message)
+            let r = crate::guarded_result(|| work(tracker)).map_err(|e| crate::shellless::op_failure_text(&e));
             let _ = tx.unbounded_send(Ev::Done(r));
         })
         .ok();
@@ -1583,28 +1584,34 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
     // what the extensions are told: known once the worker has the destination, read back when the job ends
     let told: Arc<parking_lot::Mutex<Option<crate::ext::ExtractInfo>>> = Arc::default();
     let told_w = told.clone();
+    // what was left out, said when the job ends
+    let left: Arc<parking_lot::Mutex<Option<rf_archive::ExtractStats>>> = Arc::default();
+    let left_w = left.clone();
+    let id = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let id_done = id.clone();
+    let done_title = title.clone();
     let work = move |t: Arc<Tracker>| {
         let opts = crate::archive_view::options(&archive);
         let parent = archive.parent().map(|p| p.to_path_buf()).unwrap_or_default();
         let smart = |into: &std::path::Path| match rf_archive::list_with(&archive, &opts) {
             Ok(entries) => {
-                let (d, r) = rf_archive::smart_dest(&archive, into, &entries);
+                let (d, r, strip_root) = rf_archive::smart_dest(&archive, into, &entries);
                 let r = (r != parent).then_some(r);
-                (d, r)
+                (d, r, strip_root)
             }
             // (a wrong password and the like: the extraction below reports it)
             Err(_) => {
                 let d = rf_archive::named_dir(&archive, into);
-                (d.clone(), Some(d))
+                (d.clone(), Some(d), false)
             }
         };
-        let (dest, result) = match &to {
-            ExtractTo::Here => (parent.clone(), None),
+        let (dest, result, strip_root) = match &to {
+            ExtractTo::Here => (parent.clone(), None, false),
             ExtractTo::Named => {
                 let d = rf_archive::smart_extract_dir(&archive);
-                (d.clone(), Some(d))
+                (d.clone(), Some(d), false)
             }
-            ExtractTo::Into(d) => (d.clone(), Some(d.clone())),
+            ExtractTo::Into(d) => (d.clone(), Some(d.clone()), false),
             ExtractTo::Smart => smart(&parent),
             ExtractTo::SmartInto(d) => smart(d),
         };
@@ -1622,12 +1629,15 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
         }
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
+        let opts = rf_archive::Options { strip_root, ..opts.clone() };
         let undo = Extraction::before(&archive, &dest, &opts);
-        let done = rf_archive::extract_with(&archive, &dest, &opts, &mut prog, &|| cancel.load(Ordering::Relaxed));
+        // (caught here, not only by the job: the undo step below is needed after a panic too)
+        let done = crate::guarded_result(|| rf_archive::extract_with(&archive, &dest, &opts, &mut prog, &|| cancel.load(Ordering::Relaxed)));
         // (a cancelled or failed one leaves what it had written)
         undo.record();
         match done {
-            Ok(_) => {
+            Ok(stats) => {
+                *left_w.lock() = Some(stats);
                 crate::usage::bump(crate::usage::Counter::ArchivesExtracted, 1);
                 *made2.lock() = result;
                 Ok(true)
@@ -1646,6 +1656,11 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
         if let Some(info) = told.lock().take() {
             crate::ext::emit(cx, || crate::ext::Event::ArchiveExtracted { info, result: if ok { crate::ext::OpResult::Done } else { crate::ext::OpResult::Failed(String::new()) } });
         }
+        if let Some(s) = left.lock().take().filter(|_| ok)
+            && say_left_out(cx, &s)
+        {
+            set_result(cx, id_done.load(Ordering::Relaxed), Some(format!("{done_title} · {}", t!("not everything was extracted"))), None);
+        }
         let dir = made.lock().take();
         if let (true, Some(dir), true) = (ok, dir, cx.global::<crate::settings::Settings>().open_after_extract) {
             if dir.is_dir() {
@@ -1653,7 +1668,51 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
             }
         }
     });
-    start_with(cx, title, work, Some(done));
+    id.store(start_with_id(cx, title, work, Some(done)), Ordering::Relaxed);
+}
+
+/// Shows what an extraction left out; false when everything came out.
+pub(crate) fn say_left_out(cx: &mut App, stats: &rf_archive::ExtractStats) -> bool {
+    let Some(msg) = left_out_message(stats) else { return false };
+    if let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+        // (deferred: this may run inside that window's own update)
+        cx.defer(move |cx| {
+            let _ = w.update(cx, |_, window, cx| crate::prompt::notice(t!("Not everything was extracted"), msg, window, cx));
+        });
+    }
+    true
+}
+
+/// [`start`] for a job that extracts: what `work` puts into the slot as left out is said when it ends.
+pub(crate) fn start_extracting(
+    cx: &mut App,
+    title: String,
+    work: impl FnOnce(Arc<Tracker>, &parking_lot::Mutex<Option<rf_archive::ExtractStats>>) -> anyhow::Result<bool> + Send + 'static,
+) {
+    let left: Arc<parking_lot::Mutex<Option<rf_archive::ExtractStats>>> = Arc::default();
+    let left_w = left.clone();
+    let done: OnDone = Box::new(move |ok, cx| {
+        if let Some(s) = left.lock().take().filter(|_| ok) {
+            say_left_out(cx, &s);
+        }
+    });
+    start_with(cx, title, move |t| work(t, &left_w), Some(done));
+}
+
+/// Links and names an extraction left out, in words; None when everything came out.
+fn left_out_message(s: &rf_archive::ExtractStats) -> Option<String> {
+    let mut lines = Vec::new();
+    if s.skipped > 0 {
+        lines.push(format!("{}: {}", t!("Links and special files that were not extracted"), s.skipped));
+    }
+    if !s.rejected.is_empty() {
+        lines.push(t!("These names can't be used on this system or lead out of the folder:").to_string());
+        lines.extend(s.rejected.iter().take(12).cloned());
+        if s.rejected.len() > 12 {
+            lines.push(format!("... (+{})", s.rejected.len() - 12));
+        }
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// What an extraction can be undone by: the destination when it is new, else the top items it adds there. One that goes into
@@ -1671,7 +1730,8 @@ impl Extraction {
         let mut tops = std::collections::BTreeSet::new();
         let listed = rf_archive::list_with(archive, opts);
         for e in listed.iter().flatten() {
-            tops.extend(e.path.split(['/', '\\']).find(|p| !p.is_empty() && *p != ".").map(str::to_string));
+            // (the name it is written under; one that is left out adds nothing)
+            tops.extend(rf_archive::safe_rel(&e.path).and_then(|r| r.components().next().map(|c| c.as_os_str().to_owned())));
         }
         let (merged, new): (Vec<_>, Vec<_>) = tops.into_iter().map(|n| dest.join(n)).partition(|p| p.symlink_metadata().is_ok());
         Self { new, merged: !merged.is_empty() || listed.is_err() }
@@ -1957,10 +2017,6 @@ pub fn revert_with_trash(
 }
 
 pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, record: bool) {
-    // a pinned folder that is deleted leaves the sidebar (its question was answered before this)
-    for p in &paths {
-        crate::places::pins_follow(cx, p, None);
-    }
     let title = if permanent {
         format!("{} {}", t!("Permanently deleting:"), crate::i18n::items(paths.len()))
     } else {
@@ -1978,6 +2034,7 @@ pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, 
     let own_id = std::rc::Rc::new(std::cell::Cell::new(0u64));
     let own_id_done = own_id.clone();
     let retry_paths = paths.clone();
+    let asked = paths.clone();
     let done_paths = crate::ext::active().then(|| paths.clone());
     // (as administrator nothing goes to the Recycle Bin: a bin delete is offered again as a permanent one, asked first)
     let offer_retry = true;
@@ -1989,6 +2046,8 @@ pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, 
         (names, sizes, paths.len())
     });
     let on_done: Option<OnDone> = Some(Box::new(move |ok, cx: &mut App| {
+        // a pinned folder that was deleted leaves the sidebar, only now: a failed or cancelled delete keeps it
+        crate::places::pins_follow_deleted(cx, &asked);
         if ok && let Some(done) = done_paths && let Some((_, sizes, _)) = &gone {
             let bytes = sizes.iter().sum();
             crate::ext::emit(cx, || crate::ext::Event::DeleteCompleted { paths: done, permanent, bytes });

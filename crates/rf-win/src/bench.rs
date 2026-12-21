@@ -582,7 +582,7 @@ pub struct Picture {
 pub fn render_card(svg: &str, scale: f32) -> anyhow::Result<Picture> {
     use resvg::{tiny_skia, usvg};
     static FONTS: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
-    let opt = usvg::Options {
+    let mut opt = usvg::Options {
         fontdb: FONTS
             .get_or_init(|| {
                 let mut db = usvg::fontdb::Database::new();
@@ -593,6 +593,7 @@ pub fn render_card(svg: &str, scale: f32) -> anyhow::Result<Picture> {
         font_family: "Segoe UI".into(),
         ..Default::default()
     };
+    opt.image_href_resolver.resolve_string = Box::new(|_, _| None);
     let tree = usvg::Tree::from_data(svg.as_bytes(), &opt)?;
     let size = tree.size();
     let (w, h) = ((size.width() * scale).ceil() as u32, (size.height() * scale).ceil() as u32);

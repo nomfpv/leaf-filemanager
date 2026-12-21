@@ -182,11 +182,13 @@ fn serve(q: Arc<Queue>, on_done: Arc<dyn Fn(Response) + Send + Sync>, urgent: bo
     let _ = std::thread::Builder::new().name(name).spawn(move || {
         while let Some(req) = q.take() {
             let started = std::time::Instant::now();
-            let image = match req.kind {
+            // (a panic on one odd file costs that picture, not the thread)
+            let image = std::panic::catch_unwind(|| match req.kind {
                 Kind::Thumbnail => picture(&req.path, req.size),
                 Kind::Icon => crate::icontheme::icon_for(&req.path, req.size),
                 Kind::ThumbnailOnly => None,
-            }
+            })
+            .unwrap_or(None)
             .map(Arc::new);
             on_done(Response { key: req.key, image, dropped: false, waited: started.saturating_duration_since(req.queued()), took: started.elapsed(), urgent });
         }

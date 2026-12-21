@@ -203,6 +203,11 @@ pub fn visible_drives() -> Vec<Drive> {
     list_drives()
 }
 
+/// Whether `path` is a cloud file whose data is not on this computer. Linux marks none such.
+pub fn is_cloud_placeholder(_path: &Path) -> bool {
+    false
+}
+
 /// Network and optical mounts are slow to ask.
 pub fn slow_to_read(path: &Path) -> bool {
     list_drives()

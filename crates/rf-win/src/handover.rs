@@ -949,6 +949,52 @@ mod tests {
         Limits { connect: ms(600), stall: ms(700), exit_wait: ms(1_500) }
     }
 
+    /// The pipe of a first instance that answers as [`serve_with`] does, one client after the other, until the returned closure is
+    /// called: then no instance of the pipe is left, as after the end of the process.
+    fn leaving_server(app: &str, gate: &'static Gate) -> impl FnOnce() {
+        let (_, pipe_name) = names_for(app);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (ready_tx, ready) = mpsc::channel();
+        let (s, w) = (stop.clone(), wide(&pipe_name));
+        let thread = std::thread::spawn(move || {
+            let cb: Arc<dyn Fn(String, Ack) + Send + Sync> = Arc::new(|_, ack| {
+                ack.done();
+            });
+            loop {
+                let pipe = unsafe {
+                    CreateNamedPipeW(PCWSTR(w.as_ptr()), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, PIPE_UNLIMITED_INSTANCES, 4096, 64 * 1024, 0, None)
+                };
+                assert!(!pipe.is_invalid());
+                let _ = ready_tx.send(());
+                unsafe {
+                    let _ = ConnectNamedPipe(pipe, None);
+                }
+                if s.load(Ordering::SeqCst) {
+                    unsafe {
+                        let _ = CloseHandle(pipe);
+                    }
+                    return;
+                }
+                serve_client(pipe.0 as isize, gate, cb.clone());
+            }
+        });
+        ready.recv_timeout(ms(2_000)).expect("the pipe is made");
+        move || {
+            stop.store(true, Ordering::SeqCst);
+            // a connection wakes the server from its wait (again while it is busy with a client)
+            let w = wide(&pipe_name);
+            while !thread.is_finished() {
+                if let Ok(h) = open_pipe(&w, GENERIC_WRITE.0) {
+                    unsafe {
+                        let _ = CloseHandle(h);
+                    }
+                }
+                std::thread::sleep(ms(5));
+            }
+            thread.join().unwrap();
+        }
+    }
+
     #[test]
     fn a_running_first_instance_answers_and_the_second_ends() {
         let name = app("answers");
@@ -1135,11 +1181,11 @@ mod tests {
             Role::Primary(g) => g,
             Role::Forwarded => panic!("nobody ran"),
         };
+        // (a server of its own that can be ended: a real leaving process takes its pipe with it, `serve_with`'s thread never does,
+        // and the launch that takes over could not make the first instance of a pipe that lives on in its own process)
         let gate = fresh_gate();
-        serve_with(&name, gate, |_, ack| {
-            ack.done();
-        });
         gate.leave_now();
+        let gone = leaving_server(&name, gate);
         let firsts = Arc::new(AtomicUsize::new(0));
         let forwarded = Arc::new(AtomicUsize::new(0));
         let taken = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -1165,7 +1211,10 @@ mod tests {
             }));
         }
         std::thread::sleep(ms(250));
+        // as at the end of the app: the mutex first (the guard of `main`), the pipe when the process is gone a moment later
         drop(guard);
+        std::thread::sleep(ms(30));
+        gone();
         for t in threads {
             t.join().unwrap();
         }

@@ -182,6 +182,7 @@ pub fn rank<'a>(visits: &'a [Visit], q: &str) -> Vec<(i32, &'a Visit)> {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_paths::{os, osp};
     use super::*;
 
     fn visit(p: &str, last_ms: i64, count: u32) -> Visit {
@@ -191,21 +192,24 @@ mod tests {
     #[test]
     fn a_visit_goes_to_the_front_once_and_a_reload_is_not_counted() {
         let mut v = Vec::new();
-        touch(&mut v, Path::new(r"C:\a"), 1);
-        touch(&mut v, Path::new(r"C:\b"), 2);
-        touch(&mut v, Path::new(r"c:\A\"), 3);
+        // the same folder written again: with a trailing separator, and on Windows in another case
+        let again = if cfg!(windows) { r"c:\A\".to_string() } else { os(r"C:\a\") };
+        touch(&mut v, &osp(r"C:\a"), 1);
+        touch(&mut v, &osp(r"C:\b"), 2);
+        touch(&mut v, Path::new(&again), 3);
         assert_eq!(v.len(), 2);
-        assert_eq!((v[0].path.as_path(), v[0].count), (Path::new(r"c:\A\"), 2));
-        touch(&mut v, Path::new(r"C:\a"), 4);
+        assert_eq!((v[0].path.as_path(), v[0].count), (Path::new(&again), 2));
+        touch(&mut v, &osp(r"C:\a"), 4);
         assert_eq!(v[0].count, 2, "the latest folder again is a reload");
         assert_eq!(v[0].last_ms, 4);
     }
 
     #[test]
     fn merging_keeps_the_latest_visit_and_the_larger_count() {
-        let m = merge(vec![visit(r"C:\a", 5, 1), visit(r"C:\b", 1, 9)], vec![visit(r"c:\B", 7, 2), visit(r"C:\c", 3, 1)]);
+        let b = if cfg!(windows) { r"c:\B".to_string() } else { os(r"C:\b") };
+        let m = merge(vec![visit(&os(r"C:\a"), 5, 1), visit(&os(r"C:\b"), 1, 9)], vec![visit(&b, 7, 2), visit(&os(r"C:\c"), 3, 1)]);
         let got: Vec<_> = m.iter().map(|v| (v.path.to_string_lossy().into_owned(), v.last_ms, v.count)).collect();
-        assert_eq!(got, [(r"c:\B".into(), 7, 9), (r"C:\a".into(), 5, 1), (r"C:\c".into(), 3, 1)]);
+        assert_eq!(got, [(b, 7, 9), (os(r"C:\a"), 5, 1), (os(r"C:\c"), 3, 1)]);
     }
 
     #[test]

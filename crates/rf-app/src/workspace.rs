@@ -1940,6 +1940,7 @@ impl Workspace {
         let target = self.active_tab().read(cx).preview_target().map(|(p, e)| (p, e.size));
         match (open, target) {
             (true, _) => {
+                crate::archive_view::look_cancel();
                 crate::look::ipc::send(crate::look::ipc::Msg::Close, false);
                 crate::folder_view::QUICK_LOOK_OPEN.store(false, Ordering::Relaxed);
                 *LOOK_FOLLOWED.lock().unwrap() = None;
@@ -5715,6 +5716,26 @@ mod archiver_drop_tests {
     }
 }
 
+/// [`crate::archive_view::is_browsable_path`], asked once per path: for a `.001` file it opens the file, and the header is drawn
+/// every frame.
+fn header_shows_archive(path: &Path) -> bool {
+    thread_local! {
+        static KNOWN: std::cell::RefCell<std::collections::HashMap<PathBuf, bool>> = Default::default();
+    }
+    KNOWN.with_borrow_mut(|known| {
+        if let Some(&yes) = known.get(path) {
+            return yes;
+        }
+        // (a session that wandered far starts the list over)
+        if known.len() >= 256 {
+            known.clear();
+        }
+        let yes = crate::archive_view::is_browsable_path(path);
+        known.insert(path.to_path_buf(), yes);
+        yes
+    })
+}
+
 /// The header of a pane: its folder's name, how many items it has and what kind of place it is; the focused one of two panes carries
 /// the theme's marker (Stem: the stem under it, Index: a band on top; Canopy marks the whole pane instead). None for pages that are
 /// no folder (Home, Settings) and where the theme has no header.
@@ -5725,7 +5746,7 @@ fn pane_header(view: &Entity<FolderView>, marked: bool, dual: bool, p: &Palette,
     let v = view.read(cx);
     let loc = v.location();
     let place = match loc {
-        Location::Path(path) if crate::archive_view::is_browsable_path(path) => t!("Archive"),
+        Location::Path(path) if header_shows_archive(path) => t!("Archive"),
         Location::Path(path) if leaf_sys::network::server_root(path).is_some() => t!("Network"),
         Location::Path(_) => t!("Local"),
         Location::Search { .. } => t!("Search"),
@@ -5835,6 +5856,9 @@ fn breadcrumbs(path: &Path) -> Vec<(String, Location)> {
             if let Some(last) = out.last_mut() {
                 let (_, loc): &mut (String, Location) = last;
                 *loc = Location::Path(acc.clone());
+            } else if !cfg!(windows) {
+                // no drive before it: the root is a crumb of its own, or there is no way up to it
+                out.push(("/".to_string(), Location::Path(acc.clone())));
             }
             continue;
         }
@@ -6185,7 +6209,7 @@ impl Render for Workspace {
         }
         if let Some(path) = bg_image {
             backdrop_layers.push(
-                img(path)
+                img(crate::md_images::file(path))
                     .absolute()
                     .inset_0()
                     .size_full()
@@ -6490,7 +6514,13 @@ impl Render for Workspace {
         // could be under it (pane closed, a dialog or the Status Center open, palette, bulk rename)
         let overlay_open = crate::prompt::current(window, cx).is_some() || crate::conflict_dialog::current(window, cx).is_some() || self.ops.read(cx).open || self.palette.is_some() || self.bulk.is_some() || crate::organizer::is_open(window, cx) || crate::prop_chooser::is_open(window, cx);
         let covered = !pane_shown || overlay_open || self.quick_look.is_some();
-        self.preview.update(cx, |pv, _| pv.set_occluded(covered));
+        let gone = !pane_shown || self.quick_look.is_some();
+        self.preview.update(cx, |pv, _| {
+            pv.set_occluded(covered);
+            if gone {
+                pv.stop_hidden_playback();
+            }
+        });
         // an open QuickLook preview follows the focused item too (`quicklook::selection_is` sends only what changed)
         if cx.global::<crate::settings::Settings>().space_quicklook
             && window.is_window_active()
@@ -7129,22 +7159,28 @@ impl Render for Workspace {
 #[cfg(test)]
 mod tests {
     use super::{breadcrumbs, parse_location};
+    use crate::test_paths::osp;
     use crate::workspace::tab_terminal_dir;
     use rf_core::Location;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
     #[test]
     fn crumbs() {
         // the names are read on a worker in the app (FolderView::warm_labels); here the same call, first
-        leaf_sys::localized::warm(crate::nav_touch::label_paths(Path::new(r"C:\Users\user")));
-        let c = breadcrumbs(Path::new(r"C:\Users\user"));
+        leaf_sys::localized::warm(crate::nav_touch::label_paths(&osp(r"C:\Users\user")));
+        let c = breadcrumbs(&osp(r"C:\Users\user"));
         let labels: Vec<_> = c.iter().map(|(l, _)| l.as_str()).collect();
         // C:\Users shows Explorer's localized name ("Kullanıcılar" on Turkish Windows)
-        let users = leaf_sys::localized::label_if_known(Path::new(r"C:\Users")).map_or("Users".to_string(), |l| l.to_string());
-        assert_eq!(labels, vec!["C:", users.as_str(), "user"]);
+        let users = leaf_sys::localized::label_if_known(&osp(r"C:\Users")).map_or("Users".to_string(), |l| l.to_string());
+        // a drive is the first crumb on Windows; elsewhere the root `/` is, and "C" a folder in it
+        let start: &[&str] = if cfg!(windows) { &["C:"] } else { &["/", "C"] };
+        assert_eq!(labels, [start, &[users.as_str(), "user"]].concat());
         assert_ne!(users, "");
-        assert_eq!(c[0].1, Location::Path(PathBuf::from(r"C:\")));
-        assert_eq!(parse_location("d:"), Some(Location::Path(PathBuf::from(r"d:\"))));
+        assert_eq!(c[0].1, Location::Path(PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" })));
+        // (a drive typed without its backslash)
+        if cfg!(windows) {
+            assert_eq!(parse_location("d:"), Some(Location::Path(PathBuf::from(r"d:\"))));
+        }
     }
 
     #[test]
@@ -7153,7 +7189,7 @@ mod tests {
         assert!(tab_terminal_dir(&Location::Settings).is_none());
         let dir = std::env::temp_dir();
         assert_eq!(tab_terminal_dir(&Location::Path(dir.clone())), Some(dir));
-        assert!(tab_terminal_dir(&Location::Path(PathBuf::from(r"C:\Downloads\photos.zip\2024"))).is_none());
+        assert!(tab_terminal_dir(&Location::Path(osp(r"C:\Downloads\photos.zip\2024"))).is_none());
         assert!(tab_terminal_dir(&Location::Path(PathBuf::from("ftp://example.com/pub"))).is_none());
     }
 }
@@ -7161,15 +7197,16 @@ mod tests {
 #[cfg(test)]
 mod launch_tests {
     use super::{SELECT_PREFIX, parse_launch};
+    use crate::test_paths::{os, osp};
     use rf_core::Location;
     use std::path::PathBuf;
 
     #[test]
     fn select_messages() {
-        let (loc, sel) = parse_launch(&format!(r"{SELECT_PREFIX}C:\Klasör\rapor ü.txt"));
-        assert_eq!(loc, Location::Path(PathBuf::from(r"C:\Klasör")));
+        let (loc, sel) = parse_launch(&format!("{SELECT_PREFIX}{}", os(r"C:\Klasör\rapor ü.txt")));
+        assert_eq!(loc, Location::Path(osp(r"C:\Klasör")));
         assert_eq!(sel.as_deref(), Some("rapor ü.txt"));
-        assert_eq!(parse_launch(r"C:\Windows"), (Location::Path(PathBuf::from(r"C:\Windows")), None));
+        assert_eq!(parse_launch(&os(r"C:\Windows")), (Location::Path(osp(r"C:\Windows")), None));
         assert_eq!(parse_launch("  "), (Location::Home, None));
     }
 
@@ -7322,16 +7359,19 @@ mod named_session_tests {
 #[cfg(test)]
 mod hidden_places_tests {
     use super::visible_places;
+    use crate::test_paths::os;
     use crate::places::Pinned;
     use gpui_kit::assets::IconName as L;
 
     #[test]
     fn a_place_hidden_on_its_own_leaves_the_others() {
-        let place = |p: &str| Pinned { title: p.into(), path: p.into(), icon: L::Cloud };
+        let place = |p: &str| Pinned { title: p.into(), path: os(p).into(), icon: L::Cloud };
         let all = vec![place(r"C:\Users\user\OneDrive"), place(r"C:\Users\user\Proton Drive"), place(r"\wsl.localhost\Ubuntu")];
-        let shown = visible_places(all.clone(), &[r"c:\users\user\onedrive".into()]);
+        // (on Windows the case of a path does not matter)
+        let onedrive = if cfg!(windows) { r"c:\users\user\onedrive".to_string() } else { os(r"C:\Users\user\OneDrive") };
+        let shown = visible_places(all.clone(), &[onedrive]);
         let paths: Vec<_> = shown.iter().map(|p| p.path.to_string_lossy().into_owned()).collect();
-        assert_eq!(paths, [r"C:\Users\user\Proton Drive", r"\wsl.localhost\Ubuntu"], "the case of a path does not matter");
+        assert_eq!(paths, [os(r"C:\Users\user\Proton Drive"), os(r"\wsl.localhost\Ubuntu")], "only the hidden one is gone");
         assert_eq!(visible_places(all, &[]).len(), 3);
     }
 }

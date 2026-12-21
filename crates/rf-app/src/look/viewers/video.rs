@@ -519,7 +519,9 @@ impl MediaView {
     /// FilmCraft bazı biçimleri (ör. 4:2:2 HEVC) açar ama karesini çözemez: ilk kare arka planda
     /// denenir, olmazsa Media Foundation'a (o da yoksa açıklamaya) geçilir.
     fn probe_first_frame(&mut self, media: rf_player::Media, cx: &mut Context<Self>) {
-        let probe = cx.background_spawn(async move { media.frame_at(0.0).err().map(|e| format!("{e:#}")) });
+        let probe = cx.background_spawn(async move {
+            crate::guarded(|| media.frame_at(0.0).err().map(|e| format!("{e:#}")), || Some(t!("Couldn't read this file").to_string()))
+        });
         self._tasks.push(cx.spawn(async move |this, cx| {
             let Some(err) = probe.await else { return };
             let _ = this.update(cx, |v, cx| {
@@ -539,7 +541,7 @@ impl MediaView {
     fn load_audio_info(&mut self, cx: &mut Context<Self>) {
         let p = self.path.clone();
         let work = cx.background_spawn(async move {
-            let meta = leaf_sys::props::media_props(&p);
+            let meta = crate::guarded(|| leaf_sys::props::media_props(&p), Default::default);
             let lyrics = crate::look::lyrics::sidecar(&p).unwrap_or_default();
             (meta, lyrics)
         });
@@ -558,8 +560,8 @@ impl MediaView {
         // waveform the timeline is drawn as
         let p = self.path.clone();
         let art = cx.background_spawn(async move {
-            let cover = leaf_sys::thumbs::picture_only(&p, 400);
-            let wave = waveform(&p, WAVE_BARS);
+            let cover = crate::guarded(|| leaf_sys::thumbs::picture_only(&p, 400), || None);
+            let wave = crate::guarded(|| waveform(&p, WAVE_BARS), || None);
             (cover, wave)
         });
         self._tasks.push(cx.spawn(async move |this, cx| {

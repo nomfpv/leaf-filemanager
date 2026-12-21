@@ -416,21 +416,44 @@ pub fn pins_follow(cx: &mut App, from: &std::path::Path, to: Option<&std::path::
     }
 }
 
+/// Which of `pins` went with a delete of `deleted`: those on or inside a deleted item that are `gone` now.
+fn pins_gone(pins: &[std::path::PathBuf], deleted: &[std::path::PathBuf], gone: impl Fn(&std::path::Path) -> bool) -> Vec<std::path::PathBuf> {
+    pins.iter().filter(|p| deleted.iter().any(|d| p.starts_with(d)) && gone(p)).cloned().collect()
+}
+
+/// After a delete of `deleted`, however it ended: the pins of what is really gone leave the sidebar. A folder that is still there
+/// (in use, cancelled) keeps its pin.
+pub fn pins_follow_deleted(cx: &mut App, deleted: &[std::path::PathBuf]) {
+    let Some(list) = cx.global::<crate::settings::Settings>().pinned.clone() else { return };
+    for p in pins_gone(&list, deleted, |p| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)) {
+        pins_follow(cx, &p, None);
+    }
+}
+
 #[cfg(test)]
 mod pins_follow_tests {
-    use super::pins_after;
-    use std::path::{Path, PathBuf};
+    use super::{pins_after, pins_gone};
+    use crate::test_paths::osp;
+    use std::path::Path;
+
+    /// A delete takes the pins of what is gone, not of what stayed (in use, cancelled) nor of what was not deleted.
+    #[test]
+    fn a_delete_takes_only_the_pins_of_what_is_gone() {
+        let pins = [osp(r"C:\a\Work"), osp(r"C:\a\Work\kept"), osp(r"D:\Photos")];
+        let gone = |p: &Path| p != pins[1];
+        assert_eq!(pins_gone(&pins, &[osp(r"C:\a\Work")], gone), [pins[0].clone()]);
+    }
 
     #[test]
     fn a_pin_goes_with_its_folder_or_follows_it() {
-        let pins = vec![PathBuf::from(r"C:\a\Work"), PathBuf::from(r"C:\a\Work\inner"), PathBuf::from(r"D:\Photos")];
-        assert_eq!(pins_after(&pins, Path::new(r"C:\a\Work"), None), Some(vec![PathBuf::from(r"D:\Photos")]), "deleted: it and what was inside go");
+        let pins = vec![osp(r"C:\a\Work"), osp(r"C:\a\Work\inner"), osp(r"D:\Photos")];
+        assert_eq!(pins_after(&pins, &osp(r"C:\a\Work"), None), Some(vec![osp(r"D:\Photos")]), "deleted: it and what was inside go");
         assert_eq!(
-            pins_after(&pins, Path::new(r"C:\a\Work"), Some(Path::new(r"C:\a\Job"))),
-            Some(vec![PathBuf::from(r"C:\a\Job"), PathBuf::from(r"C:\a\Job\inner"), PathBuf::from(r"D:\Photos")])
+            pins_after(&pins, &osp(r"C:\a\Work"), Some(&osp(r"C:\a\Job"))),
+            Some(vec![osp(r"C:\a\Job"), osp(r"C:\a\Job\inner"), osp(r"D:\Photos")])
         );
-        assert_eq!(pins_after(&pins, Path::new(r"C:\a\Wor"), None), None, "a name that only starts the same is another folder");
-        assert_eq!(pins_after(&pins, Path::new(r"E:\x"), None), None);
+        assert_eq!(pins_after(&pins, &osp(r"C:\a\Wor"), None), None, "a name that only starts the same is another folder");
+        assert_eq!(pins_after(&pins, &osp(r"E:\x"), None), None);
     }
 }
 

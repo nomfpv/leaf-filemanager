@@ -21,8 +21,9 @@ pub fn is_browsable(p: &Path) -> bool {
         || (n.ends_with(".001") && rf_archive::is_supported(p))
 }
 
-const ARCHIVE_SUFFIXES: [&str; 18] =
-    [".zip", ".7z", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.zst", ".tzst", ".tar.bz2", ".tbz2", ".tbz", ".jar", ".apk", ".nupkg", ".vsix", ".rar", ".iso"];
+// (no .jar, .apk, .nupkg, .vsix: they are zips inside, but double-click runs or installs them and rf-archive doesn't list them)
+const ARCHIVE_SUFFIXES: [&str; 14] =
+    [".zip", ".7z", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.zst", ".tzst", ".tar.bz2", ".tbz2", ".tbz", ".rar", ".iso"];
 
 fn lower_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()
@@ -270,7 +271,7 @@ fn mtime_ms(p: &Path) -> i64 {
         .unwrap_or(0)
 }
 
-fn listing(archive: &Path) -> anyhow::Result<Listing> {
+fn listing(archive: &Path, stop: &std::sync::atomic::AtomicBool) -> anyhow::Result<Listing> {
     let m = mtime_ms(archive);
     {
         let g = LISTINGS.lock().unwrap();
@@ -280,7 +281,7 @@ fn listing(archive: &Path) -> anyhow::Result<Listing> {
             }
         }
     }
-    let l: Listing = Arc::new(rf_archive::list_with(archive, &options(archive))?);
+    let l: Listing = Arc::new(crate::guarded_result(|| rf_archive::list_while(archive, &options(archive), stop))?);
     let mut g = LISTINGS.lock().unwrap();
     let c = g.get_or_insert_with(HashMap::new);
     if c.len() > 32 {
@@ -292,11 +293,17 @@ fn listing(archive: &Path) -> anyhow::Result<Listing> {
 
 /// The entries directly inside `inner` (folders implied by deeper paths included).
 pub fn list_inside(archive: &Path, inner: &Path) -> anyhow::Result<Vec<Entry>> {
-    let l = listing(archive)?;
+    list_inside_while(archive, inner, &std::sync::atomic::AtomicBool::new(false))
+}
+
+/// [`list_inside`] that gives up once `stop` is set.
+pub fn list_inside_while(archive: &Path, inner: &Path, stop: &std::sync::atomic::AtomicBool) -> anyhow::Result<Vec<Entry>> {
+    let l = listing(archive, stop)?;
     let prefix: String = inner.to_string_lossy().replace('\\', "/").trim_matches('/').to_string();
     let mut out: BTreeMap<String, Entry> = BTreeMap::new();
     for e in l.iter() {
-        let p = e.path.replace('\\', "/");
+        // (rf-archive hands out `/`; a backslash left in a tar's name is part of the name, except on Windows)
+        let p = if cfg!(windows) { e.path.replace('\\', "/") } else { e.path.clone() };
         let p = p.trim_matches('/');
         let rest = if prefix.is_empty() {
             p
@@ -311,13 +318,13 @@ pub fn list_inside(archive: &Path, inner: &Path) -> anyhow::Result<Vec<Entry>> {
         match rest.split_once('/') {
             // a deeper entry: its first component is a folder here
             Some((dir, _)) => {
-                out.entry(dir.to_lowercase()).or_insert_with(|| Entry::new(dir, EntryKind::Dir, 0, e.modified_ms, 0, 0x10));
+                out.entry(dir.to_string()).or_insert_with(|| Entry::new(dir, EntryKind::Dir, 0, e.modified_ms, 0, 0x10));
             }
             None => {
                 let kind = if e.is_dir { EntryKind::Dir } else { EntryKind::File };
                 // read-only; encrypted members carry the Windows "encrypted" bit (a lock in the list)
                 let attrs = if e.is_dir { 0x10 } else { 0x01 | if e.encrypted { rf_core::attrs::ENCRYPTED } else { 0 } };
-                out.insert(rest.to_lowercase(), Entry::new(rest, kind, e.size, e.modified_ms, 0, attrs));
+                out.insert(rest.to_string(), Entry::new(rest, kind, e.size, e.modified_ms, 0, attrs));
             }
         }
     }
@@ -326,13 +333,25 @@ pub fn list_inside(archive: &Path, inner: &Path) -> anyhow::Result<Vec<Entry>> {
 
 /// Where items opened or copied out of archives are extracted.
 pub(crate) fn temp_root() -> PathBuf {
+    // /tmp is everyone's: what comes out of a password-protected archive goes into the user's own cache, closed to others
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let root = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("leaf").join("archive");
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&root);
+        let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+        root
+    }
+    #[cfg(not(unix))]
     std::env::temp_dir().join("leaf-archive")
 }
 
 /// Extracts the given items (paths inside archives) into a new temp folder per archive and
-/// returns where each one landed, in order. Only the selected members are decoded; paths that
-/// exist on disk pass through unchanged.
-pub fn extract_items(paths: &[PathBuf], cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(rf_archive::Progress)) -> anyhow::Result<Vec<PathBuf>> {
+/// returns where each one landed, in order, and what was left out of the folders among them
+/// (to be said: the folder that arrives looks complete). Only the selected members are
+/// decoded; paths that exist on disk pass through unchanged.
+pub fn extract_items(paths: &[PathBuf], cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(rf_archive::Progress)) -> anyhow::Result<(Vec<PathBuf>, rf_archive::ExtractStats)> {
+    let mut left = rf_archive::ExtractStats::default();
     let mut out: Vec<PathBuf> = paths.to_vec();
     // archive → (indexes into `paths`, inner paths)
     let mut groups: Vec<(PathBuf, Vec<usize>, Vec<PathBuf>)> = Vec::new();
@@ -341,7 +360,9 @@ pub fn extract_items(paths: &[PathBuf], cancelled: &dyn Fn() -> bool, progress: 
             continue;
         }
         let Some((a, inner)) = split(p) else { continue };
-        match groups.iter_mut().find(|g| g.0 == a) {
+        // (`Makefile` and `makefile` would land on each other where the case doesn't count: one folder each)
+        let low = inner.to_string_lossy().to_lowercase();
+        match groups.iter_mut().find(|g| g.0 == a && g.2.iter().all(|x| x.to_string_lossy().to_lowercase() != low)) {
             Some(g) => {
                 g.1.push(i);
                 g.2.push(inner);
@@ -357,20 +378,26 @@ pub fn extract_items(paths: &[PathBuf], cancelled: &dyn Fn() -> bool, progress: 
         let dir = temp_root().join(format!("{stem}-{stamp:x}{n}"));
         let mut opts = options(&archive);
         opts.only = inners.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
-        if let Err(e) = rf_archive::extract_with(&archive, &dir, &opts, progress, cancelled) {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(e);
-        }
-        for (i, inner) in idx.into_iter().zip(inners) {
-            let p = dir.join(&inner);
-            if !p.exists() {
+        let stats = match crate::guarded_result(|| rf_archive::extract_with(&archive, &dir, &opts, &mut *progress, cancelled)) {
+            Ok(s) => s,
+            Err(e) => {
                 let _ = std::fs::remove_dir_all(&dir);
-                anyhow::bail!("{}: {}", t!("Not found in the archive"), inner.display());
+                return Err(e);
             }
+        };
+        for (i, inner) in idx.into_iter().zip(inners) {
+            // the name it was written under (a device name gets a `_` on Windows)
+            let Some(p) = rf_archive::safe_rel(&inner.to_string_lossy()).map(|r| dir.join(r)).filter(|p| p.exists()) else {
+                let _ = std::fs::remove_dir_all(&dir);
+                let why = if stats.rejected.is_empty() { t!("Not found in the archive") } else { t!("This name can't be used on this system") };
+                anyhow::bail!("{why}: {}", inner.display());
+            };
             out[i] = p;
         }
+        left.skipped += stats.skipped;
+        left.rejected.extend(stats.rejected);
     }
-    Ok(out)
+    Ok((out, left))
 }
 
 /// Deletes extraction folders older than two days (an app may still have a newer one open).
@@ -381,6 +408,8 @@ pub fn clean_temp() {
         let Ok(m) = e.metadata() else { continue };
         let age = m.created().or_else(|_| m.modified()).ok().and_then(|t| t.elapsed().ok());
         if m.is_dir() && age.is_some_and(|a| a > old) {
+            #[cfg(windows)]
+            set_read_only(&e.path(), false);
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
@@ -393,15 +422,20 @@ pub fn open_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
         return;
     }
     let title = format!("{} {}", t!("Opening from archive:"), names(&paths));
-    crate::status_center::start(cx, title, move |t| {
+    crate::status_center::start_extracting(cx, title, move |t, left| {
         let cancel = t.cancel.clone();
         let mut prog = crate::status_center::archive_progress_pub(&t);
         let real = match extract_items(&paths, &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
-            Ok(r) => r,
+            Ok((r, out)) => {
+                *left.lock() = Some(out);
+                r
+            }
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
             Err(e) => return Err(e),
         };
         for p in real {
+            // a save must not end in a throwaway copy while the archive stays as it was
+            set_read_only(&p, true);
             leaf_sys::openrules::open(&p)?;
         }
         Ok(true)
@@ -423,12 +457,15 @@ pub fn copy_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
         let _ = tx.send(leaf_sys::clipboard::sequence());
     });
     let title = format!("{} {}", t!("Copying from archive:"), names(&paths));
-    crate::status_center::start(cx, title, move |t| {
+    crate::status_center::start_extracting(cx, title, move |t, left| {
         let seq = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or(0);
         let cancel = t.cancel.clone();
         let mut prog = crate::status_center::archive_progress_pub(&t);
         let real = match extract_items(&paths, &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
-            Ok(r) => r,
+            Ok((r, out)) => {
+                *left.lock() = Some(out);
+                r
+            }
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
             Err(e) => return Err(e),
         };
@@ -447,26 +484,52 @@ pub fn copy_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
 
 /// Copies extracted for leaf-look: (archive, mtime, inner) → file. Moving through an archive
 /// with the arrow keys must not extract the same member again and again.
-static LOOK_COPIES: Mutex<Option<HashMap<(PathBuf, i64, PathBuf), PathBuf>>> = Mutex::new(None);
+static LOOK_COPIES: Copies = Mutex::new(None);
+type Copies = Mutex<Option<HashMap<(PathBuf, i64, PathBuf), PathBuf>>>;
 
 /// Members bigger than this are not extracted just because the selection passed over them.
 const LOOK_FOLLOW_MAX: u64 = 64 << 20;
 
+/// The newest request wins: a slow extraction that ends after the selection moved on is dropped.
+static LOOK_LATEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Space asked for the viewer and nothing has been sent to it yet: it has no window a Follow could change.
+static LOOK_OPENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The viewer was closed: what is still being extracted for it opens nothing.
+pub fn look_cancel() {
+    LOOK_LATEST.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    LOOK_OPENING.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Sends a leaf-look message for `path`. An item inside an archive is extracted first (in the
 /// background) and leaf-look gets the real file; `follow` (selection moved) skips big members.
 pub fn look_send(path: PathBuf, size: u64, follow: bool) {
+    use std::sync::atomic::Ordering;
     use crate::look::ipc::{Msg, send};
-    let msg = move |p: PathBuf| if follow { Msg::Follow(p) } else { Msg::Toggle(p) };
-    if path.exists() || split(&path).is_none() {
-        send(msg(path), !follow);
-        return;
+    if !follow {
+        LOOK_OPENING.store(true, Ordering::SeqCst);
     }
-    if follow && size > LOOK_FOLLOW_MAX {
+    // (until the Toggle has gone out, the newest path goes as one)
+    let deliver = |p: PathBuf| {
+        let open = LOOK_OPENING.swap(false, Ordering::SeqCst);
+        send(if open { Msg::Toggle(p) } else { Msg::Follow(p) }, open);
+    };
+    let mine = LOOK_LATEST.fetch_add(1, Ordering::SeqCst) + 1;
+    // (a member too big to extract in passing is sent as it is: the viewer says so)
+    if path.exists() || split(&path).is_none() || (follow && size > LOOK_FOLLOW_MAX) {
+        deliver(path);
         return;
     }
     std::thread::spawn(move || {
-        if let Some(real) = real_copy(&path) {
-            send(msg(real), !follow);
+        let real = view_copy(&path);
+        if LOOK_LATEST.load(Ordering::SeqCst) != mine {
+            return;
+        }
+        match real {
+            Some(real) => deliver(real),
+            // nothing was shown: the next Space opens again
+            None if LOOK_OPENING.swap(false, Ordering::SeqCst) => crate::folder_view::QUICK_LOOK_OPEN.store(false, Ordering::SeqCst),
+            None => {}
         }
     });
 }
@@ -474,15 +537,45 @@ pub fn look_send(path: PathBuf, size: u64, follow: bool) {
 /// A real file for an item inside an archive: extracted once (blocking), then reused while the
 /// archive is unchanged. `None` when it isn't in an archive or can't be extracted.
 pub fn real_copy(path: &Path) -> Option<PathBuf> {
+    cached_copy(&LOOK_COPIES, path)
+}
+
+/// The copy the Space viewer is given: read-only, so its editor says so instead of saving into a throwaway file. (Its own
+/// cache: what installs or copies a `real_copy` must not get a read-only file.)
+fn view_copy(path: &Path) -> Option<PathBuf> {
+    static VIEW_COPIES: Copies = std::sync::Mutex::new(None);
+    let copy = cached_copy(&VIEW_COPIES, path)?;
+    set_read_only(&copy, true);
+    Some(copy)
+}
+
+/// Sets or clears the read-only mark of a file, or of every file under a folder.
+fn set_read_only(path: &Path, on: bool) {
+    let Ok(m) = std::fs::symlink_metadata(path) else { return };
+    if m.is_dir() {
+        for e in std::fs::read_dir(path).into_iter().flatten().flatten() {
+            set_read_only(&e.path(), on);
+        }
+    } else if m.is_file() {
+        let mut p = m.permissions();
+        // (clearing is for Windows, where a read-only file may stop the clean-up)
+        p.set_readonly(on);
+        if let Err(e) = std::fs::set_permissions(path, p) {
+            log::warn!("read-only {path:?}: {e}");
+        }
+    }
+}
+
+fn cached_copy(copies: &Copies, path: &Path) -> Option<PathBuf> {
     let (archive, inner) = split(path)?;
     let key = (archive.clone(), mtime_ms(&archive), inner);
-    if let Some(p) = LOOK_COPIES.lock().unwrap().as_ref().and_then(|m| m.get(&key).cloned()).filter(|p| p.exists()) {
+    if let Some(p) = copies.lock().unwrap().as_ref().and_then(|m| m.get(&key).cloned()).filter(|p| p.exists()) {
         return Some(p);
     }
     match extract_items(&[path.to_path_buf()], &|| false, &mut |_| {}) {
-        Ok(mut v) => {
+        Ok((mut v, _)) => {
             let p = v.pop()?;
-            let mut g = LOOK_COPIES.lock().unwrap();
+            let mut g = copies.lock().unwrap();
             let m = g.get_or_insert_with(HashMap::new);
             if m.len() > 256 {
                 m.clear();
@@ -530,6 +623,31 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_copied_out_of_an_archive_says_what_is_missing_from_it() {
+        let base = std::env::temp_dir().join(format!("rf-av-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("proje");
+        std::fs::create_dir_all(src.join("zz")).unwrap();
+        std::fs::write(src.join("a.txt"), b"a").unwrap();
+        std::fs::write(src.join("zz").join("x"), b"x").unwrap();
+        let zip = base.join("arsiv.zip");
+        rf_archive::compress(&[src], &zip, rf_archive::Format::Zip, 0, &mut |_| {}, &|| false).unwrap();
+        // one member gets a name that is written nowhere (the same length, so the zip stays whole)
+        let mut bytes = std::fs::read(&zip).unwrap();
+        let (from, to) = (b"proje/zz/x", b"proje/../x");
+        while let Some(at) = bytes.windows(from.len()).position(|w| w == from) {
+            bytes[at..at + to.len()].copy_from_slice(to);
+        }
+        std::fs::write(&zip, bytes).unwrap();
+
+        let (got, left) = extract_items(&[zip.join("proje")], &|| false, &mut |_| {}).unwrap();
+        assert!(got[0].join("a.txt").is_file());
+        assert_eq!(left.rejected, ["proje/../x"]);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(got[0].parent().unwrap());
+    }
+
+    #[test]
     fn extracts_just_the_items_asked_for() {
         let base = std::env::temp_dir().join(format!("rf-av-items-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -544,7 +662,7 @@ mod tests {
         let outside = base.join("dis.txt");
         std::fs::write(&outside, b"x").unwrap();
         let asked = vec![zip.join("proje").join("alt").join("b.txt"), outside.clone(), zip.join("proje").join("a.txt")];
-        let got = extract_items(&asked, &|| false, &mut |_| {}).unwrap();
+        let got = extract_items(&asked, &|| false, &mut |_| {}).unwrap().0;
         assert_eq!(std::fs::read(&got[0]).unwrap(), b"bbb");
         assert_eq!(got[1], outside); // real files pass through
         assert_eq!(std::fs::read(&got[2]).unwrap(), b"a");
@@ -554,7 +672,7 @@ mod tests {
         assert!(!root.join("proje").join("buyuk.bin").exists());
 
         // asking again gives a fresh copy (the first may be open in an app)
-        let again = extract_items(&asked[..1], &|| false, &mut |_| {}).unwrap();
+        let again = extract_items(&asked[..1], &|| false, &mut |_| {}).unwrap().0;
         assert_ne!(again[0], got[0]);
         assert!(extract_items(&[zip.join("yok.txt")], &|| false, &mut |_| {}).is_err());
 
@@ -562,5 +680,18 @@ mod tests {
             let _ = std::fs::remove_dir_all(p);
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_copy_opened_from_an_archive_cannot_be_saved_over() {
+        let dir = std::env::temp_dir().join(format!("rf-av-ro-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let f = dir.join("sub/brief.txt");
+        std::fs::write(&f, b"old").unwrap();
+        set_read_only(&dir, true);
+        assert!(std::fs::write(&f, b"edit").is_err() || !cfg!(windows));
+        assert!(std::fs::metadata(&f).unwrap().permissions().readonly());
+        set_read_only(&dir, false);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

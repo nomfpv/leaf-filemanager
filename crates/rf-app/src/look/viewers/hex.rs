@@ -8,7 +8,7 @@ use std::sync::Arc;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
-use crate::look::viewer::{Prepared, Probe, Viewer, looks_like_text};
+use crate::look::viewer::{Loaded, Prepared, Probe, Viewer, looks_like_text};
 use crate::t;
 
 const SHOW_MAX: usize = 256 << 10;
@@ -19,6 +19,7 @@ const INFO_CARD: &[&str] = &["exe", "dll", "sys", "ocx", "cpl", "scr", "drv", "e
 #[derive(Default)]
 pub struct HexViewer {
     view: Option<Entity<HexView>>,
+    loaded: Option<std::io::Result<(Vec<u8>, u64)>>,
 }
 
 impl Viewer for HexViewer {
@@ -36,11 +37,21 @@ impl Viewer for HexViewer {
             && !looks_like_text(&f.head)
             && !INFO_CARD.contains(&f.ext.as_str())
             && leaf_sys::apppkg::kind_of(&f.path).is_none()
+            // where there is no video viewer, a video or a song gets the info card, not its bytes
+            && !(cfg!(not(windows)) && rf_player::can_open(&f.path))
             && !f.head.starts_with(b"ELF")
+    }
+    fn loader(&self) -> Option<fn(&Probe) -> Loaded> {
+        // (off the UI thread on a slow share)
+        Some(|f| Box::new(read_head(&f.path)))
+    }
+    fn take_loaded(&mut self, loaded: Loaded) {
+        self.loaded = loaded.downcast().ok().map(|b| *b);
     }
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
         let path = f.path.clone();
-        self.view = Some(cx.new(|_| HexView::new(&path)));
+        let head = self.loaded.take().unwrap_or_else(|| read_head(&path));
+        self.view = Some(cx.new(|_| HexView::new(head)));
         Prepared::new((980.0, 680.0), super::file_name(&f.path))
     }
     fn render(&mut self, _window: &mut Window, _cx: &mut App) -> AnyElement {
@@ -86,8 +97,8 @@ pub(crate) fn row_text(bytes: &[u8], row: usize) -> (String, String, String) {
 }
 
 impl HexView {
-    fn new(path: &Path) -> Self {
-        let (bytes, total, error) = match read_head(path) {
+    fn new(head: std::io::Result<(Vec<u8>, u64)>) -> Self {
+        let (bytes, total, error) = match head {
             Ok((b, t)) => (b, t, None),
             Err(e) => (Vec::new(), 0, Some(e.to_string())),
         };

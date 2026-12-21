@@ -15,7 +15,7 @@ use gpui_kit::*;
 use leaf_sys::thumbs::Bgra;
 
 use super::zoom;
-use crate::look::viewer::{MoreItem, Prepared, Probe, ThemeChoice, Viewer};
+use crate::look::viewer::{Loaded, MoreItem, Prepared, Probe, ThemeChoice, Viewer};
 use gpui_kit::Modifiers;
 use crate::look::config::LookSettings;
 use crate::settings::LookImageTheme;
@@ -45,6 +45,7 @@ pub struct ImageViewer {
     can_step: bool,
     /// Whether the slideshow runs: the "More" menu reads it (it gets no `App`).
     sliding: Rc<Cell<bool>>,
+    loaded: Option<Option<(u32, u32)>>,
 }
 
 impl Viewer for ImageViewer {
@@ -58,9 +59,16 @@ impl Viewer for ImageViewer {
         // design files (CorelDRAW, EPS, Krita…): the picture saved inside them
         f.is_file() && (EXTENSIONS.contains(&f.ext.as_str()) || leaf_sys::design::sniff(&f.ext, &f.head))
     }
+    fn loader(&self) -> Option<fn(&Probe) -> Loaded> {
+        // (off the UI thread on a slow share)
+        Some(|f| Box::new(header_size(&f.path)))
+    }
+    fn take_loaded(&mut self, loaded: Loaded) {
+        self.loaded = loaded.downcast().ok().map(|b| *b);
+    }
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
         let name = super::file_name(&f.path);
-        let dims = leaf_sys::look::decode::dimensions(&f.path);
+        let dims = self.loaded.take().unwrap_or_else(|| header_size(&f.path));
         let path = f.path.clone();
         self.can_step = crate::look::system::opened_from_app(cx);
         self.sliding = Rc::new(Cell::new(false));
@@ -210,6 +218,26 @@ fn ready(d: leaf_sys::look::decode::Decoded) -> Ready {
     Ready { width: d.width, height: d.height, exif: d.exif, has_alpha, delays, frames }
 }
 
+fn header_size(path: &Path) -> Option<(u32, u32)> {
+    crate::guarded(|| leaf_sys::look::decode::dimensions(path), || None)
+}
+
+/// Writes a new file beside `target` and only then puts it there: a full disk leaves what was at `target` as it was.
+fn write_whole(target: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let temp = target.with_file_name(format!(".{name}.leaf-save-{}", std::process::id()));
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+    let done = f.write_all(data).and_then(|()| f.sync_all()).and_then(|()| {
+        drop(f);
+        std::fs::rename(&temp, target)
+    });
+    if done.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    done
+}
+
 /// The picture turned by `turns` quarter turns clockwise.
 fn turned(b: Bgra, turns: u8) -> Bgra {
     let (w, h) = (b.width as usize, b.height as usize);
@@ -310,7 +338,7 @@ impl ImageView {
         .detach();
         // önce kabuk küçük resmi (çoğunlukla önbellekte, anında)
         let p = path.clone();
-        let thumb = cx.background_spawn(async move { leaf_sys::thumbs::get_image(&p, 256, leaf_sys::thumbs::Kind::Thumbnail).ok() });
+        let thumb = cx.background_spawn(async move { crate::guarded(|| leaf_sys::thumbs::get_image(&p, 256, leaf_sys::thumbs::Kind::Thumbnail).ok(), || None) });
         v._tasks.push(cx.spawn(async move |this, cx| {
             if let Some(t) = thumb.await {
                 let _ = this.update(cx, |v, cx| {
@@ -323,14 +351,14 @@ impl ImageView {
         }));
         let raw = path.extension().and_then(|e| e.to_str()).is_some_and(leaf_decode::is_raw_ext);
         let dev_path = path.clone();
-        let full = cx.background_spawn(async move { leaf_sys::look::decode::decode_full(&path, MAX_SIDE).map(ready) });
+        let full = cx.background_spawn(async move { crate::guarded_result(|| leaf_sys::look::decode::decode_full(&path, MAX_SIDE).map(ready)) });
         v._tasks.push(cx.spawn(async move |this, cx| {
             let r = full.await;
             let _ = this.update(cx, |v, cx| v.loaded(r, cx));
             // a camera RAW file whose embedded picture is small: developed from the sensor data in the background and swapped in
             // (a failure leaves the embedded picture as it is)
             if raw {
-                let dev = cx.background_spawn(async move { leaf_sys::look::decode::decode_raw_developed(&dev_path, MAX_SIDE).map(|d| d.map(ready)) });
+                let dev = cx.background_spawn(async move { crate::guarded_result(|| leaf_sys::look::decode::decode_raw_developed(&dev_path, MAX_SIDE).map(|d| d.map(ready))) });
                 if let Ok(Some(d)) = dev.await {
                     let _ = this.update(cx, |v, cx| {
                         if !matches!(v.state, State::Failed(_)) {
@@ -535,10 +563,16 @@ impl ImageView {
         let dir = self.path.parent().map(Path::to_path_buf).unwrap_or_default();
         let stem = self.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
         let rx = cx.prompt_for_new_path(&dir, Some(&format!("{stem}.png")));
-        cx.spawn(async move |_, _| {
+        cx.spawn(async move |_, cx| {
             if let Ok(Ok(Some(target))) = rx.await {
-                if let Err(e) = std::fs::write(&target, png) {
+                if let Err(e) = write_whole(&target, &png) {
                     log::warn!("look save png: {e}");
+                    let text = format!("{}\n{e}", t!("The picture was not saved:"));
+                    let _ = cx.update(|cx| {
+                        if let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+                            let _ = w.update(cx, |_, window, cx| crate::prompt::notice(t!("Save as PNG"), text, window, cx));
+                        }
+                    });
                 }
             }
         })
@@ -689,5 +723,22 @@ impl Render for ImageView {
         root.when(matches!(self.state, State::Loading) && self.thumb.is_none(), |d| {
             d.child(div().absolute().inset_0().flex().items_center().justify_center().text_color(fg).opacity(0.6).child(t!("Loading…")))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_save_replaces_the_target_whole_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("rf-look-save-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("taken.png")).unwrap();
+        let p = dir.join("a.png");
+        std::fs::write(&p, b"old").unwrap();
+        super::write_whole(&p, b"new").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"new");
+        // (a folder in the way: the write fails and leaves no temp file)
+        assert!(super::write_whole(&dir.join("taken.png"), b"new").is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

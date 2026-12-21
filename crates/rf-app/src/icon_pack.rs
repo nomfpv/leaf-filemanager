@@ -131,7 +131,10 @@ pub fn installed() -> Vec<(String, String)> {
 /// bitmap) is scaled. `tint`: paint every pixel in this colour (r, g, b), keeping the picture's alpha.
 pub fn render(bytes: &[u8], file: &str, px: u32, tint: Option<[u8; 3]>) -> Option<leaf_sys::thumbs::Bgra> {
     let mut rgba: Vec<u8> = if file.to_ascii_lowercase().ends_with(".svg") {
-        let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default()).ok()?;
+        let mut opt = resvg::usvg::Options::default();
+        // (a pack is somebody else's file: it names no file leaf opens for it)
+        opt.image_href_resolver.resolve_string = Box::new(|_, _| None);
+        let tree = resvg::usvg::Tree::from_data(bytes, &opt).ok()?;
         let size = tree.size();
         let scale = px as f32 / size.width().max(size.height()).max(1.0);
         let mut pix = resvg::tiny_skia::Pixmap::new(px, px)?;

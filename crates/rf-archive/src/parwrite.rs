@@ -40,6 +40,8 @@ struct Shared {
     files: AtomicU64,
     bytes: AtomicU64,
     renamed: AtomicU64,
+    /// Files left out because their name can't be created.
+    rejected: Mutex<Vec<String>>,
     /// The first error a writer hit; the reader stops at its next entry.
     error: Mutex<Option<anyhow::Error>>,
     failed: AtomicBool,
@@ -146,15 +148,16 @@ impl ParWriter {
         self.sh.stop.store(true, Ordering::Relaxed);
     }
 
-    /// Waits for the queue to drain; (files, bytes, renamed) written by the pool.
-    pub(crate) fn finish(mut self) -> Result<(u64, u64, u64)> {
+    /// Waits for the queue to drain; (files, bytes, renamed) written by the pool and the names it left out.
+    pub(crate) fn finish(mut self) -> Result<(u64, u64, u64, Vec<String>)> {
         self.tx.take();
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
         self.check()?;
         let sh = &self.sh;
-        Ok((sh.files.load(Ordering::Relaxed), sh.bytes.load(Ordering::Relaxed), sh.renamed.load(Ordering::Relaxed)))
+        let rejected = std::mem::take(&mut *sh.rejected.lock().unwrap());
+        Ok((sh.files.load(Ordering::Relaxed), sh.bytes.load(Ordering::Relaxed), sh.renamed.load(Ordering::Relaxed), rejected))
     }
 }
 
@@ -177,13 +180,19 @@ fn worker(rx: &Mutex<Receiver<Job>>, sh: &Shared) {
         };
         let n = job.data.len() as u64;
         if !sh.stop.load(Ordering::Relaxed) && !sh.failed.load(Ordering::Relaxed) {
-            match write_new(&job.wanted, &job.data, job.mtime, &sh.made) {
+            // (a panic must not leave `queued` unreduced: `submit` would wait for ever)
+            let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write_new(&job.wanted, &job.data, job.mtime, &sh.made)))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Couldn't write: {}", job.wanted.display())));
+            match written {
                 Ok(renamed) => {
                     sh.files.fetch_add(1, Ordering::Relaxed);
                     sh.bytes.fetch_add(n, Ordering::Relaxed);
                     if renamed {
                         sh.renamed.fetch_add(1, Ordering::Relaxed);
                     }
+                }
+                Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|x| super::name_problem(x) || job.wanted.ancestors().skip(1).any(Path::is_file)) => {
+                    sh.rejected.lock().unwrap().push(job.wanted.file_name().unwrap_or_default().to_string_lossy().into_owned());
                 }
                 Err(e) => {
                     let mut slot = sh.error.lock().unwrap();
@@ -222,7 +231,7 @@ mod tests {
         for k in 0..3u8 {
             pw.submit(d.join("aynı.txt"), vec![k; 10], None).unwrap();
         }
-        let (files, bytes, renamed) = pw.finish().unwrap();
+        let (files, bytes, renamed, _) = pw.finish().unwrap();
         assert_eq!((files, renamed), (503, 2));
         assert!(bytes > 0);
         assert_eq!(fs::read(d.join("a/b3/f10.txt")).unwrap(), b"i\xc3\xa7erik 10");
@@ -233,14 +242,17 @@ mod tests {
     }
 
     #[test]
-    fn an_error_reaches_the_reader() {
+    fn a_bad_name_costs_that_file() {
         let d = tmp("err");
         fs::write(d.join("dosya"), b"x").unwrap();
         let pw = ParWriter::new(4);
         // a folder can't be made where a file is
         pw.submit(d.join("dosya/içinde.txt"), b"y".to_vec(), None).unwrap();
-        let err = pw.finish().unwrap_err();
-        assert!(format!("{err:#}").contains("Couldn't create the folder"), "{err:#}");
+        pw.submit(d.join("x".repeat(300)), b"y".to_vec(), None).unwrap();
+        pw.submit(d.join("good"), b"z".to_vec(), None).unwrap();
+        let (files, _, _, mut rejected) = pw.finish().unwrap();
+        rejected.sort();
+        assert_eq!((files, rejected.len()), (1, 2), "{rejected:?}");
         let _ = fs::remove_dir_all(&d);
     }
 
