@@ -4769,14 +4769,20 @@ impl FolderView {
             return;
         }
         let me = cx.entity().downgrade();
+        // by folder and name: the list may be read again, and the selection change, while the question stands
+        let asked: Vec<_> = all.iter().map(|&i| (self.parents.get(i as usize).cloned(), self.entries[i as usize].name.clone())).collect();
+        let there = self.location().clone();
         crate::prompt::show(
             t!("Open"),
             Some(format!("{} {}", t!("Open all of these?"), crate::i18n::items(all.len()))),
             None,
             vec![
                 crate::prompt::Button::new(t!("Open all"), crate::prompt::Kind::Primary, move |_, _, cx| {
-                    // (the selection as it is now: the list may have been read again while the question stood)
-                    let _ = me.update(cx, |v, cx| v.open_all(open_several(&v.visible, &v.selected).0, cx));
+                    let _ = me.update(cx, |v, cx| {
+                        if *v.location() == there {
+                            v.open_all(same_items(&v.entries, &v.parents, &asked), cx);
+                        }
+                    });
                     Ok(())
                 }),
                 crate::prompt::Button::cancel(),
