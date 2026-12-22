@@ -446,6 +446,10 @@ fn mark_seen(s: &mut Settings) {
 fn go(at: At, cx: &mut App) {
     let st = cx.global_mut::<Setup>();
     st.at = at;
+    // (a part switched since may have given a step its cards back)
+    if matches!(at, At::Start | At::Parts) {
+        st.empty.clear();
+    }
     st.focus = 0;
     st.before = false;
     st.last = None;
@@ -510,7 +514,7 @@ fn skip(window: &mut Window, cx: &mut App) {
 fn ask_undo(window: &mut Window, cx: &mut App) {
     crate::prompt::show(
         t!("Undo everything?"),
-        Some(t!("Every setting of the guide goes back to how it was when the guide opened. What changed your PC (marked in the guide) stays as it is.").to_string()),
+        Some(t!("The settings of the guide go back to how they were when it opened. Not undone: your tags, your own actions, hosts, the VPN account, and the switches that change your PC (marked in the guide).").to_string()),
         None,
         vec![
             crate::prompt::Button::new(t!("Undo everything"), crate::prompt::Kind::Danger, |_, _, cx| {
@@ -618,6 +622,8 @@ impl Render for SetupView {
             .bg(p.window_bg)
             .text_color(p.text)
             .track_focus(&self.focus)
+            // a click anywhere ends the recording of a shortcut, as in Settings
+            .capture_any_mouse_down(|_, _, cx| crate::keymap_editor::cancel(cx))
             // Alt with the arrows: the plain ones belong to the controls of the cards. Escape does nothing here.
             .capture_key_down(|ev: &KeyDownEvent, window, cx| {
                 let m = &ev.keystroke.modifiers;
@@ -954,6 +960,10 @@ fn step_page(p: &Palette, ix: usize, window: &mut Window, cx: &mut App) -> AnyEl
     // a setting that just changed gets the focus, however it was changed
     let now = (toml::Table::try_from(&s).unwrap_or_default(), toml::Table::try_from(&look).unwrap_or_default());
     let st = cx.global_mut::<Setup>();
+    // (a changed setting may have given a skipped step its cards back)
+    if st.last.as_ref().is_some_and(|was| *was != now) {
+        st.empty.clear();
+    }
     if let Some((was, was_look)) = &st.last
         && let Some(i) = step.items.iter().position(|item| tables_differ(was, &now.0, item.keys) || tables_differ(was_look, &now.1, item.look_keys))
         && cards[i].is_some()
@@ -1213,7 +1223,7 @@ fn end_page(p: &Palette, window: &mut Window, cx: &mut App) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{At, LookSettings, Settings, differs, differs_look, neighbour, parse_step, restore, restore_look, saved_step};
 
     #[test]
     fn a_key_the_old_settings_did_not_write_is_removed() {
@@ -1243,10 +1253,9 @@ mod tests {
         let from = Settings::default();
         let mut now = from.clone();
         let mut table = toml::Table::try_from(&now.columns).unwrap();
-        for v in table.values_mut() {
-            if let toml::Value::Boolean(b) = v {
-                *b = !*b;
-            }
+        let flags: Vec<(String, bool)> = table.iter().filter_map(|(k, v)| Some((k.clone(), v.as_bool()?))).collect();
+        for (k, on) in flags {
+            table.insert(k, toml::Value::Boolean(!on));
         }
         now.columns = toml::Value::Table(table).try_into().unwrap();
         assert!(differs(&now, &from, &["columns"]));
