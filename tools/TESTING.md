@@ -47,6 +47,7 @@ when unset; code in `crates/rf-app/src/check_script.rs`). One line per step, `#`
 - `goto <path|home>`, `usage <path>` (the storage usage view), `pane left|right` (dual pane), `bin restore` (the Recycle Bin
   page: restores the selected rows; select them with `run SelectAll`), `bulk apply` (the open bulk rename dialog: its Rename button),
   `settings <general|appearance|layout|files|filetypes|actions|tags|preview|search|nearby|advanced|speed|organizer|features|about>`
+- `setup <step id|start|parts|end>`: opens the setup guide's own window there (`click`, `key` and `shot` stay with the main window)
 - `changes <path>` (the change feed page of the git repository the folder is in), `changes-pick <part of a path>` (selects that row; its diff shows in the preview pane)
 - `dups newest` (the duplicate finder page: tick all but the newest copy of every group), `dups delete` (its Delete ticked button, opens the question; `key enter` answers it)
 - `compare-contents [all]` (folder compare on: the Compare contents chip; `all` also checks same-size, same-time pairs)

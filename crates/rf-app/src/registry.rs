@@ -349,7 +349,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     c!(GoSettings, App, "Settings", "Opens leaf's settings.", Settings, [w("ctrl-,")], keywords: &["options", "preferences"]),
     c!(ShowFeatures, App, "What leaf can do", "Lists every command with what it does and its shortcut.", Sparkles, [], keywords: &["features", "commands", "help", "shortcuts"], since: "0.9.5"),
     c!(ShowGuide, App, "Guide", "Short steps for things you may want to do (\"How do I ...\"), searchable: connect to a server, preview a file, capture downloads from the browser and more.", CircleQuestionMark, [w("f1")], keywords: &["help", "how do i", "how to", "guide", "tutorial", "steps", "faq", "?"], since: "0.9.6"),
-    c!(SetupGuide, App, "Setup guide", "Walks through the look, what you use leaf for and which parts of leaf are on. Nothing changes until you finish it.", Sparkles, [], keywords: &["setup", "first run", "welcome", "guide", "features", "modules", "tour"], since: "0.9.6"),
+    c!(SetupGuide, App, "Setup guide", "Opens a window that goes through the settings with a live preview of what each one changes. Changes apply at once and can be undone.", Sparkles, [], keywords: &["setup", "first run", "welcome", "guide", "features", "modules", "tour"], since: "0.9.6"),
     c!(GoRecycleBin, Navigation, "Trash", "Opens the Trash.", Trash, [], keywords: &["trash", "deleted"]),
     c!(FocusAddress, Navigation, "Focus address bar", "Puts the keyboard in the address bar to type a path.", TextCursorInput, [w("ctrl-l"), w("alt-d")], keywords: &["path", "location"]),
     c!(FocusSearch, Navigation, "Search", "Searches this folder.", Search, [w("ctrl-f"), w("ctrl-e")], keywords: &["find", "filter"]),

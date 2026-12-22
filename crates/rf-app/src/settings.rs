@@ -927,6 +927,12 @@ pub struct Settings {
     /// The first-run setup was finished or skipped. A settings file from before the setup has no such key and counts as done: only a
     /// start with no settings file at all shows the setup.
     pub setup_done: bool,
+    /// The version of the setup guide this user finished or skipped (`setup::VERSION`). A lower one opens the guide at the start,
+    /// for an old settings file as for none.
+    pub setup_seen: u32,
+    /// Where the setup guide was left (a step's id or "parts", with `~` in front for the short tour); empty: nowhere.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub setup_step: String,
     /// The modules whose first-use tip strip was dismissed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tips_seen: Vec<String>,
@@ -1199,6 +1205,8 @@ impl Default for Settings {
             lane_folder: "<repo>-wt/<name>".into(),
             modules: Default::default(),
             setup_done: false,
+            setup_seen: 0,
+            setup_step: String::new(),
             tips_seen: Vec::new(),
             tips_off: false,
             show_flatten: false,
@@ -1612,6 +1620,11 @@ struct Loaded {
 /// Set when the settings file could not be read (or a broken one not be kept) at start: nothing is written over it.
 static HOLD_SAVES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The settings file could not be read: nothing is saved in this run.
+pub(crate) fn saves_held() -> bool {
+    HOLD_SAVES.load(Ordering::Relaxed)
+}
+
 /// A save that did not go through, or that replaced a broken file, is said once per run.
 fn tell_of_save(saved: crate::settings_merge::Saved, p: &std::path::Path) {
     use crate::settings_merge::Saved;
@@ -1766,8 +1779,6 @@ pub fn apply_component_theme(cx: &mut App) {
 
 /// Mutates the global settings, applies side effects, saves in the background and refreshes windows.
 pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
-    // (a look only previewed by the setup is not written with this change)
-    crate::setup::revert_preview(cx);
     let before = cx.global::<Settings>().clone();
     cx.update_global::<Settings, _>(|s, _| f(s));
     // (the VPN's kill switch, DNS choice and place apply to the running tunnel)
@@ -1794,7 +1805,6 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
 /// Like [`update`] for a control that changes on every step of a drag (a slider): the change is applied and drawn at once, the file is
 /// written once the changes have settled (the pane resize does the same), so a drag is not hundreds of writes.
 pub fn update_live(cx: &mut App, f: impl FnOnce(&mut Settings)) {
-    crate::setup::revert_preview(cx);
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     cx.update_global::<Settings, _>(|s, _| f(s));
     cx.global::<Settings>().apply_side_effects();

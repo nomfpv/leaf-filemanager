@@ -49,8 +49,6 @@ pub enum Page {
     About,
     /// "About this PC and leaf" (`this_pc.rs`), listed after About.
     ThisPc,
-    /// The first-run setup (`setup.rs`): no entry in the list of pages, it fills the whole Settings pane.
-    Setup,
     /// A section an extension registered (`ext::Registrar::settings_section`); which one is `Ui::ext_ix`.
     Ext,
 }
@@ -257,7 +255,6 @@ fn build_page(page: Page, p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyEle
         Page::Modules => crate::setup::features_page(p, s, cx),
         Page::Features => crate::features_page::page(p, cx),
         Page::Guide => crate::guide_page::page(p, cx),
-        Page::Setup => Vec::new(),
         Page::Ext => {
             let ix = ui(cx).ext_ix;
             crate::ext::settings_body(ix, cx)
@@ -309,9 +306,6 @@ pub(crate) fn current_page(cx: &App) -> Page {
 }
 
 pub fn open_page(page: Page, cx: &mut App) {
-    if page != Page::Setup {
-        crate::setup::revert_preview(cx);
-    }
     ui(cx).page = page;
 }
 
@@ -537,10 +531,6 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     let ext_ui_ix = ui(cx).ext_ix;
     PAGE_SCROLL.with(|h| *h.borrow_mut() = Some(scroll.clone()));
     let s = cx.global::<Settings>().clone();
-    // the first-run setup fills the pane: no list of pages, no search
-    if page == Page::Setup {
-        return crate::setup::render(p, &s, cx);
-    }
     crate::features_page::ensure_search(window, cx);
     crate::guide_page::ensure_search(window, cx);
     let search = match ui(cx).search.clone() {

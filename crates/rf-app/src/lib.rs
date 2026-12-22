@@ -892,13 +892,13 @@ pub fn run_with(ext: ext::Extensions) {
             quick_search::toggle(cx);
         } else {
             start_mark("opening the window");
-            // the first start (no settings file): the setup guide, in Settings
-            let first_run = !cx.global::<settings::Settings>().setup_done && std::env::var_os("LEAF_MULTI_INSTANCE").is_none();
-            if first_run {
-                setup::begin(cx);
-            }
-            open_main_window(if open_look_settings || first_run { Some(Location::Settings) } else { start }, None, None, cx);
+            open_main_window(if open_look_settings { Some(Location::Settings) } else { start }, None, None, cx);
             start_mark("window opened");
+            // the setup guide, until it was finished or skipped once: a window of its own over the main one (not in a test copy,
+            // and not when the settings could not be read)
+            if cx.global::<settings::Settings>().setup_seen < setup::VERSION && std::env::var_os("LEAF_MULTI_INSTANCE").is_none() && !settings::saves_held() {
+                setup::resume(cx);
+            }
             if let Some((url, folder)) = download {
                 downloads::start_cli(url, folder, cx);
             }
@@ -1006,7 +1006,7 @@ pub fn run_with(ext: ext::Extensions) {
         // that cut running copies in half and makes background mode impossible. We decide.
         cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
         cx.on_window_closed(move |cx, id| {
-            setup::revert_preview(cx);
+            setup::window_closed(id, cx);
             workspace::save_closed_placement(id, cx);
             conflict_dialog::window_closed(id, cx);
             last_window::settle(cx);

@@ -96,6 +96,11 @@ fn wait_for_room(cx: &mut App) {
             cx.background_executor().timer(Duration::from_millis(300)).await;
             let shown = cx.update(|cx| {
                 let Some((handle, ws)) = crate::workspace::first_main_window(cx) else { return false };
+                // (the setup guide's window goes first)
+                if crate::setup::is_open(cx) {
+                    free_since = None;
+                    return false;
+                }
                 let typed = cx.default_global::<News>().last_key.is_some_and(|at| at.elapsed() < QUIET);
                 let free = !typed
                     && handle

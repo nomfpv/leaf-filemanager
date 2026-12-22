@@ -221,11 +221,8 @@ impl Workspace {
                     cx.notify();
                 }
             }
-            // the first-run setup guide on Settings (the window is the one running the script, not "the active one")
-            "setup" => {
-                crate::setup::begin(cx);
-                window.dispatch_action(Box::new(crate::actions::GoSettings), cx);
-            }
+            // the setup guide's window, at `start`, `parts`, `end` or a step's id
+            "setup" => crate::setup::begin_at(arg, cx),
             // made-up data (`check_demo.rs`): `demo home|usenet|video|bluray|agents`, and `demo project goto|usage|changes|brain` goes to
             // the made-up project folder `demo agents` made
             "demo" => {
