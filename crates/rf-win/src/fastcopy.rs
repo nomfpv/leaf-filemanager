@@ -1576,12 +1576,12 @@ mod tests {
         // the same file through its share, which has no volume name
         assert!(one_and_the_same(&c, &file(None, r"\\?\unc\pc\c$\a.txt", 3, 5)));
         let nas = file(None, r"\\?\unc\nas\s\a.txt", 3, 5);
-        assert!(one_and_the_same(&nas, &file(None, r"\\?\unc\10.0.0.1\s\a.txt", 3, 5)));
+        assert!(one_and_the_same(&nas, &file(None, r"\\?\unc\192.0.2.1\s\a.txt", 3, 5)));
         assert!(!one_and_the_same(&nas, &file(None, r"\\?\unc\nas2\s\a.txt", 4, 5)));
         // no file ids: the same name, or on a share the same size and time (one server by two names)
         let none = file(None, r"\\?\unc\nas\s\a.txt", 3, 0);
         assert!(!one_and_the_same(&none, &file(None, r"\\?\unc\nas\s\b.txt", 4, 0)));
-        assert!(one_and_the_same(&none, &file(None, r"\\?\unc\10.0.0.1\s\a.txt", 3, 0)));
+        assert!(one_and_the_same(&none, &file(None, r"\\?\unc\192.0.2.1\s\a.txt", 3, 0)));
         assert!(one_and_the_same(&none, &file(None, r"\\?\unc\nas\s\a.txt", 3, 0)));
     }
 
