@@ -335,6 +335,11 @@ pub fn is_open(cx: &App) -> bool {
     window_of(cx).is_some()
 }
 
+/// `window` is the guide's.
+pub fn is_window(window: AnyWindowHandle, cx: &App) -> bool {
+    window_of(cx).is_some_and(|w| w.window_id() == window.window_id())
+}
+
 /// Opens the guide on its start page ("Run setup" in Settings, the "Setup guide" command); an open one comes to the front.
 pub fn begin(cx: &mut App) {
     cx.defer(|cx| open(None, cx));
@@ -444,6 +449,7 @@ fn mark_seen(s: &mut Settings) {
 
 /// Goes to a place: the step starts clean and is remembered.
 fn go(at: At, cx: &mut App) {
+    crate::keymap_editor::cancel(cx);
     let st = cx.global_mut::<Setup>();
     st.at = at;
     // (a part switched since may have given a step its cards back)

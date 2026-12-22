@@ -986,7 +986,9 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 Some(t!("Opens when \"Open specific pages\" is selected.")),
                 button("sp-use", &pp, t!("Use currently open tabs"), |window, cx| {
                     // (not the session as saved: it has this settings page, as Home, where the folder was)
-                    let tabs = crate::workspace::open_folders(window.window_handle(), cx);
+                    // (the setup guide's window has no tabs: a main window's are meant)
+                    let from = if crate::setup::is_window(window.window_handle(), cx) { crate::workspace::first_main_window(cx).map(|(w, _)| w) } else { Some(window.window_handle()) };
+                    let tabs = from.map(|w| crate::workspace::open_folders(w, cx)).unwrap_or_default();
                     if !tabs.is_empty() {
                         settings::update(cx, |s| {
                             s.startup_pages = tabs;

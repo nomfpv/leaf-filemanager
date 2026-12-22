@@ -24,8 +24,12 @@ fn goes_on<P: PartialEq>(started_at: &P, now: Option<P>, age: std::time::Duratio
     age <= std::time::Duration::from_secs(15) && now.as_ref() == Some(started_at)
 }
 
-/// Where the user is now, as far as recording cares; `None`: not on a settings page of an active window.
+/// Where the user is now, as far as recording cares; `None`: not on a settings page of an active window. The setup guide's window
+/// shows the same cards: there the step stands for the page (`setup::go` ends a recording when the step is left).
 fn place_now(window: AnyWindowHandle, active: bool, cx: &App) -> Option<Place> {
+    if crate::setup::is_window(window, cx) {
+        return active.then_some(Place { window, page: crate::settings_view::Page::General });
+    }
     let shown = active && crate::workspace::shows_settings(window, cx);
     shown.then(|| Place { window, page: crate::settings_view::current_page(cx) })
 }
