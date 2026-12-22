@@ -3,45 +3,22 @@
   <img src="docs/readme/hero.webp" alt="leaf, a fast file manager for Windows 11 and Linux" width="100%">
 </picture>
 
-<div align="center">
+<h3 align="center">Tabs and split panes, archives and servers that open like folders, a preview for almost every file.</h3>
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/readme/themes-still.webp">
+  <img src="docs/readme/themes.webp" alt="leaf in three looks: HyperGlass, Canopy light and Canopy dark" width="100%">
+</picture>
+
+<p align="center"><sub>three themes, each dark and light · <a href="docs/themes.md">your own is one TOML file</a></sub></p>
+
+<img src="docs/readme/features.webp" alt="browsing, files, servers, downloads and git" width="100%">
+
+<details>
+<summary><b>everything leaf can do</b></summary>
 <br>
 
-[![windows 11 and linux](https://img.shields.io/badge/windows_11-linux-2fae62?style=for-the-badge&labelColor=0c1f14)](#status)
-[![written in Rust](https://img.shields.io/badge/written_in-rust-2fae62?style=for-the-badge&labelColor=0c1f14)](Cargo.toml)
-[![licence: MIT](https://img.shields.io/badge/licence-MIT-2fae62?style=for-the-badge&labelColor=0c1f14)](LICENSE)
-
-**A fast, keyboard-friendly file manager for Windows 11 and Linux, written in Rust.**
-
-Tabs and split panes, archives and servers that open like folders, a preview for almost every file,
-and the tools you would otherwise install five other programs for.
-
-**[what it does](#what-it-does)** · **[shortcuts](#a-few-shortcuts)** · **[build](#build)** · **[docs](#documentation)**
-
-<br>
-
-![leaf with two panes and the preview pane, on the HyperGlass backdrop](docs/readme/leaf-hyperglass.png)
-
-</div>
-
-## Why leaf
-
-- **It stays out of your way.** leaf is built to open very large folders quickly and to stay light on memory. Long jobs
-  (copies, downloads, syncs) run in the Status Center while you keep working.
-- **Everything is a command.** Every action has a name, most have a shortcut, and the command palette (`Ctrl+Shift+P`) finds any
-  of them from a few letters. The full list is in [FEATURES.md](FEATURES.md).
-- **One window for local and remote.** A zip file, an SFTP server, a Docker container and a folder on your disk all open the same
-  way, in the same panes.
-- **Careful with your files.** Deletes go to the Trash (on servers too), copy, move, rename and delete can be undone, and tools
-  that change files show what they would do before they do it.
-- **Quiet by default.** leaf does not check for updates unless you turn that on and give it an address; it ships with none.
-
-## What it does
-
-| Canopy, light, Lagoon accent | Canopy, dark, Sunset accent |
-|---|---|
-| ![leaf in the light Canopy theme with the Lagoon accent](docs/readme/leaf-canopy-light-lagoon.png) | ![leaf in the dark Canopy theme with the Sunset accent](docs/readme/leaf-canopy-dark-sunset.png) |
-
-<details open>
+<details>
 <summary><b>Browsing</b></summary>
 
 - Tabs, several windows, and panes split side by side or top and bottom
@@ -123,7 +100,17 @@ and the tools you would otherwise install five other programs for.
 
 </details>
 
-## A few shortcuts
+</details>
+
+## Hands on the keyboard
+
+<img src="docs/readme/keys.webp" alt="the most used shortcuts, also listed as text below" width="100%">
+
+Every action has a name, and the command palette finds it from a few letters. All of them: [FEATURES.md](FEATURES.md)
+
+<details>
+<summary><b>the shortcuts as text</b></summary>
+<br>
 
 | | |
 |---|---|
@@ -137,9 +124,17 @@ and the tools you would otherwise install five other programs for.
 | Past folders | <kbd>Ctrl</kbd>+<kbd>P</kbd> |
 | Terminal here | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>`</kbd> |
 
-Every command and shortcut: [FEATURES.md](FEATURES.md), or Settings > What leaf can do.
+</details>
 
-## Status
+## Careful by design
+
+| | |
+|---|---|
+| **your files** | deletes go to the Trash, on servers too. copy, move, rename and delete can be undone |
+| **before it acts** | tools that change files show what they would do first |
+| **your connection** | no update checks unless you turn them on and give an address. it ships with none |
+
+## Get it
 
 leaf is young and moves fast.
 
@@ -147,7 +142,15 @@ leaf is young and moves fast.
 - **Linux (KDE)** is in progress; the aim is the same features on both.
 - There are **no ready-made downloads yet**, so for now you build it yourself (below).
 
-## Build
+```
+git clone https://github.com/nomfpv/leaf-filemanager
+cd leaf-filemanager
+cargo build --release -p rf-app
+```
+
+<details>
+<summary><b>build and install in detail</b></summary>
+<br>
 
 You need a recent stable [Rust](https://rustup.rs) toolchain. On Windows also the Visual Studio C++ build tools.
 
@@ -163,7 +166,7 @@ The program is `target/release/leaf.exe` (`leaf` on Linux). To run the tests:
 cargo test -p rf-core -p rf-app
 ```
 
-### Install on Windows
+#### Install on Windows
 
 ```powershell
 tools\package.ps1         # release build, staged in dist\stage
@@ -172,13 +175,15 @@ tools\install-local.ps1   # copies it to %LOCALAPPDATA%\Programs\leaf and adds a
 
 Installing for all users, making a setup program and how updates work are described in [docs/packaging.md](docs/packaging.md).
 
-### Install on Arch Linux
+#### Install on Arch Linux
 
 `packaging/linux/PKGBUILD` builds leaf from this repository:
 
 ```
 cd packaging/linux && makepkg -si
 ```
+
+</details>
 
 ## Documentation
 
@@ -200,12 +205,4 @@ Inside leaf, `F1` opens a searchable guide of short how-to steps.
 Bug reports and ideas are welcome in the [issues](https://github.com/nomfpv/leaf-filemanager/issues). For a bug, say what you
 did, what you expected and what happened, with your system and leaf's version (Settings > About).
 
-## Credits
-
-leaf is a fork of [rustyfiles](https://github.com/gelenmedya/rustyfiles) by Özer Güzel (MIT), and is built on
-[GPUI](https://www.gpui.rs). The licences of everything leaf is built on, and of the bundled icons, are listed in
-[THIRD-PARTY.md](THIRD-PARTY.md); regenerate it with `tools\third-party.ps1`.
-
-## Licence
-
-MIT, see [LICENSE](LICENSE).
+<sub>MIT, see [LICENSE](LICENSE). leaf is a fork of [rustyfiles](https://github.com/gelenmedya/rustyfiles) by Özer Güzel (MIT), and is built on [GPUI](https://www.gpui.rs). The licences of everything leaf is built on, and of the bundled icons, are listed in [THIRD-PARTY.md](THIRD-PARTY.md); regenerate it with `tools\third-party.ps1`.</sub>
