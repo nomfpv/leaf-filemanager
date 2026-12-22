@@ -5,6 +5,11 @@
 //! Features, System, Helpers, Done. Nothing is written until the user reaches Done; Skip keeps the defaults (every part on, nothing
 //! written to the system). Only the theme is shown live while choosing, and Skip puts it back.
 
+pub mod plan;
+mod scenes;
+pub mod stage;
+pub mod tour;
+
 use gpui_kit::assets::IconName as L;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;

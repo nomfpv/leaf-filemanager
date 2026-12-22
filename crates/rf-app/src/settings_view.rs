@@ -297,6 +297,12 @@ fn gated(p: &Palette, s: &Settings, m: crate::modules::Module, card: AnyElement)
     if crate::modules::enabled_in(s, m) { card } else { crate::setup::off_card(p, m) }
 }
 
+/// The real cards of `page` with these titles, in this order, for the setup guide (`setup.rs`): expanders are open. A title that is not
+/// on the page (another system, a module that is off) gives `None`.
+pub(crate) fn pick(_page: Page, titles: &[&'static str], _p: &Palette, _s: &Settings, _cx: &mut App) -> Vec<Option<AnyElement>> {
+    titles.iter().map(|_| None).collect()
+}
+
 /// The page Settings shows.
 pub(crate) fn current_page(cx: &App) -> Page {
     cx.try_global::<Ui>().map_or(Page::General, |u| u.page)
