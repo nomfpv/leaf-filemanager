@@ -1,0 +1,104 @@
+# Builds the Windows installer and update packages with the same script as on a developer's
+# machine (tools\package.ps1). Pushing a tag vX.Y.Z publishes a release with them once the tests
+# and the build are both green; a manual run or a pull request only leaves them as an artifact.
+name: Release
+run-name: ${{ github.ref_type == 'tag' && format('leaf {0}', github.ref_name) || 'Windows package' }}
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - tools/package.ps1
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p rf-core -p rf-app
+
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag and Cargo.toml agree on the version
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $m = Select-String -Path Cargo.toml -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          $version = $m.Matches[0].Groups[1].Value
+          if ($env:TAG -cne "v$version") { throw "tag $env:TAG, but Cargo.toml says $version" }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # the same version as the velopack crate in Cargo.lock
+      - name: Install vpk
+        shell: pwsh
+        run: |
+          dotnet tool install -g vpk --version 1.2.161
+          if ($LASTEXITCODE -ne 0) { throw "vpk was not installed" }
+          "$env:USERPROFILE\.dotnet\tools" | Add-Content $env:GITHUB_PATH
+      - name: Build and pack
+        shell: powershell
+        env:
+          DOTNET_ROLL_FORWARD: Major
+        run: tools\package.ps1
+      # package.ps1 only stages when vpk is missing: that must not pass here
+      - name: The installer is there
+        shell: pwsh
+        run: |
+          if (-not (Test-Path dist/release/*Setup.exe)) { throw "no installer in dist/release" }
+          Get-ChildItem dist/release
+      - uses: actions/upload-artifact@v7
+        with:
+          name: leaf-windows
+          path: dist/release/
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [test, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          name: leaf-windows
+          path: packages
+      - name: Publish the release with the packages and their checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          {
+            echo "Windows 11: download and run the file ending in \`Setup.exe\`."
+            echo "The installer is not signed, so Windows SmartScreen warns the first time (More info, Run anyway)."
+            if prev=$(git describe --tags --abbrev=0 --match 'v*' "$TAG^" 2> /dev/null); then
+              printf '\n### Changes since %s\n' "$prev"
+              git log --no-merges --format='- %s' "$prev..$TAG"
+            fi
+          } > notes.md
+          cd packages
+          sha256sum -- * > SHA256SUMS
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" ./* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            pre=()
+            if [[ "$TAG" == *-* ]]; then pre=(--prerelease); fi
+            gh release create "$TAG" ./* --title "leaf ${TAG#v}" --notes-file ../notes.md --verify-tag "${pre[@]}" --repo "$GITHUB_REPOSITORY"
+          fi
