@@ -861,8 +861,8 @@ mod tests {
     const NOT_IN_GUIDE: &[(&str, &str)] = &[
         ("modules", "own page of the guide"),
         ("setup_seen", "state of the guide itself"),
-    ("setup_step", "state of the guide itself"),
-    ("setup_done", "own page of the guide"),
+        ("setup_step", "state of the guide itself"),
+        ("setup_done", "own page of the guide"),
         ("tips_off", "own page of the guide"),
         ("tips_seen", "state: the tips that were dismissed"),
         ("hide_ignored", "no control in Settings"),
