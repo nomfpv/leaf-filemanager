@@ -220,5 +220,5 @@ To write it again: `LEAF_WRITE_FEATURES=1 cargo test -p rf-app features_md`.
 | Settings | Opens leaf's settings. | `Ctrl+,` |
 | What leaf can do | Lists every command with what it does and its shortcut. |  |
 | Guide | Short steps for things you may want to do ("How do I ..."), searchable: connect to a server, preview a file, capture downloads from the browser and more. | `F1` |
-| Setup guide | Walks through the look, what you use leaf for and which parts of leaf are on. Nothing changes until you finish it. |  |
+| Setup guide | Opens a window that goes through the settings with a live preview of what each one changes. Changes apply at once and can be undone. |  |
 | Command palette | Finds any command by typing a few letters of its name, or a path to go to. | `Ctrl+Shift+P` |
