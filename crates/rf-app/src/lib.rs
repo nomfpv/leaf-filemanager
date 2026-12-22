@@ -15,6 +15,7 @@ mod guide_page;
 mod guide_topics;
 mod whats_new_page;
 mod news_popup;
+mod news_list;
 mod bench_view;
 mod card_img;
 mod nearby;

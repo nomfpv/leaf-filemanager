@@ -192,7 +192,7 @@ pub(crate) fn collecting() -> bool {
 }
 
 /// Notes a setting's texts (the card and row builders call it; a no-op outside a search).
-fn note_setting(title: &str, desc: Option<&str>) {
+pub(crate) fn note_setting(title: &str, desc: Option<&str>) {
     COLLECT.with(|c| {
         if let Some(list) = c.borrow_mut().as_mut() {
             let (page, expander) = COLLECT_AT.with(|a| a.get());

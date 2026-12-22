@@ -5,9 +5,10 @@ use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::news_list::{self, FIXED, IMPROVED, Line, NEW, REMOVED};
 use crate::registry::{CommandSpec, Places};
 use crate::settings::Settings;
-use crate::settings_view::{section, shell};
+use crate::settings_view::{note_setting, section, shell};
 use crate::t;
 use crate::theme::Palette;
 
@@ -80,13 +81,40 @@ fn row(p: &Palette, ix: usize, c: &'static CommandSpec) -> AnyElement {
         .into_any_element()
 }
 
+/// One group of the release's changes: a small name over one card with a line each; nothing when none concerns this system.
+fn changes(p: &Palette, v: &mut Vec<AnyElement>, name: &'static str, list: &'static [Line]) {
+    let lines: Vec<_> = news_list::here(list).collect();
+    if lines.is_empty() {
+        return;
+    }
+    v.push(div().pt_3().pb_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child(crate::i18n::t(name)).into_any_element());
+    let mut card = shell(p).py_1p5();
+    for l in lines {
+        // (found by the Settings search like a setting)
+        note_setting(crate::i18n::t(l), None);
+        card = card.child(div().px_4().py_0p5().text_sm().child(crate::i18n::t(l)));
+    }
+    v.push(card.into_any_element());
+}
+
 pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
-    let mut v: Vec<AnyElement> = vec![div()
-        .pb_2()
-        .text_sm()
-        .text_color(p.text_secondary)
-        .child(t!("The commands that came with each version of leaf, newest first. Every command, old and new, is under What leaf can do."))
-        .into_any_element()];
+    let mut v: Vec<AnyElement> = vec![section(p, &format!("{} {}", t!("Changes in"), news_list::VERSION))];
+    v.push(section(p, t!("Fixed")));
+    for a in FIXED {
+        changes(p, &mut v, a.name, a.lines);
+    }
+    for (name, list) in [("Improved", IMPROVED), ("New", NEW), ("Removed", REMOVED)] {
+        changes(p, &mut v, name, list);
+    }
+    v.push(section(p, t!("Commands")));
+    v.push(
+        div()
+            .pb_2()
+            .text_sm()
+            .text_color(p.text_secondary)
+            .child(t!("The commands that came with each version of leaf, newest first. Every command, old and new, is under What leaf can do."))
+            .into_any_element(),
+    );
     let mut ix = 0;
     let oldest = groups(listed().filter(|c| c.available(cx))).into_iter().map(|(v, _)| v).min_by_key(|v| version_key(v));
     for (ver, rows) in groups(listed().filter(|c| c.available(cx))) {

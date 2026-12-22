@@ -9,32 +9,11 @@ use gpui_kit::component::{Icon, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::news_list::{self, FIXED, IMPROVED, NEW, REMOVED};
 use crate::settings::Settings;
 use crate::t;
 use crate::theme::{self, Palette};
 use crate::workspace::Workspace;
-
-/// What this release says, at most 4 lines a group and 7 words a line. The next release changes only this table; a group with no
-/// lines is left out.
-const NEWS: [Group; 3] = [
-    Group {
-        title: "Fixed",
-        icon: L::Wrench,
-        lines: &["Undo, Replace and Resume keep your files", "Enter opens what is selected", "Settings are never lost", "About 150 more bugs"],
-    },
-    Group {
-        title: "New",
-        icon: L::Sparkles,
-        lines: &["All windows come back after a restart", "Shift+Home, End and Page keys select", "Right-click on Home tiles", "Big folders no longer freeze"],
-    },
-    Group { title: "Removed", icon: L::Minus, lines: &["Windows-only commands on Linux"] },
-];
-
-struct Group {
-    title: &'static str,
-    icon: L,
-    lines: &'static [&'static str],
-}
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -85,7 +64,8 @@ pub(crate) fn offer(cx: &mut App) {
         return;
     }
     let s = cx.global::<Settings>();
-    match decide(!s.setup_done, &s.news_seen, VERSION, NEWS.iter().any(|g| !g.lines.is_empty())) {
+    // (a table left over from the release before has nothing to say)
+    match decide(!s.setup_done, &s.news_seen, VERSION, news_list::VERSION == VERSION) {
         Decision::Nothing => {}
         // (in memory only: the setup's own save takes it along; a file written now would hold an unfinished first start)
         Decision::Remember => cx.global_mut::<Settings>().news_seen = VERSION.to_string(),
@@ -153,39 +133,55 @@ fn close(window: &mut Window, cx: &mut App) {
     window.refresh();
 }
 
+/// The heading of a group on the card: a small icon, its name and, for the fixes, how many there are.
+fn heading(p: &Palette, icon: L, tint: Hsla, title: &'static str, count: Option<usize>) -> Div {
+    h_flex()
+        .gap_2()
+        .items_center()
+        .child(Icon::new(icon).size(px(14.)).text_color(tint))
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+        .children(count.map(|n| div().text_color(p.text_secondary).child(n.to_string())))
+}
+
 /// The card and the veil under it, when this window has it.
 pub(crate) fn render(p: &Palette, window: &Window, cx: &mut Context<Workspace>) -> Option<AnyElement> {
     if cx.try_global::<News>()?.up != Some(window.window_handle()) {
         return None;
     }
-    let mut body = v_flex().p_4().gap_3().child(
-        v_flex()
-            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(format!("leaf {VERSION}")))
-            .child(div().text_xs().text_color(p.text_secondary).child(t!("What changed"))),
-    );
-    for (i, g) in NEWS.iter().filter(|g| !g.lines.is_empty()).enumerate() {
-        let tint = match i {
-            0 => p.accent,
-            1 => p.success,
-            _ => p.text_secondary,
-        };
-        body = body.child(
-            v_flex()
-                .gap_0p5()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(Icon::new(g.icon.clone()).size(px(14.)).text_color(tint))
-                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(crate::i18n::t(g.title))),
-                )
-                .children(g.lines.iter().map(|l| div().pl(px(22.)).text_sm().text_color(p.text_secondary).child(crate::i18n::t(l)))),
-        );
+    let row = || div().pl(px(22.)).text_color(p.text_secondary);
+    // one line per area with fixes on this system; the whole list is behind "All changes"
+    let areas: Vec<_> = FIXED.iter().map(|a| (a, news_list::here(a.lines).count())).filter(|(_, n)| *n > 0).collect();
+    let mut body = v_flex().id("news-body").min_h_0().overflow_y_scroll().px_4().py_2().gap_2().text_sm().line_height(px(19.));
+    if !areas.is_empty() {
+        let total = areas.iter().map(|(_, n)| n).sum();
+        body = body.child(v_flex().flex_shrink_0().child(heading(p, L::Wrench, p.accent, t!("Fixed"), Some(total))).children(areas.iter().map(|(a, _)| {
+            h_flex()
+                .pl(px(22.))
+                .gap_2()
+                .child(div().flex_shrink_0().child(crate::i18n::t(a.name)))
+                .child(div().flex_1().min_w_0().truncate().text_color(p.text_secondary).child(crate::i18n::t(a.summary)))
+        })));
     }
+    for (title, icon, tint, list) in [(t!("Improved"), L::ArrowUp, p.accent, IMPROVED), (t!("New"), L::Sparkles, p.success, NEW), (t!("Removed"), L::Minus, p.text_secondary, REMOVED)] {
+        let lines: Vec<_> = news_list::here(list).take(3).collect();
+        if !lines.is_empty() {
+            body = body.child(v_flex().flex_shrink_0().child(heading(p, icon, tint, title, None)).children(lines.into_iter().map(|l| row().child(crate::i18n::t(l)))));
+        }
+    }
+    let header = h_flex()
+        .flex_shrink_0()
+        .px_4()
+        .pt_3()
+        .pb_1()
+        .gap_2()
+        .items_baseline()
+        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(format!("leaf {VERSION}")))
+        .child(div().text_xs().text_color(p.text_secondary).child(t!("What changed")));
     let button = |id: &'static str, label: &'static str| {
         div().id(id).h(px(32.)).px_3().flex().items_center().justify_center().rounded(theme::RADIUS_SM).text_sm().child(label)
     };
     let footer = h_flex()
+        .flex_shrink_0()
         .px_4()
         .py_3()
         .justify_between()
@@ -215,6 +211,8 @@ pub(crate) fn render(p: &Palette, window: &Window, cx: &mut Context<Workspace>) 
     let card = v_flex()
         .id("news-card")
         .w(px(340.))
+        // (a low window: the middle scrolls, the title and the buttons stay)
+        .max_h(window.viewport_size().height - px(24.))
         .rounded(theme::RADIUS)
         .bg(p.card_bg)
         .border_1()
@@ -223,6 +221,7 @@ pub(crate) fn render(p: &Palette, window: &Window, cx: &mut Context<Workspace>) 
         .overflow_hidden()
         .text_color(p.text)
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+        .child(header)
         .child(body)
         .child(footer)
         .map(|card| {
@@ -254,7 +253,7 @@ pub(crate) fn render(p: &Palette, window: &Window, cx: &mut Context<Workspace>) 
 
 #[cfg(test)]
 mod tests {
-    use super::{Decision, NEWS, decide};
+    use super::{Decision, decide};
 
     #[test]
     fn the_card_comes_once_after_an_update() {
@@ -264,13 +263,5 @@ mod tests {
         assert_eq!(decide(false, "0.10.0", "0.10.0", true), Decision::Nothing, "the same version");
         assert_eq!(decide(false, "0.10.0", "0.9.4", true), Decision::Nothing, "an older version after a downgrade");
         assert_eq!(decide(false, "0.9.4", "0.10.0", false), Decision::Remember, "a release with nothing to say");
-    }
-
-    #[test]
-    fn the_texts_stay_short() {
-        for g in &NEWS {
-            assert!(g.lines.len() <= 4, "{}", g.title);
-            assert!(g.lines.iter().all(|l| l.split_whitespace().count() <= 7), "{}", g.title);
-        }
     }
 }
