@@ -719,9 +719,36 @@ fn build(sel: &Selection) -> Current {
     Current { light, dark, black: Palette::blacken(dark) }
 }
 
+/// The palettes built for [`palette_for`], by what they were built from; emptied when the theme in use is chosen anew.
+static OTHERS: parking_lot::Mutex<Vec<(Selection, Current)>> = parking_lot::Mutex::new(Vec::new());
+
+/// The palette `s` gives for one mode, without selecting its theme (the setup guide's preview). Kept per theme, visibility and
+/// accent, so that a redraw reads no theme file.
+pub(crate) fn palette_for(s: &crate::settings::Settings, dark: bool) -> Palette {
+    let sel = s.theme_selection();
+    let mut kept = OTHERS.lock();
+    let cur = match kept.iter().find(|(k, _)| *k == sel) {
+        Some((_, c)) => *c,
+        None => {
+            if kept.len() >= 8 {
+                kept.remove(0);
+            }
+            let c = build(&sel);
+            kept.push((sel, c));
+            c
+        }
+    };
+    match s.theme {
+        crate::settings::ThemePref::Black => cur.black,
+        _ if dark => cur.dark,
+        _ => cur.light,
+    }
+}
+
 /// Makes `sel` the theme in use (Settings call it whenever they change; a user theme file that changed is read again).
 pub fn select(sel: &Selection) {
     let cur = build(sel);
+    OTHERS.lock().clear();
     THEME_ROW_H.store(cur.dark.row_height.to_bits(), std::sync::atomic::Ordering::Relaxed);
     THEME_TILE_W.store(cur.dark.tile_w.to_bits(), std::sync::atomic::Ordering::Relaxed);
     *CURRENT.write() = Some(cur);
