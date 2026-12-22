@@ -1,16 +1,23 @@
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/readme/hero-still.webp">
+  <img src="docs/readme/hero.webp" alt="leaf, a fast file manager for Windows 11 and Linux" width="100%">
+</picture>
+
 <div align="center">
+<br>
 
-<img src="crates/rf-app/assets/leaf-1024.png" width="96" alt="leaf">
-
-# leaf
+[![windows 11 and linux](https://img.shields.io/badge/windows_11-linux-2fae62?style=for-the-badge&labelColor=0c1f14)](#status)
+[![written in Rust](https://img.shields.io/badge/written_in-rust-2fae62?style=for-the-badge&labelColor=0c1f14)](Cargo.toml)
+[![licence: MIT](https://img.shields.io/badge/licence-MIT-2fae62?style=for-the-badge&labelColor=0c1f14)](LICENSE)
 
 **A fast, keyboard-friendly file manager for Windows 11 and Linux, written in Rust.**
 
 Tabs and split panes, archives and servers that open like folders, a preview for almost every file,
 and the tools you would otherwise install five other programs for.
 
-[![CI](https://github.com/nomfpv/leaf-filemanager/actions/workflows/ci.yml/badge.svg)](https://github.com/nomfpv/leaf-filemanager/actions/workflows/ci.yml)
-[![Licence: MIT](https://img.shields.io/badge/licence-MIT-green.svg)](LICENSE)
+**[what it does](#what-it-does)** · **[shortcuts](#a-few-shortcuts)** · **[build](#build)** · **[docs](#documentation)**
+
+<br>
 
 ![leaf with two panes and the preview pane, on the HyperGlass backdrop](docs/readme/leaf-hyperglass.png)
 
@@ -30,7 +37,12 @@ and the tools you would otherwise install five other programs for.
 
 ## What it does
 
-### Browsing
+| Canopy, light, Lagoon accent | Canopy, dark, Sunset accent |
+|---|---|
+| ![leaf in the light Canopy theme with the Lagoon accent](docs/readme/leaf-canopy-light-lagoon.png) | ![leaf in the dark Canopy theme with the Sunset accent](docs/readme/leaf-canopy-dark-sunset.png) |
+
+<details open>
+<summary><b>Browsing</b></summary>
 
 - Tabs, several windows, and panes split side by side or top and bottom
 - Five views: details, grid, columns, cards and a compact list
@@ -40,7 +52,10 @@ and the tools you would otherwise install five other programs for.
 - Folder aliases (`@name` in the address bar), tags, a shelf to park files on, saved sessions
 - Zip, 7z, RAR and tar archives open like folders, and zip, 7z and tar can be made; disc images (`.iso`, `.img`) mount read-only
 
-### Files
+</details>
+
+<details>
+<summary><b>Files</b></summary>
 
 - Copy, move, rename, duplicate and delete with undo and redo
 - Compare two folders, find duplicate files, find build junk (`node_modules`, `target`, `.venv` ...) and see what it weighs
@@ -50,7 +65,10 @@ and the tools you would otherwise install five other programs for.
 - Turn an unprotected Blu-ray, AVCHD card or `.m2ts` files into one MKV without losing quality (copy-protected discs are not
   converted)
 
-### Servers and other devices
+</details>
+
+<details>
+<summary><b>Servers and other devices</b></summary>
 
 - SFTP, FTP, FTPS, WebDAV and SMB hosts in the sidebar; passwords can be kept in the system keyring
 - Copy straight from one server to another, edit a remote file in place, follow a growing log file
@@ -58,14 +76,20 @@ and the tools you would otherwise install five other programs for.
 - Share a folder with a friend who runs leaf too, with no server in between
 - Send files to a phone or computer nearby: leaf speaks LocalSend
 
-### Downloads
+</details>
+
+<details>
+<summary><b>Downloads</b></summary>
 
 - Download a web address into the current folder: several connections at once, resumed after a cut line or a restart
 - One list for every download: web addresses, videos, Usenet (NZB, checked and repaired with par2) and the browser's own
 - A [browser extension](extension/README.md) for Chrome, Edge, Brave and Firefox hands downloads over to leaf
 - An optional VPN (Mullvad) that only leaf's own connections use; nothing else on the PC changes
 
-### For developers
+</details>
+
+<details>
+<summary><b>For developers</b></summary>
 
 - Git: changed files with their differences in the preview pane, a review page to stage, revert and commit, and worktrees by
   branch
@@ -73,7 +97,10 @@ and the tools you would otherwise install five other programs for.
 - Docker containers listed as folders, with their mounts and volumes
 - A [command line](docs/cli.md): `leaf <folder>`, `leaf reveal <file>`, `leaf download <address>`
 
-### For work with coding agents
+</details>
+
+<details>
+<summary><b>For work with coding agents</b></summary>
 
 - Copy files or a whole folder as one text block for a chat, with a token estimate; collect files in named context baskets
 - See the Claude Code sessions that are running, by project, and what an agent reads in a project (the "project brain")
@@ -82,7 +109,10 @@ and the tools you would otherwise install five other programs for.
 - [leaf-mcp](docs/mcp.md): an MCP server through which an assistant can show, pick, search and list files in the running leaf.
   Moving and deleting through it is off by default and limited to the project folder.
 
-### Making it yours
+</details>
+
+<details>
+<summary><b>Making it yours</b></summary>
 
 - Three themes, each dark and light: **Canopy** (frosted glass), **Stem** (calm and solid) and **Index** (dense, ruled rows)
 - Accent colours per theme, and a choice of window backdrops. **HyperGlass** (experimental) frosts and bends whatever is
@@ -91,23 +121,21 @@ and the tools you would otherwise install five other programs for.
 - A Home page of widgets you can add, remove, resize and reorder
 - An [extension seam](docs/extensions.md) for add-ons that live in their own crate
 
-| Canopy, light, Lagoon accent | Canopy, dark, Sunset accent |
-|---|---|
-| ![leaf in the light Canopy theme with the Lagoon accent](docs/readme/leaf-canopy-light-lagoon.png) | ![leaf in the dark Canopy theme with the Sunset accent](docs/readme/leaf-canopy-dark-sunset.png) |
+</details>
 
 ## A few shortcuts
 
 | | |
 |---|---|
-| Command palette | `Ctrl+Shift+P` |
-| Guide ("How do I ...") | `F1` |
-| New tab / close tab | `Ctrl+T` / `Ctrl+W` |
-| Two panes | `Ctrl+Shift+D` |
-| Copy / move to the other pane | `Shift+F5` / `Shift+F6` |
-| Preview pane / viewer | `Alt+P` / `Space` |
-| Address bar | `Ctrl+L` |
-| Past folders | `Ctrl+P` |
-| Terminal here | `` Ctrl+Shift+` `` |
+| Command palette | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> |
+| Guide ("How do I ...") | <kbd>F1</kbd> |
+| New tab / close tab | <kbd>Ctrl</kbd>+<kbd>T</kbd> / <kbd>Ctrl</kbd>+<kbd>W</kbd> |
+| Two panes | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> |
+| Copy / move to the other pane | <kbd>Shift</kbd>+<kbd>F5</kbd> / <kbd>Shift</kbd>+<kbd>F6</kbd> |
+| Preview pane / viewer | <kbd>Alt</kbd>+<kbd>P</kbd> / <kbd>Space</kbd> |
+| Address bar | <kbd>Ctrl</kbd>+<kbd>L</kbd> |
+| Past folders | <kbd>Ctrl</kbd>+<kbd>P</kbd> |
+| Terminal here | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>`</kbd> |
 
 Every command and shortcut: [FEATURES.md](FEATURES.md), or Settings > What leaf can do.
 
