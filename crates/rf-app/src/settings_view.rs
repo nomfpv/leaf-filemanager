@@ -185,6 +185,57 @@ fn found_mark(title: &str, p: &Palette, row: Div) -> Div {
     )
 }
 
+/// What [`pick`] asks for while a page is built: the wanted titles, and the card found for each.
+struct Picking {
+    wanted: Vec<&'static str>,
+    found: Vec<Option<AnyElement>>,
+}
+
+thread_local! {
+    /// Some while [`pick`] builds a page: the builders hand a wanted card to it and draw nothing themselves.
+    static PICK: std::cell::RefCell<Option<Picking>> = const { std::cell::RefCell::new(None) };
+}
+
+fn picking() -> bool {
+    PICK.with(|c| c.borrow().is_some())
+}
+
+/// Whether a card with this title is still looked for (always true outside [`pick`]: every card is drawn then).
+fn wanted(title: &str) -> bool {
+    PICK.with(|c| c.borrow().as_ref().is_none_or(|k| k.wanted.iter().zip(&k.found).any(|(w, f)| *w == title && f.is_none())))
+}
+
+/// A card made by hand (not by [`card`], [`expander`] or [`link_row`]), with its title for the setup guide: the element itself on a
+/// Settings page; while [`pick`] is on, it goes to the guide when it is wanted and nothing is drawn here.
+pub(crate) fn own_card(title: &str, element: AnyElement) -> AnyElement {
+    let left = PICK.with(|c| match c.borrow_mut().as_mut() {
+        None => Some(element),
+        Some(k) => {
+            if let Some(i) = (0..k.wanted.len()).find(|&i| k.wanted[i] == title && k.found[i].is_none()) {
+                k.found[i] = Some(element);
+            }
+            None
+        }
+    });
+    left.unwrap_or_else(|| div().into_any_element())
+}
+
+/// Several cards (or a whole page: a large editor) that are one setting of the guide, under `title`. On a Settings page they are
+/// built and returned as they are; while [`pick`] is on they are built only when wanted, and go to the guide as one column.
+fn own_group(title: &str, cx: &mut App, build: impl FnOnce(&mut App) -> Vec<AnyElement>) -> Vec<AnyElement> {
+    if !picking() {
+        return build(cx);
+    }
+    if wanted(title) {
+        // (the cards inside are built as on a page)
+        let held = PICK.with(|c| c.borrow_mut().take());
+        let cards = build(cx);
+        PICK.with(|c| *c.borrow_mut() = held);
+        let _ = own_card(title, v_flex().w_full().gap_2().children(cards).into_any_element());
+    }
+    Vec::new()
+}
+
 pub(crate) fn collecting() -> bool {
     COLLECT.with(|c| c.borrow().is_some())
 }
@@ -229,11 +280,11 @@ fn build_page(page: Page, p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyEle
         Page::Appearance => appearance(p, s, cx),
         Page::Layout => layout(p, s, cx),
         Page::Files => files(p, s, cx),
-        Page::FileTypes => crate::open_rules_page::page(p, s),
+        Page::FileTypes => own_group(t!("Programs by file type"), cx, |_| crate::open_rules_page::page(p, s)),
         Page::Actions => actions(p, s, cx),
-        Page::YourActions => crate::custom_actions_page::page(p, cx),
+        Page::YourActions => own_group(t!("Your actions"), cx, |cx| crate::custom_actions_page::page(p, cx)),
         Page::Tags => tags(p, cx),
-        Page::Hosts => module_page(Page::Hosts, p, s, cx, |cx| crate::hosts_ui::page(p, cx)),
+        Page::Hosts => module_page(Page::Hosts, p, s, cx, |cx| own_group(t!("Add a host"), cx, |cx| crate::hosts_ui::page(p, cx))),
         Page::Vpn => module_page(Page::Vpn, p, s, cx, |cx| crate::vpn_page::page(p, s, cx)),
         Page::Look => look(p, s, cx),
         Page::Nearby => module_page(Page::Nearby, p, s, cx, |cx| crate::nearby::page(p, s, cx)),
@@ -272,7 +323,7 @@ fn module_page(page: Page, p: &Palette, s: &Settings, cx: &mut App, build: impl 
         return vec![crate::setup::off_card(p, m)];
     }
     let mut v = build(cx);
-    if !collecting() && crate::modules::tip_due(s, m) {
+    if !collecting() && !picking() && crate::modules::tip_due(s, m) {
         v.insert(0, crate::setup::tip_strip(p, m));
     }
     v
@@ -280,24 +331,37 @@ fn module_page(page: Page, p: &Palette, s: &Settings, cx: &mut App, build: impl 
 
 /// A card that only means something while the agent layer is on (its switch is the card above them): when it is off the card is an empty
 /// strip that cancels the page's gap.
-fn agents_only(s: &Settings, card: AnyElement) -> AnyElement {
-    if crate::modules::enabled_in(s, crate::modules::Module::Agents) { card } else { div().h_0().mt(px(-8.)).into_any_element() }
+fn agents_only(s: &Settings, card: impl FnOnce() -> AnyElement) -> AnyElement {
+    if crate::modules::enabled_in(s, crate::modules::Module::Agents) { card() } else { div().h_0().mt(px(-8.)).into_any_element() }
 }
 
 /// A card of the developer-tools module: gone while it is off (the one "Turn on" line is under the section).
-fn dev_only(s: &Settings, card: AnyElement) -> AnyElement {
-    if crate::modules::enabled_in(s, crate::modules::Module::Dev) { card } else { div().h_0().mt(px(-8.)).into_any_element() }
+fn dev_only(s: &Settings, card: impl FnOnce() -> AnyElement) -> AnyElement {
+    if crate::modules::enabled_in(s, crate::modules::Module::Dev) { card() } else { div().h_0().mt(px(-8.)).into_any_element() }
 }
 
 /// A card of a module: itself when the module is on, else its one line with the "Turn on" button.
-fn gated(p: &Palette, s: &Settings, m: crate::modules::Module, card: AnyElement) -> AnyElement {
-    if crate::modules::enabled_in(s, m) { card } else { crate::setup::off_card(p, m) }
+fn gated(p: &Palette, s: &Settings, m: crate::modules::Module, card: impl FnOnce() -> AnyElement) -> AnyElement {
+    if crate::modules::enabled_in(s, m) { card() } else { crate::setup::off_card(p, m) }
 }
 
 /// The real cards of `page` with these titles, in this order, for the setup guide (`setup.rs`): expanders are open. A title that is not
-/// on the page (another system, a module that is off) gives `None`.
-pub(crate) fn pick(_page: Page, titles: &[&'static str], _p: &Palette, _s: &Settings, _cx: &mut App) -> Vec<Option<AnyElement>> {
-    titles.iter().map(|_| None).collect()
+/// on the page (another system, a module that is off, a card that only shows while another setting asks for it) gives `None`. Builds the
+/// page once; the Settings page does not have to be open.
+pub(crate) fn pick(page: Page, titles: &[&'static str], p: &Palette, s: &Settings, cx: &mut App) -> Vec<Option<AnyElement>> {
+    /// Ends the picking on every way out.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PICK.with(|c| c.borrow_mut().take());
+        }
+    }
+    let wanted: Vec<&'static str> = titles.iter().map(|t| crate::i18n::t(t)).collect();
+    let found = wanted.iter().map(|_| None).collect();
+    PICK.with(|c| *c.borrow_mut() = Some(Picking { wanted, found }));
+    let _reset = Reset;
+    let _ = build_page(page, p, s, cx);
+    PICK.with(|c| c.borrow_mut().take()).map(|k| k.found).unwrap_or_default()
 }
 
 /// The page Settings shows.
@@ -441,14 +505,21 @@ pub(crate) fn shell(p: &Palette) -> Div {
 
 /// One setting row.
 pub(crate) fn card(p: &Palette, icon: L, title: &str, desc: Option<&str>, control: AnyElement) -> AnyElement {
-    shell(p)
-        .child(card_body(p, icon, title.to_string().into(), desc.map(|d| d.to_string().into()), Some(control)))
-        .into_any_element()
+    if !wanted(title) {
+        return div().into_any_element();
+    }
+    let card = shell(p).child(card_body(p, icon, title.to_string().into(), desc.map(|d| d.to_string().into()), Some(control)));
+    own_card(title, card.into_any_element())
 }
 
 /// A card that opens to show `children` (state kept per `key`).
 fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&str>, control: Option<AnyElement>, children: impl FnOnce() -> Vec<AnyElement>, cx: &mut App) -> AnyElement {
-    let open = ui(cx).open.contains(key);
+    if !wanted(title) {
+        return div().into_any_element();
+    }
+    // (in the guide an expander is always open: there is nothing to fold)
+    let guide = picking();
+    let open = guide || ui(cx).open.contains(key);
     let chevron = div()
         .id(SharedString::from(format!("exp-chev-{key}")))
         .size(px(28.))
@@ -465,19 +536,23 @@ fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&
             }
             window.refresh();
         });
-    let header_control = h_flex().gap_2().items_center().children(control).child(chevron).into_any_element();
+    let header_control = h_flex().gap_2().items_center().children(control).when(!guide, |d| d.child(chevron)).into_any_element();
     let body = card_body(p, icon, title.to_string().into(), desc.map(|d| d.to_string().into()), Some(header_control));
     // (a search looks inside closed expanders too)
     let kids = if open || collecting() {
         let at = COLLECT_AT.with(|a| a.get());
         COLLECT_AT.with(|a| a.set((at.0, Some(key))));
+        // (a card among the children is part of this one: not picked out of it)
+        let held = PICK.with(|c| c.borrow_mut().take());
         let kids = children();
+        PICK.with(|c| *c.borrow_mut() = held);
         COLLECT_AT.with(|a| a.set(at));
         Some(kids)
     } else {
         None
     };
-    shell(p).child(body).when_some(kids.filter(|_| open), |d, kids| d.child(div().h(px(1.)).bg(p.divider)).child(v_flex().py_1().children(kids))).into_any_element()
+    let card = shell(p).child(body).when_some(kids.filter(|_| open), |d, kids| d.child(div().h(px(1.)).bg(p.divider)).child(v_flex().py_1().children(kids)));
+    own_card(title, card.into_any_element())
 }
 
 /// A child row inside an expander (no icon, indented like Files).
@@ -508,7 +583,10 @@ pub(crate) fn section(p: &Palette, title: &str) -> AnyElement {
 }
 
 fn link_row(p: &Palette, id: &'static str, icon: L, title: &str, desc: Option<&str>, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
-    shell(p)
+    if !wanted(title) {
+        return div().into_any_element();
+    }
+    let row = shell(p)
         .id(id)
         .hover(|s| s.bg(p.pressed))
         .on_click(move |_, window, cx| run(window, cx))
@@ -518,8 +596,8 @@ fn link_row(p: &Palette, id: &'static str, icon: L, title: &str, desc: Option<&s
             title.to_string().into(),
             desc.map(|d| d.to_string().into()),
             Some(Icon::new(L::SquareArrowOutUpRight).size(px(14.)).text_color(p.text_secondary).into_any_element()),
-        ))
-        .into_any_element()
+        ));
+    own_card(title, row.into_any_element())
 }
 
 // ---------------------------------------------------------------- page
@@ -1212,9 +1290,9 @@ fn icons_card(p: &Palette, s: &Settings) -> AnyElement {
             cx.refresh_windows();
         }
     });
-    shell(p)
+    own_card(t!("Icons"), shell(p)
         .child(card_body(p, L::Shapes, t!("Icons").into(), Some(desc.into()), Some(h_flex().gap_2().items_center().child(open).child(pick).into_any_element())))
-        .into_any_element()
+        .into_any_element())
 }
 
 fn themes_folder_card(p: &Palette) -> AnyElement {
@@ -1226,7 +1304,7 @@ fn themes_folder_card(p: &Palette) -> AnyElement {
     let list = v_flex().pl(px(56.)).pr_4().pb_3().gap_2().children(
         problems.iter().map(|(file, why)| div().text_xs().text_color(p.danger).child(format!("{file}: {why}"))),
     );
-    shell(p)
+    own_card(t!("Your own themes"), shell(p)
         .child(card_body(
             p,
             L::FolderOpen,
@@ -1247,7 +1325,7 @@ fn themes_folder_card(p: &Palette) -> AnyElement {
             })),
         ))
         .when(!problems.is_empty(), |d| d.child(list))
-        .into_any_element()
+        .into_any_element())
 }
 
 /// The accent colour: one of the theme's set, Windows' own, or any colour written as #RRGGBB.
@@ -1389,7 +1467,7 @@ fn backdrop_card(p: &Palette, s: &Settings) -> AnyElement {
             notes.push(t!("Glass could not start: {reason}. Mica is used instead.").replace("{reason}", &why));
         }
     }
-    shell(p)
+    own_card(t!("Background material"), shell(p)
         // (the line about Mica is left out where Windows has no Mica to choose)
         .child(card_body(
             p,
@@ -1401,7 +1479,7 @@ fn backdrop_card(p: &Palette, s: &Settings) -> AnyElement {
             Some(control),
         ))
         .children(notes.into_iter().map(|n| div().pl(px(56.)).pr_4().pb_3().text_xs().text_color(p.text_secondary).child(n)))
-        .into_any_element()
+        .into_any_element())
 }
 
 // ---------------------------------------------------------------- HyperGlass settings
@@ -1725,11 +1803,11 @@ fn hyperglass_card(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
         Some(t!("While the window is not in front and the pointer is not over it, the glass keeps its last picture: nothing is captured or drawn, whatever changes behind it. It flows again when the window comes to the front.")),
         sw("hg-freeze", p, s.hg_freeze_behind, |s, v| s.hg_freeze_behind = v),
     ));
-    shell(p)
+    own_card(t!("HyperGlass settings"), shell(p)
         .child(card_body(p, L::Sparkles, t!("HyperGlass settings").into(), Some(t!("Adjust how the glass looks. Changes show at once in every open window.").into()), Some(reset)))
         .child(div().h(px(1.)).bg(p.divider))
         .child(v_flex().py_1().children(rows))
-        .into_any_element()
+        .into_any_element())
 }
 
 fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
@@ -2393,7 +2471,7 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         sw("name-index", p, s.name_index, |s, v| s.name_index = v),
     ));
     if s.name_index {
-        v.push(index_exclusions(p, s));
+        v.push(own_card(t!("Folders left out of the index"), index_exclusions(p, s)));
     }
     v.push(card(
         p,
@@ -2588,7 +2666,7 @@ fn actions(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             Some(t!("As you type, folders you went to before are listed with the commands. Ctrl+P always searches past folders only.")),
             sw("palette-folders", p, s.palette_folder_history, |s, v| s.palette_folder_history = v),
         ),
-        shell(p)
+        own_card(t!("Keyboard shortcuts"), shell(p)
             .child(card_body(
                 p,
                 L::Keyboard,
@@ -2605,7 +2683,7 @@ fn actions(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             ))
             .child(div().h(px(1.)).bg(p.divider))
             .child(grid)
-            .into_any_element(),
+            .into_any_element()),
     ]
 }
 
@@ -2664,7 +2742,7 @@ fn tags(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         );
     }
     vec![
-        shell(p)
+        own_card(t!("Tags"), shell(p)
             .child(card_body(
                 p,
                 L::Tag,
@@ -2674,7 +2752,7 @@ fn tags(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             ))
             .child(div().h(px(1.)).bg(p.divider))
             .child(list)
-            .into_any_element(),
+            .into_any_element()),
     ]
 }
 
@@ -2833,7 +2911,7 @@ fn dev(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             Some(t!("A small lock after the name of a file that looks like it holds a secret: .env, private keys, credentials, password stores. Copy as context never takes these in.")),
             sw("secret-marks", p, s.secret_marks, |s, v| s.secret_marks = v),
         ),
-        dev_only(s, card(
+        dev_only(s, || card(
             p,
             L::GitCompare,
             t!("Git marks after names"),
@@ -2867,14 +2945,14 @@ fn dev(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 }
             }),
         ),
-        agents_only(s, card(
+        agents_only(s, || card(
             p,
             L::Brain,
             t!("Ghost files"),
             Some(t!("In a folder of a project with agent sessions, files deleted since the last commit show as faint rows under the list, with Restore (from the last commit; never over an existing file) and Dismiss. Which session deleted a file is a best guess.")),
             sw("ghost-files", p, s.ghost_files, |s, v| s.ghost_files = v),
         )),
-        agents_only(s, card(
+        agents_only(s, || card(
             p,
             L::Brain,
             t!("Agent budget ring"),
@@ -2889,7 +2967,7 @@ fn dev(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         )),
         {
             let current = s.lane_folder.clone();
-            agents_only(s, card(
+            agents_only(s, || card(
                 p,
                 L::GitBranchPlus,
                 t!("Lane folders"),
@@ -2923,7 +3001,7 @@ fn dev(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             Some(t!("The status line adds the lines of the selected text files, the play time of audio and video and the pixels of pictures; a click on it shows the breakdown by type. Read in the background, with a limit for big selections.")),
             sw("selection-details", p, s.selection_details, |s, v| s.selection_details = v),
         ),
-        dev_only(s, card(
+        dev_only(s, || card(
             p,
             L::FileText,
             t!("Copy as context: biggest file"),
@@ -2936,7 +3014,7 @@ fn dev(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 |s, v| s.context_max_file_kb = v,
             ),
         )),
-        dev_only(s, card(
+        dev_only(s, || card(
             p,
             L::FileText,
             t!("Copy as context: most text"),
@@ -2949,7 +3027,7 @@ fn dev(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 |s, v| s.context_max_total_kb = v,
             ),
         )),
-        dev_only(s, card(
+        dev_only(s, || card(
             p,
             L::FolderClock,
             t!("Checkpoints to keep"),
@@ -2962,7 +3040,7 @@ fn dev(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 |s, v| s.checkpoint_keep = v,
             ),
         )),
-        dev_only(s, card(
+        dev_only(s, || card(
             p,
             L::FolderClock,
             t!("Checkpoint size limit"),
@@ -3025,7 +3103,7 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     )];
     // QuickLook instead (asked on Discord): shown with leaf-look off too, as that is how it is meant to be used
     let ql = s.space_quicklook;
-    v.push(win_only(card(
+    v.push(win_only(|| card(
         p,
         L::ScanEye,
         t!("Space opens QuickLook"),
@@ -3039,38 +3117,40 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     if !enabled {
         return v;
     }
-    v.push(card(
-        p,
-        L::Monitor,
-        t!("Preview with Space outside leaf too (other file managers, the desktop)"),
-        Some(t!("Preview keeps running in the background and opens when you sign in (icon in the system tray), even while leaf is closed")),
-        switch("look-wide", p, l.look_system_wide, {
-            let on = l.look_system_wide;
-            move |_, cx| {
-                look_update(cx, |s| s.look_system_wide = !on);
-                if let Some(exe) = crate::look::ipc::exe() {
-                    if let Err(e) = leaf_sys::dialogs::set_start_with_windows_as("leaf-look", &exe, &["--background"], !on) {
-                        log::warn!("Preview start with Windows: {e}");
-                        settings::tell(format!("{}\n\n{e}", t!("Opening at sign-in could not be changed.")));
-                    }
-                }
-                crate::look::ipc::send(crate::look::ipc::Msg::Wake, true);
-            }
-        }),
-    ));
-    if l.look_system_wide && !l.look_ignore_quicklook && crate::look::system::quicklook_running() {
-        v.push(card(
+    v.extend(own_group(t!("Preview with Space outside leaf too (other file managers, the desktop)"), cx, |_| {
+        let mut wide = vec![card(
             p,
-            L::TriangleAlert,
-            t!("QuickLook is running"),
-            Some(t!("The system-wide shortcut was not started so that two apps don't listen for the same key")),
-            button("look-force", p, t!("Turn on anyway"), |window, cx| {
-                look_update(cx, |s| s.look_ignore_quicklook = true);
-                window.refresh();
+            L::Monitor,
+            t!("Preview with Space outside leaf too (other file managers, the desktop)"),
+            Some(t!("Preview keeps running in the background and opens when you sign in (icon in the system tray), even while leaf is closed")),
+            switch("look-wide", p, l.look_system_wide, {
+                let on = l.look_system_wide;
+                move |_, cx| {
+                    look_update(cx, |s| s.look_system_wide = !on);
+                    if let Some(exe) = crate::look::ipc::exe() {
+                        if let Err(e) = leaf_sys::dialogs::set_start_with_windows_as("leaf-look", &exe, &["--background"], !on) {
+                            log::warn!("Preview start with Windows: {e}");
+                            settings::tell(format!("{}\n\n{e}", t!("Opening at sign-in could not be changed.")));
+                        }
+                    }
+                    crate::look::ipc::send(crate::look::ipc::Msg::Wake, true);
+                }
             }),
-        ));
-    }
-    let _ = cx;
+        )];
+        if l.look_system_wide && !l.look_ignore_quicklook && crate::look::system::quicklook_running() {
+            wide.push(card(
+                p,
+                L::TriangleAlert,
+                t!("QuickLook is running"),
+                Some(t!("The system-wide shortcut was not started so that two apps don't listen for the same key")),
+                button("look-force", p, t!("Turn on anyway"), |window, cx| {
+                    look_update(cx, |s| s.look_ignore_quicklook = true);
+                    window.refresh();
+                }),
+            ));
+        }
+        wide
+    }));
     v.extend([
         section(p, t!("Window")),
         card(
@@ -3161,43 +3241,46 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         }),
     ));
     // which file types leaf-look previews
-    v.push(card(
-        p,
-        L::ListFilter,
-        t!("Files to preview"),
-        None,
-        ldropdown(
-            "look-ext-mode",
+    v.extend(own_group(t!("Files to preview"), cx, |_| {
+        let mode = card(
             p,
-            l.look_ext_allow_mode,
-            vec![(false, t!("All except those listed").to_string()), (true, t!("Only those listed").to_string())],
-            |s, v| s.look_ext_allow_mode = v,
-        ),
-    ));
-    let allow = l.look_ext_allow_mode;
-    let list = if allow { l.look_ext_allowlist.clone() } else { l.look_ext_blocklist.clone() };
-    let shown = if list.trim().is_empty() { "—".to_string() } else { list.clone() };
-    v.push(card(
-        p,
-        L::CircleSlash,
-        if allow { t!("Extensions to preview") } else { t!("Extensions not to preview") },
-        Some(&shown),
-        button("look-ext-edit", p, t!("Edit…"), move |window, cx| {
-            let ok = crate::prompt::Button::new(t!("Save"), crate::prompt::Kind::Primary, move |text, _, cx| {
-                let text = normalize_exts(&text.unwrap_or_default());
-                look_update(cx, |s| if allow { s.look_ext_allowlist = text } else { s.look_ext_blocklist = text });
-                Ok(())
-            });
-            crate::prompt::show(
-                if allow { t!("Extensions to preview") } else { t!("Extensions not to preview") },
-                Some(t!("Separate with semicolons, for example: .iso; .insv; .psd").to_string()),
-                Some((list.clone(), ".iso; .insv".to_string())),
-                vec![ok, crate::prompt::Button::cancel()],
-                window,
-                cx,
-            );
-        }),
-    ));
+            L::ListFilter,
+            t!("Files to preview"),
+            None,
+            ldropdown(
+                "look-ext-mode",
+                p,
+                l.look_ext_allow_mode,
+                vec![(false, t!("All except those listed").to_string()), (true, t!("Only those listed").to_string())],
+                |s, v| s.look_ext_allow_mode = v,
+            ),
+        );
+        let allow = l.look_ext_allow_mode;
+        let list = if allow { l.look_ext_allowlist.clone() } else { l.look_ext_blocklist.clone() };
+        let shown = if list.trim().is_empty() { "—".to_string() } else { list.clone() };
+        let listed = card(
+            p,
+            L::CircleSlash,
+            if allow { t!("Extensions to preview") } else { t!("Extensions not to preview") },
+            Some(&shown),
+            button("look-ext-edit", p, t!("Edit…"), move |window, cx| {
+                let ok = crate::prompt::Button::new(t!("Save"), crate::prompt::Kind::Primary, move |text, _, cx| {
+                    let text = normalize_exts(&text.unwrap_or_default());
+                    look_update(cx, |s| if allow { s.look_ext_allowlist = text } else { s.look_ext_blocklist = text });
+                    Ok(())
+                });
+                crate::prompt::show(
+                    if allow { t!("Extensions to preview") } else { t!("Extensions not to preview") },
+                    Some(t!("Separate with semicolons, for example: .iso; .insv; .psd").to_string()),
+                    Some((list.clone(), ".iso; .insv".to_string())),
+                    vec![ok, crate::prompt::Button::cancel()],
+                    window,
+                    cx,
+                );
+            }),
+        );
+        vec![mode, listed]
+    }));
     v
 }
 
@@ -3301,8 +3384,8 @@ pub(crate) fn default_fm_cli(arg: Option<&str>) -> i32 {
 
 /// A card that only means something on Windows (start with Windows, WSL, the default file manager, QuickLook): elsewhere it is an empty
 /// strip that cancels the page's gap, so nothing shows and nothing is left over.
-fn win_only(card: AnyElement) -> AnyElement {
-    if cfg!(windows) { card } else { div().h_0().mt(px(-8.)).into_any_element() }
+fn win_only(card: impl FnOnce() -> AnyElement) -> AnyElement {
+    if cfg!(windows) { card() } else { div().h_0().mt(px(-8.)).into_any_element() }
 }
 
 fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
@@ -3412,7 +3495,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
             Some(t!("Copying, moving to another drive and permanent deletion use our own parallel engine. When off, the system's engine does everything.")),
             sw("fast-ops", p, s.fast_file_ops, |s, v| s.fast_file_ops = v),
         ),
-        win_only(card(
+        win_only(|| card(
             p,
             L::SquareTerminal,
             t!("Leave no download mark when copying into WSL"),
@@ -3507,13 +3590,13 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
             Some(t!("A download into the download folder is put in a subfolder by its file type (Videos, Music, ...). \"Download here\" into a folder you choose is never sorted.")),
             sw("download-sort", p, s.download_sort, |s, v| s.download_sort = v),
         ),
-        download_categories_card(p, s),
-        download_servers_card(p, s),
-        gated(p, s, crate::modules::Module::Downloads, download_proxy_card(p, s)),
-        gated(p, s, crate::modules::Module::Downloads, download_schedule_card(p, s)),
-        gated(p, s, crate::modules::Module::VideoDl, crate::videodl::settings_card(p, s)),
-        gated(p, s, crate::modules::Module::Usenet, crate::usenet::servers_card(p, s)),
-        gated(p, s, crate::modules::Module::Torrent, crate::torrent::settings_card(p, s)),
+        own_card(t!("Categories"), download_categories_card(p, s)),
+        own_card(t!("Connections to one server"), download_servers_card(p, s)),
+        gated(p, s, crate::modules::Module::Downloads, || own_card(t!("Proxy for downloads"), download_proxy_card(p, s))),
+        gated(p, s, crate::modules::Module::Downloads, || own_card(t!("Run the download queue at set times"), download_schedule_card(p, s))),
+        gated(p, s, crate::modules::Module::VideoDl, || own_card(t!("Videos from websites"), crate::videodl::settings_card(p, s))),
+        gated(p, s, crate::modules::Module::Usenet, || own_card(t!("Usenet servers"), crate::usenet::servers_card(p, s))),
+        gated(p, s, crate::modules::Module::Torrent, || own_card(t!("Torrents"), crate::torrent::settings_card(p, s))),
         card(
             p,
             L::Globe,
@@ -3570,7 +3653,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
             Some(t!("A small readout in the corner of the window: the time the folder took to open, the last frame and the memory leaf holds. Also a command in the palette.")),
             sw("speed-hud", p, s.speed_hud, |s, v| s.speed_hud = v),
         ),
-        shell(p)
+        own_card(t!("Rendering mode"), shell(p)
             .child(card_body(
                 p,
                 L::Activity,
@@ -3585,7 +3668,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
                 )),
             ))
             .child(div().pl(px(56.)).pr_4().pb_3().text_xs().text_color(p.text_tertiary).child(live))
-            .into_any_element(),
+            .into_any_element()),
         section(p, t!("Experimental")),
         card(
             p,
@@ -3828,7 +3911,7 @@ fn about_base(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         ),
         install_card(p),
         update_card(p, &s),
-        update_options_card(p, &s),
+        own_card(t!("Check for leaf updates"), update_options_card(p, &s)),
         section(p, t!("Project")),
         link_row(p, "gh-repo", L::Code, t!("Source code"), Some("github.com/nomfpv/leaf-filemanager"), |_, _| open_url(REPO_URL)),
         link_row(p, "gh-issue", L::MessageSquare, t!("Report a bug or suggest something"), None, |_, _| open_url(ISSUES_URL)),
