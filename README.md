@@ -21,7 +21,7 @@
 <details>
 <summary><b>Browsing</b></summary>
 
-- Tabs, several windows, and panes split side by side or top and bottom
+- Tabs, several windows (they come back after a restart), and panes split side by side or top and bottom
 - Five views: details, grid, columns, cards and a compact list
 - A preview pane, and a full viewer on `Space` for pictures, video, PDF, text and code, Markdown, CSV, archives, fonts,
   e-mail and documents; camera RAW files are developed in the background
@@ -92,8 +92,8 @@
 <summary><b>Making it yours</b></summary>
 
 - Three themes, each dark and light: **Canopy** (frosted glass), **Stem** (calm and solid) and **Index** (dense, ruled rows)
-- Accent colours per theme, and a choice of window backdrops. **HyperGlass** (experimental) frosts and bends whatever is
-  behind the window; it is the backdrop in the pictures on this page.
+- Accent colours per theme, and a choice of window backdrops. **HyperGlass** (experimental, Windows only) frosts and bends whatever is
+  behind the window.
 - [Your own theme](docs/themes.md) is one TOML file; [icon packs](docs/icon-packs.md) replace the file and folder icons
 - A Home page of widgets you can add, remove, resize and reorder
 - An [extension seam](docs/extensions.md) for add-ons that live in their own crate
@@ -120,6 +120,7 @@ Every action has a name, and the command palette finds it from a few letters. Al
 | Two panes | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> |
 | Copy / move to the other pane | <kbd>Shift</kbd>+<kbd>F5</kbd> / <kbd>Shift</kbd>+<kbd>F6</kbd> |
 | Preview pane / viewer | <kbd>Alt</kbd>+<kbd>P</kbd> / <kbd>Space</kbd> |
+| Select up to the first / last item | <kbd>Shift</kbd>+<kbd>Home</kbd> / <kbd>Shift</kbd>+<kbd>End</kbd> |
 | Address bar | <kbd>Ctrl</kbd>+<kbd>L</kbd> |
 | Past folders | <kbd>Ctrl</kbd>+<kbd>P</kbd> |
 | Terminal here | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>`</kbd> |
@@ -130,7 +131,7 @@ Every action has a name, and the command palette finds it from a few letters. Al
 
 | | |
 |---|---|
-| **your files** | deletes go to the Trash, on servers too. copy, move, rename and delete can be undone |
+| **your files** | deletes go to the Trash, on servers too. copy, move, rename and delete can be undone, a cut-off copy can be resumed |
 | **before it acts** | tools that change files show what they would do first |
 | **your connection** | no update checks unless you turn them on and give an address. it ships with none |
 
@@ -139,8 +140,18 @@ Every action has a name, and the command palette finds it from a few letters. Al
 leaf is young and moves fast.
 
 - **Windows 11** is the main platform and works today.
-- **Linux (KDE)** is in progress; the aim is the same features on both.
-- There are **no ready-made downloads yet**, so for now you build it yourself (below).
+- **Linux (KDE)** works too, tested on an Arch-based system. A few things exist on Windows only so far, and leaf does not
+  offer what cannot work on your system.
+
+| **0.10.0** | [latest release](https://github.com/nomfpv/leaf-filemanager/releases/latest) |
+|---|---|
+| **Windows 11** | [`leaf-win-Setup.exe`](https://github.com/nomfpv/leaf-filemanager/releases/latest/download/leaf-win-Setup.exe), or the `windows-x64.zip` to run it without installing |
+| **Arch, CachyOS** | the `.pkg.tar.zst`, then `sudo pacman -U <file>` |
+| **other Linux** | the `linux-x86_64.tar.gz`, then start `usr/bin/leaf` |
+
+The Windows files are not signed, so SmartScreen warns the first time (More info, Run anyway).
+
+Or build it yourself:
 
 ```
 git clone https://github.com/nomfpv/leaf-filemanager
