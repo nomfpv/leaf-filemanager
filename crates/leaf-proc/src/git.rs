@@ -453,8 +453,8 @@ fn points_into(command: &str, top: &Path) -> bool {
         if RUNNERS.contains(&name.strip_suffix(".exe").unwrap_or(&name)) || (i == 0 && path.starts_with('%')) {
             return true;
         }
-        // (a quoted script, as in `-c "..."`)
-        if path.contains(char::is_whitespace) && !Path::new(path).is_absolute() {
+        // (a quoted script, as in `-c "..."`; `/c/Program Files/...` is a whole path for git's own shell on Windows too)
+        if path.contains(char::is_whitespace) && !slashed.starts_with('/') && !Path::new(path).is_absolute() {
             return points_into(path, top);
         }
         if path.is_empty() || path.starts_with(['-', '~']) || path == "%f" {
@@ -557,7 +557,7 @@ mod tests {
         for c in ["./x.sh", "tools/strip %f", ".git/x", "sh x", "python filter", "/usr/bin/python3 -m x", "mytool strip", "mytool filter.py", "%f", "$PWD/x", "x && ./y", &below] {
             assert!(inside(c), "{c}");
         }
-        for c in ["git-lfs filter-process", "git-lfs smudge -- %f", "git-crypt clean", "tr a-z A-Z", "\"/usr/lib/my tools/git-crypt\" smudge"] {
+        for c in ["git-lfs filter-process", "git-lfs smudge -- %f", "git-crypt clean", "tr a-z A-Z", "\"/usr/lib/my tools/git-crypt\" smudge", "\"/c/Program Files/Git LFS/git-lfs.exe\" smudge -- %f"] {
             assert!(!inside(c), "{c}");
         }
         let _ = std::fs::remove_dir_all(&top);
