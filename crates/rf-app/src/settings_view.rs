@@ -169,6 +169,18 @@ fn in_window(window: &Window, cx: &mut App) {
     ui(cx).at = Some(window.window_handle().window_id());
 }
 
+/// A window closed: drop its Settings state (page, expanders, search box).
+pub fn window_closed(id: WindowId, cx: &mut App) {
+    if !cx.has_global::<Ui>() {
+        return;
+    }
+    let u = cx.global_mut::<Ui>();
+    u.places.remove(&Some(id));
+    if u.at == Some(id) {
+        u.at = None;
+    }
+}
+
 /// A setting found while every page is built for the search: its texts and where it is.
 #[derive(Debug, Clone, PartialEq)]
 struct Found {
