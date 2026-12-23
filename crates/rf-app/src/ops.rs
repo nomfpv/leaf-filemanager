@@ -934,6 +934,11 @@ impl FolderView {
             None => e.name.to_string(),
         };
         let sel_end = if e.is_dir() { name.len() } else { e.stem_len().min(name.len()) };
+        self.open_name_box(ei, name, sel_end, window, cx);
+    }
+
+    /// The name box on the row of `ei`, holding `name` with its first `sel_end` bytes selected.
+    fn open_name_box(&mut self, ei: u32, name: String, sel_end: usize, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::PressEnter { .. } | InputEvent::Blur => this.commit_rename(window, cx),
@@ -945,6 +950,19 @@ impl FolderView {
         });
         self.set_renaming(Some((ei, input)), Some(sub));
         cx.notify();
+    }
+
+    /// The name asked for is taken: the box of `old` in `dir` comes back with what was typed, for one character to be changed
+    /// instead of all of it again. Nothing when the list no longer shows that item or another box is open.
+    fn reopen_name_box(&mut self, dir: &std::path::Path, old: &str, typed: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.renaming.is_some() {
+            return;
+        }
+        let Some(ei) = (0..self.entries.len() as u32).find(|&i| *self.entry(i).name == *old && self.parent_of(i) == Some(dir)) else { return };
+        // (the extension stays outside the selection)
+        let end = std::path::Path::new(&typed).file_stem().map(|s| s.len()).filter(|_| !self.entry(ei).is_dir()).unwrap_or(typed.len());
+        let end = if typed.is_char_boundary(end.min(typed.len())) { end.min(typed.len()) } else { typed.len() };
+        self.open_name_box(ei, typed, end, window, cx);
     }
 
     pub fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -971,8 +989,13 @@ impl FolderView {
     }
 
     pub fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // (the box lost the keyboard to a dialog, which gives it back: it stays as it is)
+        if self.renaming.is_some() && crate::prompt::current(window, cx).is_some() {
+            return;
+        }
         let Some((ei, input)) = self.renaming.take() else { return };
         let typed = input.read(cx).value().trim().to_string();
+        let as_typed = typed.clone();
         let new_name = match self.hidden_extension(ei, cx) {
             Some(ext) if !typed.is_empty() => format!("{typed}{ext}"),
             _ => typed,
@@ -1057,8 +1080,14 @@ impl FolderView {
                         .await;
                     if clash {
                         let msg = format!("{}\n\n{}", n2, crate::t!("An item with this name already exists. Try another name."));
-                        let _ = handle.update(cx, |_, window, cx| crate::prompt::notice(crate::t!("Rename"), msg, window, cx));
-                        let _ = this.update(cx, |v, cx| v.rename_failed(cx));
+                        let _ = handle.update(cx, |_, window, cx| {
+                            // the box first: the notice gives the keyboard back to where it found it
+                            let _ = this.update(cx, |v, cx| {
+                                v.rename_failed(cx);
+                                v.reopen_name_box(&dir, &old, as_typed, window, cx);
+                            });
+                            crate::prompt::notice(crate::t!("Rename"), msg, window, cx)
+                        });
                         return;
                     }
                     let (tx, rx) = oneshot::channel::<anyhow::Result<bool>>();

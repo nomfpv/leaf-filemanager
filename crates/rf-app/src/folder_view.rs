@@ -304,6 +304,17 @@ const PERMS_COL_W: f32 = 170.;
 /// How long the status bar says what was just done.
 const NOTE_FOR: std::time::Duration = std::time::Duration::from_secs(8);
 
+/// Whether the name filter or the type bar, and nothing else, keeps `e` out of the list.
+fn hidden_by_filter(filter: &rf_core::entry::Filter, e: &Entry) -> bool {
+    if filter.accepts(e) {
+        return false;
+    }
+    let mut without = filter.clone();
+    without.query.clear();
+    without.kind = None;
+    without.accepts(e)
+}
+
 /// The Name column's index for the column drag (the other columns are 0..11, see `col_widths`).
 const NAME_COL: usize = 11;
 
@@ -2683,7 +2694,21 @@ impl FolderView {
                 }
             } else if self.rename_after_load {
                 // not there yet (watcher lag) — keep waiting for the next refresh
+                let hidden = self.entries.iter().any(|e| *e.name == *name && hidden_by_filter(&self.filter, e));
                 self.reselect = Some(name);
+                // a new item that the name filter or the type bar leaves out: they go, so that it is seen and can be named
+                if hidden {
+                    self.filter.query.clear();
+                    self.filter.kind = None;
+                    self.kind_at = None;
+                    self.rebuild_visible(cx);
+                    cx.notify();
+                    // (a long list is filtered off this thread, which asks again when it has)
+                    if !self.jobs.busy() {
+                        self.apply_reselect(cx);
+                    }
+                    return;
+                }
             }
         }
         // in the columns layout a folder is entered on its first item, as in yazi (issue 51: "When entering a folder, you first have
@@ -8343,5 +8368,25 @@ fn fresh_step(age_ms: i64) -> Option<f32> {
         a if a < 5 * MIN => Some(0.7),
         a if a < 15 * MIN / 2 => Some(0.45),
         _ => Some(0.22),
+    }
+}
+
+#[cfg(test)]
+mod hidden_by_filter_tests {
+    use super::hidden_by_filter;
+    use rf_core::{Entry, EntryKind};
+
+    #[test]
+    fn only_what_the_filter_hides() {
+        let new = Entry::new("New folder", EntryKind::Dir, 0, 0, 0, 0x10);
+        let mut f = rf_core::entry::Filter::default();
+        assert!(!hidden_by_filter(&f, &new));
+        f.query = "report".into();
+        assert!(hidden_by_filter(&f, &new));
+        f.query = "new".into();
+        assert!(!hidden_by_filter(&f, &new), "it matches");
+        // (hidden for another reason too: clearing the filter would not show it)
+        f.query = "report".into();
+        assert!(!hidden_by_filter(&f, &Entry::new("New folder", EntryKind::Dir, 0, 0, 0, 0x12)));
     }
 }
