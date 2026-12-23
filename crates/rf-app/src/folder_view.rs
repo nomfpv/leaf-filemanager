@@ -8017,6 +8017,7 @@ fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palet
     }
     let (color, border) = (p.selection, p.accent);
     let hover_target = target.clone();
+    let row = if is_dir { server_drop_folder(row, target.clone(), p) } else { row };
     row.drag_over::<ExternalPaths>(move |s, paths, _, _| {
         if valid_item_drop(paths.paths(), &hover_target, is_dir) { s.bg(color).border_1().border_color(border) } else { s }
     })
@@ -8043,6 +8044,14 @@ fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palet
             crate::ops::drop_on_program(target.clone(), paths.paths().to_vec(), window, cx);
         }
     })
+}
+
+/// A local folder row takes items dragged from a server too: downloaded into that folder (without this the drop went through
+/// to the list and landed in the folder shown).
+fn server_drop_folder(row: Stateful<Div>, target: PathBuf, p: &Palette) -> Stateful<Div> {
+    let (color, border) = (p.selection, p.accent);
+    row.drag_over::<crate::remote::RemoteDrag>(move |s, _, _, _| s.bg(color).border_1().border_color(border))
+        .on_drop(move |d: &crate::remote::RemoteDrag, _, cx| crate::remote::download(cx, d.0.clone(), target.clone(), None))
 }
 
 fn valid_item_drop(sources: &[PathBuf], target: &std::path::Path, is_dir: bool) -> bool {
