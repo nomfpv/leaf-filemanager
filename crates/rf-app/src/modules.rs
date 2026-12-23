@@ -352,6 +352,7 @@ pub fn of_command(id: &str) -> Option<Module> {
     Some(match id {
         "BookmarkRemoteFolder" | "FollowRemoteFile" | "MapNetworkDrive" | "DisconnectNetworkDrive" => Module::Servers,
         "SyncJobs" | "SyncWith" => Module::Sync,
+        "ShowServers" | "ConnectServer" => Module::Servers,
         "ShareFolder" | "JoinSharedFolder" | "SharedFolders" | "SendToDevice" => Module::Shares,
         "DownloadHere" | "DownloadMany" | "ShowDownloadList" => Module::Downloads,
         "DownloadNzb" | "UsenetPauseAll" => Module::Usenet,
@@ -404,6 +405,7 @@ pub fn of_location(loc: &rf_core::history::Location) -> Option<Module> {
     use rf_core::history::Location as Lo;
     match loc {
         Lo::SyncJobs => Some(Module::Sync),
+        Lo::Servers => Some(Module::Servers),
         Lo::Agents => Some(Module::Agents),
         Lo::DiskUsage(_) => Some(Module::DiskUsage),
         Lo::Changes(_) | Lo::BuildJunk(_) | Lo::Brain(_) => Some(Module::Dev),

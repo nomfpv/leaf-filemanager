@@ -109,16 +109,21 @@ impl Workspace {
         );
         if !command_possible {
             // the way it always was: go to the place (a file is opened)
-            self.go_place(loc, tab, window, cx);
+            if from_completion {
+                self.go_place(loc, tab, window, cx);
+            } else {
+                self.go_or_connect(text, loc, open_dir, tab, window, cx);
+            }
             self.focus_active(window, cx);
             cx.notify();
             return;
         }
+        let typed_text = text.clone();
         let work = cx.background_spawn(async move { resolve_and_run(&text, &typed, open_dir.as_deref()) });
         self.focus_active(window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let outcome = work.await;
-            let _ = this.update_in(cx, |ws, window, cx| ws.finish_address_text(outcome, tab, loc, window, cx));
+            let _ = this.update_in(cx, |ws, window, cx| ws.finish_address_text(outcome, typed_text, tab, loc, window, cx));
         })
         .detach();
         cx.notify();
@@ -163,11 +168,57 @@ impl Workspace {
         }
     }
 
-    fn finish_address_text(&mut self, outcome: Outcome, tab: Entity<FolderView>, typed: Location, window: &mut Window, cx: &mut Context<Self>) {
+    /// A bare IP address or a single name that is no folder, and `\\host` or `smb://host` where no shared folders answer:
+    /// when the machine of that name offers another way, the connect box shows it instead of an error. Anything else, and a
+    /// machine that offers nothing, goes where it always went. The network is asked only here, after Enter.
+    fn go_or_connect(&mut self, text: String, loc: Location, open_dir: Option<PathBuf>, tab: Entity<FolderView>, window: &mut Window, cx: &mut Context<Self>) {
+        let smb = match &loc {
+            Location::Path(_) => crate::server_error::server_of(&loc),
+            Location::Remote(v) if v.scheme() == "smb" => Some(v.clone()),
+            _ => None,
+        }
+        .map(|v| v.host().to_string())
+        .filter(|h| !h.is_empty());
+        let shares = smb.is_some();
+        let Some(host) = smb.or_else(|| leaf_remote::detect::host_candidate(&text).map(|t| t.host)) else {
+            return self.go_place(loc, tab, window, cx);
+        };
+        let way = crate::hosts_ui::way_to(&host, false, cx);
+        // a file or folder of this name in the open folder is what was meant
+        let inside = match &loc {
+            Location::Path(p) if !shares => open_dir.map(|d| d.join(p)),
+            _ => None,
+        };
+        let work = cx.background_spawn(async move {
+            if inside.is_some_and(|p| path_exists_in_time(&p, Instant::now())) {
+                return false;
+            }
+            // (shared folders answer: no wait for the other ports)
+            if shares && way == crate::hosts_ui::Way::Direct && leaf_remote::detect::answers(&host, 445, leaf_remote::detect::LIMIT) {
+                return false;
+            }
+            let offers = way.offers(&host, &|| false);
+            !offers.is_empty() && !(shares && offers.iter().any(|o| o.scheme == "smb"))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let choose = work.await;
+            let _ = this.update_in(cx, |ws, window, cx| {
+                if choose {
+                    crate::connect_box::open(&text, window, cx);
+                } else {
+                    ws.go_place(loc, tab, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn finish_address_text(&mut self, outcome: Outcome, text: String, tab: Entity<FolderView>, typed: Location, window: &mut Window, cx: &mut Context<Self>) {
         let go = |ws: &mut Self, loc: Location, window: &mut Window, cx: &mut Context<Self>| ws.go_place(loc, tab.clone(), window, cx);
         match outcome {
             Outcome::Go(p) => go(self, Location::Path(p), window, cx),
-            Outcome::Neither => go(self, typed, window, cx),
+            // (the look at the disk has been made: neither a folder nor a program)
+            Outcome::Neither => self.go_or_connect(text, typed, None, tab.clone(), window, cx),
             Outcome::Started => {}
             Outcome::Failed(why) => {
                 use crate::prompt::{Button, Kind};

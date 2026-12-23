@@ -1,5 +1,5 @@
 //! Saved hosts in the app (W1b): the list from `hosts.toml` in the config folder, shared by the Settings page "Hosts", the
-//! sidebar section and the Home widget (both only while there are hosts). Opening a host goes to its address as a remote place
+//! sidebar section, the Servers page and the Home widget (only while there are hosts). Opening a host goes to its address as a remote place
 //! (SFTP, FTP and FTPS through `leaf-remote`); a scheme with no backend yet says that connecting is not built yet.
 //!
 //! The file never holds a password or another secret (see `rf_core::hosts`).
@@ -10,7 +10,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rf_core::Location;
 use rf_core::hosts::{FileAccess, Host, HostKind, Hosts};
-use std::rc::Rc;
 use rf_core::vpath::VPath;
 
 use crate::settings_view::{button, card, card_body_with, section, shell};
@@ -230,97 +229,119 @@ pub fn subtitle(h: &Host) -> String {
     s
 }
 
-const EXAMPLE: &str = "name = sftp://user@example.com:22/folder key=~/.ssh/id_ed25519 jump=bastion";
-const FTP_EXAMPLE: &str = "nas = ftps://user@nas.local/share";
-/// (a WebDAV server: `davs://` is https, `dav://` is not encrypted)
-const DAV_EXAMPLE: &str = "cloud = davs://user@example.com/remote.php/dav/files/user";
-/// (a Windows share: `smb://server` lists its shares; the password is asked when the share wants one)
-const SMB_EXAMPLE: &str = "files = smb://nas.local/photos";
-
-/// The add / edit dialog: one line (`Host::to_line`). `old`: the name of the host being edited.
+/// "Add a server" (`None`) and "Edit server": the connect box.
 pub fn edit_dialog(old: Option<Host>, window: &mut Window, cx: &mut App) {
-    use crate::prompt::{Button, Kind};
-    let initial = old.as_ref().map(Host::to_line).unwrap_or_default();
-    let old_kind = old.as_ref().map(|h| h.kind);
-    let old_access = old.as_ref().map(|h| h.access).unwrap_or_default();
-    let vpn = Rc::new(std::cell::Cell::new(old.as_ref().is_some_and(|h| h.vpn)));
-    let vpn_on = vpn.clone();
-    let old_name = old.map(|h| h.name);
-    let title = if old_name.is_some() { t!("Edit host") } else { t!("Add a host") };
-    let message = format!(
-        "{}\n{EXAMPLE}\n{FTP_EXAMPLE}\n{DAV_EXAMPLE}\n{SMB_EXAMPLE}\n{}\n{}",
-        t!("One line: a name, =, the address, and if needed the key file and a jump host."),
-        t!("Passwords are never saved in this list."),
-        t!("ftp:// and dav:// are not encrypted (the password crosses the network as it is); use ftps:// and davs:// where the server has it.")
-    );
-    // the kind of machine: "Guess" (from the name and port when it is saved), else one of the kinds; an edited host starts on its own
-    let selected = Rc::new(std::cell::Cell::new(old_kind.map_or(0, |k| 1 + HostKind::ALL.iter().position(|x| *x == k).unwrap_or(0))));
-    let kind_choice = crate::prompt::Choice {
-        label: t!("Kind").into(),
-        options: std::iter::once(SharedString::from(t!("Guess"))).chain(HostKind::ALL.iter().map(|k| SharedString::from(crate::i18n::td(k.label())))).collect(),
-        selected: selected.clone(),
-    };
-    // "File access" of an SFTP host (H1): SFTP with shell commands when the server has none, or always one of the two
-    let access = Rc::new(std::cell::Cell::new(FileAccess::ALL.iter().position(|a| *a == old_access).unwrap_or(0)));
-    let access_choice = crate::prompt::Choice {
-        label: t!("File access").into(),
-        options: FileAccess::ALL.iter().map(|a| SharedString::from(crate::i18n::td(a.label()))).collect(),
-        selected: access.clone(),
-    };
-    // "Through VPN": its connections go through leaf's VPN (Settings > VPN); never for an address on the local network
-    let vpn_check = crate::prompt::Check {
-        label: t!("Through VPN").into(),
-        note: t!("SFTP, FTP and FTPS hosts; Settings > VPN").into(),
-        on: vpn,
-        enabled: true,
-    };
-    crate::prompt::show_with_checks(
-        title,
-        Some(message),
-        Some((initial, t!("name = sftp://user@host/folder").to_string())),
-        vec![kind_choice, access_choice],
-        vec![vpn_check],
-        vec![
-            Button::new(t!("Save"), Kind::Primary, move |text, _, cx| {
-                let mut h = Host::from_line(text.as_deref().unwrap_or_default()).map_err(|e| crate::i18n::td(&e))?;
-                h.vpn = vpn_on.get();
-                h.access = FileAccess::ALL.get(access.get()).copied().unwrap_or_default();
-                if h.access != FileAccess::Auto && !h.scheme.eq_ignore_ascii_case("sftp") {
-                    return Err(t!("File access applies to SFTP hosts only. Set it to Automatic for this host.").to_string());
-                }
-                // (only these connections are made by leaf itself and can go through its VPN; a docker, smb, nfs or rclone host
-                // would go direct with the tick on)
-                if h.vpn && !matches!(h.scheme.to_ascii_lowercase().as_str(), "sftp" | "ftp" | "ftps") {
-                    return Err(t!("Through VPN works for SFTP, FTP and FTPS hosts only. Untick it for this host.").to_string());
-                }
-                h.kind = match selected.get() {
-                    0 => HostKind::guess(&h),
-                    i => HostKind::ALL.get(i - 1).copied().unwrap_or_default(),
-                };
-                let taken = all(cx).iter().any(|o| o.name.eq_ignore_ascii_case(&h.name) && old_name.as_deref().is_none_or(|n| !n.eq_ignore_ascii_case(&o.name)));
-                if taken {
-                    return Err(t!("Another host has this name").to_string());
-                }
-                let old_name = old_name.clone();
-                change(cx, move |hs| match old_name.and_then(|n| hs.hosts.iter().position(|o| o.name == n)) {
-                    Some(i) => {
-                        let mut h = h;
-                        h.bookmarks = std::mem::take(&mut hs.hosts[i].bookmarks); // (the line has no bookmarks)
-                        h.unfolded = hs.hosts[i].unfolded;
-                        h.icon = hs.hosts[i].icon.take();
-                        h.group = hs.hosts[i].group.take();
-                        h.looks = std::mem::take(&mut hs.hosts[i].looks);
-                        hs.hosts[i] = h;
-                    }
-                    None => hs.hosts.push(h),
-                });
-                Ok(())
-            }),
-            Button::cancel(),
-        ],
-        window,
+    match old {
+        Some(h) => crate::connect_box::edit(h, false, window, cx),
+        None => crate::connect_box::open("", window, cx),
+    }
+}
+
+/// Saves the list on a worker and runs `then` once it is on disk: a connection reads the key file, jump host, file access and
+/// VPN of its server from the file.
+fn change_then(cx: &mut App, f: impl FnOnce(&mut Hosts), then: impl FnOnce(&mut App) + 'static) {
+    all(cx);
+    let store = cx.global_mut::<Store>();
+    f(&mut store.0);
+    let hosts = store.0.clone();
+    cx.refresh_windows();
+    let save = cx.background_executor().spawn(async move {
+        let Some(dir) = crate::settings::app_dir() else { return };
+        if let Err(e) = hosts.save(&dir) {
+            log::warn!("hosts: could not save {}: {e}", dir.join(rf_core::hosts::FILE_NAME).display());
+        }
+    });
+    cx.spawn(async move |cx| {
+        save.await;
+        cx.update(then);
+    })
+    .detach();
+}
+
+/// Adds the host, or replaces the one named `old` (keeping what the connect box has no field for).
+pub fn save_host(old: Option<String>, h: Host, cx: &mut App, then: impl FnOnce(&mut App) + 'static) -> Result<(), String> {
+    let taken = all(cx).iter().any(|o| o.name.eq_ignore_ascii_case(&h.name) && old.as_deref().is_none_or(|n| !n.eq_ignore_ascii_case(&o.name)));
+    if taken {
+        return Err(t!("Another server has this name").to_string());
+    }
+    change_then(
         cx,
+        move |hs| match old.and_then(|n| hs.hosts.iter().position(|o| o.name == n)) {
+            Some(i) => {
+                let mut h = h;
+                h.bookmarks = std::mem::take(&mut hs.hosts[i].bookmarks);
+                h.unfolded = hs.hosts[i].unfolded;
+                h.icon = hs.hosts[i].icon.take();
+                h.group = hs.hosts[i].group.take();
+                h.looks = std::mem::take(&mut hs.hosts[i].looks);
+                hs.hosts[i] = h;
+            }
+            None => hs.hosts.push(h),
+        },
+        then,
     );
+    Ok(())
+}
+
+/// "Use shell access": the SFTP server of `v` is reached through shell commands from now on. A server that is not in the list
+/// is added to it, for the setting to be kept.
+pub fn use_shell_access(v: &VPath, cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
+    let hosts = all(cx);
+    let at = rf_core::hosts::nearest(&hosts, v).map(|i| hosts[i].name.clone());
+    let new = at.is_none().then(|| {
+        let mut name = v.host().to_string();
+        while hosts.iter().any(|h| h.name.eq_ignore_ascii_case(&name)) {
+            name.push_str(" (shell)");
+        }
+        let mut h = Host::new(&name, v.host());
+        h.port = v.port();
+        h.user = v.user().map(str::to_string);
+        h.kind = HostKind::guess(&h);
+        h.access = FileAccess::Shell;
+        h
+    });
+    change_then(
+        cx,
+        move |hs| match new {
+            Some(h) => hs.hosts.push(h),
+            None => {
+                if let Some(h) = hs.hosts.iter_mut().find(|h| Some(&h.name) == at.as_ref()) {
+                    h.access = FileAccess::Shell;
+                }
+            }
+        },
+        then,
+    );
+}
+
+/// How a machine may be asked what it speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    Direct,
+    Tunnel,
+    /// Set to go through leaf's VPN, which is off: not asked at all.
+    Wait,
+}
+
+impl Way {
+    pub fn offers(self, host: &str, cancelled: &dyn Fn() -> bool) -> Vec<leaf_remote::detect::Offer> {
+        match self {
+            Way::Direct => leaf_remote::detect::offers(host, cancelled),
+            Way::Tunnel => leaf_remote::detect::offers_through_vpn(host, cancelled),
+            Way::Wait => Vec::new(),
+        }
+    }
+}
+
+/// The way to `host`: through the VPN when a saved server of this name is set to it, or `vpn`.
+pub fn way_to(host: &str, vpn: bool, cx: &mut App) -> Way {
+    let mut h = Host::new("", host);
+    h.vpn = vpn || all(cx).iter().any(|o| o.vpn && o.host.eq_ignore_ascii_case(host));
+    match probe_way(&h, leaf_vpn::tunnel().is_some()) {
+        ProbeWay::Direct => Way::Direct,
+        ProbeWay::Tunnel => Way::Tunnel,
+        ProbeWay::None => Way::Wait,
+    }
 }
 
 /// "Import from OpenSSH config": the hosts of `~/.ssh/config` that are not in the list yet; says what was added and left out.
@@ -347,7 +368,8 @@ fn import(window: &mut Window, cx: &mut App) {
 pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     let hosts = all(cx);
     let mut v = vec![
-        card(p, L::Plus, t!("Add a host"), Some(t!("A server you reach over SFTP, FTPS, FTP or WebDAV: its address, user, port, start folder, key file and jump host. No passwords are kept here.")), h_flex().gap_2().items_center().child(crate::guide_page::help_button(p, "hosts-help", "server")).child(button("hosts-add", p, t!("Add"), |w, cx| edit_dialog(None, w, cx))).into_any_element()),
+        card(p, L::Server, t!("Servers page"), Some(t!("All your servers, those found on the network, and their bookmarks.")), button("hosts-page", p, t!("Open"), |w, cx| w.dispatch_action(Box::new(crate::actions::ShowServers), cx))),
+        card(p, L::Plus, t!("Connect to a server"), Some(t!("Type a name or an IP address: leaf finds out how the machine can be reached. No passwords are kept in the list.")), h_flex().gap_2().items_center().child(crate::guide_page::help_button(p, "hosts-help", "server")).child(button("hosts-add", p, t!("Connect"), |w, cx| edit_dialog(None, w, cx))).into_any_element()),
         card(
             p,
             L::Download,
@@ -534,6 +556,8 @@ struct Probe {
     waits_vpn: bool,
     /// The open connection reaches the files through shell commands (no SFTP there); `Some(false)`: names only from `ls`.
     shell: Option<bool>,
+    /// A connection of leaf's is open now.
+    connected: bool,
     /// When the host last answered (unix ms) in this run of leaf: shown on a tile that is offline now.
     seen_ms: Option<i64>,
 }
@@ -593,11 +617,12 @@ fn probe_host(h: &Host, seen_before: Option<i64>) -> Probe {
     // (never connects and runs nothing on the host: it looks at the connection that is open)
     let shell = VPath::parse(&h.address()).ok().and_then(|v| leaf_remote::shell_access(&v));
     let seen_ms = if online { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_millis() as i64) } else { seen_before };
-    Probe { online: Some(online), ping_ms, free, at: Some(std::time::Instant::now()), running: false, waits_vpn: false, shell, seen_ms }
+    let connected = VPath::parse(&h.address()).ok().is_some_and(|v| leaf_remote::is_connected(&v));
+    Probe { online: Some(online), ping_ms, free, at: Some(std::time::Instant::now()), running: false, waits_vpn: false, shell, connected, seen_ms }
 }
 
 /// Starts the probes of the hosts whose answer is old (the page is redrawn when one comes back).
-fn refresh_probes(hosts: &[Host], cx: &mut Context<crate::folder_view::FolderView>) {
+pub(crate) fn refresh_probes<T: 'static>(hosts: &[Host], cx: &mut Context<T>) {
     if !cx.has_global::<Probes>() {
         cx.set_global(Probes::default());
     }
@@ -631,6 +656,40 @@ fn refresh_probes(hosts: &[Host], cx: &mut Context<crate::folder_view::FolderVie
     }
 }
 
+/// What a card says about a server: its dot, one line, and a note for a server reached without SFTP.
+pub(crate) struct State {
+    pub dot: Hsla,
+    pub text: String,
+    pub shell_note: Option<&'static str>,
+}
+
+pub(crate) fn state_of(h: &Host, p: &Palette, cx: &mut App) -> State {
+    let probe = cx.default_global::<Probes>().0.get(&h.name).cloned().unwrap_or_default();
+    let (dot, state) = match (probe.online, probe.ping_ms) {
+        _ if !probed(h) => (p.text_tertiary, t!("Opens when used").to_string()),
+        _ if probe.waits_vpn => (p.text_tertiary, t!("Waits for the VPN").to_string()),
+        (Some(true), _) if probe.connected => (p.success, t!("Connected").to_string()),
+        (Some(true), Some(ms)) => (p.success, format!("{} \u{b7} {ms} ms", t!("Online"))),
+        (Some(true), None) => (p.success, t!("Online").to_string()),
+        (Some(false), _) => match probe.seen_ms {
+            Some(ms) => (p.danger, format!("{} \u{b7} {} {}", t!("Not reachable"), t!("last seen"), crate::agents::ago(ms))),
+            None => (p.danger, t!("Not reachable").to_string()),
+        },
+        (None, _) => (p.text_tertiary, t!("Checking...").to_string()),
+    };
+    let text = match probe.free {
+        Some(f) => format!("{state} \u{b7} {} {}", rf_core::format::size(f), t!("free")),
+        None => state,
+    };
+    // H1: a host without SFTP, reached through shell commands
+    let shell_note = match probe.shell {
+        Some(true) => Some(t!("Shell access: no SFTP on this host; names with unusual characters may be limited")),
+        Some(false) => Some(t!("Shell access (ls only): no SFTP on this host; items with unusual names may be shown wrong and are not deleted, moved or changed")),
+        None => None,
+    };
+    State { dot, text, shell_note }
+}
+
 /// The Home widget: one card per host (none: the widget is left out).
 pub fn widget(_: &mut crate::folder_view::FolderView, w: &crate::home::WidgetCx, cx: &mut Context<crate::folder_view::FolderView>) -> Option<AnyElement> {
     let hosts = all(cx);
@@ -642,28 +701,7 @@ pub fn widget(_: &mut crate::folder_view::FolderView, w: &crate::home::WidgetCx,
     let mut grid = div().grid().grid_cols(crate::folder_view::tile_cols(w.width, 240., 340., 12.)).gap_3();
     for (i, h) in hosts.into_iter().enumerate() {
         let loc = location(&h);
-        let probe = cx.global::<Probes>().0.get(&h.name).cloned().unwrap_or_default();
-        let (dot, state) = match (probe.online, probe.ping_ms) {
-            _ if !probed(&h) => (p.text_tertiary, t!("Opens when used").to_string()),
-            _ if probe.waits_vpn => (p.text_tertiary, t!("Waits for the VPN").to_string()),
-            (Some(true), Some(ms)) => (p.success, format!("{} \u{b7} {ms} ms", t!("Online"))),
-            (Some(true), None) => (p.success, t!("Online").to_string()),
-            (Some(false), _) => match probe.seen_ms {
-                Some(ms) => (p.danger, format!("{} \u{b7} {} {}", t!("Not reachable"), t!("last seen"), crate::agents::ago(ms))),
-                None => (p.danger, t!("Not reachable").to_string()),
-            },
-            (None, _) => (p.text_tertiary, t!("Checking...").to_string()),
-        };
-        let state = match probe.free {
-            Some(f) => format!("{state} \u{b7} {} {}", rf_core::format::size(f), t!("free")),
-            None => state,
-        };
-        // H1: a host without SFTP, reached through shell commands
-        let shell_note = match probe.shell {
-            Some(true) => Some(t!("Shell access: no SFTP on this host; names with unusual characters may be limited")),
-            Some(false) => Some(t!("Shell access (ls only): no SFTP on this host; items with unusual names may be shown wrong and are not deleted, moved or changed")),
-            None => None,
-        };
+        let State { dot, text: state, shell_note } = state_of(&h, p, cx);
         grid = grid.child(
             v_flex()
                 .id(("home-host", i))
@@ -731,7 +769,7 @@ mod vpn_probe_tests {
 }
 
 /// A host's icon: its system's own mark, else its kind's device.
-fn host_icon(h: &Host, size: f32, p: &Palette, real: bool) -> AnyElement {
+pub(crate) fn host_icon(h: &Host, size: f32, p: &Palette, real: bool) -> AnyElement {
     crate::host_icons::mark_element(crate::host_icons::of_host(h), size, p.text_secondary, p.accent, real)
 }
 
