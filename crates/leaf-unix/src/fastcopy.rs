@@ -203,6 +203,9 @@ struct Job<'a> {
     cut: bool,
     /// Every file and link copied inside a tree, as (source, copy): a move's undo pairs for a folder that only partly left.
     files: Vec<(PathBuf, PathBuf)>,
+    /// Originals with more than one name that this job took a name from, by (device, inode): as each was recorded at its copy, and
+    /// as our own unlink left it (an unlink changes the ctime of the names that remain).
+    unlinked: HashMap<(u64, u64), (Ident, Ident)>,
 }
 
 impl<'a> Job<'a> {
@@ -230,6 +233,7 @@ impl<'a> Job<'a> {
             resume: None,
             cut: false,
             files: Vec::new(),
+            unlinked: HashMap::new(),
         }
     }
 
@@ -408,9 +412,22 @@ fn parent_of(dst: &Path) -> &Path {
 /// Removes one copied source file or link, but only while it is still the item that was copied.
 fn remove_source_file(job: &mut Job, p: &Path, was: &Ident) {
     match std::fs::symlink_metadata(p) {
-        Ok(now) if Ident::of(&now) == *was => {
+        // (the second case: a hard link whose only change since its copy is the ctime our unlink of a sibling gave it)
+        Ok(now) if Ident::of(&now) == *was || job.unlinked.get(&(was.dev, was.ino)) == Some(&(*was, Ident::of(&now))) => {
+            // more names than this one: a descriptor on the item (it opens nothing) says what the unlink left of it
+            let held = (now.nlink() > 1)
+                .then(|| std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(p).ok())
+                .flatten();
             if let Err(e) = std::fs::remove_file(p) {
                 job.fail(p, format_args!("copied, but the original could not be removed: {e}"));
+                return;
+            }
+            if let Some(Ok(after)) = held.map(|f| f.metadata()) {
+                let after = Ident::of(&after);
+                // (only the ctime may differ: content written meanwhile keeps the other names)
+                if (after.dev, after.ino, after.size, after.mtime) == (was.dev, was.ino, was.size, was.mtime) {
+                    job.unlinked.insert((was.dev, was.ino), (*was, after));
+                }
             }
         }
         Ok(_) => job.fail(p, "changed during the move: the original was kept"),
@@ -1979,6 +1996,35 @@ mod tests {
         }
         assert_eq!(std::fs::read(root.join("outside/o.txt")).unwrap(), b"o", "nothing written through a link");
         assert_eq!(std::fs::read_dir(root.join("outside")).unwrap().count(), 1);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    #[test]
+    fn a_folder_with_hard_links_moves_whole_but_a_changed_one_stays() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("leaf-unix-fastcopy-hardlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("a"), b"same").unwrap();
+        std::fs::hard_link(src.join("a"), src.join("b")).unwrap();
+        std::fs::hard_link(src.join("a"), src.join("sub/c")).unwrap();
+        move_across(&src, &root.join("dst"), &quiet(), 0, 0).unwrap();
+        assert!(std::fs::symlink_metadata(&src).is_err(), "nothing is left behind");
+        for f in ["a", "b", "sub/c"] {
+            assert_eq!(std::fs::read(root.join("dst").join(f)).unwrap(), b"same");
+        }
+        // a change that is not ours (here the mode, which moves the ctime) keeps every name of the file
+        std::fs::write(root.join("x"), b"x").unwrap();
+        std::fs::hard_link(root.join("x"), root.join("y")).unwrap();
+        let was = Ident::of(&std::fs::symlink_metadata(root.join("x")).unwrap());
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::set_permissions(root.join("x"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        let tracker = quiet();
+        let mut job = Job::new(&tracker, Verify::Quick, true, None);
+        remove_source_file(&mut job, &root.join("x"), &was);
+        remove_source_file(&mut job, &root.join("y"), &was);
+        assert_eq!(job.failed_count, 2);
+        assert!(root.join("x").exists() && root.join("y").exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
     #[test]
