@@ -2142,6 +2142,11 @@ pub fn sync_taskbar(ops: &Entity<Ops>, cx: &mut App) {
         State::Error(v) => State::Error((v * 1000.0).round() / 1000.0),
         s => s,
     };
+    // (Linux: the launcher entry is the app's, not a window's: no handle is needed, and it is there with no window open too)
+    if !cfg!(windows) {
+        leaf_sys::taskbar_progress::set(0, state);
+        return;
+    }
     let windows = crate::workspace::main_windows(cx);
     // (a window opened meanwhile gets the state too)
     if LAST.with(|l| l.get()) == (state, windows.len()) {
