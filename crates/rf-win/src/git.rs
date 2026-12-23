@@ -583,7 +583,7 @@ pub struct Kept {
 }
 
 impl Kept {
-    fn how_back(&self) -> String {
+    pub fn how_back(&self) -> String {
         format!("The changes are in the git stash \"{}\". To get them back: git stash apply --index {}", self.name, self.sha)
     }
 }
@@ -625,15 +625,16 @@ fn stash_back(root: &Path, kept: &Kept) -> Result<()> {
 }
 
 /// Switches to `branch`. A remote-tracking name (`origin/foo`) creates and tracks local `foo`
-/// (or just switches to it when it already exists).
-pub fn checkout(root: &Path, branch: &str, mode: CheckoutMode) -> Result<()> {
+/// (or just switches to it when it already exists). Gives back the stash left in place, when one is (a discard).
+pub fn checkout(root: &Path, branch: &str, mode: CheckoutMode) -> Result<Option<Kept>> {
     let target = resolve_target(root, branch)?;
     match mode {
-        CheckoutMode::Normal => switch_to(root, &target),
+        CheckoutMode::Normal => switch_to(root, &target).map(|()| None),
         CheckoutMode::Discard => {
             let message = format!("leaf: set aside when switching to {branch}");
             let kept = stash_all(root, &message, "Couldn't keep the changes, so nothing was discarded")?;
-            switch_or_put_back(root, &target, kept.as_ref())
+            switch_or_put_back(root, &target, kept.as_ref())?;
+            Ok(kept)
         }
         CheckoutMode::Stash => {
             let kept = stash_all(root, "leaf checkout", "Couldn't stash the changes")?;
@@ -643,7 +644,7 @@ pub fn checkout(root: &Path, branch: &str, mode: CheckoutMode) -> Result<()> {
             {
                 bail!("The branch was switched but the stashed changes couldn't be applied again. {}\n{e}", k.how_back());
             }
-            Ok(())
+            Ok(None)
         }
     }
 }
@@ -1461,7 +1462,8 @@ u UU N... 100644 100644 100644 100644 a b c conflict.txt\0\
         assert_eq!((read("a.txt"), read("c.txt"), read("n.txt")), ("dirty\n".into(), "my only copy\n".into(), "added\n".into()));
         std::fs::remove_file(repo.join(".git/index.lock")).unwrap();
 
-        checkout(repo, "other", CheckoutMode::Discard).unwrap();
+        let kept = checkout(repo, "other", CheckoutMode::Discard).unwrap().expect("a stash is left");
+        assert!(git_out(repo, &["stash", "list", "--format=%H %gs"]).contains(&format!("{} On main: {}", kept.sha, kept.name)));
         assert_eq!((read("a.txt"), read("c.txt")), ("a\n".into(), "theirs\n".into()));
         assert!(status(repo).unwrap().is_clean());
         // the way back

@@ -298,12 +298,13 @@ fn checkout(view: View, root: PathBuf, branch: String, mode: CheckoutMode, windo
     cx.spawn(async move |cx| {
         let (r, pending) = task.await;
         let _ = cx.update_window(handle, |_, window, cx| match r {
-            Ok(()) => {
+            Ok(kept) => {
                 refresh(&view, cx);
-                if mode == CheckoutMode::Discard {
+                // (only when there is a stash; the command names exactly that one)
+                if let Some(k) = kept {
                     prompt::notice(
                         t!("The changes are set aside"),
-                        t!("They are kept in a git stash named \"leaf: set aside\" (git stash list). To get them back, switch to the branch you came from and run: git stash pop").to_string(),
+                        format!("{}\n\n{}", t!("To get them back, switch to the branch you came from and run the command below."), k.how_back()),
                         window,
                         cx,
                     );
