@@ -3935,7 +3935,7 @@ impl FolderView {
         window.focus(&self.focus, cx);
         // a click on another item applies the typed name, as a click anywhere else does
         if let Some(renamed_ei) = self.renaming.as_ref().map(|r| r.0) {
-            self.commit_rename(window, cx);
+            self.commit_rename(false, window, cx);
             // (the clicked item stays selected, not the renamed one once it arrives)
             if self.visible.get(vi) != Some(&renamed_ei) {
                 self.reselect = None;
@@ -7456,7 +7456,7 @@ impl Render for FolderView {
             }))
             .on_action(cx.listener(|this, _: &OpenSelected, window, cx| {
                 if this.renaming.is_some() {
-                    this.commit_rename(window, cx)
+                    this.commit_rename(true, window, cx)
                 } else {
                     this.open_selected(window, cx)
                 }

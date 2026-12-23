@@ -942,7 +942,8 @@ impl FolderView {
     fn open_name_box(&mut self, ei: u32, name: String, sel_end: usize, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
-            InputEvent::PressEnter { .. } | InputEvent::Blur => this.commit_rename(window, cx),
+            InputEvent::PressEnter { .. } => this.commit_rename(true, window, cx),
+            InputEvent::Blur => this.commit_rename(false, window, cx),
             _ => {}
         });
         input.update(cx, |s, cx| {
@@ -989,7 +990,8 @@ impl FolderView {
         hidden.then(|| e.name[e.stem_len()..].to_string())
     }
 
-    pub fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// `by_enter`: confirmed with the key, not by clicking elsewhere (only then does the box come back for a taken name).
+    pub fn commit_rename(&mut self, by_enter: bool, window: &mut Window, cx: &mut Context<Self>) {
         // (the box lost the keyboard to a dialog, which gives it back: it stays as it is)
         if self.renaming.is_some() && crate::prompt::current(window, cx).is_some() {
             return;
@@ -1085,7 +1087,9 @@ impl FolderView {
                             // the box first: the notice gives the keyboard back to where it found it
                             let _ = this.update(cx, |v, cx| {
                                 v.rename_failed(cx);
-                                v.reopen_name_box(&dir, &old, as_typed, window, cx);
+                                if by_enter {
+                                    v.reopen_name_box(&dir, &old, as_typed, window, cx);
+                                }
                             });
                             crate::prompt::notice(crate::t!("Rename"), msg, window, cx)
                         });
