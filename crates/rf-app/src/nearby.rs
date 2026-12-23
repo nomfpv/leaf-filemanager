@@ -38,6 +38,8 @@ enum Ev {
     Receiving(Offer),
     Progress(u64, u64, u64),
     Finished(u64, TransferResult),
+    /// One LocalSend file is in place.
+    Received(u64, String),
     Code(String, String),
     Paired(String),
     Visibility(Visibility),
@@ -76,6 +78,9 @@ impl LsListener for LsL {
     }
     fn progress(&self, transfer: u64, done: u64, total: u64) {
         let _ = self.0.unbounded_send(Ev::Progress(transfer, done, total));
+    }
+    fn received(&self, transfer: u64, path: &str) {
+        let _ = self.0.unbounded_send(Ev::Received(transfer, path.to_string()));
     }
     fn finished(&self, transfer: u64, r: LsResult) {
         let _ = self.0.unbounded_send(Ev::Finished(transfer, TransferResult { ok: r.ok, cancelled: r.cancelled, error: r.error, paths: r.paths }));
@@ -395,6 +400,11 @@ fn on_event(ev: Ev, cx: &mut App) {
             if let Some(tx) = cx.global::<NearbyService>().transfers.get(&transfer) {
                 let _ = tx.send(Step::Progress(done, total));
             }
+        }
+        // (marked as from another computer at once: the rest of its batch may never arrive)
+        Ev::Received(transfer, path) => {
+            let from = cx.global::<NearbyService>().incoming.get(&transfer).cloned().unwrap_or_default();
+            std::thread::spawn(move || mark_tree(std::path::Path::new(&path), &format!("nearby://{from}")));
         }
         Ev::Finished(transfer, result) => {
             let from = cx.global_mut::<NearbyService>().incoming.remove(&transfer);

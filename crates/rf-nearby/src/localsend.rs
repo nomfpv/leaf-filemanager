@@ -116,6 +116,8 @@ pub trait LsListener: Send + Sync {
     /// At most about ten times a second per transfer, and once more at the end.
     fn progress(&self, transfer: u64, done: u64, total: u64);
     fn finished(&self, transfer: u64, result: LsResult);
+    /// One received file is at its final path (said for each, so that a batch that is cancelled or fails halfway has them all).
+    fn received(&self, _transfer: u64, _path: &str) {}
     /// A request ended without the app answering it (the sender gave up, or the two minutes ran out): its question can go away.
     fn request_ended(&self, _id: u64) {}
     /// The device `alias` asks for a PIN before it takes files; `wrong` when the last one was refused. Blocks until the user has
@@ -1098,6 +1100,7 @@ async fn upload<R: AsyncBufRead + Unpin>(inner: &Arc<Inner>, s: &mut R, q: &Hash
     .await;
     match written {
         Ok((_, final_path)) => {
+            inner.listener.received(transfer, &final_path.to_string_lossy());
             let finished = {
                 let mut g = inner.session.lock().unwrap_or_else(|e| e.into_inner());
                 match g.as_mut().filter(|x| &x.id == sid) {
