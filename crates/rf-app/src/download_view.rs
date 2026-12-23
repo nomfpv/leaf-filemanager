@@ -577,15 +577,10 @@ impl DownloadView {
         self.rows_changed(cx);
     }
 
+    /// The status bar's own "Pause all" / "Resume all" (so it is every job, a copy too): what either stops the other starts
+    /// again, and a job the user paused by itself stays paused.
     fn pause_all(&mut self, pause: bool, cx: &mut Context<Self>) {
-        let ops = self.ops(cx);
-        for r in &self.rows {
-            let Some(id) = r.op else { continue };
-            let want = if pause { matches!(r.st, St::Running | St::Queued | St::Vpn) } else { r.st == St::Paused };
-            if want {
-                ops.update(cx, |o, cx| o.toggle_pause(id, cx));
-            }
-        }
+        crate::status_center::set_pause_all(cx, pause);
         self.rows_changed(cx);
     }
 
@@ -966,6 +961,7 @@ impl Render for DownloadView {
         let ended = picked.iter().any(|r| !r.st.active());
         let any_ended = self.rows.iter().any(|r| !r.st.active());
         let any_live = self.rows.iter().any(|r| r.op.is_some() && r.st.active());
+        let all_paused = self.ops(cx).read(cx).pause_all_view().is_some();
         let total_speed: f64 = self.rows.iter().filter_map(|r| r.speed).sum();
         let limit = cx.global::<crate::settings::Settings>().download_speed_limit;
 
@@ -1029,8 +1025,8 @@ impl Render for DownloadView {
             )
             .child(button("dl-add", L::Plus, t!("Add"), true, compact, &p).on_click(cx.listener(|this, _, window, cx| this.add(window, cx))))
             .child(button("dl-add-many", L::ListPlus, t!("Add several"), true, compact, &p).on_click(cx.listener(|this, _, window, cx| this.add_several(window, cx))))
-            .child(button("dl-pause-all", L::Pause, t!("Pause all"), any_live, compact, &p).on_click(cx.listener(|this, _, _, cx| this.pause_all(true, cx))))
-            .child(button("dl-resume-all", L::Play, t!("Resume all"), self.rows.iter().any(|r| r.st == St::Paused), compact, &p).on_click(cx.listener(|this, _, _, cx| this.pause_all(false, cx))))
+            .child(button("dl-pause-all", L::Pause, t!("Pause all"), any_live && !all_paused, compact, &p).on_click(cx.listener(|this, _, _, cx| this.pause_all(true, cx))))
+            .child(button("dl-resume-all", L::Play, t!("Resume all"), all_paused, compact, &p).on_click(cx.listener(|this, _, _, cx| this.pause_all(false, cx))))
             .child(button("dl-clear", L::ListX, t!("Clear finished"), any_ended, compact, &p).on_click(cx.listener(|this, _, _, cx| this.clear_finished(cx))))
             .child(
                 h_flex()
