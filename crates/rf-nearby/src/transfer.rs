@@ -109,6 +109,11 @@ async fn send_inner(inner: &Arc<Inner>, tid: u64, addrs: &[SocketAddr], peer_id:
         bail!("another device answered at that address");
     }
     inner.track(tid, conn.clone());
+    // cancelled while the files were listed or the device was dialed: there was no connection to close then
+    if inner.was_cancelled(tid) {
+        conn.close(3u32.into(), b"cancelled");
+        bail!("cancelled");
+    }
     let (mut ctl_send, mut ctl_recv) = conn.open_bi().await?;
     let hello = Hello { proto: proto::PROTOCOL, id: inner.me.id.clone(), name: inner.cfg.name.clone(), os: inner.cfg.os.clone(), purpose: Purpose::Send { items: items.clone() } };
     proto::write_frame(&mut ctl_send, &hello).await?;

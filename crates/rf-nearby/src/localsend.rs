@@ -1173,23 +1173,35 @@ async fn send_task(inner: &Arc<Inner>, tid: u64, dev: &LsDevice, paths: Vec<Path
     let body = serde_json::to_vec(&serde_json::json!({ "info": inner.info(None), "files": dto }))?;
     let path = format!("{API}/prepare-upload");
     let fp = Some(dev.fingerprint.as_str());
-    // a device with a PIN answers 401 until it is given (three tries)
-    let mut pin: Option<String> = None;
-    let mut tries = 0;
-    let r = loop {
-        let p = match &pin {
-            Some(pin) => format!("{path}?pin={}", pct(pin)),
-            None => path.clone(),
-        };
-        let r = call(inner, dev.ip, dev.port, fp, "POST", &p, Some(body.clone()), DECISION + Duration::from_secs(20)).await.map_err(|e| anyhow!("{e:#}"))?;
-        if r.status != 401 {
-            break r;
+    let asking = async {
+        // a device with a PIN answers 401 until it is given (three tries)
+        let mut pin: Option<String> = None;
+        let mut tries = 0;
+        loop {
+            let p = match &pin {
+                Some(pin) => format!("{path}?pin={}", pct(pin)),
+                None => path.clone(),
+            };
+            let r = call(inner, dev.ip, dev.port, fp, "POST", &p, Some(body.clone()), DECISION + Duration::from_secs(20)).await.map_err(|e| anyhow!("{e:#}"))?;
+            if r.status != 401 {
+                break anyhow::Ok(r);
+            }
+            ensure!(tries < 3, "the PIN was not right");
+            let (l, alias, wrong) = (inner.listener.clone(), dev.alias.clone(), tries > 0);
+            pin = tokio::task::spawn_blocking(move || l.pin(&alias, wrong)).await?;
+            ensure!(pin.is_some(), "the other device asks for a PIN");
+            tries += 1;
         }
-        ensure!(tries < 3, "the PIN was not right");
-        let (l, alias, wrong) = (inner.listener.clone(), dev.alias.clone(), tries > 0);
-        pin = tokio::task::spawn_blocking(move || l.pin(&alias, wrong)).await?;
-        ensure!(pin.is_some(), "the other device asks for a PIN");
-        tries += 1;
+    };
+    let cancelled = async {
+        while !inner.cancelled.lock().unwrap_or_else(|e| e.into_inner()).contains(&tid) {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    };
+    // Cancel while the other person has not answered ends it at once (the request's connection closes with it)
+    let r = tokio::select! {
+        r = asking => r?,
+        _ = cancelled => bail!("cancelled"),
     };
     match r.status {
         200 => {}
@@ -1477,5 +1489,32 @@ mod tests {
             assert_eq!(answer.0, 200);
         });
         assert_eq!(std::fs::read(tmp.path().join("big.bin")).unwrap(), b"0123456789");
+    }
+
+    #[test]
+    fn cancel_ends_a_send_nobody_has_answered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, arx) = peer(tmp.path(), "a");
+        let (b, brx) = peer(tmp.path(), "b");
+        let port = b.set_receiving(true).unwrap();
+        a.add_device(SocketAddr::from(([127, 0, 0, 1], port)));
+        let dev = loop {
+            if let Ev::Devices(d) = next(&arx)
+                && let Some(d) = d.into_iter().next()
+            {
+                break d;
+            }
+        };
+        std::fs::write(tmp.path().join("f.txt"), "x").unwrap();
+        let tid = a.send(&dev.fingerprint, vec![tmp.path().join("f.txt")]).unwrap();
+        while !matches!(next(&brx), Ev::Request(_)) {}
+        a.cancel(tid);
+        let ended = loop {
+            if let Ev::Done(r) = next(&arx) {
+                break r;
+            }
+        };
+        assert!(ended.cancelled && !ended.ok);
+        b.stop();
     }
 }
