@@ -37,7 +37,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 pub use leaf_vfs::{Fs, FsError, VPath};
-pub use plan::{Action, Counts, Info, Plan, Row, forget_state, plan, plan_anyway, plan_scheduled, plan_scheduled_keeping};
+pub use plan::{Action, Counts, Held, Info, Plan, Row, SHARE_FREE_REMOVALS, forget_state, plan, plan_anyway, plan_scheduled, plan_share};
 pub use schedule::{RunKind, Schedule};
 pub use run::{Control, Progress, Report, TRASH_DIR, purge, restore_from_trash, run};
 

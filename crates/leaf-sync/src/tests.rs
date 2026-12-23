@@ -401,7 +401,7 @@ fn a_copy_that_fails_after_the_friends_file_was_put_aside_never_reads_as_a_remov
     let p = plan(&job, &LocalFs, &LocalFs, &state, &no).unwrap();
     go(&p, &LocalFs, &LocalFs, &state, &no_trash);
     std::fs::write(r.join("a.txt"), "the friend's edit").unwrap();
-    let (mut p, own) = crate::plan_scheduled_keeping(&job, &LocalFs, &LocalFs, &state, &no).unwrap();
+    let (mut p, own, _) = crate::plan_share(&job, &LocalFs, &LocalFs, &state, &no, true, None).unwrap();
     assert_eq!(own.len(), 1);
     std::fs::rename(r.join("a.txt"), r.join("a (not sent 2026-12-23).txt")).unwrap();
     p.moved_aside(own[0], &state);
@@ -410,7 +410,7 @@ fn a_copy_that_fails_after_the_friends_file_was_put_aside_never_reads_as_a_remov
     std::fs::write(l.join("a.txt"), "changed meanwhile").unwrap();
     assert_eq!(go(&p, &LocalFs, &LocalFs, &state, &no_trash).failed.len(), 1);
     // still one way: the right side is not taken for emptied
-    crate::plan_scheduled_keeping(&job, &LocalFs, &LocalFs, &state, &no).unwrap();
+    assert_eq!(crate::plan_share(&job, &LocalFs, &LocalFs, &state, &no, true, None).unwrap().2, None);
     // and with changes going both ways, the left file is copied, never removed
     job.mode = Mode::TwoWay;
     let p = plan(&job, &LocalFs, &LocalFs, &state, &no).unwrap();

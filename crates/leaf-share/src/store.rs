@@ -57,6 +57,12 @@ pub struct ShareRec {
     /// Why it is paused (`Some("")`: the user paused it).
     #[serde(default)]
     pub paused: Option<String>,
+    /// What the last sync held back (an emptied folder, many removals) and paused for, until the user decides.
+    #[serde(default)]
+    pub held: Option<leaf_sync::Held>,
+    /// What the user confirmed: the next sync may do that and no more, once.
+    #[serde(default)]
+    pub allowed: Option<leaf_sync::Held>,
     #[serde(default)]
     pub last_sync_ms: i64,
     #[serde(default)]

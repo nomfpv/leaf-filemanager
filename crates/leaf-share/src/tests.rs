@@ -304,3 +304,32 @@ fn a_long_name_keeps_the_mark_that_leaves_the_copy_alone() {
     assert!(n.ends_with(" (not sent 2026-12-23)") && n.len() <= 255, "{n}");
     assert_eq!(crate::sync::own_name("v1.2", "2026-12-23", 1, true), "v1.2 (not sent 2026-12-23)");
 }
+
+#[test]
+fn an_ordinary_deletion_goes_through_and_a_mass_deletion_asks_first() {
+    let p = joined_pair();
+    std::fs::write(p.hf.join("b.txt"), "two").unwrap();
+    p.host.sync_now(&p.id);
+    wait("the second file", 20, || read(p.gf.join("b.txt")) == "two");
+    wait("the sync to end", 20, || p.host.list().iter().any(|s| s.state == State::InSync));
+    // half of the files, but only one: no question
+    std::fs::remove_file(p.hf.join("b.txt")).unwrap();
+    wait("the removal", 30, || !p.gf.join("b.txt").exists());
+    assert!(p.host.list().iter().all(|s| !matches!(s.state, State::Paused { .. })));
+    for i in 0..20 {
+        std::fs::write(p.hf.join(format!("{i}.txt")), "x").unwrap();
+    }
+    wait("twenty files", 30, || names_in(&p.gf).len() == 21);
+    wait("the sync to end", 20, || p.host.list().iter().any(|s| s.state == State::InSync));
+    for i in 0..15 {
+        std::fs::remove_file(p.hf.join(format!("{i}.txt"))).unwrap();
+    }
+    wait("the question", 30, || p.host.list().iter().any(|s| matches!(s.state, State::Paused { .. }) && s.held.is_some()));
+    assert_eq!(names_in(&p.gf).len(), 21, "nothing is removed before the answer");
+    // Resume is no answer
+    p.host.set_paused(&p.id, false);
+    wait("the question again", 30, || p.host.list().iter().any(|s| s.held.is_some()));
+    assert_eq!(names_in(&p.gf).len(), 21);
+    p.host.allow_held(&p.id);
+    wait("the confirmed removal", 30, || names_in(&p.gf).len() == 6);
+}

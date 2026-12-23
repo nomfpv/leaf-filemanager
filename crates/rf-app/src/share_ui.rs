@@ -421,6 +421,30 @@ fn leave(s: &ShareInfo, window: &mut Window, cx: &mut App) {
     );
 }
 
+/// What a paused share held back, shown before it may happen. Cancel is what Enter presses.
+fn review(id: String, reason: &str, held: &leaf_sync::Held, window: &mut Window, cx: &mut App) {
+    let mut message = reason.to_string();
+    if !held.names.is_empty() {
+        message.push_str("\n\n");
+        message.push_str(&held.names.join("\n"));
+        if held.removals.len() > held.names.len() {
+            message.push_str("\n\u{2026}");
+        }
+    }
+    message.push_str("\n\n");
+    message.push_str(t!("Removed files go into .leaf-sync-trash in the folder they are removed from, or to the Trash."));
+    let label = if held.files > 0 { format!("{} {}", t!("Remove files:"), held.files) } else { t!("Sync anyway").to_string() };
+    let go = Button::new(label, Kind::Danger, move |_, _, cx| {
+        if let Some(svc) = service(cx) {
+            svc.allow_held(&id);
+        }
+        refresh(cx);
+        Ok(())
+    });
+    let cancel = Button::new(t!("Cancel"), Kind::Primary, |_, _, _| Ok(()));
+    crate::prompt::show(t!("Is this meant?"), Some(message), None, vec![cancel, go], window, cx);
+}
+
 fn set_address(s: &ShareInfo, window: &mut Window, cx: &mut App) {
     let id = s.id.clone();
     let ok = Button::new(t!("Save"), Kind::Primary, move |text, _, cx| {
@@ -520,6 +544,10 @@ pub fn section(p: &Palette, cx: &mut App) -> Option<Div> {
         }
         if host && s.peer_name.is_empty() {
             buttons = buttons.child(crate::sync_ui::small_button(("share-invite", i), t!("Invite\u{2026}"), p).on_click(move |_, window, cx| invite_dialog(s2.id.clone(), window, cx)));
+        }
+        if host && paused && let Some(held) = s.held.clone() {
+            let (id, reason) = (s.id.clone(), s.last_result.clone());
+            buttons = buttons.child(crate::sync_ui::small_button(("share-review", i), t!("Review\u{2026}"), p).on_click(move |_, window, cx| review(id.clone(), &reason, &held, window, cx)));
         }
         if host && !paused {
             buttons = buttons.child(crate::sync_ui::small_button(("share-now", i), t!("Sync now"), p).on_click(move |_, _, cx| {

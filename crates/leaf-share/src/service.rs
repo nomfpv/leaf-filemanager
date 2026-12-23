@@ -117,6 +117,8 @@ pub struct ShareInfo {
     pub state: State,
     pub last_sync_ms: i64,
     pub last_result: String,
+    /// What the last sync held back and waits to be confirmed ([`ShareService::allow_held`]).
+    pub held: Option<leaf_sync::Held>,
     /// Extension messages from this friend are passed on to the app.
     pub allow_ext: bool,
 }
@@ -298,6 +300,8 @@ impl ShareService {
                 friend_can_write: true,
                 keeps_own: false,
                 paused: None,
+                held: None,
+                allowed: None,
                 last_sync_ms: 0,
                 last_result: String::new(),
                 exclude: Vec::new(),
@@ -404,6 +408,9 @@ impl ShareService {
             let mut store = lock(&self.inner.store);
             let Some(s) = store.get_mut(share) else { return };
             s.paused = paused.then(String::new);
+            // (Pause and Resume never confirm anything: what was held back is looked at again)
+            s.held = None;
+            s.allowed = None;
             store.save();
         }
         if paused {
@@ -413,6 +420,20 @@ impl ShareService {
         } else {
             self.inner.wake(share);
         }
+        self.inner.listener.changed();
+    }
+
+    /// The user looked at what a paused share held back ([`ShareInfo::held`]) and it is meant: the next sync may do that, once.
+    pub fn allow_held(&self, share: &str) {
+        {
+            let mut store = lock(&self.inner.store);
+            let Some(s) = store.get_mut(share) else { return };
+            let Some(held) = s.held.take() else { return };
+            s.allowed = Some(held);
+            s.paused = None;
+            store.save();
+        }
+        self.inner.wake(share);
         self.inner.listener.changed();
     }
 
@@ -591,6 +612,7 @@ impl Inner {
             state,
             last_sync_ms: s.last_sync_ms,
             last_result: s.last_result.clone(),
+            held: s.held.clone(),
             allow_ext: s.allow_ext,
         }
     }
@@ -634,6 +656,14 @@ impl Inner {
         };
         self.listener.paused(share, &name, reason);
         self.listener.changed();
+    }
+
+    /// [`Inner::pause`] for something the user can confirm.
+    pub(crate) fn hold(&self, share: &str, reason: &str, held: leaf_sync::Held) {
+        if let Some(s) = lock(&self.store).get_mut(share) {
+            s.held = Some(held);
+        }
+        self.pause(share, reason);
     }
 
     fn ensure_transport(self: &Arc<Self>) -> Result<Arc<dyn Transport>, String> {
@@ -998,6 +1028,8 @@ impl Inner {
                 friend_can_write: can_write,
                 keeps_own,
                 paused: None,
+                held: None,
+                allowed: None,
                 last_sync_ms: 0,
                 last_result: String::new(),
                 exclude: Vec::new(),

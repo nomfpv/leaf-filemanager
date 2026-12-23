@@ -5,6 +5,7 @@ use std::io::Read;
 use std::path::Path;
 
 use leaf_vfs::{Fs, FsError, Kind, VPath, copy::MAX_DEPTH, names};
+use serde::{Deserialize, Serialize};
 
 use crate::filter::{Filter, GitStack};
 use crate::state::State;
@@ -414,19 +415,86 @@ pub fn plan_scheduled(job: &Job, left_fs: &dyn Fs, right_fs: &dyn Fs, state_dir:
     Ok(p)
 }
 
-/// [`plan_scheduled`] for a one-way share, where the right side is another person's: the second list is the rows that would replace
-/// or remove something they changed or made there themselves since the last run, for the caller to put aside first. Their removals
+/// A share sync removes this many files without asking, however small the folder (they go to the Trash or `.leaf-sync-trash`).
+pub const SHARE_FREE_REMOVALS: u64 = 10;
+
+/// What a share sync holds back until the user says it is meant.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    /// A side that had files at the last run and has none now.
+    #[serde(default)]
+    pub left_empty: bool,
+    #[serde(default)]
+    pub right_empty: bool,
+    /// The removals: `L/` or `R/` (the side removed from) and the row's key, with the files the row takes.
+    #[serde(default)]
+    pub removals: BTreeMap<String, u64>,
+    /// The first few removed paths, for the question.
+    #[serde(default)]
+    pub names: Vec<String>,
+    /// The files all removals take together.
+    #[serde(default)]
+    pub files: u64,
+}
+
+impl Held {
+    /// Whether what the user allowed covers all of `now`: nothing more than was shown goes.
+    fn covers(&self, now: &Held) -> bool {
+        (self.left_empty || !now.left_empty)
+            && (self.right_empty || !now.right_empty)
+            && now.removals.iter().all(|(k, n)| self.removals.get(k).is_some_and(|had| n <= had))
+    }
+}
+
+/// The plan of a share's sync, which runs by itself. A side that is not there is refused. An emptied side, or more than
+/// [`SHARE_FREE_REMOVALS`] files that are also a large share of a side, comes back as [`Held`] and the plan must not run until
+/// `allowed` (what the user confirmed) covers it.
+///
+/// `keep_own`: a one-way share, where the right side is another person's: the second value is the rows that would replace or
+/// remove something they changed or made there themselves since the last run, for the caller to put aside first. Their removals
 /// are turned into skips here, so they do not count as removals (a row that replaces stays as it is).
-pub fn plan_scheduled_keeping(job: &Job, left_fs: &dyn Fs, right_fs: &dyn Fs, state_dir: &Path, cancelled: &dyn Fn() -> bool) -> Result<(Plan, Vec<usize>), Error> {
-    let mut p = plan_with(job, left_fs, right_fs, state_dir, cancelled, false)?;
-    let own = own_on_right(&p, left_fs, right_fs, cancelled)?;
+pub fn plan_share(job: &Job, left_fs: &dyn Fs, right_fs: &dyn Fs, state_dir: &Path, cancelled: &dyn Fn() -> bool, keep_own: bool, allowed: Option<&Held>) -> Result<(Plan, Vec<usize>, Option<Held>), Error> {
+    // (made without the missing or empty side check: it is made here, where an emptied folder can be confirmed)
+    let mut p = plan_with(job, left_fs, right_fs, state_dir, cancelled, true)?;
+    p.anyway = false;
+    for (which, missing, needed) in [
+        ("left", p.left_missing, p.state.left_files > 0 || job.mode != Mode::TwoWay),
+        ("right", p.right_missing, p.state.right_files > 0),
+    ] {
+        if missing && needed {
+            let mut e = Error::new(format!("The {which} folder is not there. The drive may not be connected; nothing was changed"), String::new());
+            e.side_gone = true;
+            return Err(e);
+        }
+    }
+    let own = if keep_own { own_on_right(&p, left_fs, right_fs, cancelled)? } else { Vec::new() };
     for &i in &own {
         if p.rows[i].action == Action::DeleteRight {
             p.rows[i].action = Action::Skip;
         }
     }
-    refuse_unattended(&p)?;
-    Ok((p, own))
+    refuse_without_record(&p)?;
+    let mut held = Held {
+        left_empty: p.state.left_files > 0 && p.left_files == 0,
+        right_empty: p.state.right_files > 0 && p.right_files == 0,
+        ..Held::default()
+    };
+    for r in &p.rows {
+        let side = match r.action {
+            Action::DeleteLeft => "L",
+            Action::DeleteRight => "R",
+            _ => continue,
+        };
+        let files = if r.is_dir() { r.files } else { 1 };
+        held.removals.insert(format!("{side}/{}", r.key), files);
+        held.files += files;
+        if held.names.len() < 5 {
+            held.names.push(r.rel.clone());
+        }
+    }
+    let ask = held.left_empty || held.right_empty || held.files > SHARE_FREE_REMOVALS && p.delete_share() > crate::ASK_SHARE;
+    let held = (ask && !allowed.is_some_and(|a| a.covers(&held))).then_some(held);
+    Ok((p, own, held))
 }
 
 /// The rows of `p` whose right side holds something the last run did not leave there.
@@ -483,14 +551,19 @@ fn own_on_right(p: &Plan, left_fs: &dyn Fs, right_fs: &dyn Fs, cancelled: &dyn F
     Ok(own)
 }
 
-/// What a run nobody watches refuses to do.
-fn refuse_unattended(p: &Plan) -> Result<(), Error> {
-    // no record of an earlier run (a new job, other folders or mode, other filters, or a state file that could not be read): the
-    // missing-side check is off and nobody has seen a preview, so nothing may be removed unattended
+/// No record of an earlier run (a new job, other folders or mode, other filters, or a state file that could not be read): the
+/// missing-side check is off and nobody has seen a preview, so nothing may be removed unattended.
+fn refuse_without_record(p: &Plan) -> Result<(), Error> {
     let c = p.counts();
     if c.delete_left + c.delete_right > 0 && p.state.entries.is_empty() && p.state.left_files == 0 && p.state.right_files == 0 {
         return Err(Error::new("The scheduled run was not started: this job has no record of an earlier run and the run would remove files. Run the job by hand once and look at the preview", String::new()));
     }
+    Ok(())
+}
+
+/// What a run nobody watches refuses to do.
+fn refuse_unattended(p: &Plan) -> Result<(), Error> {
+    refuse_without_record(p)?;
     if p.needs_second_ask() {
         let share = (p.delete_share() * 100.0).round() as u32;
         return Err(Error::new(

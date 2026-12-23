@@ -46,6 +46,17 @@ fn is_refusal(e: &leaf_sync::Error) -> bool {
     e.side_gone || e.message.starts_with("The scheduled run was not started")
 }
 
+/// Why a sync is held back, for the row and the notice.
+fn held_reason(h: &leaf_sync::Held) -> String {
+    let files = if h.files == 1 { "1 file".to_string() } else { format!("{} files", h.files) };
+    let empty = match (h.left_empty, h.right_empty) {
+        (true, _) => "The shared folder is empty now",
+        (_, true) => "The friend's folder is empty now",
+        _ => return format!("{files} would be removed, more than usual; nothing was changed"),
+    };
+    if h.files == 0 { format!("{empty}; nothing was changed") } else { format!("{empty}; nothing was changed. Going on removes {files}") }
+}
+
 fn set_syncing(inner: &Inner, id: &str, n: Option<u64>) {
     if let Some(l) = lock(&inner.live).get_mut(id) {
         l.syncing = n;
@@ -75,16 +86,27 @@ pub(crate) fn sync_share(inner: &Arc<Inner>, id: &str, link: Arc<dyn Link>) {
     let job = job_of(&rec);
     let cancelled = || stop.load(Ordering::Relaxed) || link.is_closed();
     set_syncing(inner, id, Some(0));
+    let allowed = rec.allowed.clone();
     let mut summary = String::new();
     for _round in 0..3 {
         // one way ("They can change files" is off): what the friend changed or made there is put aside before anything else
-        let planned = if rec.friend_can_write {
-            leaf_sync::plan_scheduled(&job, &LocalFs, &remote, &state_dir, &cancelled).map(|p| (p, Vec::new()))
-        } else {
-            leaf_sync::plan_scheduled_keeping(&job, &LocalFs, &remote, &state_dir, &cancelled)
-        };
+        let planned = leaf_sync::plan_share(&job, &LocalFs, &remote, &state_dir, &cancelled, !rec.friend_can_write, allowed.as_ref());
         let plan = match planned {
-            Ok((mut p, own)) => {
+            Ok((_, _, Some(held))) => {
+                let reason = held_reason(&held);
+                finish(inner, id, false, reason.clone());
+                inner.hold(id, &reason, held);
+                return;
+            }
+            Ok((mut p, own, None)) => {
+                // the confirmation is used up by the first plan it lets through
+                if allowed.is_some() {
+                    let mut store = lock(&inner.store);
+                    if let Some(s) = store.get_mut(id) {
+                        s.allowed = None;
+                        store.save();
+                    }
+                }
                 put_aside(&mut p, &own, &remote, &state_dir);
                 p
             }
