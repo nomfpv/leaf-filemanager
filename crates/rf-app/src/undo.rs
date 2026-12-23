@@ -627,7 +627,7 @@ fn undo_replaced(path: &std::path::Path, bin: &std::path::Path, wrote: Option<le
         anyhow::ensure!(moved && path.symlink_metadata().is_err(), t!("The file could not be moved to the Trash; nothing was undone"));
     }
     let key = bin.to_string_lossy().into_owned();
-    let items: Vec<_> = leaf_sys::recycle::list()?.into_iter().filter(|it| leaf_sys::recycle::same_key(&key, &it.parsing_path)).collect();
+    let items: Vec<_> = leaf_sys::recycle::list()?.into_iter().filter(|it| leaf_sys::recycle::same_item(&key, &it.parsing_path)).collect();
     anyhow::ensure!(!items.is_empty(), t!("items were not found in the Trash"));
     leaf_sys::recycle::restore(&items)?;
     Ok(())

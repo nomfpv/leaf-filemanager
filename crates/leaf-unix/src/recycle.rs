@@ -679,6 +679,18 @@ pub fn same_key(a: &str, b: &str) -> bool {
     a == b
 }
 
+/// [`same_key`] for a key kept from earlier (undo): with one file system mounted twice the list shows each trash once, maybe
+/// under the other mount point. Then the `files/` folders must be one (device and inode) and the names equal. Looks at the disk:
+/// not on the window thread.
+pub fn same_item(a: &str, b: &str) -> bool {
+    if same_key(a, b) {
+        return true;
+    }
+    let (a, b) = (Path::new(a), Path::new(b));
+    let folder = |p: &Path| p.parent().and_then(|d| std::fs::metadata(d).ok()).map(|m| (m.dev(), m.ino()));
+    a.file_name() == b.file_name() && folder(a).is_some_and(|f| folder(b) == Some(f))
+}
+
 /// The trash a key (`Trash/files/<name>`) belongs to, when it is directly inside a known trash's `files/` folder.
 fn owner_of(key: &Path, trashes: &[Trash]) -> Option<Trash> {
     let parent = key.parent()?;
@@ -954,6 +966,21 @@ mod tests {
         let t = Trash { dir: root.join("Trash"), top: None };
         ready(&t, std::fs::metadata(&root).unwrap().dev()).unwrap();
         assert_eq!(usable_all(vec![t.clone(), t.clone()], &m).0.len(), 1);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_kept_key_finds_its_item_under_another_way_to_the_trash() {
+        // (a symbolic link stands in for a second mount point: both lead to one folder)
+        let root = std::env::temp_dir().join(format!("leaf-unix-trash-twice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("one/files")).unwrap();
+        std::fs::create_dir_all(root.join("two/files")).unwrap();
+        std::os::unix::fs::symlink(root.join("one"), root.join("again")).unwrap();
+        let key = |p: &str| root.join(p).to_string_lossy().into_owned();
+        assert!(same_item(&key("one/files/x"), &key("again/files/x")));
+        assert!(!same_item(&key("one/files/x"), &key("again/files/y")));
+        assert!(!same_item(&key("one/files/x"), &key("two/files/x")));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

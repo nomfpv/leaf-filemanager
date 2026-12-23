@@ -647,7 +647,7 @@ pub fn undo_run(rec: Record, on_done: Option<crate::status_center::OnDone>, cx: 
             let wanted: Vec<String> = rec.recycled.iter().map(|(_, bin)| bin.to_string_lossy().into_owned()).collect();
             let items: Vec<_> = leaf_sys::recycle::list()?
                 .into_iter()
-                .filter(|it| wanted.iter().any(|w| leaf_sys::recycle::same_key(w, &it.parsing_path)))
+                .filter(|it| wanted.iter().any(|w| leaf_sys::recycle::same_item(w, &it.parsing_path)))
                 .collect();
             if items.is_empty() {
                 problems += rec.recycled.len();
@@ -658,7 +658,7 @@ pub fn undo_run(rec: Record, on_done: Option<crate::status_center::OnDone>, cx: 
                 let restoring: Vec<PathBuf> = rec
                     .recycled
                     .iter()
-                    .filter(|(orig, bin)| !leaf_sys::organize::exists(orig) && items.iter().any(|it| leaf_sys::recycle::same_key(&bin.to_string_lossy(), &it.parsing_path)))
+                    .filter(|(orig, bin)| !leaf_sys::organize::exists(orig) && items.iter().any(|it| leaf_sys::recycle::same_item(&bin.to_string_lossy(), &it.parsing_path)))
                     .map(|(orig, _)| orig.clone())
                     .collect();
                 leaf_sys::recycle::restore(&items)?;

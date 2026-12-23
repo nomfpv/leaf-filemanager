@@ -179,6 +179,11 @@ pub fn same_key(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
+/// (Linux tells two mount points of one trash apart here.) The same as [`same_key`].
+pub fn same_item(a: &str, b: &str) -> bool {
+    same_key(a, b)
+}
+
 /// Restores `items` to their original locations by invoking the shell's "undelete" verb
 /// (name-collision prompts come from the shell). Items no longer in the bin are ignored;
 /// errors if none matched.

@@ -393,7 +393,7 @@ pub(super) fn unrecycle(pairs: Pairs, marks: Marks, turn: Held, cx: &mut App) {
         let (mut items, mut found, mut stayed) = (Vec::new(), Vec::new(), Vec::new());
         for (orig, bin) in pairs {
             let key = bin.to_string_lossy().into_owned();
-            let Some(item) = listed.iter().find(|it| leaf_sys::recycle::same_key(&key, &it.parsing_path)) else {
+            let Some(item) = listed.iter().find(|it| leaf_sys::recycle::same_item(&key, &it.parsing_path)) else {
                 if drive_there(&bin) {
                     said.other(&orig, t!("items were not found in the Trash"));
                 } else {
