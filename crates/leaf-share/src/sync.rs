@@ -102,6 +102,7 @@ pub(crate) fn sync_share(inner: &Arc<Inner>, id: &str, link: Arc<dyn Link>) {
     let mut summary = String::new();
     // whether the last round left both folders the same
     let mut ok = false;
+    let mut left_out = Vec::new();
     for round in 0..3 {
         // one way ("They can change files" is off): what the friend changed or made there is put aside before anything else
         let planned = leaf_sync::plan_share(&job, &LocalFs, &remote, &state_dir, &cancelled, !rec.friend_can_write, allowed.as_ref());
@@ -136,6 +137,8 @@ pub(crate) fn sync_share(inner: &Arc<Inner>, id: &str, link: Arc<dyn Link>) {
                 return;
             }
         };
+        left_out.clone_from(&plan.refused);
+        ok &= left_out.is_empty();
         let c = plan.counts();
         set_syncing(inner, id, Some(c.to_right + c.to_left + c.delete_left + c.delete_right));
         if !plan.is_empty() {
@@ -189,6 +192,10 @@ pub(crate) fn sync_share(inner: &Arc<Inner>, id: &str, link: Arc<dyn Link>) {
     }
     if summary.is_empty() {
         summary = if ok { "nothing to copy" } else { "not everything could be synced" }.into();
+    }
+    // (an empty plan has no report that says it)
+    if let Some(first) = left_out.first() {
+        summary = format!("{summary}; not synced, could not be read or used: {} ({first})", left_out.len());
     }
     finish(inner, id, ok, summary);
 }

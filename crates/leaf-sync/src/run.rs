@@ -49,6 +49,8 @@ pub struct Report {
     pub verified: u64,
     pub conflicts: Vec<String>,
     pub skipped: u64,
+    /// What the plan left out ([`Plan::refused`]): the run is not complete when this is not empty.
+    pub refused: Vec<String>,
     /// Folders not removed because something in them stays.
     pub kept: Vec<String>,
     /// What failed: the path, and why in leaf's words (what the system said in brackets).
@@ -70,6 +72,9 @@ impl Report {
         }
         if !self.failed.is_empty() {
             parts.push(format!("{} failed", self.failed.len()));
+        }
+        if !self.refused.is_empty() {
+            parts.push(format!("{} left out (could not be read or used)", self.refused.len()));
         }
         if self.cancelled {
             parts.push("cancelled".into());
@@ -477,6 +482,7 @@ pub fn run(plan: &Plan, left_fs: &dyn Fs, right_fs: &dyn Fs, state_dir: &Path, c
         seen: Vec::new(),
     };
     rn.report.trash_stamp = rn.stamp.clone();
+    rn.report.refused = plan.refused.clone();
     let rows = &plan.rows;
     let is_copy = |r: &Row| matches!(r.action, Action::ToRight | Action::ToLeft);
     let is_del = |r: &Row| matches!(r.action, Action::DeleteRight | Action::DeleteLeft);

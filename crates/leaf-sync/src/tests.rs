@@ -417,3 +417,16 @@ fn a_copy_that_fails_after_the_friends_file_was_put_aside_never_reads_as_a_remov
     assert_eq!(p.counts().delete_left, 0);
     assert!(p.rows.iter().any(|x| x.rel == "a.txt" && x.action == Action::ToRight));
 }
+
+#[test]
+fn a_run_names_what_the_plan_could_not_read() {
+    let state = temp("refused");
+    let fs = MemFs::new();
+    fs.put_file(&v("mem://t/l/a.txt"), b"a".to_vec(), T0);
+    let job = Job::new("r", "mem://t/l", "mem://t/r");
+    let mut p = plan(&job, &fs, &fs, &state, &|| false).unwrap();
+    p.refused.push("left: private: could not be read (access denied)".into());
+    let rep = go(&p, &fs, &fs, &state, &no_trash);
+    assert_eq!(rep.refused, p.refused);
+    assert!(rep.summary().contains("1 left out"), "{}", rep.summary());
+}

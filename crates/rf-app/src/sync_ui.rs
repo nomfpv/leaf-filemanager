@@ -232,6 +232,9 @@ fn confirm_checked(plan: Plan, from_preview: bool, window: &mut Window, cx: &mut
     let risky = plan.needs_second_ask();
     let share = (plan.delete_share() * 100.0).round() as u32;
     let mut message = format!("{}\n{}", plan.job.name, counts_text(&c));
+    if !plan.refused.is_empty() {
+        message.push_str(&format!("\n\n{} {}", plan.refused.len(), t!("folders or names could not be read or used and are left out. The run will not be complete.")));
+    }
     if risky {
         message.push_str(&format!(
             "\n\n{} {share}% {}",
@@ -397,6 +400,8 @@ fn start_run(plan: Plan, cx: &mut App) {
                 leaf_sync::run(&p2, &*lf, &*rf, &state_dir(), &mut ctl)
             })();
             let res = match &r {
+                // (a run that left something out is not a finished one: the card says so)
+                Ok(rep) if !rep.cancelled && !rep.refused.is_empty() => Err(anyhow::anyhow!(t!("Not complete: some folders or names could not be read or used. The report lists them."))),
                 Ok(rep) => Ok(!rep.cancelled),
                 Err(e) => Err(anyhow::anyhow!(error_text(e))),
             };
@@ -470,6 +475,9 @@ fn report_line(rep: &Report) -> String {
     if !rep.failed.is_empty() {
         v.push(format!("{} {}", rep.failed.len(), t!("failed")));
     }
+    if !rep.refused.is_empty() {
+        v.push(format!("{} {}", rep.refused.len(), t!("left out (could not be read or used)")));
+    }
     if rep.cancelled {
         v.push(t!("cancelled").to_string());
     }
@@ -503,6 +511,7 @@ fn report_text(rep: &Report) -> String {
         }
     };
     list(&mut s, t!("Conflicts (both files stay as they are)"), rep.conflicts.clone());
+    list(&mut s, t!("Left out: not copied, could not be read or used"), rep.refused.clone());
     list(&mut s, t!("Failed"), rep.failed.iter().map(|(p, e)| format!("{p}: {e}")).collect());
     list(&mut s, t!("Folders kept (something in them stays)"), rep.kept.clone());
     if rep.cancelled {
