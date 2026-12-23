@@ -438,6 +438,21 @@ pub(crate) fn dropdown<T: Copy + PartialEq + 'static>(id: &'static str, p: &Pale
     })
 }
 
+/// [`dropdown`], or while `off` only the current value, greyed: a setting that does nothing as things stand.
+fn dropdown_unless<T: Copy + PartialEq + 'static>(off: bool, id: &'static str, p: &Palette, current: T, options: Vec<(T, String)>, set: fn(&mut Settings, T)) -> AnyElement {
+    if !off {
+        return dropdown(id, p, current, options, set);
+    }
+    let label = options.into_iter().find(|(v, _)| *v == current).map(|(_, l)| l).unwrap_or_default();
+    div().h(px(32.)).px_4().flex().items_center().rounded(theme::RADIUS_SM).border_1().border_color(p.border).text_sm().text_color(p.text_disabled).child(label).into_any_element()
+}
+
+/// Windows' own engine does the copying ("Fast file operations" off). It neither verifies nor limits the speed; elsewhere leaf's
+/// engine always copies.
+fn system_copies(s: &Settings) -> bool {
+    cfg!(windows) && !s.fast_file_ops
+}
+
 pub(crate) fn button(id: impl Into<ElementId>, p: &Palette, label: impl Into<SharedString>, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
     div()
         .id(id)
@@ -3546,8 +3561,13 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
             p,
             L::ShieldCheck,
             t!("Verify copies"),
-            Some(t!("Each file is compared with its source after copying. Full verification reads the copy back from the disk and takes longer.")),
-            dropdown(
+            Some(if system_copies(s) {
+                t!("Not used while \"Fast file operations\" is off: the system's own engine copies then.")
+            } else {
+                t!("Each file is compared with its source after copying. Full verification reads the copy back from the disk and takes longer.")
+            }),
+            dropdown_unless(
+                system_copies(s),
                 "copy-verify",
                 p,
                 s.copy_verify,
@@ -3563,8 +3583,13 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
             p,
             L::Gauge,
             t!("Copy speed limit"),
-            Some(t!("So copies to a network share or a USB stick don't choke the connection.")),
-            dropdown(
+            Some(if system_copies(s) {
+                t!("Not used while \"Fast file operations\" is off: the system's own engine copies then.")
+            } else {
+                t!("So copies to a network share or a USB stick don't choke the connection.")
+            }),
+            dropdown_unless(
+                system_copies(s),
                 "copy-limit",
                 p,
                 s.copy_speed_limit,
