@@ -860,7 +860,7 @@ mod tests {
         let taken = Host::new("nas.local", "nas.local");
         let h = entry_for(std::slice::from_ref(&taken), &v);
         assert_eq!(h.name, "nas.local (2)");
-        let mut hosts = Hosts { hosts: vec![taken, h], ..Default::default() };
+        let mut hosts = Hosts { hosts: vec![taken, h] };
         assert_eq!(hosts.toggle_bookmark(&v), Some(true));
         assert_eq!(hosts.hosts[1].bookmarks, ["/srv/logs"]);
     }
