@@ -329,11 +329,10 @@ pub fn join_dialog(window: &mut Window, cx: &mut App) {
             let Ok(Some(parent)) = rx.await else { return };
             let _ = cx.update(|cx| {
                 let folder = parent.join(&name);
-                let r = ensure(cx).ok_or_else(|| cx.global::<ShareUi>().problem.clone().unwrap_or_default()).and_then(|s| s.join(&text, &folder));
-                refresh(cx);
-                cx.refresh_windows();
-                if let Err(e) = r {
-                    in_window(cx, move |window, cx| crate::prompt::notice(t!("The shared folder could not be joined"), e, window, cx));
+                if leaf_share::has_content(&folder) {
+                    in_window(cx, move |window, cx| ask_existing(text, parent, name, window, cx));
+                } else {
+                    join_into(text, folder, false, cx);
                 }
             });
         })
@@ -348,6 +347,42 @@ pub fn join_dialog(window: &mut Window, cx: &mut App) {
         window,
         cx,
     );
+}
+
+/// Joins into `folder`; `existing`: the user chose a folder that has files in it.
+fn join_into(invite: String, folder: PathBuf, existing: bool, cx: &mut App) {
+    let r = ensure(cx)
+        .ok_or_else(|| cx.global::<ShareUi>().problem.clone().unwrap_or_default())
+        .and_then(|s| if existing { s.join_existing(&invite, &folder) } else { s.join(&invite, &folder) });
+    refresh(cx);
+    cx.refresh_windows();
+    if let Err(e) = r {
+        in_window(cx, move |window, cx| crate::prompt::notice(t!("The shared folder could not be joined"), e, window, cx));
+    }
+}
+
+/// The chosen place already has a folder of that name with files: never used silently (the first sync sends them all to the
+/// friend). The default is a folder of its own.
+fn ask_existing(invite: String, parent: PathBuf, name: String, window: &mut Window, cx: &mut App) {
+    let taken = parent.join(&name);
+    let free = leaf_share::free_folder(&parent, &name);
+    let message = format!(
+        "{}\n\n{}\n\n{}\n{}",
+        t!("This folder is there already and has files in it. If you use it, those files are sent to the other person."),
+        taken.display(),
+        t!("A new folder keeps them apart:"),
+        free.display()
+    );
+    let (text, existing) = (invite.clone(), taken);
+    let new = Button::new(t!("Make a new folder"), Kind::Primary, move |_, _, cx| {
+        join_into(invite.clone(), free.clone(), false, cx);
+        Ok(())
+    });
+    let old = Button::new(t!("Use it and send its files"), Kind::Normal, move |_, _, cx| {
+        join_into(text.clone(), existing.clone(), true, cx);
+        Ok(())
+    });
+    crate::prompt::show(t!("That folder already has files"), Some(message), None, vec![new, old, Button::cancel()], window, cx);
 }
 
 // ------------------------------------------------------------------------------------------------------------------ the list

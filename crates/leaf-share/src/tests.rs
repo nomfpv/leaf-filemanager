@@ -245,3 +245,24 @@ fn an_expired_or_reused_invite_is_refused() {
     let good = Invite::parse(&p.host.invite(&other_id, "127.0.0.1").unwrap()).unwrap();
     assert_eq!(raw_open(&stranger, port, Open::Join { proto: PROTO, share: good.share, secret: good.secret, name: "x".into(), ext: false }), Some(OpenReply::Pair));
 }
+
+#[test]
+fn a_folder_with_files_is_not_joined_without_being_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path();
+    let taken = parent.join("Photos");
+    std::fs::create_dir_all(&taken).unwrap();
+    assert_eq!(crate::free_folder(parent, "Photos"), taken, "an empty folder is used");
+    std::fs::write(taken.join("mine.jpg"), "private").unwrap();
+    std::fs::create_dir_all(parent.join("Photos (2)")).unwrap();
+    std::fs::write(parent.join("Photos (2)").join("x"), "x").unwrap();
+    assert_eq!(crate::free_folder(parent, "Photos"), parent.join("Photos (3)"));
+    let (host, _) = service(&parent.join("h"), "Host");
+    let (guest, _) = service(&parent.join("g"), "Guest");
+    let shared = parent.join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    let id = host.create(&shared).unwrap();
+    let invite = host.invite(&id, "127.0.0.1").unwrap();
+    assert!(guest.join(&invite, &taken).unwrap_err().contains("already has files"));
+    assert!(guest.list().is_empty());
+}

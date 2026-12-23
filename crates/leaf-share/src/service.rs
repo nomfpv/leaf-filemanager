@@ -341,8 +341,17 @@ impl ShareService {
         Ok(Invite { device: self.inner.me.id.clone(), share: share.to_string(), secret, expires_ms, address, name }.to_text())
     }
 
-    /// Joins a friend's shared folder into `folder` (made when missing). The end comes to [`ShareListener::joined`].
+    /// Joins a friend's shared folder into `folder` (made when missing). The end comes to [`ShareListener::joined`]. A folder with
+    /// something in it is refused: the first sync would send it all to the other PC (see [`ShareService::join_existing`]).
     pub fn join(&self, invite: &str, folder: &Path) -> Result<String, String> {
+        if has_content(folder) {
+            return Err(format!("{} already has files in it; they would be sent to the other PC", folder.display()));
+        }
+        self.join_existing(invite, folder)
+    }
+
+    /// [`ShareService::join`] into a folder that may have files: only after the user chose that, knowing they are sent.
+    pub fn join_existing(&self, invite: &str, folder: &Path) -> Result<String, String> {
         let inv = Invite::parse(invite)?;
         if inv.expires_ms <= crate::now_ms() {
             return Err("The invite ran out (an invite is good for 24 hours). Ask your friend for a new one".into());
@@ -517,6 +526,26 @@ impl ShareService {
             rt.shutdown_timeout(Duration::from_secs(2));
         }
     }
+}
+
+/// Whether `folder` is there and holds something (or cannot be looked into, so nobody knows that it does not).
+pub fn has_content(folder: &Path) -> bool {
+    match std::fs::read_dir(folder) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// `parent/name`, or the first of `name (2)`, `name (3)`... that is not there or is an empty folder.
+pub fn free_folder(parent: &Path, name: &str) -> PathBuf {
+    let mut p = parent.join(name);
+    for n in 2..1000 {
+        if !has_content(&p) {
+            break;
+        }
+        p = parent.join(format!("{name} ({n})"));
+    }
+    p
 }
 
 impl Drop for ShareService {
