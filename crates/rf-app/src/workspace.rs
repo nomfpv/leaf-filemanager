@@ -887,6 +887,12 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
     crate::open_main_window_made(start, None, None, cx)
 }
 
+/// Whether the tab dragged from `from` and dropped on tab `to` ends up behind it: `move_tab` takes it out first, so one coming
+/// from the left lands after the tab it was dropped on. The drop marker stands on that side.
+fn lands_after(from: usize, to: usize) -> bool {
+    from < to
+}
+
 /// The folder "Search in ..." looks through: the one shown, or the one of the search shown. `None`: nothing to walk.
 fn search_root(loc: &Location) -> Option<PathBuf> {
     match loc {
@@ -3073,7 +3079,17 @@ impl Workspace {
                     .on_drag(drag, |d: &TabDrag, _, _, cx| cx.new(|_| d.clone()))
                     // The drop marker of a tab that carries the glass lens must not change its box: the lens is measured from the box, and a
                     // 2 px left border made the pill jump and narrow while a dragged tab hovered the selected one. It gets a tint instead.
-                    .drag_over::<TabDrag>(move |s, _, _, _| if lens_tab { s.bg(accent.opacity(0.22)) } else { s.border_l_2().border_color(accent) })
+                    .drag_over::<TabDrag>(move |s, d, _, _| {
+                        if d.ix == i {
+                            s
+                        } else if lens_tab {
+                            s.bg(accent.opacity(0.22))
+                        } else if lands_after(d.ix, i) {
+                            s.border_r_2().border_color(accent)
+                        } else {
+                            s.border_l_2().border_color(accent)
+                        }
+                    })
                     .on_drop(cx.listener(move |this, d: &TabDrag, window, cx| this.move_tab(d.ix, i, window, cx)))
                     .when_some(tab_dir, |d, dir| {
                         d.drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
@@ -7824,5 +7840,24 @@ mod hidden_places_tests {
         let paths: Vec<_> = shown.iter().map(|p| p.path.to_string_lossy().into_owned()).collect();
         assert_eq!(paths, [os(r"C:\Users\user\Proton Drive"), os(r"\wsl.localhost\Ubuntu")], "only the hidden one is gone");
         assert_eq!(visible_places(all, &[]).len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod tab_drop_tests {
+    use super::lands_after;
+
+    #[test]
+    fn the_marker_stands_on_the_side_the_tab_lands() {
+        for from in 0..4 {
+            for to in (0..4).filter(|to| *to != from) {
+                // (as `move_tab` does it)
+                let mut tabs = vec![0, 1, 2, 3];
+                let t = tabs.remove(from);
+                tabs.insert(to, t);
+                let at = |x: usize| tabs.iter().position(|v| *v == x).unwrap();
+                assert_eq!(at(from) > at(to), lands_after(from, to), "{from} -> {to}");
+            }
+        }
     }
 }
