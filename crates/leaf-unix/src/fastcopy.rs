@@ -38,7 +38,7 @@ use std::time::{Duration, Instant, SystemTime};
 use leaf_copy::journal::{self as jrn, field_path, path_field};
 use leaf_copy::resume::{Decision, Meta, Started};
 
-pub use leaf_common::fastcopy::{Conflict, Interrupted, Resolve, Verify};
+pub use leaf_common::fastcopy::{Conflict, Interrupted, Resolve, Stayed, Verify};
 
 use crate::fileops::{Tracker, Transfer, cpath, last_err};
 
@@ -1241,6 +1241,26 @@ fn copy_new(job: &mut Job, kind_of_job: Transfer, src: &Path, sm: &std::fs::Meta
         remove_copied(job, &copied);
     }
     Ok(())
+}
+
+/// The second try for a move's originals (rf-win): each is removed only while it is still, byte for byte, what its copy holds.
+/// Here a move names what it could not remove as failed items, so nothing builds a [`Stayed`] yet.
+pub fn remove_left(left: &Stayed) -> (Vec<(PathBuf, PathBuf)>, Option<Stayed>) {
+    let mut removed = Vec::new();
+    for (src, dst) in &left.files {
+        let (Ok(a), Ok(b)) = (std::fs::symlink_metadata(src), std::fs::symlink_metadata(dst)) else { continue };
+        let same = a.is_file() && b.is_file() && !same_item(&a, &b) && leaf_copy::resume::is_finished(meta_of(&a), meta_of(&b));
+        if same && same_bytes(src, dst).unwrap_or(false) && std::fs::remove_file(src).is_ok() {
+            removed.push((src.clone(), dst.clone()));
+        }
+    }
+    for d in left.dirs.iter().rev() {
+        // (only an empty one goes)
+        let _ = std::fs::remove_dir(d);
+    }
+    let files: Vec<(PathBuf, PathBuf)> = left.files.iter().filter(|(s, _)| std::fs::symlink_metadata(s).is_ok()).cloned().collect();
+    let still = (!files.is_empty()).then(|| Stayed { files, dirs: left.dirs.clone() });
+    (removed, still)
 }
 
 /// Whether [`transfer`] does this with our engine, which waits while paused: here it always does (rf-win may hand it to the shell).

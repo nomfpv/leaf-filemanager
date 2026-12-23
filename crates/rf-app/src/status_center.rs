@@ -1216,9 +1216,15 @@ fn transfer_run(
     let own_id_done = own_id.clone();
     let (retry_sources, retry_dest) = (sources.clone(), dest.clone());
     let recorded = matches!(record, Record::New);
+    // a move that left originals behind: the finished card offers to remove them again
+    let stayed = Arc::new(std::sync::Mutex::new(None));
+    let (stayed_seen, stayed_dest) = (stayed.clone(), dest.clone());
     let on_done: Option<OnDone> = Some(Box::new(move |ok, cx: &mut App| {
         if denied_seen.load(Ordering::Relaxed) {
             offer_admin(cx, own_id_done.get(), move |cx| crate::admin::retry_transfer(cx, kind, retry_sources.clone(), retry_dest.clone(), recorded));
+        }
+        if let Some(left) = stayed_seen.lock().unwrap().take() {
+            offer_removal(cx, own_id_done.get(), left, stayed_dest, recorded);
         }
         crate::tags::follow(cx, &std::mem::take(&mut *tag_moves.lock().unwrap()));
         if let Some(f) = after {
@@ -1259,6 +1265,7 @@ fn transfer_run(
         if r.as_ref().is_err_and(crate::admin::denied) {
             denied.store(true, Ordering::Relaxed);
         }
+        *stayed.lock().unwrap() = stayed_in(&r);
         let pairs = t.results.lock().unwrap().clone();
         if matches!(r, Ok(true)) {
             use crate::usage::{Counter, bump};
@@ -1301,6 +1308,51 @@ fn transfer_run(
         set_pausable(cx, id);
     }
     set_transfer(cx, id, crate::xfer_history::Note::new(if kind == Transfer::Copy { crate::xfer_history::Kind::Copy } else { crate::xfer_history::Kind::Move }, note_what, note_from, note_to));
+}
+
+fn stayed_in(r: &anyhow::Result<bool>) -> Option<leaf_sys::fastcopy::Stayed> {
+    r.as_ref().err().and_then(|e| e.downcast_ref::<leaf_sys::fastcopy::Stayed>()).cloned()
+}
+
+/// The card of a move that left originals behind gets "Try again". `record`: what goes then belongs to the move's undo step.
+fn offer_removal(cx: &mut App, id: u64, left: leaf_sys::fastcopy::Stayed, dest: std::path::PathBuf, record: bool) {
+    if id == 0 {
+        return;
+    }
+    let again: std::rc::Rc<dyn Fn(&mut App)> = std::rc::Rc::new(move |cx: &mut App| {
+        remove(cx, id);
+        remove_originals(cx, left.clone(), dest.clone(), record);
+    });
+    set_result(cx, id, None, Some((t!("Try again").to_string(), again)));
+}
+
+fn remove_originals(cx: &mut App, left: leaf_sys::fastcopy::Stayed, dest: std::path::PathBuf, record: bool) {
+    let title = format!("{} {}", t!("Removing the originals:"), crate::i18n::items(left.files.len().max(1)));
+    let stayed = Arc::new(std::sync::Mutex::new(None));
+    let moved = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (stayed_seen, moved_seen, into) = (stayed.clone(), moved.clone(), dest.clone());
+    let own_id = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let own_id_done = own_id.clone();
+    let id = start_with_id(cx, title, move |_| {
+        let (removed, still) = leaf_sys::fastcopy::remove_left(&left);
+        *moved.lock().unwrap() = removed.clone();
+        if record && !removed.is_empty() {
+            crate::undo::push_moved(&into, removed);
+        }
+        match still {
+            Some(still) => {
+                *stayed.lock().unwrap() = Some(still.clone());
+                Err(still.into())
+            }
+            None => Ok(true),
+        }
+    }, Some(Box::new(move |_, cx| {
+        if let Some(left) = stayed_seen.lock().unwrap().take() {
+            offer_removal(cx, own_id_done.get(), left, dest, record);
+        }
+        crate::tags::follow(cx, &std::mem::take(&mut *moved_seen.lock().unwrap()));
+    })));
+    own_id.set(id);
 }
 
 /// A failed operation's card gets "Retry as administrator" (the click starts the helper, or uses the one that runs).
@@ -1523,6 +1575,10 @@ pub fn resume_job(cx: &mut App, job: leaf_sys::fastcopy::Interrupted) {
     let kind = job.kind;
     let moved = Arc::new(std::sync::Mutex::new(Vec::new()));
     let moved_out = moved.clone();
+    let stayed = Arc::new(std::sync::Mutex::new(None));
+    let (stayed_seen, dest) = (stayed.clone(), job.dest.clone());
+    let own_id = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let own_id_done = own_id.clone();
     let id = start_with_id(cx, title, move |t| {
         t.limit.store(limit, Ordering::Relaxed);
         let r = leaf_sys::fastcopy::resume(&job.journal, t.clone());
@@ -1536,8 +1592,15 @@ pub fn resume_job(cx: &mut App, job: leaf_sys::fastcopy::Interrupted) {
         } else if matches!(r, Ok(true)) {
             crate::undo::more::push_final(if kind == Transfer::Copy { t!("Copy") } else { t!("Move") });
         }
+        *stayed.lock().unwrap() = stayed_in(&r);
         r
-    }, Some(Box::new(move |_, cx| crate::tags::follow(cx, &std::mem::take(&mut *moved.lock().unwrap())))));
+    }, Some(Box::new(move |_, cx| {
+        if let Some(left) = stayed_seen.lock().unwrap().take() {
+            offer_removal(cx, own_id_done.get(), left, dest, true);
+        }
+        crate::tags::follow(cx, &std::mem::take(&mut *moved.lock().unwrap()));
+    })));
+    own_id.set(id);
     set_pausable(cx, id);
 }
 
