@@ -476,6 +476,41 @@ pub(crate) fn first_main_window(cx: &App) -> Option<(AnyWindowHandle, Entity<Wor
     cx.try_global::<OpenWorkspaces>()?.0.iter().filter(|(h, _)| open.iter().any(|w| w.window_id() == h.window_id())).find_map(|(h, ws)| Some((*h, ws.upgrade()?)))
 }
 
+/// The main windows in the order they were last in front, the latest at the end.
+#[derive(Default)]
+struct UsedWindows(Vec<WindowId>);
+impl Global for UsedWindows {}
+
+fn window_used(id: WindowId, cx: &mut App) {
+    let used = &mut cx.default_global::<UsedWindows>().0;
+    used.retain(|w| *w != id);
+    used.push(id);
+}
+
+/// `made` (oldest first) as the user would reach for them: the one used last first, then those never in front, newest first.
+fn order_by_use<T: Copy + PartialEq>(made: &[T], used: &[T]) -> Vec<T> {
+    let mut out: Vec<T> = used.iter().rev().copied().filter(|w| made.contains(w)).collect();
+    for w in made.iter().rev() {
+        if !out.contains(w) {
+            out.push(*w);
+        }
+    }
+    out
+}
+
+/// The open main windows, the one in front (or, with another program in front, the one that was last) first.
+pub(crate) fn windows_by_use(cx: &App) -> Vec<(AnyWindowHandle, Entity<Workspace>)> {
+    let open = cx.windows();
+    let list: Vec<(AnyWindowHandle, Entity<Workspace>)> = cx
+        .try_global::<OpenWorkspaces>()
+        .map(|g| g.0.iter().filter(|(h, _)| open.iter().any(|w| w.window_id() == h.window_id())).filter_map(|(h, ws)| Some((*h, ws.upgrade()?))).collect())
+        .unwrap_or_default();
+    let made: Vec<WindowId> = list.iter().map(|(h, _)| h.window_id()).collect();
+    let mut used = cx.try_global::<UsedWindows>().map(|g| g.0.clone()).unwrap_or_default();
+    used.extend(cx.active_window().map(|w| w.window_id()).filter(|id| made.contains(id)));
+    order_by_use(&made, &used).into_iter().filter_map(|id| list.iter().find(|(h, _)| h.window_id() == id).cloned()).collect()
+}
+
 /// The open main windows (not Settings, leaf-look or popups).
 pub fn main_windows(cx: &App) -> Vec<AnyWindowHandle> {
     let open = cx.windows();
@@ -683,16 +718,14 @@ fn remember_named(list: &mut Vec<crate::settings::NamedSession>, session: crate:
     }
 }
 
-/// Selects `file` in the newest window whose current tab shows its folder (and brings that window
+/// Selects `file` in a window whose current tab shows its folder, the one used last first (and brings that window
 /// forward); false when none does.
 pub(crate) fn select_in_open_folder(file: &std::path::Path, cx: &mut App) -> bool {
     let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else { return false };
     let key = |p: &std::path::Path| rf_core::pathkey::path_key_trimmed(p);
     let want = key(dir);
     let name = name.to_string_lossy().into_owned();
-    let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
-    for (handle, ws) in list.into_iter().rev() {
-        let Some(ws) = ws.upgrade() else { continue };
+    for (handle, ws) in windows_by_use(cx) {
         let view = ws.read(cx).active_view();
         let here = matches!(view.read(cx).location(), Location::Path(p) if key(p) == want);
         if !here {
@@ -892,9 +925,8 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
     }
     // leaf started again without a folder: the window that is open comes to the front, with no new tab
     if msg.trim().is_empty() && !force_tab {
-        let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
-        for (handle, ws) in list.into_iter().rev() {
-            if ws.upgrade().is_some() && handle.update(cx, |_, window, _| window.activate_window()).is_ok() {
+        for (handle, _) in windows_by_use(cx) {
+            if handle.update(cx, |_, window, _| window.activate_window()).is_ok() {
                 return true;
             }
         }
@@ -904,10 +936,9 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
     let list = if cx.global::<crate::settings::Settings>().launch_in_new_window && !force_tab {
         Vec::new()
     } else {
-        cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default()
+        windows_by_use(cx)
     };
-    for (handle, ws) in list.into_iter().rev() {
-        let Some(ws) = ws.upgrade() else { continue };
+    for (handle, ws) in list {
         let (target, sel) = (loc.clone(), select.clone());
         let ok = handle
             .update(cx, |_, window, cx| {
@@ -1177,6 +1208,7 @@ impl Workspace {
             }
             let focused = window.is_window_active();
             if focused {
+                window_used(window.window_handle().window_id(), cx);
                 crate::agents::came_to_front(cx);
             }
             crate::ext::emit(cx, || crate::ext::Event::WindowFocus { focused });
@@ -1200,6 +1232,7 @@ impl Workspace {
             list.retain(|(_, w)| w.upgrade().is_some());
             list.push(entry);
         }
+        window_used(window.window_handle().window_id(), cx);
         let shelf = cx.new(crate::shelf_view::ShelfView::new);
         let shelf_sub = cx.subscribe_in(&shelf, window, |this, _, ev, window, cx| this.on_shelf_event(ev, window, cx));
 
@@ -7941,5 +7974,18 @@ mod follow_rename_tests {
         for stays in [path(&["top"]), path(&["top", "older"]), path(&["top", "new"]), Location::Home] {
             assert_eq!(location_after(&stays, &moves), None, "{stays:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod window_order_tests {
+    use super::order_by_use;
+
+    #[test]
+    fn the_window_used_last_comes_first_and_else_the_newest() {
+        assert_eq!(order_by_use(&[1, 2, 3], &[3, 2, 1]), [1, 2, 3]);
+        // (a closed window is no choice; one never in front comes after those that were, newest first)
+        assert_eq!(order_by_use(&[1, 2, 3, 4], &[2, 9]), [2, 4, 3, 1]);
+        assert_eq!(order_by_use(&[1, 2], &[]), [2, 1]);
     }
 }
