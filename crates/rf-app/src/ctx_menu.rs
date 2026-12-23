@@ -363,14 +363,14 @@ impl FolderView {
             items.push(Item::action(t!("Copy"), icon(L::Copy), act(&me, move |v, _, cx| {
                 v.note_links_left_out(cx);
                 crate::remote::copy_to_clipboard(c.clone(), false, cx)
-            })).hint("Ctrl+C"));
+            })).keys_of("CopyItems"));
             let c = chosen.clone();
             items.push(Item::action(t!("Copy to..."), icon(L::FolderInput), act(&me, move |_, _, cx| cx.emit(FolderEvent::CopyRemoteTo(c.clone())))));
             if self.dual {
                 let c = chosen.clone();
-                items.push(Item::action(t!("Copy to other pane"), icon(L::CopyPlus), act(&me, move |_, _, cx| cx.emit(FolderEvent::DownloadToOtherPane(c.clone(), false)))).hint("Shift+F5"));
+                items.push(Item::action(t!("Copy to other pane"), icon(L::CopyPlus), act(&me, move |_, _, cx| cx.emit(FolderEvent::DownloadToOtherPane(c.clone(), false)))).keys_of("CopyToOtherPane"));
                 if self.remote_items_writable() && !chosen.iter().any(|(v, _)| leaf_remote::moves::whole_share(v)) {
-                    items.push(Item::action(t!("Move to other pane"), icon(L::MoveRight), act(&me, |v, _, cx| v.to_other_pane(Transfer::Move, cx))).hint("Shift+F6"));
+                    items.push(Item::action(t!("Move to other pane"), icon(L::MoveRight), act(&me, |v, _, cx| v.to_other_pane(Transfer::Move, cx))).keys_of("MoveToOtherPane"));
                 }
             }
             // one folder: beside this one, in a tab or the other pane, and kept in the sidebar
@@ -389,7 +389,7 @@ impl FolderView {
                 })));
             }
             if self.remote_items_writable() && !chosen.iter().any(|(v, _)| leaf_remote::moves::whole_share(v)) {
-                items.push(Item::action(t!("Duplicate"), icon(L::Files), act(&me, |v, _, cx| v.duplicate_selected(cx))).hint("Ctrl+D"));
+                items.push(Item::action(t!("Duplicate"), icon(L::Files), act(&me, |v, _, cx| v.duplicate_selected(cx))).keys_of("DuplicateItems"));
             }
             if chosen.len() == 1 && self.remote_look_target().is_some() {
                 items.push(Item::action(t!("Quick look"), icon(L::Eye), act(&me, |v, _, _| {
@@ -410,10 +410,10 @@ impl FolderView {
             // (a whole share is never moved, renamed or deleted: not offered)
             let share = all.iter().any(|(v, _)| leaf_remote::moves::whole_share(v));
             if !all.is_empty() && !share {
-                items.push(Item::action(t!("Cut"), icon(L::Scissors), act(&me, |v, window, cx| v.copy_to_clipboard(leaf_sys::fileops::Transfer::Move, window, cx))).hint("Ctrl+X"));
+                items.push(Item::action(t!("Cut"), icon(L::Scissors), act(&me, |v, window, cx| v.copy_to_clipboard(leaf_sys::fileops::Transfer::Move, window, cx))).keys_of("CutItems"));
             }
             if folder {
-                items.push(Item::action(t!("Paste"), icon(L::Clipboard), act(&me, |v, window, cx| v.paste(window, cx))).hint("Ctrl+V"));
+                items.push(Item::action(t!("Paste"), icon(L::Clipboard), act(&me, |v, window, cx| v.paste(window, cx))).keys_of("PasteItems"));
             }
             let one_file = (!background && self.selected.len() == 1).then(|| self.remote_look_target()).flatten();
             if let Some((v, size)) = one_file {
@@ -421,13 +421,13 @@ impl FolderView {
                 items.push(Item::action(t!("Edit"), icon(L::FilePen), act(&me, move |_, _, cx| crate::remote::edit_file(cx, v.clone(), size))));
             }
             if !background && self.selected.len() == 1 && !share {
-                items.push(Item::action(t!("Rename"), icon(L::PencilLine), act(&me, |v, window, cx| v.begin_rename(window, cx))).hint("F2"));
+                items.push(Item::action(t!("Rename"), icon(L::PencilLine), act(&me, |v, window, cx| v.begin_rename(window, cx))).keys_of("RenameItem"));
             }
             if !all.is_empty() && !share {
-                items.push(Item::action(t!("Delete"), icon(L::Trash), act(&me, |v, window, cx| v.delete_selected(false, window, cx))).hint("Del"));
+                items.push(Item::action(t!("Delete"), icon(L::Trash), act(&me, |v, window, cx| v.delete_selected(false, window, cx))).keys_of("DeleteItems"));
             }
             if folder {
-                items.push(Item::action(t!("New folder"), icon(L::FolderPlus), act(&me, |v, _, cx| v.create_new(true, cx))).hint("Ctrl+Shift+N"));
+                items.push(Item::action(t!("New folder"), icon(L::FolderPlus), act(&me, |v, _, cx| v.create_new(true, cx))).keys_of("NewFolder"));
                 items.push(Item::action(t!("New text document"), icon(L::FilePlus), act(&me, |v, _, cx| v.create_new(false, cx))));
             }
         } else {
@@ -438,10 +438,10 @@ impl FolderView {
         }
         items.push(Item::Separator);
         // the addresses of the chosen items, or of this folder
-        items.push(Item::action(t!("Copy path"), icon(L::ClipboardCopy), act(&me, |v, _, cx| v.copy_path(cx))).hint("Ctrl+Shift+C"));
+        items.push(Item::action(t!("Copy path"), icon(L::ClipboardCopy), act(&me, |v, _, cx| v.copy_path(cx))).keys_of("CopyPath"));
         items.push(Item::action(t!("Refresh"), icon(L::RefreshCw), act(&me, |v, _, cx| v.refresh(cx))));
         let properties = act(&me, move |v, _, cx| if background { v.folder_properties(cx) } else { v.properties(cx) });
-        items.push(Item::action(t!("Properties"), icon(L::Wrench), properties).hint("Alt+Enter"));
+        items.push(Item::action(t!("Properties"), icon(L::Wrench), properties).keys_of("Properties"));
         let at = self.menu_point(window);
         fluent_menu::show(Menu { quick: Vec::new(), items }, at, window, cx);
     }
@@ -450,7 +450,7 @@ impl FolderView {
     fn show_virtual_background_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let me = cx.entity().downgrade();
         let items = vec![
-            Item::action(t!("Refresh"), icon(L::RefreshCw), act(&me, |v, _, cx| v.refresh(cx))).hint("F5"),
+            Item::action(t!("Refresh"), icon(L::RefreshCw), act(&me, |v, _, cx| v.refresh(cx))).keys_of("Refresh"),
             Item::Separator,
             Item::sub(t!("View"), icon(L::LayoutGrid), layout_items(&me, self.view_mode, self.grid_style)),
             Item::sub(t!("Sort"), icon(L::ArrowUpDown), sort_items(&me, self.sort, self.sort_offers(cx))),
@@ -779,16 +779,16 @@ pub(crate) fn redo_text(what: Option<&str>) -> String {
 
 fn layout_items(me: &Me, mode: ViewMode, style: crate::folder_view::GridStyle) -> Vec<Item> {
     use crate::folder_view::GridStyle;
-    let layout = |label: &str, l: L, m: ViewMode, st: GridStyle, hint: &str| {
+    let layout = |label: &str, l: L, m: ViewMode, st: GridStyle, command: &str| {
         let on = mode == m && (m != ViewMode::Grid || style == st);
-        Item::action(label.to_string(), icon(l), act(me, move |v, _, cx| v.set_layout(m, st, cx))).checked(on).hint(hint.to_string())
+        Item::action(label.to_string(), icon(l), act(me, move |v, _, cx| v.set_layout(m, st, cx))).checked(on).keys_of(command)
     };
     vec![
-        layout(t!("Details"), L::List, ViewMode::Details, GridStyle::Tiles, "Ctrl+Shift+1"),
-        layout(t!("List"), L::TextAlignJustify, ViewMode::Grid, GridStyle::List, "Ctrl+Shift+5"),
-        layout(t!("Cards"), L::LayoutList, ViewMode::Grid, GridStyle::Cards, "Ctrl+Shift+4"),
-        layout(t!("Grid"), L::LayoutGrid, ViewMode::Grid, GridStyle::Tiles, "Ctrl+Shift+2"),
-        layout(t!("Columns"), L::Columns3, ViewMode::Columns, GridStyle::Tiles, "Ctrl+Shift+3"),
+        layout(t!("Details"), L::List, ViewMode::Details, GridStyle::Tiles, "ViewDetails"),
+        layout(t!("List"), L::TextAlignJustify, ViewMode::Grid, GridStyle::List, "ViewList"),
+        layout(t!("Cards"), L::LayoutList, ViewMode::Grid, GridStyle::Cards, "ViewCards"),
+        layout(t!("Grid"), L::LayoutGrid, ViewMode::Grid, GridStyle::Tiles, "ViewGrid"),
+        layout(t!("Columns"), L::Columns3, ViewMode::Columns, GridStyle::Tiles, "ViewColumns"),
     ]
 }
 
@@ -919,14 +919,14 @@ impl FolderView {
                 let paste_ok = (self.location().path().is_some() && leaf_sys::clipboard::can_paste())
                     || (server_writable && (crate::remote::clipboard_items(cx).is_some() || leaf_sys::clipboard::can_paste()));
                 let mut more = vec![
-                    Item::action(t!("Paste"), icon(L::ClipboardPaste), act(&me, |v, w, cx| v.paste(w, cx))).hint("Ctrl+V").enabled(paste_ok),
-                    Item::action(t!("Cut"), icon(L::Scissors), act(&me, |v, w, cx| v.copy_to_clipboard(leaf_sys::fileops::Transfer::Move, w, cx))).hint("Ctrl+X").enabled(!none && (!remote || server_writable)),
+                    Item::action(t!("Paste"), icon(L::ClipboardPaste), act(&me, |v, w, cx| v.paste(w, cx))).keys_of("PasteItems").enabled(paste_ok),
+                    Item::action(t!("Cut"), icon(L::Scissors), act(&me, |v, w, cx| v.copy_to_clipboard(leaf_sys::fileops::Transfer::Move, w, cx))).keys_of("CutItems").enabled(!none && (!remote || server_writable)),
                     Item::action(t!("Share"), icon(L::Share2), act(&me, |v, w, cx| v.share(w, cx))).enabled(!none && !remote),
                     Item::Separator,
-                    Item::action(undo_text(undo.as_deref()), icon(L::Undo2), move |_, cx| crate::undo::undo(cx)).hint("Ctrl+Z").enabled(undo.is_some()),
-                    Item::action(redo_text(redo.as_deref()), icon(L::Redo2), move |_, cx| crate::undo::redo(cx)).hint("Ctrl+Y").enabled(redo.is_some()),
+                    Item::action(undo_text(undo.as_deref()), icon(L::Undo2), move |_, cx| crate::undo::undo(cx)).keys_of("Undo").enabled(undo.is_some()),
+                    Item::action(redo_text(redo.as_deref()), icon(L::Redo2), move |_, cx| crate::undo::redo(cx)).keys_of("Redo").enabled(redo.is_some()),
                     Item::Separator,
-                    Item::action(t!("Select all"), icon(L::SquareCheck), act(&me, |v, _, cx| v.select_all_items(cx))).hint("Ctrl+A"),
+                    Item::action(t!("Select all"), icon(L::SquareCheck), act(&me, |v, _, cx| v.select_all_items(cx))).keys_of("SelectAll"),
                     Item::action(t!("Select none"), icon(L::Square), act(&me, |v, _, cx| v.select_no_items(cx))).enabled(!none),
                     Item::action(t!("Invert selection"), icon(L::ArrowLeftRight), act(&me, |v, _, cx| v.invert_selected_items(cx))),
                     Item::Separator,
@@ -937,7 +937,7 @@ impl FolderView {
                     Item::action(t!("Checkpoints"), icon(L::ArchiveRestore), |w, cx| w.dispatch_action(Box::new(crate::actions::ShowCheckpoints), cx))
                         .enabled(self.location().path().is_some()),
                     Item::action(t!("Properties"), icon(L::Wrench), act(&me, |v, _, cx| v.folder_properties(cx))),
-                    Item::action(t!("Settings"), icon(L::Settings), |w, cx| w.dispatch_action(Box::new(crate::actions::GoSettings), cx)).hint("Ctrl+,"),
+                    Item::action(t!("Settings"), icon(L::Settings), |w, cx| w.dispatch_action(Box::new(crate::actions::GoSettings), cx)).keys_of("GoSettings"),
                 ];
                 // the user's tool bar actions that had no room on the bar
                 more.extend(crate::custom_actions::toolbar_overflow(f32::from(window.viewport_size().width), self.selection_paths(), self.current_dir(), cx));
@@ -975,7 +975,7 @@ impl FolderView {
                 v.push(
                     Item::action(t!("Show hidden items"), icon(L::Eye), act(&me, |v, _, cx| v.toggle_hidden(cx)))
                         .checked(self.filter.show_hidden)
-                        .hint("Ctrl+H"),
+                        .keys_of("ToggleHidden"),
                 );
                 v.push(
                     Item::action(t!("Hide git-ignored files"), icon(L::EyeOff), |w, cx| w.dispatch_action(Box::new(crate::actions::ToggleHideIgnored), cx))
@@ -984,7 +984,7 @@ impl FolderView {
                 v.push(
                     Item::action(t!("Dual pane"), icon(L::Columns2), |w, cx| w.dispatch_action(Box::new(crate::actions::ToggleDualPane), cx))
                         .checked(dual)
-                        .hint("Ctrl+Shift+D"),
+                        .keys_of("ToggleDualPane"),
                 );
                 v.push(Item::action(t!("Shelf"), icon(L::Inbox), |w, cx| w.dispatch_action(Box::new(crate::actions::ToggleShelf), cx)).checked(shelf));
                 v
@@ -997,7 +997,7 @@ impl FolderView {
 fn own_new_items(me: &Me) -> Vec<Item> {
     vec![
         Item::action(t!("Folder"), MenuIcon::Tinted(L::Folder, crate::theme::kind_color(crate::icons::Category::Folder, true)), act(me, |v, _, cx| v.create_new(true, cx)))
-            .hint("Ctrl+Shift+N"),
+            .keys_of("NewFolder"),
         Item::action(t!("Text document"), icon(L::FileText), act(me, |v, _, cx| v.create_new(false, cx))),
         Item::Separator,
         Item::action(t!("Download here…"), icon(L::Download), act(me, |v, w, cx| {

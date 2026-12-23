@@ -86,6 +86,13 @@ impl Item {
             _ => self,
         }
     }
+    /// The shortcut `registry.rs` has for the command `id`, as the user has it now.
+    pub fn keys_of(self, id: &str) -> Self {
+        match crate::registry::by_id(id).map(|c| c.shown_keys()) {
+            Some(keys) if !keys.is_empty() => self.hint_exact(keys),
+            _ => self,
+        }
+    }
     /// [`Item::hint`] for a text that is already current (the user's own shortcut, another program's).
     pub fn hint_exact(mut self, h: impl Into<SharedString>) -> Self {
         if let Item::Action { hint, .. } = &mut self {
