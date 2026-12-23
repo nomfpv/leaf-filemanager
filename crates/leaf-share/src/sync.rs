@@ -182,7 +182,14 @@ pub(crate) fn sync_share(inner: &Arc<Inner>, id: &str, link: Arc<dyn Link>) {
             }
         }
         let conflicts = plan.rows.iter().filter(|r| r.action == Action::Conflict && !r.is_dir()).count() as u64;
-        let handled = resolve_conflicts(inner, &rec, &plan, &remote);
+        let (handled, kept) = resolve_conflicts(inner, &rec, &plan, &remote);
+        // said at once: what follows may fail or be cut off, the file is renamed already
+        if !kept.is_empty() {
+            inner.kept_apart(id, &kept);
+            if let Some(s) = inner.session(id) {
+                inner.rt.block_on(s.tell_kept(kept.into_iter().take(10).collect()));
+            }
+        }
         ok &= handled == conflicts;
         if handled == 0 {
             break;
@@ -303,12 +310,13 @@ fn today() -> String {
 }
 
 /// Files changed on both sides: the same bytes (only the times differ) are taken as one; otherwise the older one gets the conflict
-/// name on its side. Returns how many were handled (another round copies them across).
-fn resolve_conflicts(inner: &Inner, rec: &ShareRec, plan: &Plan, remote: &RemoteFs) -> u64 {
+/// name on its side. Returns how many were handled (another round copies them across), and a line for each file renamed.
+fn resolve_conflicts(inner: &Inner, rec: &ShareRec, plan: &Plan, remote: &RemoteFs) -> (u64, Vec<String>) {
     let me = inner.cfg.name.clone();
     let peer = rec.peer.as_ref().map_or_else(|| "the other PC".to_string(), |p| p.name.clone());
     let date = today();
     let mut handled = 0;
+    let mut kept = Vec::new();
     for row in plan.rows.iter().filter(|r| r.action == Action::Conflict && !r.is_dir()) {
         let (Some(l), Some(r)) = (row.left, row.right) else { continue };
         if l.link || r.link {
@@ -337,15 +345,16 @@ fn resolve_conflicts(inner: &Inner, rec: &ShareRec, plan: &Plan, remote: &Remote
         let right_loses = r.mtime_ms <= l.mtime_ms;
         let name = row.rel.rsplit('/').next().unwrap_or(&row.rel).to_string();
         for n in 1..100 {
+            let new_name = conflict_name(&name, if right_loses { &peer } else { &me }, &date, n);
             let r = if right_loses {
                 let Some(parent) = rp.parent() else { break };
-                match names::vchild(&parent, &conflict_name(&name, &peer, &date, n)) {
+                match names::vchild(&parent, &new_name) {
                     Ok(to) => remote.rename(&rp, &to, false),
                     Err(_) => break,
                 }
             } else {
                 let Some(parent) = lp.parent() else { break };
-                match names::local_child(parent, &conflict_name(&name, &me, &date, n)) {
+                match names::local_child(parent, &new_name) {
                     Ok(to) => LocalFs.rename(&LocalFs::address(&lp), &LocalFs::address(&to), false),
                     Err(_) => break,
                 }
@@ -353,6 +362,7 @@ fn resolve_conflicts(inner: &Inner, rec: &ShareRec, plan: &Plan, remote: &Remote
             match r {
                 Ok(()) => {
                     handled += 1;
+                    kept.push(format!("{}: the older version is kept as {new_name}", row.rel));
                     break;
                 }
                 Err(FsError::Exists) => continue,
@@ -363,5 +373,5 @@ fn resolve_conflicts(inner: &Inner, rec: &ShareRec, plan: &Plan, remote: &Remote
             }
         }
     }
-    handled
+    (handled, kept)
 }

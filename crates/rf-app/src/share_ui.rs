@@ -26,6 +26,7 @@ enum Ev {
     Code { share: String, peer: String, code: String },
     Joined { result: Result<(), String> },
     Paused { name: String, reason: String },
+    Kept { name: String, files: Vec<String> },
     Ext { friend: String, name: String, kind: u16, payload: Vec<u8> },
     Link { friend: String, name: String, up: bool },
 }
@@ -44,6 +45,9 @@ impl ShareListener for Listener {
     }
     fn paused(&self, _share: &str, name: &str, reason: &str) {
         let _ = self.0.unbounded_send(Ev::Paused { name: name.into(), reason: reason.into() });
+    }
+    fn kept_apart(&self, _share: &str, name: &str, files: &[String]) {
+        let _ = self.0.unbounded_send(Ev::Kept { name: name.into(), files: files.to_vec() });
     }
     fn ext_message(&self, friend_id: &str, friend_name: &str, kind: u16, payload: Vec<u8>) {
         let _ = self.0.unbounded_send(Ev::Ext { friend: friend_id.into(), name: friend_name.into(), kind, payload });
@@ -229,6 +233,12 @@ fn on_event(ev: Ev, cx: &mut App) {
         }
         Ev::Ext { friend, name, kind, payload } => crate::ext::emit(cx, || crate::ext::Event::PeerMessage { friend, friend_name: name, kind, payload }),
         Ev::Link { friend, name, up } => crate::ext::emit(cx, || crate::ext::Event::FriendLink { friend, friend_name: name, online: up }),
+        Ev::Kept { name, files } => {
+            refresh(cx);
+            let text = files.join("\n");
+            // (a card that stays until it is read: a file of the user's has a new name now)
+            crate::status_center::start_with_id(cx, format!("{} {name}", t!("Changed on both PCs:")), move |_| Err(anyhow::anyhow!(text)), None);
+        }
         Ev::Paused { name, reason } => {
             refresh(cx);
             crate::status_center::start_with_id(cx, format!("{} {name}", t!("Shared folder paused:")), move |_| Err(anyhow::anyhow!(reason)), None);
@@ -576,6 +586,15 @@ pub fn section(p: &Palette, cx: &mut App) -> Option<Div> {
                 refresh(cx);
             }))
             .child(crate::sync_ui::small_button(("share-leave", i), t!("Leave"), p).on_click(move |_, window, cx| leave(&s5, window, cx)));
+        if !s.kept_apart.is_empty() {
+            let id = s.id.clone();
+            buttons = buttons.child(crate::sync_ui::small_button(("share-kept", i), t!("Dismiss note"), p).on_click(move |_, _, cx| {
+                if let Some(svc) = service(cx) {
+                    svc.dismiss_kept(&id);
+                }
+                refresh(cx);
+            }));
+        }
         rows = rows.child(
             h_flex()
                 .id(("share-row", i))
@@ -594,6 +613,7 @@ pub fn section(p: &Palette, cx: &mut App) -> Option<Div> {
                         .child(div().text_sm().text_color(p.text).truncate().child(format!("{} \u{b7} {} {who}", s.name, t!("with"))))
                         .child(div().text_xs().text_color(p.text_secondary).truncate().child(s.folder.display().to_string()))
                         .child(div().text_xs().text_color(if paused { p.warning } else { p.text_tertiary }).truncate().child(line))
+                        .children(s.kept_apart.iter().rev().take(3).map(|f| div().text_xs().text_color(p.warning).truncate().child(format!("{} {f}", t!("Changed on both PCs:")))))
                         // (the sharing PC switched "They can change files" off: said here, where the friend looks)
                         .when(!host && !s.friend_can_write, |d| {
                             // (an older leaf on the sharing PC replaces them: nothing is promised then)

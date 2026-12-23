@@ -206,6 +206,8 @@ fn a_file_changed_on_both_sides_keeps_both() {
         let copy = names.iter().find(|n| n.starts_with("a (conflict from Host ") && n.ends_with(").txt")).unwrap_or_else(|| panic!("{names:?}"));
         assert_eq!(read(dir.join(copy)), "changed here");
     }
+    // and both PCs name it
+    wait("the note on both PCs", 20, || [&p.host, &p.guest].iter().all(|s| s.list().iter().any(|s| s.kept_apart.iter().any(|f| f.starts_with("a.txt: ")))));
     let _ = (&p.guest, &p.invite, &p.root);
 }
 

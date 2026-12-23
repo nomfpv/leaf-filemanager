@@ -70,6 +70,9 @@ pub struct ShareRec {
     /// The last sync did not get everything across.
     #[serde(default)]
     pub last_failed: bool,
+    /// The files changed on both PCs and kept apart, until the user has seen them.
+    #[serde(default)]
+    pub kept_apart: Vec<String>,
     /// Globs left out on both sides, besides what `.leafignore` in the folder says.
     #[serde(default)]
     pub exclude: Vec<String>,

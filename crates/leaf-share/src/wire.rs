@@ -52,6 +52,8 @@ pub enum Notice {
     CanWrite { can_write: bool },
     /// How the sharing PC's sync of this folder stands (sent only to a leaf whose `status` in [`Open`] is true).
     Status { state: HostState },
+    /// Files changed on both PCs, one line each, saying under which name the older version was kept (same gate as `Status`).
+    Kept { files: Vec<String> },
     /// A message for the app's extensions (`ext_msg`): the payload as lower-case hex. Dropped unless the receiver allowed it.
     Ext { kind: u16, hex: String },
     /// A notice of a kind this leaf does not know (a newer leaf's): skipped. Made by [`read_notice`], never sent.

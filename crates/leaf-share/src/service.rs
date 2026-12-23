@@ -79,6 +79,8 @@ pub trait ShareListener: Send + Sync {
     fn joined(&self, share: &str, result: Result<(), String>);
     /// A share stopped by itself (a refusal of the sync, the friend left): for a notice.
     fn paused(&self, share: &str, name: &str, reason: &str);
+    /// Files of share `name` were changed on both PCs; each line says where the older version went.
+    fn kept_apart(&self, _share: &str, _name: &str, _files: &[String]) {}
     /// A message for the app's extensions from the friend with device id `friend_id`, already checked (allowed, small, not too often).
     fn ext_message(&self, _friend_id: &str, _friend_name: &str, _kind: u16, _payload: Vec<u8>) {}
     /// The link to a friend came up (`up`) or went down; `friend_id` is the friend's device id.
@@ -126,6 +128,8 @@ pub struct ShareInfo {
     pub last_result: String,
     /// What the last sync held back and waits to be confirmed ([`ShareService::allow_held`]).
     pub held: Option<leaf_sync::Held>,
+    /// Files changed on both PCs and kept apart, not yet dismissed ([`ShareService::dismiss_kept`]).
+    pub kept_apart: Vec<String>,
     /// Extension messages from this friend are passed on to the app.
     pub allow_ext: bool,
 }
@@ -146,6 +150,12 @@ impl Session {
     pub(crate) async fn tell(&self, state: HostState) {
         if self.wants_status {
             self.notice(&Notice::Status { state }).await;
+        }
+    }
+
+    pub(crate) async fn tell_kept(&self, files: Vec<String>) {
+        if self.wants_status {
+            self.notice(&Notice::Kept { files }).await;
         }
     }
 
@@ -322,6 +332,7 @@ impl ShareService {
                 last_sync_ms: 0,
                 last_result: String::new(),
                 last_failed: false,
+                kept_apart: Vec::new(),
                 exclude: Vec::new(),
                 invites: Vec::new(),
                 allow_ext: false,
@@ -452,6 +463,17 @@ impl ShareService {
             store.save();
         }
         self.inner.wake(share);
+        self.inner.listener.changed();
+    }
+
+    /// The user has read which files were kept apart.
+    pub fn dismiss_kept(&self, share: &str) {
+        {
+            let mut store = lock(&self.inner.store);
+            let Some(s) = store.get_mut(share) else { return };
+            s.kept_apart.clear();
+            store.save();
+        }
         self.inner.listener.changed();
     }
 
@@ -643,6 +665,7 @@ impl Inner {
             last_sync_ms: s.last_sync_ms,
             last_result: s.last_result.clone(),
             held: s.held.clone(),
+            kept_apart: s.kept_apart.clone(),
             allow_ext: s.allow_ext,
         }
     }
@@ -663,6 +686,23 @@ impl Inner {
                 store.save();
             }
         }
+        self.listener.changed();
+    }
+
+    /// Notes files changed on both sides for the row and the notice (the newest few).
+    pub(crate) fn kept_apart(&self, share: &str, files: &[String]) {
+        const SHOWN: usize = 10;
+        let name = {
+            let mut store = lock(&self.store);
+            let Some(s) = store.get_mut(share) else { return };
+            s.kept_apart.extend(files.iter().take(SHOWN).cloned());
+            let extra = s.kept_apart.len().saturating_sub(SHOWN);
+            s.kept_apart.drain(..extra);
+            let name = s.name.clone();
+            store.save();
+            name
+        };
+        self.listener.kept_apart(share, &name, files);
         self.listener.changed();
     }
 
@@ -1014,6 +1054,7 @@ impl Inner {
                     }
                     Notice::Changed | Notice::Unknown => {}
                     Notice::Status { state } => inner.host_says(&share, state),
+                    Notice::Kept { files } => inner.kept_apart(&share, &files),
                     Notice::Ext { kind, hex } => inner.ext_in(&share, &sess, kind, &hex),
                 }
             }
@@ -1091,6 +1132,7 @@ impl Inner {
                 last_sync_ms: 0,
                 last_result: String::new(),
                 last_failed: false,
+                kept_apart: Vec::new(),
                 exclude: Vec::new(),
                 invites: Vec::new(),
                 allow_ext: false,
@@ -1234,7 +1276,7 @@ impl Inner {
                         sess.link.close();
                         break;
                     }
-                    Notice::CanWrite { .. } | Notice::Status { .. } | Notice::Unknown => {}
+                    Notice::CanWrite { .. } | Notice::Status { .. } | Notice::Kept { .. } | Notice::Unknown => {}
                     Notice::Ext { kind, hex } => inner.ext_in(&share, &sess, kind, &hex),
                 }
             }
