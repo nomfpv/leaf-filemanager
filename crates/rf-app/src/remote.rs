@@ -1077,6 +1077,15 @@ pub(crate) fn settled(view: &WeakEntity<crate::folder_view::FolderView>, changes
 
 /// Local files and folders into the folder `dest` on a server (paste, a drop, Copy to other pane): a Status Center job.
 pub fn upload(cx: &mut App, paths: Vec<PathBuf>, dest: VPath, after: Option<crate::status_center::OnDone>) {
+    send(cx, paths, dest, false, after)
+}
+
+/// Local files and folders moved into `dest` on a server: what arrived whole goes to the Trash here afterwards.
+pub fn upload_move(cx: &mut App, paths: Vec<PathBuf>, dest: VPath, after: Option<crate::status_center::OnDone>) {
+    send(cx, paths, dest, true, after)
+}
+
+fn send(cx: &mut App, paths: Vec<PathBuf>, dest: VPath, mv: bool, after: Option<crate::status_center::OnDone>) {
     // a name that is not valid text (or, on Linux, has a `\` in it) has no address: said, not "not found"
     let (paths, unsent): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| p.to_str().is_some_and(|s| cfg!(windows) || !s.contains('\\')));
     if !unsent.is_empty() {
@@ -1086,12 +1095,22 @@ pub fn upload(cx: &mut App, paths: Vec<PathBuf>, dest: VPath, after: Option<crat
         });
     }
     let items: Vec<(VPath, bool)> = paths.iter().map(|p| (LocalFs::address(p), std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))).collect();
-    transfer(cx, items, dest, false, after);
+    transfer(cx, items, dest, mv, after);
 }
 
-/// Copies (or, on the same server, moves) `items` into the folder `dest` through `leaf_vfs::copy` as a Status Center job:
-/// sizes counted first, pause and cancel, names that are there asked once in the conflict dialog. A move within one server is a
-/// rename there (nothing is copied); a copy within one SFTP server is done by the server (`leaf_remote::copy_on_server`) when
+/// What a move leaves to the window once its job ended.
+#[derive(Default)]
+struct MoveOutcome {
+    /// What changed on servers (`None`: gone from there), for the panes that show it.
+    changes: Vec<(VPath, Option<VPath>)>,
+    /// This PC's files and folders that arrived whole: to the Trash.
+    trash: Vec<PathBuf>,
+}
+
+/// Copies or moves `items` into the folder `dest` through `leaf_vfs::copy` as a Status Center job: sizes counted first, pause
+/// and cancel, names that are there asked once in the conflict dialog. A move within one server is a rename there where the
+/// server can; any other move is copied, checked file by file, and only then removed (`leaf_remote::moves`); this PC's files
+/// go to the Trash, as a delete here does. A copy within one SFTP server is done by the server (`leaf_remote::copy_on_server`) when
 /// it can. An upload of one big file offers "Verify on server" when it is done.
 pub fn transfer(cx: &mut App, items: Vec<(VPath, bool)>, dest: VPath, mv: bool, after: Option<crate::status_center::OnDone>) {
     if items.is_empty() {
@@ -1111,7 +1130,17 @@ pub fn transfer(cx: &mut App, items: Vec<(VPath, bool)>, dest: VPath, mv: bool, 
     let title = format!("{verb} {what} → {}", place_name(&dest));
     let offer: Arc<Mutex<Option<(PathBuf, VPath)>>> = Arc::default();
     let check = offer.clone();
+    let outcome: Arc<Mutex<MoveOutcome>> = Arc::default();
+    let moved = outcome.clone();
     let done: crate::status_center::OnDone = Box::new(move |ok, cx| {
+        let outcome = std::mem::take(&mut *moved.lock().unwrap_or_else(|e| e.into_inner()));
+        if !outcome.changes.is_empty() {
+            crate::workspace::server_changed(cx, outcome.changes);
+        }
+        if !outcome.trash.is_empty() {
+            // (leaf's own delete: a drive without a trash asks first)
+            crate::status_center::delete(cx, outcome.trash, false);
+        }
         if let Some(after) = after {
             after(ok, cx);
         }
@@ -1129,7 +1158,7 @@ pub fn transfer(cx: &mut App, items: Vec<(VPath, bool)>, dest: VPath, mv: bool, 
     let what_done = if mv { t!("Move") } else if items[0].0.scheme() == "file" { t!("Upload") } else { t!("Copy") };
     let work = move |tr: Arc<leaf_sys::fileops::Tracker>| {
         let began = AtomicBool::new(false);
-        let r = transfer_work(&tr, &items, &dest, mv, &offer, &began);
+        let r = transfer_work(&tr, &items, &dest, mv, &offer, &outcome, &began);
         // nothing on a server is undone by Ctrl+Z, and it must not reach past this to something older; a cancelled one may
         // have done some
         if began.load(Ordering::Relaxed) {
@@ -1142,16 +1171,15 @@ pub fn transfer(cx: &mut App, items: Vec<(VPath, bool)>, dest: VPath, mv: bool, 
     crate::status_center::set_transfer(cx, id, note);
 }
 
-fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest: &VPath, mv: bool, offer: &Mutex<Option<(PathBuf, VPath)>>, began: &AtomicBool) -> anyhow::Result<bool> {
+fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest: &VPath, mv: bool, offer: &Mutex<Option<(PathBuf, VPath)>>, outcome: &Mutex<MoveOutcome>, began: &AtomicBool) -> anyhow::Result<bool> {
     use leaf_sys::fastcopy::{Conflict as Asked, Resolve};
     use leaf_vfs::copy::{Conflict, Copy, Progress};
     let cancelled = || tr.cancel.load(Ordering::Relaxed);
     let from_fs = leaf_vfs::fs_for(items[0].0.scheme()).map_err(anyhow_of)?;
     let to_fs = leaf_vfs::fs_for(dest.scheme()).map_err(anyhow_of)?;
     let same_server = |v: &VPath| v.scheme() == dest.scheme() && v.authority() == dest.authority();
-    // a move is offered within one server only (from anywhere else it would delete what was copied)
-    if mv && !items.iter().all(|(v, _)| same_server(v)) {
-        return Err(anyhow::anyhow!(t!("Moving works within one server; copy the items instead")));
+    if mv && items.iter().any(|(v, _)| leaf_remote::moves::whole_share(v)) {
+        return Err(anyhow::anyhow!(t!("This is a whole share. leaf does not move, rename or delete a share; open it and choose what is inside.")));
     }
     // the items' own names, checked before they become part of the target (the copy checks the names inside folders)
     let mut targets = Vec::new();
@@ -1216,6 +1244,8 @@ fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
 
     let (mut base_bytes, mut base_files) = (0u64, 0u64);
     let mut left_out = 0usize;
+    // what a move has to copy, check and remove (not one rename on one server)
+    let mut by_copy = Vec::new();
     for (i, (v, is_dir)) in items.iter().enumerate() {
         if cancelled() {
             return Ok(false);
@@ -1226,12 +1256,22 @@ fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
         }
         let target = if answer == Some(Resolve::KeepBoth) { free_name(&*to_fs, &targets[i], *is_dir).map_err(anyhow_of)? } else { targets[i].clone() };
         if mv {
-            (tr.on_progress)(items.len() as u32, i as u32, Some(v.name().to_string()));
-            match to_fs.rename(v, &target, answer == Some(Resolve::Replace)) {
-                Ok(()) => began.store(true, Ordering::Relaxed),
-                Err(FsError::Exists) => return Err(anyhow::anyhow!("{}: {}", v.name(), t!("a folder of that name is there; it is not replaced"))),
-                Err(e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
+            if same_server(v) {
+                (tr.on_progress)(items.len() as u32, i as u32, Some(v.name().to_string()));
+                match to_fs.rename(v, &target, answer == Some(Resolve::Replace)) {
+                    Ok(()) => {
+                        began.store(true, Ordering::Relaxed);
+                        outcome.lock().unwrap_or_else(|e| e.into_inner()).changes.push((v.clone(), Some(target)));
+                        continue;
+                    }
+                    // two shares of one server: copied, checked, removed. Never for a change of letter case, which a
+                    // share that ignores case would take for the file itself.
+                    Err(FsError::Unsupported) if !(v.parent() == target.parent() && v.name().to_lowercase() == target.name().to_lowercase()) => {}
+                    Err(FsError::Exists) => return Err(anyhow::anyhow!("{}: {}", v.name(), t!("a folder of that name is there; it is not replaced"))),
+                    Err(e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
+                }
             }
+            by_copy.push(leaf_remote::moves::Item { from: v.clone(), to: target, replace: answer == Some(Resolve::Replace) });
             continue;
         }
         // within one SFTP server the server copies (H6); `Unsupported`: it cannot, so the bytes go through this PC as before
@@ -1280,10 +1320,72 @@ fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
             Err(e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
         }
     }
+    if !by_copy.is_empty() {
+        began.store(true, Ordering::Relaxed);
+        return move_by_copy(tr, &*from_fs, &*to_fs, &by_copy, items, outcome);
+    }
     if left_out > 0 {
         return Err(anyhow::anyhow!("{} {left_out}", t!("Everything else arrived. Left out (links, a file where a folder has the name, or names that cannot be used there):")));
     }
     Ok(true)
+}
+
+/// The part of a move that is a copy, a check and a removal. `items`: the job's own items, for the count and the kinds.
+fn move_by_copy(
+    tr: &leaf_sys::fileops::Tracker,
+    from_fs: &dyn Fs,
+    to_fs: &dyn Fs,
+    moves: &[leaf_remote::moves::Item],
+    items: &[(VPath, bool)],
+    outcome: &Mutex<MoveOutcome>,
+) -> anyhow::Result<bool> {
+    let cancelled = || tr.cancel.load(Ordering::Relaxed);
+    let (mut files, mut bytes) = (0u64, 0u64);
+    (tr.on_progress)(0, 0, Some(t!("Counting").to_string()));
+    for m in moves {
+        let is_dir = items.iter().any(|(v, d)| *d && *v == m.from);
+        // (only for the bar: what cannot be counted is found again, and named, by the move itself)
+        let _ = count(from_fs, &m.from, is_dir, &cancelled, &mut files, &mut bytes);
+    }
+    let local = moves[0].from.scheme() == "file";
+    let down = moves[0].to.scheme() == "file";
+    let mut last = String::new();
+    let mut done_files = 0u32;
+    let mut progress = |file: &VPath, done: u64| {
+        while tr.paused.load(Ordering::Relaxed) && !cancelled() {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        tr.bytes.set(done, bytes.max(1));
+        if file.path() != last {
+            done_files += u32::from(!last.is_empty());
+            last = file.path().to_string();
+            (tr.on_progress)(files.max(1).min(u32::MAX as u64) as u32, done_files, Some(file.name().to_string()));
+        }
+    };
+    let from = &moves[0].from;
+    let mark = format!("{}://{}/", from.scheme(), leaf_remote::known_hosts::host_name(from.host(), from.port().unwrap_or(default_port(from.scheme()))));
+    let mut on_written = |part: &VPath| {
+        if down && let Err(e) = leaf_sys::fileinfo::mark_downloaded(&LocalFs::native(part), &mark) {
+            log::debug!("move: no download mark: {e}");
+        }
+    };
+    let moved = leaf_remote::moves::Move { from_fs, to_fs, remove: !local, cancelled: &cancelled, progress: &mut progress, on_written: &mut on_written }.run(moves);
+    {
+        let mut out = outcome.lock().unwrap_or_else(|e| e.into_inner());
+        if local {
+            out.trash = moved.done.iter().map(LocalFs::native).collect();
+        } else {
+            out.changes.extend(moved.done.iter().map(|v| (v.clone(), None)));
+        }
+        // the panes of a target on a server read it again
+        out.changes.extend(moves.iter().filter(|_| !down).map(|m| (m.to.clone(), Some(m.to.clone()))));
+    }
+    if !moved.kept.is_empty() {
+        let named: Vec<String> = moved.kept.iter().take(5).map(|(v, why)| format!("{} ({})", v.name(), crate::i18n::td(why))).collect();
+        let more = if moved.kept.len() > named.len() { ", ..." } else { "" };
+        return Err(anyhow::anyhow!("{} {}: {}{more}", t!("Not everything was moved. These stay where they were:"), moved.kept.len(), named.join(", ")));
+    }
+    Ok(!moved.cancelled)
 }
 
 /// `name (2).ext`, `name (3).ext`... the first name not taken in the folder of `to` (a folder's name keeps its dots).
@@ -1417,6 +1519,10 @@ pub fn new_item(dir: VPath, folder: bool, view: WeakEntity<crate::folder_view::F
 
 /// Renames `from` to `name` in the same folder on a server (never over something that is there).
 pub fn rename(cx: &mut App, from: VPath, name: String, view: WeakEntity<crate::folder_view::FolderView>) {
+    if leaf_remote::moves::whole_share(&from) {
+        refuse_share(cx);
+        return;
+    }
     let Ok(to) = leaf_vfs::names::address_child(&from.parent().unwrap_or_else(|| from.root()), &name) else {
         crate::status_center::start(cx, format!("{} {}", t!("Rename"), from.name()), |_| Err(anyhow::anyhow!(t!("This name cannot be used"))));
         return;
@@ -1442,6 +1548,13 @@ pub fn rename(cx: &mut App, from: VPath, name: String, view: WeakEntity<crate::f
     );
 }
 
+/// Says that a whole share is never moved, renamed or deleted.
+pub(crate) fn refuse_share(cx: &mut App) {
+    in_some_window(cx, |window, cx| {
+        crate::prompt::notice(t!("A whole share"), t!("This is a whole share. leaf does not move, rename or delete a share; open it and choose what is inside.").to_string(), window, cx)
+    });
+}
+
 /// Whether deletes on the server of `v` go into leaf's trash there (B7): SFTP and FTP hosts, unless the saved host has it
 /// turned off (`trash=off`).
 fn trash_on(v: &VPath, cx: &mut App) -> bool {
@@ -1455,6 +1568,10 @@ fn trash_on(v: &VPath, cx: &mut App) -> bool {
 pub fn delete(items: Vec<(VPath, bool)>, permanent: bool, view: WeakEntity<crate::folder_view::FolderView>, window: &mut Window, cx: &mut App) {
     use crate::settings::DeletePref;
     if items.is_empty() {
+        return;
+    }
+    if items.iter().any(|(v, _)| leaf_remote::moves::whole_share(v)) {
+        crate::prompt::notice(t!("A whole share"), t!("This is a whole share. leaf does not move, rename or delete a share; open it and choose what is inside.").to_string(), window, cx);
         return;
     }
     let ask = !matches!(cx.global::<crate::settings::Settings>().confirm_delete, DeletePref::Never);

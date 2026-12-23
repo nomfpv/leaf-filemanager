@@ -375,7 +375,9 @@ impl FolderView {
             // (a search there has no folder of its own: nothing is pasted or made in it)
             let folder = self.remote_writable_dir().is_some();
             let all = if background { Vec::new() } else { self.selection_remote_all() };
-            if !all.is_empty() {
+            // (a whole share is never moved, renamed or deleted: not offered)
+            let share = all.iter().any(|(v, _)| leaf_remote::moves::whole_share(v));
+            if !all.is_empty() && !share {
                 items.push(Item::action(t!("Cut"), icon(L::Scissors), act(&me, |v, window, cx| v.copy_to_clipboard(leaf_sys::fileops::Transfer::Move, window, cx))).hint("Ctrl+X"));
             }
             if folder {
@@ -388,10 +390,10 @@ impl FolderView {
                 let item = Item::action(t!("Edit"), icon(L::FilePen), act(&me, move |_, _, cx| crate::remote::edit_file(cx, v.clone(), size)));
                 items.push(if sftp { item } else { item.hint(t!("SFTP servers only")).enabled(false) });
             }
-            if !background && self.selected.len() == 1 {
+            if !background && self.selected.len() == 1 && !share {
                 items.push(Item::action(t!("Rename"), icon(L::PencilLine), act(&me, |v, window, cx| v.begin_rename(window, cx))).hint("F2"));
             }
-            if !all.is_empty() {
+            if !all.is_empty() && !share {
                 items.push(Item::action(t!("Delete"), icon(L::Trash), act(&me, |v, window, cx| v.delete_selected(false, window, cx))).hint("Del"));
             }
             if folder {

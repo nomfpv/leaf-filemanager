@@ -22,6 +22,7 @@ mod ftp_tests;
 pub mod hostkind;
 mod http;
 pub mod known_hosts;
+pub mod moves;
 mod prompt;
 pub mod rclone;
 pub mod secrets;

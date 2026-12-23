@@ -722,6 +722,29 @@ pub(crate) fn files_changed(cx: &mut App, moves: &[(PathBuf, PathBuf)]) {
     });
 }
 
+/// leaf moved items on or to servers: every pane that shows the folder of one reads it again, and a search there patches its
+/// rows (`to` as in `FolderView::remote_changed`).
+pub(crate) fn server_changed(cx: &mut App, changes: Vec<(rf_core::vpath::VPath, Option<rf_core::vpath::VPath>)>) {
+    cx.defer(move |cx| {
+        let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
+        for (_, ws) in list {
+            let Some(ws) = ws.upgrade() else { continue };
+            let views: Vec<_> = ws.read(cx).tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
+            for v in views {
+                v.update(cx, |v, cx| match v.location().clone() {
+                    Location::Remote(dir) => {
+                        let shows = |p: &rf_core::vpath::VPath| p.parent().as_ref() == Some(&dir);
+                        if changes.iter().any(|(from, to)| shows(from) || to.as_ref().is_some_and(shows)) {
+                            v.refresh(cx);
+                        }
+                    }
+                    _ => v.remote_changed(changes.iter().filter(|(from, to)| to.as_ref() != Some(from)).cloned().collect(), cx),
+                });
+            }
+        }
+    });
+}
+
 /// Selects what was just made (they share one folder) in the newest window showing that folder, as soon as it is listed.
 pub(crate) fn select_made(files: &[PathBuf], cx: &mut App) {
     let Some(dir) = files.first().and_then(|f| f.parent()) else { return };
@@ -1370,11 +1393,11 @@ impl Workspace {
                     if let Some(dest) = dest {
                         crate::status_center::transfer(cx, *kind, paths.clone(), dest);
                     } else if let Some(dir) = other.read(cx).remote_writable_dir() {
-                        // into a folder on a server: uploaded (a move would delete here what was sent; it is not offered)
+                        // into a folder on a server: uploaded (moved: to the Trash here once it arrived)
+                        let after = crate::remote::refresh_when_done(other.downgrade());
                         if *kind == leaf_sys::fileops::Transfer::Move {
-                            crate::prompt::notice(t!("Move to other pane"), t!("Moving onto a server is not offered: copy the items, then delete them here.").to_string(), window, cx);
+                            crate::remote::upload_move(cx, paths.clone(), dir, Some(after));
                         } else {
-                            let after = crate::remote::refresh_when_done(other.downgrade());
                             crate::remote::upload(cx, paths.clone(), dir, Some(after));
                         }
                     } else {
@@ -1390,7 +1413,8 @@ impl Workspace {
                             let after = other.update(cx, |v, cx| v.select_arrived(dest.clone(), cx));
                             crate::remote::download(cx, items.clone(), dest, Some(after));
                         }
-                        (_, Some(dir)) if !*mv || items.iter().all(|(v, _)| v.scheme() == dir.scheme() && v.authority() == dir.authority()) => {
+                        (Some(dest), _) => crate::remote::transfer(cx, items.clone(), leaf_vfs::LocalFs::address(&dest), true, None),
+                        (_, Some(dir)) => {
                             let after = crate::remote::refresh_when_done(other.downgrade());
                             let me = crate::remote::refresh_when_done(emitter.downgrade());
                             let both: crate::status_center::OnDone = Box::new(move |ok, cx| {
@@ -1399,7 +1423,7 @@ impl Workspace {
                             });
                             crate::remote::transfer(cx, items.clone(), dir, *mv, Some(both));
                         }
-                        _ if *mv => crate::prompt::notice(t!("Move to other pane"), t!("Moving works within one server; copy the items instead.").to_string(), window, cx),
+                        _ if *mv => crate::prompt::notice(t!("Move to other pane"), t!("The other pane shows no folder leaf can move into.").to_string(), window, cx),
                         _ => crate::prompt::notice(t!("Copy to other pane"), t!("The other pane shows no folder leaf can copy into.").to_string(), window, cx),
                     }
                 }

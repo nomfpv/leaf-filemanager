@@ -251,6 +251,10 @@ impl FolderView {
             // same server moves what was cut
             let cut = kind == Transfer::Move && self.remote_items_writable();
             let items = if cut { self.selection_remote_all() } else { self.selection_remote() };
+            if cut && items.iter().any(|(v, _)| leaf_remote::moves::whole_share(v)) {
+                crate::remote::refuse_share(cx);
+                return;
+            }
             crate::remote::copy_to_clipboard(items, cut, cx);
             return;
         }
@@ -468,11 +472,11 @@ impl FolderView {
     fn paste_remote(&mut self, dir: rf_core::vpath::VPath, cx: &mut Context<Self>) {
         let after = crate::remote::refresh_when_done(cx.entity().downgrade());
         if let Some((items, cut)) = crate::remote::clipboard_items_cut(cx) {
-            let same = items.iter().all(|(v, _)| v.scheme() == dir.scheme() && v.authority() == dir.authority());
-            if cut && same {
+            // a cut is pasted once: after a move that failed or was cancelled, nothing is left that would move again
+            if cut {
                 crate::remote::clear_clipboard();
             }
-            crate::remote::transfer(cx, items, dir, cut && same, Some(after));
+            crate::remote::transfer(cx, items, dir, cut, Some(after));
             return;
         }
         let (tx, rx) = oneshot::channel();
@@ -480,18 +484,38 @@ impl FolderView {
             let _ = tx.send(leaf_sys::clipboard::get_files(owner).map_err(|e| log::warn!("paste: {e:#}")).ok().flatten());
         });
         cx.spawn(async move |_, cx| {
-            let Ok(Some((paths, _))) = rx.await else { return };
-            cx.update(|cx| crate::remote::upload(cx, paths, dir, Some(after)));
+            let Ok(Some((paths, kind))) = rx.await else { return };
+            if kind != Transfer::Move {
+                cx.update(|cx| crate::remote::upload(cx, paths, dir, Some(after)));
+                return;
+            }
+            // a cut is pasted once: the clipboard holds a copy from here on, whatever comes of the move
+            let held = paths.clone();
+            leaf_sys::sta::run(move |owner| {
+                if let Err(e) = leaf_sys::clipboard::set_files(owner, &held, Transfer::Copy) {
+                    log::warn!("clipboard: {e:#}");
+                }
+            });
+            cx.update(|cx| {
+                crate::cut_marks::clear();
+                cx.refresh_windows();
+                crate::remote::upload_move(cx, paths, dir, Some(after));
+            });
         })
         .detach();
     }
 
     pub(crate) fn paste_to(&mut self, dir: PathBuf, _window: &mut Window, cx: &mut Context<Self>) {
         // items copied in a folder on a server (and nothing copied since): downloaded here
-        if let Some(items) = crate::remote::clipboard_items(cx) {
+        if let Some((items, cut)) = crate::remote::clipboard_items_cut(cx) {
             if !crate::remote::is_address_path(&dir) && crate::archive_view::split(&dir).is_none() {
-                let after = self.select_arrived(dir.clone(), cx);
-                crate::remote::download(cx, items, dir, Some(after));
+                if cut {
+                    crate::remote::clear_clipboard();
+                    crate::remote::transfer(cx, items, leaf_vfs::LocalFs::address(&dir), true, None);
+                } else {
+                    let after = self.select_arrived(dir.clone(), cx);
+                    crate::remote::download(cx, items, dir, Some(after));
+                }
             }
             return;
         }
@@ -860,6 +884,10 @@ impl FolderView {
             return;
         }
         let Some(ei) = self.cursor_entry() else { return };
+        if self.remote_of(ei).is_some_and(|v| leaf_remote::moves::whole_share(&v)) {
+            crate::remote::refuse_share(cx);
+            return;
+        }
         let e = self.entry(ei);
         // Extensions hidden: edit only the name and keep the extension (as Explorer does)
         let name = match self.hidden_extension(ei, cx) {
