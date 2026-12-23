@@ -649,10 +649,11 @@ fn work(tr: &Tracker, req: &Request, key: u64, (segments, _, parallel, categorie
             return Ok(false);
         }
     }
-    let Some(_turn) = dl::queue::wait_turn(parallel, &tr.cancel, |place| {
+    let waiting = |place: usize| {
         let text = if dl::queue::is_open() { format!("{} ({place})", t!("Waiting for the downloads before it")) } else { t!("Waiting for the scheduled time").to_string() };
         (tr.on_progress)(0, 0, Some(text))
-    }) else {
+    };
+    let Some(turn) = dl::queue::wait_turn(parallel, &tr.cancel, waiting) else {
         return Ok(false);
     };
     // a browser download whose sign-in was not kept over a restart: the server would refuse it, or send a login page
@@ -662,7 +663,6 @@ fn work(tr: &Tracker, req: &Request, key: u64, (segments, _, parallel, categorie
     }
     (tr.on_progress)(0, 0, Some(t!("Connecting").to_string()));
     let link = Link { tr, label: Mutex::new(String::new()), asked_cancel: AtomicBool::new(false), key, no_resume: LIVE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|l| l.key == key).map(|l| l.no_resume.clone()).unwrap_or_default(), keep: Mutex::new(None) };
-    let ctl = dl::Control { cancel: tr.cancel.clone(), paused: tr.paused.clone(), limit: limit.clone() };
     let mut opts = dl::Options { segments, max_segments: 32, sha256: req.sha256.clone(), headers: req.headers.clone(), categories: categories.clone(), subfolder: req.subfolder.clone(), ..dl::Options::default() };
     if let Some(ua) = agent {
         opts.user_agent = ua;
@@ -691,14 +691,23 @@ fn work(tr: &Tracker, req: &Request, key: u64, (segments, _, parallel, categorie
             }
         }
     }
-    // (the VPN dropped while it ran, with the kill switch on: it waits, then carries on from the part already downloaded)
-    let mut result = loop_sign_in(tr, req, &mut opts, &ctl, &link);
-    while through_vpn && matches!(result, Err(dl::Error::Refused(_))) {
-        if !wait_for_vpn(tr, &host) {
-            return Ok(false);
+    let resumed = || {
+        // (the engine's line is sent again: the card shows the waiting one by now)
+        link.label.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        (tr.on_progress)(0, 0, Some(t!("Connecting").to_string()));
+    };
+    let result = dl::queue::run_pausable(turn, parallel, &tr.paused, &tr.cancel, waiting, resumed, |paused| {
+        let ctl = dl::Control { cancel: tr.cancel.clone(), paused, limit: limit.clone() };
+        // (the VPN dropped while it ran, with the kill switch on: it waits, then carries on from the part already downloaded)
+        let mut result = loop_sign_in(tr, req, &mut opts, &ctl, &link);
+        while through_vpn && matches!(result, Err(dl::Error::Refused(_))) {
+            if !wait_for_vpn(tr, &host) {
+                return Err(dl::Error::Cancelled);
+            }
+            result = loop_sign_in(tr, req, &mut opts, &ctl, &link);
         }
-        result = loop_sign_in(tr, req, &mut opts, &ctl, &link);
-    }
+        result
+    });
     match result {
         Ok(dl::Outcome::Saved(p)) => {
             arrived.lock().unwrap_or_else(|e| e.into_inner()).push(p);

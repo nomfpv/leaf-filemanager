@@ -507,10 +507,13 @@ fn work(tr: &Tracker, m: &MediaRequest, plan: Plan, arrived: &Mutex<Vec<PathBuf>
     let Some(_working) = Working::take(&work_dir) else {
         return fail(t!("The same video with the same choices is already being downloaded.").to_string());
     };
-    let Some(_turn) = leaf_download::queue::wait_turn(plan.parallel, &tr.cancel, |place| {
+    // (outside the download schedule's times it is paused like the other downloads)
+    let _gated = crate::download_schedule::follow(&tr.paused);
+    let waiting = |place: usize| {
         let text = if leaf_download::queue::is_open() { format!("{} ({place})", t!("Waiting for the downloads before it")) } else { t!("Waiting for the scheduled time").to_string() };
         (tr.on_progress)(0, 0, Some(text))
-    }) else {
+    };
+    let Some(turn) = leaf_download::queue::wait_turn(plan.parallel, &tr.cancel, waiting) else {
         return Ok(false);
     };
     // (through the VPN or not at all: yt-dlp is another program, so the VPN's proxy is the only way to send it through)
@@ -541,10 +544,11 @@ fn work(tr: &Tracker, m: &MediaRequest, plan: Plan, arrived: &Mutex<Vec<PathBuf>
     };
     let args = yt::args(&job);
     // (the VPN proxy's password goes in the process's environment, not on its command line)
-    let ctl = yt::RunCtl { cancel: tr.cancel.clone(), paused: tr.paused.clone(), env: job.proxy.as_deref().map(yt::proxy_env).unwrap_or_default() };
+    let env = job.proxy.as_deref().map(yt::proxy_env).unwrap_or_default();
     (tr.on_progress)(0, 0, Some(t!("Connecting").to_string()));
     let name = if m.title.is_empty() { String::new() } else { m.title.clone() };
-    let end = yt::run(&plan.exe, &args, &ctl, &mut |ev| match ev {
+    let resumed = || (tr.on_progress)(0, 0, Some(t!("Connecting").to_string()));
+    let mut on = |ev| match ev {
         yt::Event::Progress(p, stream) => {
             let total = p.total.unwrap_or(0);
             tr.bytes.set(p.done.unwrap_or(0), total);
@@ -556,6 +560,10 @@ fn work(tr: &Tracker, m: &MediaRequest, plan: Plan, arrived: &Mutex<Vec<PathBuf>
         yt::Event::Paused => (tr.on_progress)(0, 0, Some(t!("Paused").to_string())),
         yt::Event::Resumed => (tr.on_progress)(0, 0, Some(t!("Connecting").to_string())),
         yt::Event::Item { .. } => {}
+    };
+    let end = leaf_download::queue::run_pausable(turn, plan.parallel, &tr.paused, &tr.cancel, waiting, resumed, |paused| {
+        let ctl = yt::RunCtl { cancel: tr.cancel.clone(), paused, env };
+        yt::run(&plan.exe, &args, &ctl, &mut on)
     });
     let end = match end {
         Ok(e) => e,

@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -57,11 +57,44 @@ pub fn note_finished() {
 /// Whether the timer is running.
 static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The jobs without a gate of their own (videos, torrents): their pause switch, and whether the schedule set it.
+static FOLLOWERS: Mutex<Vec<(Arc<AtomicBool>, bool)>> = Mutex::new(Vec::new());
+
+/// A job's place in [`FOLLOWERS`], given up when dropped.
+pub struct Followed(Arc<AtomicBool>);
+
+impl Drop for Followed {
+    fn drop(&mut self) {
+        FOLLOWERS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(f, _)| !Arc::ptr_eq(f, &self.0));
+    }
+}
+
+/// Pauses the job whose switch is `paused` while the schedule has the queue closed, from now on.
+pub fn follow(paused: &Arc<AtomicBool>) -> Followed {
+    let mut all = FOLLOWERS.lock().unwrap_or_else(|e| e.into_inner());
+    // (one that is paused already stays the user's pause)
+    let by_schedule = !leaf_download::queue::is_open() && !paused.swap(true, Ordering::Relaxed);
+    all.push((paused.clone(), by_schedule));
+    Followed(paused.clone())
+}
+
+/// As for the downloads: closing pauses what runs, opening resumes what the schedule paused.
+fn gate_followers(open: bool) {
+    for (paused, by_schedule) in FOLLOWERS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+        if !open {
+            *by_schedule |= !paused.swap(true, Ordering::Relaxed);
+        } else if std::mem::take(by_schedule) {
+            paused.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
 pub fn start(cx: &mut App) {
     // (the downloads module off: no timer; `modules::changed` starts it when the module is turned on)
     if !crate::modules::enabled(cx, crate::modules::Module::Downloads) || RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return;
     }
+    tick(cx);
     cx.spawn(async move |cx| {
         loop {
             if !cx.update(|cx| crate::modules::enabled(cx, crate::modules::Module::Downloads)) {
@@ -84,6 +117,7 @@ fn tick(cx: &mut App) {
             *last = Some(open);
             crate::downloads::schedule_gate(open);
             crate::usenet::schedule_gate(open);
+            gate_followers(open);
         }
     }
     // (empty: it is "done" when something was started and one of them finished; otherwise the mark is dropped, so a download

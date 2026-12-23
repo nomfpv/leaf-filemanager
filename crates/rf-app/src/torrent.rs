@@ -474,6 +474,8 @@ fn work(tr: &Tracker, job: &SavedJob, got: &Arc<Mutex<Option<PathBuf>>>, failed:
     if let Err(e) = std::fs::create_dir_all(&job.dest) {
         return fail(format!("{} {}\n{e}", t!("The folder could not be made:"), job.dest.display()));
     }
+    // (outside the download schedule's times it is paused like the other downloads)
+    let _gated = crate::download_schedule::follow(&tr.paused);
     let ctl = leaf_torrent::Control { cancel: tr.cancel.clone(), paused: tr.paused.clone(), limit: LIMIT.clone() };
     let hash = leaf_torrent::describe(&source).map(|(_, hash)| hash).unwrap_or_default();
     let known = store().places.iter().filter(|p| p.hash == hash && !hash.is_empty()).map(|p| p.path.clone()).collect();
