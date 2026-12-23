@@ -756,6 +756,17 @@ fn upstream_of(root: &Path, branch: &str) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+fn upstream_ref(root: &Path, branch: &str) -> Option<String> {
+    let out = run_git(root, &["for-each-ref", "--format=%(upstream)", &format!("refs/heads/{branch}")]).ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+fn git_config(root: &Path, key: &str) -> Option<String> {
+    let out = run_git(root, &["config", "--get", key]).ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
 /// `git fetch --all --prune` with live progress lines.
 pub fn fetch(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
     require_remote(root)?;
@@ -764,20 +775,37 @@ pub fn fetch(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
     run_streaming(c, "git fetch", on_progress)
 }
 
-/// `git pull --no-edit` (merge strategy unless the user configured `pull.rebase`).
+/// `git pull --no-edit` (merge strategy unless the user configured `pull.rebase` or `branch.<name>.rebase`).
 pub fn pull(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
     require_remote(root)?;
     let Some(branch) = current_branch(root) else {
         bail!("Can't pull with a detached HEAD");
     };
-    if upstream_of(root, &branch).is_none() {
+    let Some(upstream) = upstream_ref(root, &branch) else {
         bail!("Branch '{branch}' has no upstream branch");
-    }
-    // the download first, by itself: it is the long part and can be stopped; the merge after it is not cut
+    };
+    // the download first, by itself: it is the long part and can be stopped; then integrate locally without touching the remote again
     if cancel_flag().is_some() {
         let mut f = git_cmd(root);
         f.args(["fetch", "--progress"]);
         run_streaming(f, "git pull", on_progress)?;
+        let rebase_cfg = git_config(root, &format!("branch.{branch}.rebase"))
+            .or_else(|| git_config(root, "pull.rebase"));
+        let mut c = git_cmd(root);
+        match rebase_cfg.as_deref() {
+            None => {
+                c.args(["-c", "pull.rebase=false"]);
+                c.args(["pull", "--no-edit", "--progress", ".", &upstream]);
+            }
+            Some(v) if v.eq_ignore_ascii_case("interactive") => {
+                // no terminal/editor is attached, so interactive counts as a plain rebase
+                c.args(["pull", "--no-edit", "--rebase=true", "--progress", ".", &upstream]);
+            }
+            Some(_) => {
+                c.args(["pull", "--no-edit", "--progress", ".", &upstream]);
+            }
+        }
+        return run_uncut(c, "git pull", on_progress);
     }
     let mut c = git_cmd(root);
     let has_rebase_cfg = run_git(root, &["config", "--get", "pull.rebase"]).map(|o| o.status.success()).unwrap_or(false);
