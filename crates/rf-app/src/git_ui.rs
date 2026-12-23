@@ -24,20 +24,28 @@ fn refresh(view: &View, cx: &mut App) {
 pub(crate) fn with_filters(root: PathBuf, cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
     let window = cx.active_window();
     let asked = root.clone();
-    let task = cx.background_executor().spawn(async move { leaf_proc::git::filter_question(&asked) });
+    let task = cx.background_executor().spawn(async move {
+        let shown = leaf_proc::git::filter_question(&asked);
+        let every_time = !shown.is_empty() && leaf_proc::git::asks_every_time(&asked);
+        (shown, every_time)
+    });
     cx.spawn(async move |cx| {
-        let shown = task.await;
+        let (shown, every_time) = task.await;
         cx.update(|cx| match window {
             Some(handle) if !shown.is_empty() => {
                 let then = std::rc::Rc::new(std::cell::Cell::new(Some(then)));
                 let _ = handle.update(cx, |_, window, cx| {
-                    let text = format!(
+                    let mut text = format!(
                         "\"{}\" {}\n\n{}\n\n{}",
                         repo_name(&root),
                         t!("names these programs in its own settings. git runs them on your files when you commit or switch."),
                         shown.join("\n"),
                         t!("Allow them only if you set up this repository yourself or trust where it came from.")
                     );
+                    if every_time {
+                        text.push_str("\n\n");
+                        text.push_str(&t!("leaf will ask this again each time: a command here runs files of this folder, and those can change."));
+                    }
                     let allow = Button::new(t!("Allow"), Kind::Primary, move |_, window, cx| {
                         leaf_proc::git::allow_filters(&root, &shown).map_err(|e| format!("{} {e}", t!("The answer could not be saved:")))?;
                         if let Some(then) = then.take() {

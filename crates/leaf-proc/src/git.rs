@@ -4,13 +4,17 @@
 //! write into the repository run the filters of the user's own configuration (system, global); a filter the repository alone
 //! defines (git-crypt, `git lfs install --local`) runs only after the user allowed it, and without that the call is refused:
 //! running no filter would store the plain file.
+//!
+//! An answer is remembered for one repository (its path, and when its git folder was made, so that another one unpacked at
+//! the same place is asked about again) and one command. A command that runs a file of the folder itself is not remembered:
+//! what it runs can change with every pull.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// Config for calls that only read: nothing here may start a program.
 const READ_CONFIG: &[(&str, &str)] = &[
@@ -47,6 +51,15 @@ fn trust_file() -> Option<PathBuf> {
     TRUST_FILE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Answers that are not remembered: they hold for the writing calls of the action just asked about (the next question, or
+/// [`ONCE_FOR`], ends them).
+static ONCE: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+const ONCE_FOR: Duration = Duration::from_secs(600);
+
+fn once() -> std::sync::MutexGuard<'static, BTreeMap<String, Instant>> {
+    ONCE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Puts `args` on the git command `c`, which works in `dir`, together with what keeps the repository's own programs in check.
 /// `Err`: a writing call that needs a filter the user has not allowed; nothing may be run then.
 pub fn args<S: AsRef<OsStr>>(c: &mut Command, dir: &Path, args: &[S]) -> Result<(), String> {
@@ -79,7 +92,7 @@ pub fn args<S: AsRef<OsStr>>(c: &mut Command, dir: &Path, args: &[S]) -> Result<
     }
     // (only these run filters)
     if writes || matches!(sub, "status" | "diff" | "worktree") {
-        let f = filters(dir)?;
+        let f = filters(dir, writes)?;
         if writes && !f.unallowed.is_empty() {
             return Err(format!(
                 "{REFUSED} ({}) and you have not allowed that. Nothing was changed. Allow it when leaf asks, or use git yourself.",
@@ -147,6 +160,9 @@ struct Unallowed {
     /// `clean`, `smudge` or `process`, and the command.
     var: String,
     command: String,
+    /// What the answer is filed under, and whether it is kept for later.
+    line: String,
+    remember: bool,
 }
 
 #[derive(Default)]
@@ -169,8 +185,9 @@ fn query(dir: &Path, args: &[&str]) -> Result<(Option<i32>, Vec<u8>), String> {
     Ok((out.status.code(), out.stdout))
 }
 
-/// Every filter the config of `dir` knows, split by who defined it, and what follows from that.
-fn filters(dir: &Path) -> Result<Filters, String> {
+/// Every filter the config of `dir` knows, split by who defined it, and what follows from that. `writing`: the answers that
+/// are not remembered count.
+fn filters(dir: &Path, writing: bool) -> Result<Filters, String> {
     let (code, out) = query(dir, &["config", "-z", "--show-scope", "--get-regexp", "^filter\\."])?;
     // 1: there are none
     match code {
@@ -194,12 +211,23 @@ fn filters(dir: &Path) -> Result<Filters, String> {
         return Ok(f);
     }
     let allowed: BTreeSet<String> = trust_file().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default().lines().map(String::from).collect();
-    let id = repo_id(dir)?;
+    let (id, born) = repo_id(dir)?;
+    let top = work_tree(dir);
     for (name, vars) in &repo {
         let own = user.get(name);
         // what the repository sets that the user's configuration does not say itself
         let foreign: Vec<(&str, &String)> = PROGRAMS.iter().filter_map(|p| vars.get(*p).filter(|v| !v.is_empty() && own.and_then(|o| o.get(*p)) != Some(*v)).map(|v| (*p, v))).collect();
-        if foreign.is_empty() || foreign.iter().all(|(var, v)| allowed.contains(&trust_line(&id, name, var, v))) {
+        // (the programs of this filter that are not allowed)
+        let foreign: Vec<Unallowed> = foreign
+            .into_iter()
+            .filter_map(|(var, command)| {
+                let line = trust_line(&id, name, var, command);
+                let remember = born && !points_into(command, &top);
+                let allowed = if remember { allowed.contains(&line) } else { writing && once().get(&line).is_some_and(|at| at.elapsed() < ONCE_FOR) };
+                (!allowed).then(|| Unallowed { name: name.clone(), var: var.to_string(), command: command.clone(), line, remember })
+            })
+            .collect();
+        if foreign.is_empty() {
             continue;
         }
         // the user's own filter of that name (or none) takes its place
@@ -209,7 +237,7 @@ fn filters(dir: &Path) -> Result<Filters, String> {
         f.overrides.push((format!("filter.{name}.required"), own.and_then(|o| o.get("required")).cloned().unwrap_or_else(|| "false".into())));
         // with a filter of the user's own the repository's is simply not used
         if !own.is_some_and(|o| PROGRAMS.iter().any(|p| o.contains_key(*p))) {
-            f.unallowed.extend(foreign.iter().map(|(var, v)| Unallowed { name: name.clone(), var: var.to_string(), command: (*v).clone() }));
+            f.unallowed.extend(foreign);
         }
     }
     Ok(f)
@@ -237,8 +265,9 @@ pub fn no_filters(c: &mut Command, dir: &Path) -> Result<(), String> {
     set_config(c, dir, &config)
 }
 
-/// The repository (the same for all its worktrees).
-fn repo_id(dir: &Path) -> Result<String, String> {
+/// The repository (the same for all its worktrees), and whether that name tells it apart from another one put at the same
+/// place: without that no answer is remembered.
+fn repo_id(dir: &Path) -> Result<(String, bool), String> {
     let (code, out) = query(dir, &["rev-parse", "--git-common-dir"])?;
     let text = String::from_utf8_lossy(&out);
     let common = text.trim_end_matches(['\r', '\n']);
@@ -246,7 +275,107 @@ fn repo_id(dir: &Path) -> Result<String, String> {
         return Err("git could not find the repository".into());
     }
     let p = dir.join(common);
-    Ok(std::fs::canonicalize(&p).unwrap_or(p).to_string_lossy().into_owned())
+    let p = std::fs::canonicalize(&p).unwrap_or(p);
+    let born = identity(&p);
+    Ok((format!("{} {}", p.to_string_lossy(), born.as_deref().unwrap_or("?")), born.is_some()))
+}
+
+/// When the git folder was made (on Unix also which file it is): the same through commits, pulls and gc, another one for a
+/// repository unpacked or cloned anew. `None`: the file system does not say.
+fn identity(common: &Path) -> Option<String> {
+    let m = std::fs::metadata(common).ok()?;
+    let born = m.created().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!("{born}:{}", m.ino()))
+    }
+    #[cfg(not(unix))]
+    Some(born.to_string())
+}
+
+/// Where git runs a filter of `dir` from: the top of the work tree (`dir` itself when git does not say).
+fn work_tree(dir: &Path) -> PathBuf {
+    match query(dir, &["rev-parse", "--show-toplevel"]) {
+        Ok((Some(0), out)) => PathBuf::from(String::from_utf8_lossy(&out).trim_end_matches(['\r', '\n'])),
+        _ => dir.to_path_buf(),
+    }
+}
+
+/// Programs that take what they run from the folder they run in.
+const RUNNERS: &[&str] = &["sh", "bash", "zsh", "cmd", "pwsh", "powershell", "python", "python3", "py", "node", "deno", "bun", "ruby", "perl", "php", "make", "just", "npm", "npx", "pnpm", "yarn", "cargo"];
+
+/// A filter command split the way a shell would, roughly: quotes keep spaces together.
+fn words(command: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    for ch in command.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => word.push(ch),
+            None if matches!(ch, '"' | '\'') => quote = Some(ch),
+            None if ch.is_whitespace() || ";|&<>()".contains(ch) => {
+                if !word.is_empty() {
+                    out.push(std::mem::take(&mut word));
+                }
+            }
+            None => word.push(ch),
+        }
+    }
+    if !word.is_empty() {
+        out.push(word);
+    }
+    out
+}
+
+/// Whether `command` runs (or may run) something that lies in the work tree `top`. When in doubt: yes.
+fn points_into(command: &str, top: &Path) -> bool {
+    if command.contains(['$', '`']) {
+        return true;
+    }
+    words(command).iter().enumerate().any(|(i, word)| {
+        let path = match word.split_once('=') {
+            Some((key, value)) if key.starts_with('-') => value,
+            _ => word,
+        };
+        let slashed = path.replace('\\', "/");
+        let name = slashed.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+        if RUNNERS.contains(&name.strip_suffix(".exe").unwrap_or(&name)) || (i == 0 && path.starts_with('%')) {
+            return true;
+        }
+        // (a quoted script, as in `-c "..."`)
+        if path.contains(char::is_whitespace) && !Path::new(path).is_absolute() {
+            return points_into(path, top);
+        }
+        if path.is_empty() || path.starts_with(['-', '~']) || path == "%f" {
+            return false;
+        }
+        if slashed.starts_with('/') || slashed.as_bytes().get(1) == Some(&b':') {
+            return lies_under(&slashed, top);
+        }
+        // relative: a path, or an argument that is or may become a file (a bare program name is looked up in PATH)
+        slashed.contains('/') || (i > 0 && (top.join(path).exists() || Path::new(path).extension().is_some()))
+    })
+}
+
+fn lies_under(path: &str, top: &Path) -> bool {
+    let mut path = path.to_string();
+    // (git's own shell writes a drive as `/c/...`)
+    let b = path.as_bytes();
+    if cfg!(windows) && b.len() > 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b'/' {
+        path = format!("{}:{}", &path[1..2], &path[2..]);
+    }
+    if path.split('/').any(|p| p == "..") {
+        return true;
+    }
+    let plain = |p: &Path| {
+        let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().replace('\\', "/");
+        let p = p.strip_prefix("//?/").unwrap_or(&p).trim_end_matches('/').to_string();
+        if cfg!(windows) { p.to_lowercase() } else { p }
+    };
+    let (path, top) = (plain(Path::new(&path)), plain(top));
+    path == top || path.starts_with(&format!("{top}/"))
 }
 
 /// One answer: this repository may run this command for this filter. A changed command is asked about again.
@@ -257,20 +386,34 @@ fn trust_line(repo: &str, name: &str, var: &str, command: &str) -> String {
 /// The programs `dir`'s repository wants run that the user has not allowed, one line each, to be shown in a question.
 /// Empty: nothing to ask. Blocks.
 pub fn filter_question(dir: &Path) -> Vec<String> {
-    filters(dir).map(|f| f.unallowed.iter().map(|u| format!("{} ({}): {}", u.name, u.var, u.command)).collect()).unwrap_or_default()
+    once().clear();
+    filters(dir, false).map(|f| f.unallowed.iter().map(shown_as).collect()).unwrap_or_default()
 }
 
-/// The user allowed what [`filter_question`] showed (`shown`): remembered for this repository. A command that is not among
+/// Whether the answer to [`filter_question`] will not be remembered (the question says so then). Blocks.
+pub fn asks_every_time(dir: &Path) -> bool {
+    filters(dir, false).is_ok_and(|f| f.unallowed.iter().any(|u| !u.remember))
+}
+
+fn shown_as(u: &Unallowed) -> String {
+    format!("{} ({}): {}", u.name, u.var, u.command)
+}
+
+/// The user allowed what [`filter_question`] showed (`shown`): remembered for this repository, unless [`asks_every_time`]. A command that is not among
 /// the shown ones (changed meanwhile) is not allowed by this. Blocks.
 pub fn allow_filters(dir: &Path, shown: &[String]) -> Result<(), String> {
     let path = trust_file().ok_or("leaf has no folder for its settings")?;
-    let found = filters(dir)?;
-    let id = repo_id(dir)?;
+    let found = filters(dir, false)?;
     let mut text = std::fs::read_to_string(&path).unwrap_or_default();
     for u in &found.unallowed {
-        if shown.contains(&format!("{} ({}): {}", u.name, u.var, u.command)) {
-            text.push_str(&trust_line(&id, &u.name, &u.var, &u.command));
+        if !shown.contains(&shown_as(u)) {
+            continue;
+        }
+        if u.remember {
+            text.push_str(&u.line);
             text.push('\n');
+        } else {
+            once().insert(u.line.clone(), Instant::now());
         }
     }
     if let Some(parent) = path.parent() {
@@ -293,6 +436,44 @@ mod tests {
         };
         assert!(set("log") && set("cat-file") && set("rev-parse"));
         assert!(!set("fetch") && !set("push") && !set("clone"));
+    }
+
+    #[test]
+    fn a_command_that_runs_a_file_of_the_folder_is_seen_as_one() {
+        let top = std::env::temp_dir().join(format!("leaf-proc-tree-{}", std::process::id()));
+        std::fs::create_dir_all(&top).unwrap();
+        std::fs::write(top.join("strip"), "x").unwrap();
+        let inside = |c: &str| points_into(c, &top);
+        let below = format!("\"{}/tools/x\" %f", top.to_string_lossy().replace('\\', "/"));
+        for c in ["./x.sh", "tools/strip %f", ".git/x", "sh x", "python filter", "/usr/bin/python3 -m x", "mytool strip", "mytool filter.py", "%f", "$PWD/x", "x && ./y", &below] {
+            assert!(inside(c), "{c}");
+        }
+        for c in ["git-lfs filter-process", "git-lfs smudge -- %f", "git-crypt clean", "tr a-z A-Z", "\"/usr/lib/my tools/git-crypt\" smudge"] {
+            assert!(!inside(c), "{c}");
+        }
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    #[test]
+    fn an_answer_about_a_file_of_the_folder_holds_for_one_action() {
+        let d = std::env::temp_dir().join(format!("leaf-proc-once-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let git = |a: &[&str]| Command::new("git").arg("-C").arg(&d).args(a).status().is_ok_and(|s| s.success());
+        if !git(&["init", "-q"]) {
+            return;
+        }
+        assert!(git(&["config", "filter.leaftestonce.clean", "./clean.sh"]));
+        set_trust_file(d.join("answers.txt"));
+        let add = || args(&mut Command::new("git"), &d, &["add", "-A"]);
+        let shown = filter_question(&d);
+        assert_eq!(shown.len(), 1);
+        assert!(asks_every_time(&d) && add().is_err());
+        allow_filters(&d, &shown).unwrap();
+        assert!(add().is_ok(), "the action just allowed runs");
+        assert_eq!(filter_question(&d).len(), 1, "the next one is asked about again");
+        assert!(add().is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
