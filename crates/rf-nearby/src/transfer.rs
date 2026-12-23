@@ -356,6 +356,10 @@ async fn receive(
     let targets = targets(&dest, &items);
     // everything is written at its staging path and takes its real name only once the whole transfer checks out
     let stages: Vec<PathBuf> = targets.iter().map(|t| staging(&dest, t)).collect();
+    // (before anything is looked at or written; none is made before the end)
+    for stage in &stages {
+        clear_links(&dest, stage);
+    }
     let resume: Vec<u64> = items
         .iter()
         .zip(&stages)
@@ -459,11 +463,7 @@ async fn receive(
     // links last: none exists while files are written, so no file can be written through one
     let mut tops: Vec<String> = Vec::new();
     if failure.is_none() {
-        for (index, item) in items.iter().enumerate() {
-            if let Some(to) = &item.link {
-                make_link(&stages[index], to, &item.path);
-            }
-        }
+        make_links(&dest, &stages, &items);
         // then each top-level item takes its real name (a fresh one, if something took it meanwhile)
         let mut seen = std::collections::HashSet::new();
         for target in targets.iter() {
@@ -564,24 +564,114 @@ fn keep_attributes(target: &Path, item: &Item) {
     }
 }
 
-/// Makes a received symbolic link, when its target stays inside the item it came with (a bundle's own links do); one that points
-/// elsewhere, or absolutely, is left out. On Windows links are left out (making one needs a privilege most users don't have).
-fn make_link(target: &Path, to: &str, rel: &str) {
-    if !link_stays_inside(rel, to) {
-        log::warn!("nearby: the link {rel} -> {to} points outside what was sent; left out");
-        return;
+/// Removes any link that stands on the way from `dest` to `path` (the item itself too): left by an earlier attempt, it would lead
+/// what is written now somewhere else. Links are made anew at the end.
+fn clear_links(dest: &Path, path: &Path) {
+    let mut at = dest.to_path_buf();
+    for part in path.strip_prefix(dest).unwrap_or(Path::new("")).components() {
+        at.push(part);
+        if std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) && std::fs::remove_file(&at).is_err() {
+            // (Windows: a link to a folder is removed as a folder)
+            let _ = std::fs::remove_dir(&at);
+        }
     }
+}
+
+/// Makes the received symbolic links, after every file is written. One stays only when it stays inside the item it came with (a
+/// bundle's own links do), judged by its text and then by what is really on the disk, where a chain of links can lead elsewhere
+/// than the text says. On Windows links are left out (making one needs a privilege most users don't have).
+fn make_links(dest: &Path, stages: &[PathBuf], items: &[Item]) {
     #[cfg(unix)]
     {
-        if let Some(dir) = target.parent() {
+        let mut made: Vec<(&Path, PathBuf, &str)> = Vec::new();
+        for (stage, item) in stages.iter().zip(items) {
+            let Some(to) = &item.link else { continue };
+            let Some(dir) = stage.parent() else { continue };
+            if !link_stays_inside(&item.path, to) || through_link(dest, dir) {
+                log::warn!("nearby: the link {} -> {to} points outside what was sent; left out", item.path);
+                continue;
+            }
             let _ = std::fs::create_dir_all(dir);
+            match std::os::unix::fs::symlink(to, stage) {
+                Ok(()) => made.push((stage, top_of(dest, stage), &item.path)),
+                Err(e) => log::warn!("nearby: cannot make the link {}: {e}", stage.display()),
+            }
         }
-        if let Err(e) = std::os::unix::fs::symlink(to, target) {
-            log::warn!("nearby: cannot make the link {}: {e}", target.display());
+        // all are on the disk now: follow each; taking one away can change where another leads, so until nothing changes
+        loop {
+            let out: Vec<usize> = (0..made.len()).filter(|&i| !lands_inside(&made[i].1, made[i].0)).collect();
+            if out.is_empty() {
+                break;
+            }
+            for i in out.into_iter().rev() {
+                let (link, _, rel) = made.remove(i);
+                log::warn!("nearby: the link {rel} leads outside what was sent; removed");
+                let _ = std::fs::remove_file(link);
+            }
         }
     }
     #[cfg(not(unix))]
-    log::info!("nearby: the link {rel} -> {to} was left out (links are not made on this platform); target {}", target.display());
+    for (stage, item) in stages.iter().zip(items) {
+        if let Some(to) = &item.link {
+            let _ = dest;
+            log::info!("nearby: the link {} -> {to} was left out (links are not made on this platform); target {}", item.path, stage.display());
+        }
+    }
+}
+
+/// Is there a link among the folders from `dest` down to `dir`?
+#[cfg(unix)]
+fn through_link(dest: &Path, dir: &Path) -> bool {
+    let mut at = dest.to_path_buf();
+    dir.strip_prefix(dest).unwrap_or(Path::new("")).components().any(|part| {
+        at.push(part);
+        std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink())
+    })
+}
+
+/// Follows `link` the way the system would, link by link: whether it stays inside `top` at every step.
+#[cfg(unix)]
+fn lands_inside(top: &Path, link: &Path) -> bool {
+    use std::collections::VecDeque;
+    use std::path::Component;
+    let Some(dir) = link.parent() else { return false };
+    let mut at = dir.to_path_buf();
+    let mut todo: VecDeque<std::ffi::OsString> = VecDeque::new();
+    let push = |todo: &mut VecDeque<std::ffi::OsString>, to: &Path| -> bool {
+        if to.has_root() {
+            return false;
+        }
+        for c in to.components().rev() {
+            todo.push_front(c.as_os_str().to_owned());
+        }
+        true
+    };
+    if !std::fs::read_link(link).is_ok_and(|to| push(&mut todo, &to)) {
+        return false;
+    }
+    let mut hops = 0;
+    while let Some(part) = todo.pop_front() {
+        match Path::new(&part).components().next() {
+            Some(Component::ParentDir) => {
+                if at == top || !at.pop() {
+                    return false;
+                }
+            }
+            Some(Component::Normal(name)) => {
+                let next = at.join(name);
+                if std::fs::symlink_metadata(&next).is_ok_and(|m| m.file_type().is_symlink()) {
+                    hops += 1;
+                    if hops > 40 || !std::fs::read_link(&next).is_ok_and(|to| push(&mut todo, &to)) {
+                        return false;
+                    }
+                } else {
+                    at = next;
+                }
+            }
+            _ => {}
+        }
+    }
+    at.starts_with(top)
 }
 
 /// Whether a link at `rel` (a path of the offer) pointing at `to` lands inside the top-level item it came with. A link sent on its
@@ -901,5 +991,26 @@ mod tests {
         assert!(!link_stays_inside("lonely-link", "target"));
         assert!(!link_stays_inside("App.app/x", "/etc/passwd"));
         assert!(!link_stays_inside("App.app/x", "C:/Windows"));
+    }
+
+    /// SYNC-2: a chain of links that each look harmless leads out of the sent folder; none of those stays, and nothing is made
+    /// outside it.
+    #[cfg(unix)]
+    #[test]
+    fn a_chain_of_links_cannot_leave_the_sent_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("inbox");
+        std::fs::create_dir_all(&dest).unwrap();
+        let link = |path: &str, to: &str| Item { path: path.into(), link: Some(to.into()), ..Default::default() };
+        let items = vec![link("t/a", "."), link("t/b", "a/.."), link("t/c", "b/.."), link("t/c/planted", "x"), link("t/ok", "a/real"), Item { path: "t/real".into(), ..Default::default() }];
+        let stages: Vec<PathBuf> = targets(&dest, &items).iter().map(|t| staging(&dest, t)).collect();
+        std::fs::create_dir_all(stages[0].parent().unwrap()).unwrap();
+        std::fs::write(&stages[5], b"r").unwrap();
+        make_links(&dest, &stages, &items);
+        assert!(std::fs::symlink_metadata(&stages[1]).is_err(), "b leads to the inbox");
+        assert!(std::fs::symlink_metadata(&stages[2]).is_err(), "c led further out");
+        assert_eq!(std::fs::read(&stages[4]).unwrap(), b"r", "a link inside the folder stays");
+        assert!(!dir.path().join("planted").exists() && std::fs::symlink_metadata(dest.join("planted")).is_err());
+        assert!(std::fs::symlink_metadata(dir.path().join("planted")).is_err());
     }
 }
