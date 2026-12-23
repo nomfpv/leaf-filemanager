@@ -325,6 +325,12 @@ pub fn volume_caps(_path: &Path) -> (bool, bool) {
     (false, false)
 }
 
+/// The computer's name, as other devices should see it.
+pub fn host_name() -> String {
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").map(|h| h.trim().to_string()).unwrap_or_default();
+    if name.is_empty() { "Linux PC".into() } else { name }
+}
+
 /// The network name a folder is known by: the remote of a network mount (`//server/share`, `host:/export`, `user@host:/path`) when
 /// `dir` is the mount point, else the name of a Samba share (user shares and `smb.conf`) that exports it, as `smb://host/name`.
 pub fn share_of(dir: &Path) -> Option<String> {

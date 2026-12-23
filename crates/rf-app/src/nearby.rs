@@ -302,7 +302,7 @@ fn start(w: Started, cx: &mut App) {
     let Some(dir) = settings::app_dir().map(|d| d.join("nearby")) else { return };
     let config = Config {
         name: w.name.clone(),
-        os: "windows".into(),
+        os: std::env::consts::OS.into(),
         state_dir: dir.to_string_lossy().into_owned(),
         inbox: w.inbox.clone(),
         auto_accept_trusted: w.auto_accept_trusted,
@@ -359,7 +359,7 @@ fn name_of(s: &Settings) -> String {
     if !name.is_empty() {
         return name.to_string();
     }
-    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into())
+    leaf_sys::fileinfo::host_name()
 }
 
 fn inbox_of(s: &Settings) -> PathBuf {
@@ -1117,7 +1117,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             crate::prompt::show(
                 t!("Device name"),
                 Some(t!("Other devices see this PC by this name. Leave it empty to use the computer's name.").to_string()),
-                Some((current, std::env::var("COMPUTERNAME").unwrap_or_default())),
+                Some((current, leaf_sys::fileinfo::host_name())),
                 vec![ok, crate::prompt::Button::cancel()],
                 window,
                 cx,
