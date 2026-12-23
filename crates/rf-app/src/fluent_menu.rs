@@ -1001,7 +1001,8 @@ impl MenuView {
         let mut row = h_flex().h(px(QUICK_H - 1.)).px_1().gap_1().items_center();
         for (i, q) in self.quick.iter().enumerate() {
             let run = q.run.clone();
-            let tip = q.tip.clone();
+            // (with the key the user has now, not the built-in one the text names)
+            let tip: SharedString = crate::registry::keyed_tip(&q.tip).into();
             row = row.child(
                 div()
                     .id(("mq", i))

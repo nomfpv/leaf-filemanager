@@ -252,6 +252,20 @@ fn menu_keys_with(built_in: &str, user: &std::collections::BTreeMap<String, Stri
     Some(built_in.to_string())
 }
 
+/// A tool tip that ends in a built-in shortcut ("Copy  (Ctrl+C)"), with the key the user has now; without one when the
+/// command has none left.
+pub fn keyed_tip(tip: &str) -> String {
+    keyed_tip_with(tip, &crate::keymap_editor::user_keys())
+}
+
+fn keyed_tip_with(tip: &str, user: &std::collections::BTreeMap<String, String>) -> String {
+    let Some((label, keys)) = tip.split_once("  (").and_then(|(l, k)| Some((l, k.strip_suffix(')')?))) else { return tip.to_string() };
+    match menu_keys_with(keys, user).filter(|k| !k.is_empty()) {
+        Some(k) => format!("{label}  ({k})"),
+        None => label.to_string(),
+    }
+}
+
 /// "alt-left" → "Alt+←", "shift-delete" → "Shift+Del", "ctrl-shift-n" → "Ctrl+Shift+N".
 pub fn shown(keys: &str) -> String {
     crate::keymap_editor::pretty(keys)
@@ -671,6 +685,16 @@ mod tests {
         assert_eq!(keys("GoToFolderAlias"), "@");
         assert_eq!(keys("OpenTerminal"), "Ctrl+Shift+`");
         assert_eq!(keys("CloseOtherTabs"), "");
+    }
+
+    #[test]
+    fn a_tool_tip_shows_the_key_the_user_has() {
+        let none = std::collections::BTreeMap::new();
+        assert_eq!(keyed_tip_with("Rename  (F2)", &none), "Rename  (F2)");
+        let user: std::collections::BTreeMap<String, String> = [("ctrl-alt-j".into(), "RenameItem".into()), ("f5".into(), "NewTab".into())].into();
+        assert_eq!(keyed_tip_with("Rename  (F2)", &user), "Rename  (Ctrl+Alt+J)");
+        assert_eq!(keyed_tip_with("Refresh  (F5)", &user), "Refresh");
+        assert_eq!(keyed_tip_with("Filter", &user), "Filter");
     }
 
     /// `FEATURES.md` in the repository root is the registry written out (`LEAF_WRITE_FEATURES=1` writes it again).
