@@ -1025,7 +1025,7 @@ fn own_new_items(me: &Me) -> Vec<Item> {
 
 fn tag_items(me: &Me, items: &[PathBuf], cx: &App) -> Vec<Item> {
     let store = &cx.global::<crate::tags::Tags>().0;
-    store
+    let mut menu: Vec<Item> = store
         .defs
         .iter()
         .map(|d| {
@@ -1038,7 +1038,9 @@ fn tag_items(me: &Me, items: &[PathBuf], cx: &App) -> Vec<Item> {
             }))
             .checked(all)
         })
-        .collect()
+        .collect();
+    crate::tags::add_new_item(&mut menu, items);
+    menu
 }
 
 /// Default archive name for `items`: the item's name (one) or the folder's name (several).

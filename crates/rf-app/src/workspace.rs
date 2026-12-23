@@ -3412,7 +3412,7 @@ impl Workspace {
             let name = def.name.clone();
             items.push(Item::Separator);
             items.push(Item::action(t!("Rename tag"), MenuIcon::Lucide(L::Pencil), move |w: &mut Window, cx: &mut App| {
-                crate::settings_view::tag_name_dialog(Some((id, name.clone())), w, cx)
+                crate::settings_view::tag_name_dialog(Some((id, name.clone())), Vec::new(), w, cx)
             }));
             items.push(Item::sub(t!("Color"), MenuIcon::Dot(crate::tags::color(def.color)), colors));
             items.push(Item::action(t!("Delete tag"), MenuIcon::Lucide(L::Trash), move |w: &mut Window, cx: &mut App| crate::settings_view::ask_delete_tag(id, w, cx)));

@@ -2902,7 +2902,7 @@ fn tags(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                 )
                 .child(div().flex_1().text_sm().child(crate::i18n::td(&name)))
                 .child(button(("tag-edit", id as usize), p, t!("Rename"), move |window, cx| {
-                    tag_name_dialog(Some((id, rename_name.clone())), window, cx)
+                    tag_name_dialog(Some((id, rename_name.clone())), Vec::new(), window, cx)
                 }))
                 .child(button(("tag-del", id as usize), p, t!("Delete"), move |window, cx| ask_delete_tag(id, window, cx))),
         );
@@ -2914,7 +2914,7 @@ fn tags(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                 L::Tag,
                 t!("Tags").into(),
                 Some(t!("Group files independently of folders using colored tags. Click a color to change it.").into()),
-                Some(button("tag-new", p, t!("New tag"), |window, cx| tag_name_dialog(None, window, cx))),
+                Some(button("tag-new", p, t!("New tag"), |window, cx| tag_name_dialog(None, Vec::new(), window, cx))),
             ))
             .child(div().h(px(1.)).bg(p.divider))
             .child(list)
@@ -2957,7 +2957,8 @@ pub(crate) const TAG_COLORS: [(&str, u32); 8] = [
     ("Gray", 0x8E8E93),
 ];
 
-pub(crate) fn tag_name_dialog(existing: Option<(u32, String)>, window: &mut Window, cx: &mut App) {
+/// The name of a new tag, or of the tag `existing`. A new one is given to `give` at once (none: it is only made).
+pub(crate) fn tag_name_dialog(existing: Option<(u32, String)>, give: Vec<std::path::PathBuf>, window: &mut Window, cx: &mut App) {
     let title = if existing.is_some() { t!("Rename tag") } else { t!("New tag") };
     let initial = existing.as_ref().map(|e| e.1.clone()).unwrap_or_default();
     crate::prompt::show(
@@ -2973,7 +2974,8 @@ pub(crate) fn tag_name_dialog(existing: Option<(u32, String)>, window: &mut Wind
                 match existing {
                     Some((id, _)) => crate::tags::update(cx, |t| t.rename(id, &name)),
                     None => crate::tags::update(cx, |t| {
-                        t.add(&name, TAG_COLORS[t.defs.len() % TAG_COLORS.len()].1);
+                        let id = t.add(&name, TAG_COLORS[t.defs.len() % TAG_COLORS.len()].1);
+                        t.toggle(&give, id);
                     }),
                 }
                 Ok(())

@@ -1358,7 +1358,7 @@ impl FolderView {
     /// Second popup listing tags (● = every selected item has it); picking toggles the tag.
     pub fn tag_menu(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let store = &cx.global::<crate::tags::Tags>().0;
-        let items: Vec<ExtraItem> = store
+        let mut items: Vec<ExtraItem> = store
             .defs
             .iter()
             .map(|d| {
@@ -1366,6 +1366,8 @@ impl FolderView {
                 ExtraItem { id: MENU_TAG_BASE + d.id, label: format!("{}  {}", if all { "●" } else { "○" }, crate::i18n::td(&d.name)), enabled: true }
             })
             .collect();
+        // (no tag has the number 0: the base itself stands for a new one)
+        items.push(ExtraItem { id: MENU_TAG_BASE, label: t!("New tag…").into(), enabled: true });
         let (tx, rx) = oneshot::channel::<Option<u32>>();
         leaf_sys::sta::run(move |owner| {
             let pt = leaf_sys::input::cursor_pos();
@@ -1374,6 +1376,10 @@ impl FolderView {
         cx.spawn(async move |this, cx| {
             if let Ok(Some(id)) = rx.await {
                 let _ = this.update(cx, |_, cx| {
+                    if id == MENU_TAG_BASE {
+                        crate::ask_window::front(cx, move |w, cx| crate::settings_view::tag_name_dialog(None, paths, w, cx));
+                        return;
+                    }
                     crate::tags::update(cx, |t| t.toggle(&paths, id - MENU_TAG_BASE));
                     cx.notify();
                 });

@@ -111,7 +111,7 @@ pub fn corner_dot(tag_color: Hsla, ring: Hsla) -> Div {
 pub fn menu_items(paths: &[PathBuf], cx: &App) -> Vec<crate::fluent_menu::Item> {
     use crate::fluent_menu::{Item, MenuIcon};
     let store = &cx.global::<Tags>().0;
-    store
+    let mut items: Vec<Item> = store
         .defs
         .iter()
         .map(|d| {
@@ -122,7 +122,21 @@ pub fn menu_items(paths: &[PathBuf], cx: &App) -> Vec<crate::fluent_menu::Item> 
             })
             .checked(all)
         })
-        .collect()
+        .collect();
+    add_new_item(&mut items, paths);
+    items
+}
+
+/// "New tag…" under the tags of a Tags menu (the only entry while there is none): the tag is made and `paths` get it.
+pub fn add_new_item(items: &mut Vec<crate::fluent_menu::Item>, paths: &[PathBuf]) {
+    use crate::fluent_menu::{Item, MenuIcon};
+    if !items.is_empty() {
+        items.push(Item::Separator);
+    }
+    let paths = paths.to_vec();
+    items.push(Item::action(crate::t!("New tag…"), MenuIcon::Lucide(gpui_kit::assets::IconName::Plus), move |w, cx| {
+        crate::settings_view::tag_name_dialog(None, paths.clone(), w, cx)
+    }));
 }
 
 /// How a tag joins the result of a tag query.
