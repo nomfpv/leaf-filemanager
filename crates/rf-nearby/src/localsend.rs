@@ -1049,6 +1049,10 @@ async fn upload<R: AsyncBufRead + Unpin>(inner: &Arc<Inner>, s: &mut R, q: &Hash
             if last.elapsed() >= Duration::from_millis(100) {
                 last = Instant::now();
                 inner.listener.progress(transfer, done, total);
+                // (a session whose bytes still arrive is not stale, however long one file takes)
+                if let Some(sess) = inner.session.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|x| &x.id == sid) {
+                    sess.touched = Instant::now();
+                }
             }
             Ok(())
         })
@@ -1445,5 +1449,33 @@ mod tests {
             assert!(t.starts_with(dest), "{t:?}");
             assert!(t.components().all(|c| !matches!(c, std::path::Component::ParentDir)), "{t:?}");
         }
+    }
+
+    #[test]
+    fn a_long_upload_stays_fresh_while_its_bytes_arrive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (b, _rx) = peer(tmp.path(), "b");
+        let inner = b.inner.clone();
+        let files = HashMap::from([("f".to_string(), SFile { target: tmp.path().join("big.bin"), token: "t".into(), busy: false, done: None })]);
+        *inner.session.lock().unwrap() = Some(Session { id: "s".into(), transfer: 1, dest: tmp.path().to_path_buf(), files, total: 10, received: Arc::new(AtomicU64::new(0)), dead: Arc::new(AtomicBool::new(false)), touched: Instant::now() });
+        let q: HashMap<String, String> = [("sessionId", "s"), ("fileId", "f"), ("token", "t")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (mut tx, rx) = tokio::io::duplex(64);
+            let mut body = tokio::io::BufReader::new(rx);
+            let driver = async {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                // as if the file had been arriving for longer than a stale session is kept
+                let Some(long_ago) = Instant::now().checked_sub(STALE * 2) else { return tx.write_all(b"0123456789").await.unwrap() };
+                inner.session.lock().unwrap().as_mut().unwrap().touched = long_ago;
+                tx.write_all(b"01234").await.unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(inner.session.lock().unwrap().as_ref().unwrap().touched.elapsed() < STALE);
+                tx.write_all(b"56789").await.unwrap();
+            };
+            let (answer, ()) = tokio::join!(upload(&inner, &mut body, &q, Some(10), false), driver);
+            assert_eq!(answer.0, 200);
+        });
+        assert_eq!(std::fs::read(tmp.path().join("big.bin")).unwrap(), b"0123456789");
     }
 }
