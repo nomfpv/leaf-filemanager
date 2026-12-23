@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -17,6 +17,14 @@ pub enum JobPriority {
 struct Entry {
     id: u64,
     priority: JobPriority,
+    /// The job's own pause switch, once it waits: a paused job is passed over.
+    paused: Option<Arc<AtomicBool>>,
+}
+
+impl Entry {
+    fn held(&self) -> bool {
+        self.paused.as_ref().is_some_and(|p| p.load(Ordering::Relaxed))
+    }
 }
 
 struct Q {
@@ -35,7 +43,7 @@ fn q() -> std::sync::MutexGuard<'static, Q> {
 
 /// The order the waiting jobs get their turn in.
 fn next(q: &Q) -> Option<u64> {
-    q.waiting.iter().min_by_key(|e| e.priority).map(|e| e.id)
+    q.waiting.iter().filter(|e| !e.held()).min_by_key(|e| e.priority).map(|e| e.id)
 }
 
 pub fn pause_all(on: bool) {
@@ -51,7 +59,7 @@ pub fn all_paused() -> bool {
 pub fn add(id: u64, priority: JobPriority) {
     let mut q = q();
     if !q.waiting.iter().any(|e| e.id == id) && q.running != Some(id) {
-        q.waiting.push(Entry { id, priority });
+        q.waiting.push(Entry { id, priority, paused: None });
     }
     CHANGED.notify_all();
 }
@@ -95,9 +103,13 @@ impl Drop for Turn {
     }
 }
 
-/// Blocks until it is job `id`'s turn (`open`: the download schedule lets jobs start). `None` when `cancel` was set.
-pub fn wait_turn(id: u64, cancel: &AtomicBool, open: &dyn Fn() -> bool, mut waiting: impl FnMut(Option<usize>)) -> Option<Turn> {
+/// Blocks until it is job `id`'s turn (`open`: the download schedule lets jobs start). While `paused` is set the job keeps its
+/// place in the line but lets the ones behind it go. `None` when `cancel` was set.
+pub fn wait_turn(id: u64, cancel: &AtomicBool, paused: &Arc<AtomicBool>, open: &dyn Fn() -> bool, mut waiting: impl FnMut(Option<usize>)) -> Option<Turn> {
     let mut q = q();
+    if let Some(e) = q.waiting.iter_mut().find(|e| e.id == id) {
+        e.paused = Some(paused.clone());
+    }
     let mut last = None;
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -112,11 +124,31 @@ pub fn wait_turn(id: u64, cancel: &AtomicBool, open: &dyn Fn() -> bool, mut wait
         }
         let mut order: Vec<&Entry> = q.waiting.iter().collect();
         order.sort_by_key(|e| e.priority);
-        let place = if all_paused() || !open() { None } else { order.iter().position(|e| e.id == id).map(|p| p + 1) };
+        let place = if all_paused() || !open() || paused.load(Ordering::Relaxed) { None } else { order.iter().position(|e| e.id == id).map(|p| p + 1) };
         if last != Some(place) {
             last = Some(place);
             waiting(place);
         }
         q = CHANGED.wait_timeout(q, Duration::from_millis(300)).unwrap_or_else(|e| e.into_inner()).0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_paused_job_lets_the_ones_behind_it_go() {
+        let (cancel, paused, running) = (AtomicBool::new(false), Arc::new(AtomicBool::new(true)), Arc::default());
+        add(901, JobPriority::Normal);
+        add(902, JobPriority::Normal);
+        std::thread::scope(|sc| {
+            let first = sc.spawn(|| wait_turn(901, &cancel, &paused, &|| true, |_| {}).is_some());
+            std::thread::sleep(Duration::from_millis(400));
+            drop(wait_turn(902, &cancel, &running, &|| true, |_| {}).expect("the second job starts"));
+            assert!(!first.is_finished());
+            paused.store(false, Ordering::Relaxed);
+            assert!(first.join().unwrap());
+        });
     }
 }

@@ -230,6 +230,27 @@ fn missing_article_goes_to_backup_and_password_stays_secret() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn a_retry_fetches_the_articles_that_were_missing() {
+    let file = data(10_000, 9);
+    let parts: Vec<(String, Vec<u8>)> = (0..4).map(|i| (format!("r{i}@test.invalid"), yenc::encode("a.bin", 10_000, i * 2500, &file[i as usize * 2500..(i as usize + 1) * 2500], Some((i as u32 + 1, 4))))).collect();
+    let segments: Vec<Segment> = (0..4).map(|i| Segment { number: i as u32 + 1, bytes: 2600, message_id: parts[i].0.clone() }).collect();
+    let jobs = vec![FileJob { index: 0, name: "a.bin".into(), date: 0, segments }];
+    let dir = temp_dir("refetch");
+    let run = |port: u16| {
+        let server = Server { name: "n".into(), host: "127.0.0.1".into(), port, tls: false, user: String::new(), password: None, connections: 1, priority: Priority::Primary, retention_days: 0 };
+        let mut state = State::load(&dir);
+        engine::download(&dir, &jobs, &[server], &Direct, &Control::default(), &Quiet, &mut state).unwrap().remove(0)
+    };
+    let holed = run(fake_server(parts.iter().filter(|(id, _)| !id.starts_with("r2")).cloned().collect(), None));
+    assert_eq!(holed.failed, 1);
+    let whole = run(fake_server(parts.clone(), None));
+    assert_eq!((whole.failed, whole.complete), (0, true));
+    assert_eq!(whole.path, holed.path);
+    assert_eq!(std::fs::read(whole.path.unwrap()).unwrap(), file);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ------------------------------------------------------------------------------------------------ par2
 
 fn md5(b: &[u8]) -> [u8; 16] {
@@ -496,4 +517,16 @@ fn second_job_with_the_same_title_gets_its_own_folder() {
     assert_eq!(std::fs::read(a.join("film.mkv")).unwrap(), b"first job's film");
     assert_eq!(State::load(&a).nzb, first.fingerprint());
     let _ = std::fs::remove_dir_all(&inc);
+}
+
+#[test]
+fn a_second_nzb_of_one_name_is_taken_too() {
+    let dir = temp_dir("taken");
+    let nzb = dir.join("show.nzb");
+    for (n, want) in ["show.nzb.taken", "show.nzb.2.taken"].into_iter().enumerate() {
+        std::fs::write(&nzb, [n as u8]).unwrap();
+        assert_eq!(crate::post::take_aside(&nzb), Some(dir.join(want)));
+    }
+    assert_eq!((std::fs::read(dir.join("show.nzb.taken")).unwrap(), std::fs::read(dir.join("show.nzb.2.taken")).unwrap()), (vec![0], vec![1]));
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -207,6 +207,18 @@ pub fn cleanup(dir: &Path, unpacked: bool) {
     }
 }
 
+/// Renames an NZB of the watch folder so it is taken once: `name.nzb.taken`, and `name.nzb.2.taken`, ... when an earlier one
+/// of that name is still there.
+pub fn take_aside(nzb: &Path) -> Option<PathBuf> {
+    let named = |n: u32| {
+        let mut s = nzb.as_os_str().to_owned();
+        s.push(if n == 1 { ".taken".to_string() } else { format!(".{n}.taken") });
+        PathBuf::from(s)
+    };
+    let to = (1..10_000).map(named).find(|p| !p.exists())?;
+    fs::rename(nzb, &to).ok().map(|()| to)
+}
+
 /// What to do when the folder a job goes to is taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Taken {

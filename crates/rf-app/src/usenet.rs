@@ -459,8 +459,10 @@ fn run_job(job: SavedJob, cx: &mut App) {
     let title = format!("{} {}", t!("Usenet:"), job.title);
     let done_folder: Arc<Mutex<Option<PathBuf>>> = Arc::default();
     let failed = Arc::new(AtomicBool::new(false));
+    // (the destination was taken and the user skipped: the result stayed in the job's own folder)
+    let skipped = Arc::new(AtomicBool::new(false));
     let id_cell = std::rc::Rc::new(std::cell::Cell::new(0u64));
-    let (work_job, got, fail_flag) = (job.clone(), done_folder.clone(), failed.clone());
+    let (work_job, got, fail_flag, skip_flag) = (job.clone(), done_folder.clone(), failed.clone(), skipped.clone());
     let on_done: crate::status_center::OnDone = {
         let id_cell = id_cell.clone();
         let job = job.clone();
@@ -491,7 +493,11 @@ fn run_job(job: SavedJob, cx: &mut App) {
                     }
                 }
                 crate::download_schedule::note_finished();
-                crate::status_center::set_result(cx, id, Some(format!("{} {}", t!("Downloaded"), job.title)), None);
+                let title = match &folder {
+                    Some(f) if skipped.load(Ordering::Relaxed) => format!("{} {}", t!("Not moved, the files are in"), f.display()),
+                    _ => format!("{} {}", t!("Downloaded"), job.title),
+                };
+                crate::status_center::set_result(cx, id, Some(title), None);
                 if let Some(f) = &folder {
                     crate::status_center::set_extras(cx, id, None, Some(f.clone()), None);
                     crate::workspace::select_in_open_folder(f, cx);
@@ -511,7 +517,7 @@ fn run_job(job: SavedJob, cx: &mut App) {
         })
     };
     let saved_folder = got.clone();
-    let id = crate::status_center::start_with_id(cx, title, move |tr| work(&tr, &work_job, &s, &limit, &got, &fail_flag), Some(on_done));
+    let id = crate::status_center::start_with_id(cx, title, move |tr| work(&tr, &work_job, &s, &limit, &got, (&fail_flag, &skip_flag)), Some(on_done));
     id_cell.set(id);
     crate::status_center::set_pausable(cx, id);
     // (the download page lists it, and the history of transfers keeps it; the NZB file is what "Retry" starts again from)
@@ -721,20 +727,18 @@ fn incomplete_dir(s: &Settings) -> PathBuf {
     if custom.is_empty() { crate::downloads::default_folder(s).join("incomplete") } else { PathBuf::from(custom) }
 }
 
-fn work(tr: &Tracker, job: &SavedJob, s: &Settings, limit: &Arc<AtomicU64>, folder: &Arc<Mutex<Option<PathBuf>>>, failed: &AtomicBool) -> anyhow::Result<bool> {
+fn work(tr: &Tracker, job: &SavedJob, s: &Settings, limit: &Arc<AtomicU64>, folder: &Arc<Mutex<Option<PathBuf>>>, (failed, skipped): (&AtomicBool, &AtomicBool)) -> anyhow::Result<bool> {
     if let Some(l) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|l| l.key == job.key) {
         l.paused = tr.paused.clone();
     }
+    // (came back paused: it waits in the line, which passes it over, until it is resumed)
     if job.paused {
         tr.paused.store(true, Ordering::Relaxed);
-        (tr.on_progress)(0, 0, Some(t!("Paused").to_string()));
-        while tr.paused.load(Ordering::Relaxed) && !tr.cancel.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(150));
-        }
     }
-    let Some(_turn) = leaf_nzb::queue::wait_turn(job.key, &tr.cancel, &leaf_download::queue::is_open, |place| {
+    let Some(_turn) = leaf_nzb::queue::wait_turn(job.key, &tr.cancel, &tr.paused, &leaf_download::queue::is_open, |place| {
         let text = match place {
             Some(n) => format!("{} ({n})", t!("Waiting for the Usenet downloads before it")),
+            None if tr.paused.load(Ordering::Relaxed) && !leaf_nzb::queue::all_paused() && leaf_download::queue::is_open() => t!("Paused").to_string(),
             None if leaf_nzb::queue::all_paused() => t!("Paused (all Usenet downloads)").to_string(),
             None => t!("Waiting for the scheduled time").to_string(),
         };
@@ -781,7 +785,10 @@ fn work(tr: &Tracker, job: &SavedJob, s: &Settings, limit: &Arc<AtomicU64>, fold
         Ok(done) => {
             match done.folder {
                 Some(f) => *folder.lock().unwrap_or_else(|e| e.into_inner()) = Some(f),
-                None => (tr.on_progress)(0, 0, Some(format!("{} {}", t!("Kept in"), job_dir.display()))),
+                None => {
+                    skipped.store(true, Ordering::Relaxed);
+                    *folder.lock().unwrap_or_else(|e| e.into_inner()) = Some(job_dir.clone());
+                }
             }
             Ok(true)
         }
@@ -938,8 +945,7 @@ fn take_from_watch_folder(dir: &Path) -> Vec<(PathBuf, String)> {
         if e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(3)) {
             continue;
         }
-        let taken = PathBuf::from(format!("{}.taken", p.display()));
-        if !taken.exists() && std::fs::rename(&p, &taken).is_ok() {
+        if let Some(taken) = leaf_nzb::post::take_aside(&p) {
             out.push((taken, p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
         }
     }

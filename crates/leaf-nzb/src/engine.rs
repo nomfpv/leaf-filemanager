@@ -694,6 +694,19 @@ impl Shared<'_> {
     }
 }
 
+fn reopen(dir: &Path, fs: &mut FileState) {
+    let Some(done) = fs.finished.as_deref().map(|f| dir.join(f)) else { return };
+    let part = dir.join(&fs.part);
+    if !done.exists() {
+        // (renamed or removed since: all of it again)
+        fs.done.clear();
+    } else if part.exists() || std::fs::rename(&done, &part).is_err() {
+        return;
+    }
+    fs.finished = None;
+    fs.failed.clear();
+}
+
 /// Fetches the articles of `files` into `dir`. `state` is the job's saved state (loaded by the caller, saved here as it
 /// goes and at the end).
 pub fn download(dir: &Path, files: &[FileJob], servers: &[Server], dialer: &dyn Dialer, ctl: &Control, host: &dyn Host, state: &mut State) -> Result<Vec<Fetched>, Error> {
@@ -716,6 +729,10 @@ pub fn download(dir: &Path, files: &[FileJob], servers: &[Server], dialer: &dyn 
         let fs = state.files.entry(f.index).or_default();
         if fs.part.is_empty() {
             fs.part = format!("{}{PART_EXT}", if f.name.is_empty() { format!("file{:03}", f.index + 1) } else { f.name.clone() });
+        }
+        // a file that was finished with holes is taken up again: back to its part file, and what failed is asked anew
+        if fs.finished.is_some() && count(&fs.failed) > 0 {
+            reopen(dir, fs);
         }
         // (decoded parts are smaller than their articles; an article without a stated size may be up to the read cap)
         let wire = f.segments.iter().map(|s| if s.bytes == 0 { nntp::MAX_BODY } else { s.bytes }).fold(0u64, u64::saturating_add);
