@@ -139,7 +139,7 @@ pub fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         t!("Hosts"),
         Some(t!("An SFTP or FTP host goes through the VPN when \"Through VPN\" is ticked in its host dialog (Settings > Hosts).")),
         button("vpn-hosts", p, t!("Hosts"), |window, cx| {
-            crate::settings_view::open_page(crate::settings_view::Page::Hosts, cx);
+            crate::settings_view::open_page_in(window, crate::settings_view::Page::Hosts, cx);
             window.refresh();
         }),
     ));

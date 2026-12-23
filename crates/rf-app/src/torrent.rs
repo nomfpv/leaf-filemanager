@@ -582,7 +582,7 @@ pub fn settings_card(p: &Palette, s: &Settings) -> AnyElement {
     let vpn_control = if !s.vpn_signed_in && on {
         h_flex()
             .gap_2()
-            .child(button("torrent-vpn-page", p, t!("VPN settings"), |_, cx| crate::settings_view::open_page(crate::settings_view::Page::Vpn, cx)))
+            .child(button("torrent-vpn-page", p, t!("VPN settings"), |window, cx| crate::settings_view::open_page_in(window, crate::settings_view::Page::Vpn, cx)))
             .child(switch("torrent-vpn-only", p, on, move |window, cx| toggle_vpn_only(on, window, cx)))
             .into_any_element()
     } else {

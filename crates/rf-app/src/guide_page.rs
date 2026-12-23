@@ -114,7 +114,7 @@ fn do_it(go: Go, window: &mut Window, cx: &mut App) {
             }
         }
         Go::Page(p) => {
-            crate::settings_view::open_page(p, cx);
+            crate::settings_view::open_page_in(window, p, cx);
             window.refresh();
         }
     }

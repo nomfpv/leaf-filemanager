@@ -804,7 +804,7 @@ impl DownloadView {
     }
 
     fn open_settings(window: &mut Window, cx: &mut App) {
-        crate::settings_view::open_page(crate::settings_view::Page::Advanced, cx);
+        crate::settings_view::open_page_in(window, crate::settings_view::Page::Advanced, cx);
         window.dispatch_action(Box::new(GoSettings), cx);
     }
 

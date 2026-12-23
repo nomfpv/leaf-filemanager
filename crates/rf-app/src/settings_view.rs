@@ -110,21 +110,33 @@ fn experimental_pill(p: &Palette) -> Div {
     div().px(px(6.)).py(px(1.)).rounded_full().border_1().border_color(p.border).text_size(px(10.)).text_color(p.text_secondary).child(t!("Experimental"))
 }
 
-/// Which page is shown and which expanders are open (kept while the app runs).
+/// What Settings shows, for each window of its own (kept while the app runs).
 struct Ui {
+    /// The window being drawn or clicked in: the one [`place`] answers for.
+    at: Option<WindowId>,
+    places: std::collections::HashMap<Option<WindowId>, Place>,
+    /// The page last asked for: a window that has shown none yet begins with it.
+    start: Page,
+    /// One focus handle per HyperGlass slider (made at the first draw, kept so the arrow keys have something to be focused on).
+    hg_focus: Vec<FocusHandle>,
+}
+impl Global for Ui {}
+
+/// One window's Settings: which page is shown, which expanders are open and what is searched for.
+struct Place {
     page: Page,
     open: HashSet<&'static str>,
     /// The search box above the pages (made at the first draw: it needs a window).
     search: Option<Entity<gpui_kit::component::input::InputState>>,
-    /// One focus handle per HyperGlass slider (made at the first draw, kept so the arrow keys have something to be focused on).
-    hg_focus: Vec<FocusHandle>,
     /// How wide the Settings pane was at its last paint, logical px (0: not painted yet). The list of pages is drawn as a strip of
     /// icons when the pane is narrow ([`nav_is_strip`]).
     pane_w: f32,
     /// The extension whose section the page `Page::Ext` shows.
     ext_ix: usize,
 }
-impl Global for Ui {}
+
+/// What a pane's scroll position belongs to: the page, the extension's section, and whether search results are shown instead.
+pub type Shown = Option<(Page, usize, bool)>;
 
 /// The pane's width under which the list of pages is a strip of icons, and the widths of the list in its two forms.
 const NAV_STRIP_BELOW: f32 = 640.0;
@@ -140,9 +152,21 @@ pub(crate) fn nav_is_strip(pane_w: f32) -> bool {
 
 fn ui(cx: &mut App) -> &mut Ui {
     if !cx.has_global::<Ui>() {
-        cx.set_global(Ui { page: Page::General, open: HashSet::new(), search: None, hg_focus: Vec::new(), pane_w: 0.0, ext_ix: 0 });
+        cx.set_global(Ui { at: None, places: Default::default(), start: Page::General, hg_focus: Vec::new() });
     }
     cx.global_mut::<Ui>()
+}
+
+/// The Settings of the window last named by [`in_window`].
+fn place(cx: &mut App) -> &mut Place {
+    let u = ui(cx);
+    let (at, page) = (u.at, u.start);
+    u.places.entry(at).or_insert_with(|| Place { page, open: HashSet::new(), search: None, pane_w: 0.0, ext_ix: 0 })
+}
+
+/// Said before [`place`] wherever a window is at hand: a draw or a click.
+fn in_window(window: &Window, cx: &mut App) {
+    ui(cx).at = Some(window.window_handle().window_id());
 }
 
 /// A setting found while every page is built for the search: its texts and where it is.
@@ -322,7 +346,7 @@ fn build_page(page: Page, p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyEle
         Page::Features => crate::features_page::page(p, cx),
         Page::Guide => crate::guide_page::page(p, cx),
         Page::Ext => {
-            let ix = ui(cx).ext_ix;
+            let ix = place(cx).ext_ix;
             crate::ext::settings_body(ix, cx)
         }
         Page::WhatsNew => crate::whats_new_page::page(p, cx),
@@ -379,13 +403,26 @@ pub(crate) fn pick(page: Page, titles: &[&'static str], p: &Palette, s: &Setting
     PICK.with(|c| c.borrow_mut().take()).map(|k| k.found).unwrap_or_default()
 }
 
-/// The page Settings shows.
-pub(crate) fn current_page(cx: &App) -> Page {
-    cx.try_global::<Ui>().map_or(Page::General, |u| u.page)
+/// The page Settings shows in `window`.
+pub(crate) fn current_page(window: AnyWindowHandle, cx: &App) -> Page {
+    cx.try_global::<Ui>().map_or(Page::General, |u| u.places.get(&Some(window.window_id())).map_or(u.start, |p| p.page))
 }
 
+/// Settings is asked for on `page` from outside one window's own Settings (a command, the tray, another part of leaf): whichever
+/// window ends up showing it has that page.
 pub fn open_page(page: Page, cx: &mut App) {
-    ui(cx).page = page;
+    let u = ui(cx);
+    u.start = page;
+    for place in u.places.values_mut() {
+        place.page = page;
+    }
+}
+
+/// `page` picked in `window`: the other windows keep theirs.
+pub fn open_page_in(window: &Window, page: Page, cx: &mut App) {
+    in_window(window, cx);
+    place(cx).page = page;
+    ui(cx).start = page;
 }
 
 // ---------------------------------------------------------------- controls
@@ -549,7 +586,7 @@ fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&
     }
     // (in the guide an expander is always open: there is nothing to fold)
     let guide = picking();
-    let open = guide || ui(cx).open.contains(key);
+    let open = guide || place(cx).open.contains(key);
     let chevron = div()
         .id(SharedString::from(format!("exp-chev-{key}")))
         .size(px(28.))
@@ -560,7 +597,8 @@ fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&
         .hover(|s| s.bg(p.pressed))
         .child(Icon::new(if open { L::ChevronUp } else { L::ChevronDown }).size(px(14.)))
         .on_click(move |_, window, cx| {
-            let u = ui(cx);
+            in_window(window, cx);
+            let u = place(cx);
             if !u.open.remove(key) {
                 u.open.insert(key);
             }
@@ -633,28 +671,34 @@ fn link_row(p: &Palette, id: &'static str, icon: L, title: &str, desc: Option<&s
 // ---------------------------------------------------------------- page
 
 /// `lens_owner`: this page owns the window's settings lens (see `FolderView::lens_owner`); only then is the selected entry glass.
-pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, scroll: &ScrollHandle) -> AnyElement {
+pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, scroll: &ScrollHandle, shown: &mut Shown) -> AnyElement {
     use gpui_kit::component::input::{Input, InputState};
-    let page = ui(cx).page;
-    let ext_ui_ix = ui(cx).ext_ix;
+    in_window(window, cx);
+    let page = place(cx).page;
+    let ext_ui_ix = place(cx).ext_ix;
     PAGE_SCROLL.with(|h| *h.borrow_mut() = Some(scroll.clone()));
     let s = cx.global::<Settings>().clone();
     crate::features_page::ensure_search(window, cx);
     crate::guide_page::ensure_search(window, cx);
-    let search = match ui(cx).search.clone() {
+    let search = match place(cx).search.clone() {
         Some(e) => e,
         None => {
             let e = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Search settings")));
             // typing redraws the page (the box is not part of a view of its own)
             cx.observe(&e, |_, cx| cx.refresh_windows()).detach();
-            ui(cx).search = Some(e.clone());
+            place(cx).search = Some(e.clone());
             e
         }
     };
     let query = search.read(cx).value().trim().to_string();
     // In a narrow pane the list of pages is a strip of icons (each with its name as a tip), so that the settings keep a readable
     // width; the title and the search box are the full list's.
-    let strip = nav_is_strip(ui(cx).pane_w);
+    let strip = nav_is_strip(place(cx).pane_w);
+    // a page that was just opened shows its top (the pane's one scroll position was the page before's)
+    let now = (page, if page == Page::Ext { ext_ui_ix } else { 0 }, !query.is_empty());
+    if shown.replace(now).is_some_and(|was| was != now) {
+        scroll.set_offset(point(px(0.), px(0.)));
+    }
     // (scrolls: the 13 entries need more than the 420 px the window may be as low as)
     let mut nav = v_flex().id("settings-nav").w(px(if strip { NAV_STRIP_W } else { NAV_W })).flex_shrink_0().h_full().overflow_y_scroll().px_3().pt_5().gap_0p5();
     if !strip {
@@ -721,7 +765,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                 .on_click({
                     let search = search.clone();
                     move |_, window, cx| {
-                        open_page(pg, cx);
+                        open_page_in(window, pg, cx);
                         // (a page picked by hand ends the search)
                         search.update(cx, |s, cx| s.set_value("", window, cx));
                         window.refresh();
@@ -755,8 +799,8 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                 .on_click({
                     let search = search.clone();
                     move |_, window, cx| {
-                        open_page(Page::Ext, cx);
-                        ui(cx).ext_ix = ext_ix;
+                        open_page_in(window, Page::Ext, cx);
+                        place(cx).ext_ix = ext_ix;
                         search.update(cx, |s, cx| s.set_value("", window, cx));
                         window.refresh();
                     }
@@ -792,9 +836,9 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                     .cursor_pointer()
                     .hover(|s| s.bg(p.pressed))
                     .on_click(move |_, window, cx| {
-                        open_page(pg, cx);
+                        open_page_in(window, pg, cx);
                         if let Some(k) = key {
-                            ui(cx).open.insert(k);
+                            place(cx).open.insert(k);
                         }
                         // the page opens scrolled to the setting, which is marked for a moment (issue 126)
                         FIND.with(|f| *f.borrow_mut() = Some(FindTarget { title: target.clone(), scrolled: false }));
@@ -841,9 +885,10 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
         // (the pane's own width, measured at paint: when it crosses the limit the pane is drawn again with the other form of the list)
         .child(
             canvas(
-                move |bounds, _, cx| {
+                move |bounds, window, cx| {
                     let w = f32::from(bounds.size.width);
-                    let u = ui(cx);
+                    in_window(window, cx);
+                    let u = place(cx);
                     if (u.pane_w - w).abs() > 0.5 {
                         let was = nav_is_strip(u.pane_w);
                         u.pane_w = w;
@@ -3972,7 +4017,7 @@ fn about_base(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             L::Monitor,
             t!("About this PC and leaf"),
             Some(t!("System, memory, graphics, drives and leaf's own numbers, to copy as text or as a picture")),
-            button("about-pc", p, t!("Open"), |_, cx| open_page(Page::ThisPc, cx)),
+            button("about-pc", p, t!("Open"), |window, cx| open_page_in(window, Page::ThisPc, cx)),
         ),
         install_card(p),
         update_card(p, &s),

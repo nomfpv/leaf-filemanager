@@ -592,6 +592,8 @@ pub struct FolderView {
     scroll: UniformListScrollHandle,
     // Inactive tabs leave the element tree, but their settings scroll position lives with the pane.
     settings_scroll: ScrollHandle,
+    /// What `settings_scroll` is the position in: another page starts at its top.
+    settings_shown: crate::settings_view::Shown,
     pub focus: FocusHandle,
     /// Re-select this name after the next load (e.g. after going up a level).
     reselect: Option<String>,
@@ -924,6 +926,7 @@ impl FolderView {
             _load_task: None,
             scroll: UniformListScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
+            settings_shown: None,
             focus: cx.focus_handle(),
             reselect: None,
             renamed: None,
@@ -7228,7 +7231,7 @@ impl Render for FolderView {
         }
         let content = match self.location() {
             Location::Home => crate::home::render(self, &p, cx),
-            Location::Settings => crate::settings_view::render(&p, window, cx, self.lens_owner, &self.settings_scroll),
+            Location::Settings => crate::settings_view::render(&p, window, cx, self.lens_owner, &self.settings_scroll, &mut self.settings_shown),
             Location::DiskUsage(root) => {
                 let root = root.clone();
                 let dv = match &self.disk_usage {
