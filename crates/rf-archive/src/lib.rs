@@ -873,8 +873,8 @@ struct Extractor<'a> {
     /// Set when reading from the archive (not writing to disk) failed.
     read_failed: bool,
     only: Only,
-    /// Folders this run made, with the mode the archive stores: given last ([`set_dir_modes`]).
-    dir_modes: Vec<(PathBuf, u32)>,
+    /// The folders this run makes and their stored rights (shared with the writer pool).
+    dirs: std::sync::Arc<DirModes>,
 }
 
 impl<'a> Extractor<'a> {
@@ -897,7 +897,7 @@ impl<'a> Extractor<'a> {
             last_emit: 0,
             read_failed: false,
             only: Only::default(),
-            dir_modes: Vec::new(),
+            dirs: Default::default(),
         }
     }
 
@@ -924,9 +924,7 @@ impl<'a> Extractor<'a> {
             return Ok(());
         }
         let target = self.dest.join(rel);
-        // (a folder that is there already keeps its rights)
-        let new = mode.filter(|_| fs::symlink_metadata(&target).is_err());
-        if let Err(e) = fs::create_dir_all(&target) {
+        if let Err(e) = self.dirs.make(&target) {
             if name_problem(&e) || target.is_file() {
                 self.stats.rejected.push(display.to_string());
                 return Ok(());
@@ -934,7 +932,7 @@ impl<'a> Extractor<'a> {
             return Err(e).with_context(|| format!("Couldn't create the folder: {}", target.display()));
         }
         self.stats.dirs += 1;
-        self.dir_modes.extend(new.map(|m| (target, m)));
+        self.dirs.store(target, mode);
         self.emit(display, false);
         Ok(())
     }
@@ -954,7 +952,7 @@ impl<'a> Extractor<'a> {
             Ok(())
         };
         if let Some(parent) = wanted.parent()
-            && let Err(e) = fs::create_dir_all(parent)
+            && let Err(e) = self.dirs.make(parent)
         {
             if name_problem(&e) || parent.ancestors().any(Path::is_file) {
                 return leave_out(&mut self.stats, r);
@@ -1034,9 +1032,46 @@ pub(crate) fn create_file(path: &Path, mode: Option<u32>) -> io::Result<File> {
     o.open(path)
 }
 
+/// The folders one extraction makes, and the rights the archive stores for folders. The rights are given when this is dropped:
+/// on every way out (done, cancelled, failed), after all that goes into them, also when a folder's entry came after its files.
+/// A folder that was there before keeps its own.
+#[derive(Default)]
+pub(crate) struct DirModes {
+    made: std::sync::Mutex<HashSet<PathBuf>>,
+    stored: std::sync::Mutex<Vec<(PathBuf, u32)>>,
+}
+
+impl DirModes {
+    /// `create_dir_all`, noting which folders were not there.
+    pub(crate) fn make(&self, dir: &Path) -> io::Result<()> {
+        // (Windows has no such rights: no extra look at the disk there)
+        if cfg!(unix) {
+            let missing = dir.ancestors().take_while(|a| !a.as_os_str().is_empty() && fs::symlink_metadata(a).is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
+            self.made.lock().unwrap_or_else(|e| e.into_inner()).extend(missing.map(Path::to_path_buf));
+        }
+        fs::create_dir_all(dir)
+    }
+
+    /// The rights the archive stores for the folder `dir`, if it stores any.
+    pub(crate) fn store(&self, dir: PathBuf, mode: Option<u32>) {
+        if let Some(m) = mode {
+            self.stored.lock().unwrap_or_else(|e| e.into_inner()).push((dir, m));
+        }
+    }
+}
+
+impl Drop for DirModes {
+    fn drop(&mut self) {
+        let made = std::mem::take(self.made.get_mut().unwrap_or_else(|e| e.into_inner()));
+        let mut stored = std::mem::take(self.stored.get_mut().unwrap_or_else(|e| e.into_inner()));
+        stored.retain(|(p, _)| made.contains(p));
+        set_dir_modes(&stored);
+    }
+}
+
 /// Off Windows: the stored rights of the folders an extraction made, once everything is in them, the deepest first. Only rwx
 /// bits, never more than the folder was made with (the umask), and its owner keeps all three.
-pub(crate) fn set_dir_modes(dirs: &[(PathBuf, u32)]) {
+fn set_dir_modes(dirs: &[(PathBuf, u32)]) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1155,7 +1190,6 @@ fn extract_zip(
             return Err(if encrypted && ex.read_failed { PasswordError::Wrong.into() } else { e });
         }
     }
-    set_dir_modes(&ex.dir_modes);
     ex.emit("", true);
     Ok(ex.stats)
 }
@@ -1292,7 +1326,7 @@ fn extract_tar(
     let mut ex = Extractor::new(dest, total, Some(counter.clone()), progress, cancelled).only(only.clone());
     let mut ar = tar::Archive::new(open_stream(kind, archive, counter)?);
     // small files are written by a pool while the stream keeps decoding (see parwrite)
-    let pw = parwrite::ParWriter::new(parwrite::threads());
+    let pw = parwrite::ParWriter::new(parwrite::threads(), ex.dirs.clone());
     let res = (|| -> Result<()> {
         for e in ar.entries().context("Couldn't read the tar file")? {
             let mut e = e.context("Couldn't read a tar entry")?;
@@ -1343,7 +1377,6 @@ fn extract_tar(
     ex.stats.files += files;
     ex.stats.bytes += bytes;
     ex.stats.renamed += renamed;
-    set_dir_modes(&ex.dir_modes);
     ex.emit("", true);
     Ok(ex.stats)
 }
@@ -2075,6 +2108,42 @@ mod tests {
                 assert_eq!(mode(out.join("d")) & 0o777, 0o700);
             }
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_rights_are_given_when_the_folder_comes_last_and_on_a_cancel() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("rf-modes-late-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("there-out/d")).unwrap();
+        let tar_path = root.join("a.tar");
+        let mut b = tar::Builder::new(File::create(&tar_path).unwrap());
+        for (name, mode, dir) in [("d/a", 0o600, false), ("d", 0o750, true), ("z", 0o600, false)] {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(if dir { tar::EntryType::Directory } else { tar::EntryType::Regular });
+            h.set_mode(mode);
+            h.set_size(if dir { 0 } else { 1 });
+            h.set_mtime(1_700_000_000);
+            b.append_data(&mut h, name, if dir { &b""[..] } else { &b"x"[..] }).unwrap();
+        }
+        b.into_inner().unwrap();
+        let mode = |p: PathBuf| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        extract(&tar_path, &root.join("done-out"), &mut |_| {}, &|| false).unwrap();
+        assert_eq!(mode(root.join("done-out/d")) & 0o007, 0);
+        // cancelled after the folder's entry
+        let asked = std::cell::Cell::new(0);
+        let cancel = || {
+            asked.set(asked.get() + 1);
+            asked.get() >= 3
+        };
+        assert!(extract(&tar_path, &root.join("cut-out"), &mut |_| {}, &cancel).is_err());
+        assert_eq!(mode(root.join("cut-out/d")) & 0o007, 0);
+        // a folder that was there keeps its rights
+        fs::set_permissions(root.join("there-out/d"), fs::Permissions::from_mode(0o755)).unwrap();
+        extract(&tar_path, &root.join("there-out"), &mut |_| {}, &|| false).unwrap();
+        assert_eq!(mode(root.join("there-out/d")), 0o755);
         let _ = fs::remove_dir_all(&root);
     }
 

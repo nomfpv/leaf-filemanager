@@ -52,6 +52,8 @@ struct Shared {
     room: Condvar,
     /// Folders already created.
     made: Mutex<HashSet<PathBuf>>,
+    /// The extraction's record of new folders.
+    dirs: Arc<super::DirModes>,
 }
 
 pub(crate) struct ParWriter {
@@ -62,12 +64,12 @@ pub(crate) struct ParWriter {
 
 /// Creates `wanted` (or a free variant of its name: never overwrites) with `data`.
 /// Returns whether the name had to change.
-pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, mode: Option<u32>, made: &Mutex<HashSet<PathBuf>>) -> Result<bool> {
+pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, mode: Option<u32>, made: &Mutex<HashSet<PathBuf>>, dirs: &super::DirModes) -> Result<bool> {
     // each folder once (asking the file system again per file costs two calls through the
     // antivirus filter)
     if let Some(parent) = wanted.parent() {
         if !made.lock().unwrap().contains(parent) {
-            fs::create_dir_all(parent).with_context(|| format!("Couldn't create the folder: {}", parent.display()))?;
+            dirs.make(parent).with_context(|| format!("Couldn't create the folder: {}", parent.display()))?;
             made.lock().unwrap().insert(parent.to_path_buf());
         }
     }
@@ -102,8 +104,8 @@ pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, m
 }
 
 impl ParWriter {
-    pub(crate) fn new(threads: usize) -> Self {
-        let sh = Arc::new(Shared::default());
+    pub(crate) fn new(threads: usize, dirs: Arc<super::DirModes>) -> Self {
+        let sh = Arc::new(Shared { dirs, ..Shared::default() });
         let (tx, rx) = sync_channel::<Job>(1024);
         let rx = Arc::new(Mutex::new(rx));
         let threads = (0..threads.max(1))
@@ -182,7 +184,7 @@ fn worker(rx: &Mutex<Receiver<Job>>, sh: &Shared) {
         let n = job.data.len() as u64;
         if !sh.stop.load(Ordering::Relaxed) && !sh.failed.load(Ordering::Relaxed) {
             // (a panic must not leave `queued` unreduced: `submit` would wait for ever)
-            let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write_new(&job.wanted, &job.data, job.mtime, job.mode, &sh.made)))
+            let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write_new(&job.wanted, &job.data, job.mtime, job.mode, &sh.made, &sh.dirs)))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Couldn't write: {}", job.wanted.display())));
             match written {
                 Ok(renamed) => {
@@ -224,7 +226,7 @@ mod tests {
     #[test]
     fn writes_everything_and_renames_clashes() {
         let d = tmp("ok");
-        let pw = ParWriter::new(8);
+        let pw = ParWriter::new(8, Default::default());
         for i in 0..500u32 {
             pw.submit(d.join(format!("a/b{}/f{i}.txt", i % 7)), format!("içerik {i}").into_bytes(), None, None).unwrap();
         }
@@ -246,7 +248,7 @@ mod tests {
     fn a_bad_name_costs_that_file() {
         let d = tmp("err");
         fs::write(d.join("dosya"), b"x").unwrap();
-        let pw = ParWriter::new(4);
+        let pw = ParWriter::new(4, Default::default());
         // a folder can't be made where a file is
         pw.submit(d.join("dosya/içinde.txt"), b"y".to_vec(), None, None).unwrap();
         pw.submit(d.join("x".repeat(300)), b"y".to_vec(), None, None).unwrap();
@@ -260,7 +262,7 @@ mod tests {
     #[test]
     fn abandon_and_drop_do_not_hang() {
         let d = tmp("drop");
-        let pw = ParWriter::new(2);
+        let pw = ParWriter::new(2, Default::default());
         for i in 0..200u32 {
             pw.submit(d.join(format!("f{i}")), vec![0; 1000], None, None).unwrap();
         }

@@ -80,6 +80,7 @@ struct Shared<'a> {
     dest: &'a Path,
     only: &'a crate::Only,
     zip: bool,
+    dirs: &'a crate::DirModes,
     done: AtomicU64,
     cancel: AtomicBool,
     stats: Mutex<ExtractStats>,
@@ -202,7 +203,7 @@ impl rarchive::Sink for DiskSink<'_> {
             Ok(false)
         };
         if e.is_dir {
-            if let Err(x) = std::fs::create_dir_all(&wanted) {
+            if let Err(x) = self.sh.dirs.make(&wanted) {
                 if crate::name_problem(&x) || wanted.is_file() {
                     return leave_out();
                 }
@@ -212,7 +213,7 @@ impl rarchive::Sink for DiskSink<'_> {
             return Ok(false);
         }
         if let Some(parent) = wanted.parent()
-            && let Err(x) = std::fs::create_dir_all(parent)
+            && let Err(x) = self.sh.dirs.make(parent)
         {
             if crate::name_problem(&x) || parent.ancestors().any(std::path::Path::is_file) {
                 return leave_out();
@@ -297,8 +298,8 @@ pub(crate) fn extract(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
     let mut total = 0u64;
-    // the folders that are not there yet, with their stored rights: given once everything is in them
-    let mut dir_modes = Vec::new();
+    // the folders made and their stored rights: given when this is dropped, on every way out
+    let dirs = crate::DirModes::default();
     for e in a.entries() {
         // (a name left out is noted when its turn comes)
         let rel = only.rel(&display_name(e), &mut Vec::new());
@@ -306,10 +307,7 @@ pub(crate) fn extract(
             total += e.size;
         }
         if let (true, Some(mode), Some(r)) = (e.is_dir, unix_mode(e, zip), rel.as_deref().filter(|r| only.wants(r))) {
-            let target = dest.join(r);
-            if std::fs::symlink_metadata(&target).is_err() {
-                dir_modes.push((target, mode));
-            }
+            dirs.store(dest.join(r), Some(mode));
         }
     }
     std::fs::create_dir_all(dest).with_context(|| format!("Couldn't create the folder: {}", dest.display()))?;
@@ -317,6 +315,7 @@ pub(crate) fn extract(
         dest,
         only,
         zip,
+        dirs: &dirs,
         done: AtomicU64::new(0),
         // a cancel that is already pending stops the first member
         cancel: AtomicBool::new(cancelled()),
@@ -356,7 +355,6 @@ pub(crate) fn extract(
         }
         return Err(map_err(e));
     }
-    crate::set_dir_modes(&dir_modes);
     *sh.current.lock().unwrap() = String::new();
     report(progress, &sh);
     Ok(sh.stats.into_inner().unwrap())
