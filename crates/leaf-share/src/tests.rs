@@ -266,3 +266,31 @@ fn a_folder_with_files_is_not_joined_without_being_asked_for() {
     assert!(guest.join(&invite, &taken).unwrap_err().contains("already has files"));
     assert!(guest.list().is_empty());
 }
+
+#[test]
+fn in_a_read_only_share_the_friends_own_work_is_kept_beside_the_received_files() {
+    let p = joined_pair();
+    std::fs::write(p.hf.join("b.txt"), "two").unwrap();
+    p.host.sync_now(&p.id);
+    wait("the second file", 20, || read(p.gf.join("b.txt")) == "two");
+    wait("the sync to end", 20, || p.host.list().iter().any(|s| s.state == State::InSync));
+    p.host.set_friend_can_write(&p.id, false);
+    std::fs::write(p.gf.join("a.txt"), "the friend's edit").unwrap();
+    std::fs::write(p.gf.join("new.txt"), "the friend's file").unwrap();
+    std::fs::create_dir_all(p.gf.join("album")).unwrap();
+    std::fs::write(p.gf.join("album").join("p.txt"), "the friend's folder").unwrap();
+    std::fs::remove_file(p.hf.join("b.txt")).unwrap();
+    p.host.sync_now(&p.id);
+    let kept = |start: &str| names_in(&p.gf).into_iter().find(|n| n.starts_with(start) && n.contains(" (not sent "));
+    wait("the received file and the three copies", 30, || {
+        read(p.gf.join("a.txt")) == "one" && !p.gf.join("b.txt").exists() && kept("a ").is_some() && kept("new ").is_some() && kept("album ").is_some()
+    });
+    assert_eq!(read(p.gf.join(kept("a ").unwrap())), "the friend's edit");
+    assert_eq!(read(p.gf.join(kept("new ").unwrap())), "the friend's file");
+    assert_eq!(read(p.gf.join(kept("album ").unwrap()).join("p.txt")), "the friend's folder");
+    // and the copies stay, run after run, and never reach the sharer
+    p.host.sync_now(&p.id);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(names_in(&p.gf).len(), 4, "{:?}", names_in(&p.gf));
+    assert_eq!(names_in(&p.hf), ["a.txt"]);
+}

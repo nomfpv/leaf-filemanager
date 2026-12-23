@@ -394,6 +394,81 @@ pub fn plan_anyway(job: &Job, left_fs: &dyn Fs, right_fs: &dyn Fs, state_dir: &P
 /// confirmation (it removes a large share of a side) is an error too, so the caller leaves a notice instead of running it.
 pub fn plan_scheduled(job: &Job, left_fs: &dyn Fs, right_fs: &dyn Fs, state_dir: &Path, cancelled: &dyn Fn() -> bool) -> Result<Plan, Error> {
     let p = plan_with(job, left_fs, right_fs, state_dir, cancelled, false)?;
+    refuse_unattended(&p)?;
+    Ok(p)
+}
+
+/// [`plan_scheduled`] for a one-way share, where the right side is another person's: the second list is the rows that would replace
+/// or remove something they changed or made there themselves since the last run, for the caller to put aside first. Their removals
+/// are turned into skips here, so they do not count as removals (a row that replaces stays as it is).
+pub fn plan_scheduled_keeping(job: &Job, left_fs: &dyn Fs, right_fs: &dyn Fs, state_dir: &Path, cancelled: &dyn Fn() -> bool) -> Result<(Plan, Vec<usize>), Error> {
+    let mut p = plan_with(job, left_fs, right_fs, state_dir, cancelled, false)?;
+    let own = own_on_right(&p, left_fs, right_fs, cancelled)?;
+    for &i in &own {
+        if p.rows[i].action == Action::DeleteRight {
+            p.rows[i].action = Action::Skip;
+        }
+    }
+    refuse_unattended(&p)?;
+    Ok((p, own))
+}
+
+/// The rows of `p` whose right side holds something the last run did not leave there.
+fn own_on_right(p: &Plan, left_fs: &dyn Fs, right_fs: &dyn Fs, cancelled: &dyn Fn() -> bool) -> Result<Vec<usize>, Error> {
+    let fold = folds(&p.left_root, &p.right_root);
+    let as_left = |key: &str, i: &Info| p.state.entries.get(key).is_some_and(|s| !s.dir && meta_eq(i, s.r_size, s.r_mtime));
+    let bad = |w: &'static str| Error::new("A name cannot be used", w);
+    let mut own = Vec::new();
+    for (i, row) in p.rows.iter().enumerate() {
+        let Some(r) = row.right.filter(|r| !r.link) else { continue };
+        match row.action {
+            Action::ToRight if !r.dir && !as_left(&row.key, &r) => {
+                // the same bytes under another time are nobody's work: nothing to keep
+                if row.left.is_some_and(|l| l.size == r.size) {
+                    let a = hash(left_fs, &join(&p.left_root, &row.left_rel).map_err(bad)?, cancelled);
+                    let b = hash(right_fs, &join(&p.right_root, &row.right_rel).map_err(bad)?, cancelled);
+                    if matches!((a, b), (Ok(a), Ok(b)) if a == b) {
+                        continue;
+                    }
+                }
+                own.push(i);
+            }
+            Action::DeleteRight if !r.dir => {
+                if !as_left(&row.key, &r) {
+                    own.push(i);
+                }
+            }
+            // a folder that goes as a whole: kept as a whole when any file in it is theirs
+            Action::DeleteRight if row.whole => {
+                let mut stack = vec![(join(&p.right_root, &row.right_rel).map_err(bad)?, row.key.clone())];
+                'walk: while let Some((dir, key)) = stack.pop() {
+                    let mut entries = Vec::new();
+                    right_fs
+                        .list(&dir, 1024, cancelled, &mut |b| entries.extend(b))
+                        .map_err(|e| Error::new("The right folder could not be read", e.to_string()))?;
+                    for e in entries {
+                        let name = e.name.to_string();
+                        if is_part(&name) || e.link || e.is_symlink() {
+                            continue;
+                        }
+                        let child = format!("{key}/{}", key_of(&name, fold));
+                        if e.is_dir() {
+                            stack.push((names::vchild(&dir, &name).map_err(bad)?, child));
+                        } else if !as_left(&child, &Info { dir: false, link: false, size: e.size, mtime_ms: e.modified_ms }) {
+                            own.push(i);
+                            break 'walk;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(own)
+}
+
+/// What a run nobody watches refuses to do.
+fn refuse_unattended(p: &Plan) -> Result<(), Error> {
     // no record of an earlier run (a new job, other folders or mode, other filters, or a state file that could not be read): the
     // missing-side check is off and nobody has seen a preview, so nothing may be removed unattended
     let c = p.counts();
@@ -407,7 +482,7 @@ pub fn plan_scheduled(job: &Job, left_fs: &dyn Fs, right_fs: &dyn Fs, state_dir:
             String::new(),
         ));
     }
-    Ok(p)
+    Ok(())
 }
 
 fn plan_with(job: &Job, left_fs: &dyn Fs, right_fs: &dyn Fs, state_dir: &Path, cancelled: &dyn Fn() -> bool, anyway: bool) -> Result<Plan, Error> {

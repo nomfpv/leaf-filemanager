@@ -11,6 +11,7 @@ use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui_kit::assets::IconName as L;
 use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use leaf_share::{Config, Invite, Role, ShareInfo, ShareListener, ShareService, State};
 use rf_core::format;
@@ -556,7 +557,13 @@ pub fn section(p: &Palette, cx: &mut App) -> Option<Div> {
                         .min_w_0()
                         .child(div().text_sm().text_color(p.text).truncate().child(format!("{} \u{b7} {} {who}", s.name, t!("with"))))
                         .child(div().text_xs().text_color(p.text_secondary).truncate().child(s.folder.display().to_string()))
-                        .child(div().text_xs().text_color(if paused { p.warning } else { p.text_tertiary }).truncate().child(line)),
+                        .child(div().text_xs().text_color(if paused { p.warning } else { p.text_tertiary }).truncate().child(line))
+                        // (the sharing PC switched "They can change files" off: said here, where the friend looks)
+                        .when(!host && !s.friend_can_write, |d| {
+                            d.child(div().text_xs().text_color(p.warning).child(t!(
+                                "Read-only: what you change here is not sent. Files you changed or added are kept beside the received ones, with \"(not sent)\" in their name."
+                            )))
+                        }),
                 )
                 .child(buttons),
         );
