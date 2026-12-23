@@ -1868,11 +1868,14 @@ impl PropsView {
             }
             None => rows.push(row(p, t!("Status"), t!("Not shared").to_string())),
         }
-        vec![
-            card(p, rows),
-            note(p, t!("Turning sharing on or changing it needs administrator permission; it is done in Windows' Sharing window.")),
-            self.win_props_link(p, cx),
-        ]
+        let mut out = vec![card(p, rows)];
+        if cfg!(windows) {
+            out.push(note(p, t!("Turning sharing on or changing it needs administrator permission; it is done in Windows' Sharing window.")));
+            out.push(self.win_props_link(p, cx));
+        } else {
+            out.push(note(p, t!("leaf only shows whether this folder is shared. Sharing is set up in the system's own settings (Samba shares).")));
+        }
+        out
     }
 
     fn render_customize(&self, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
