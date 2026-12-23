@@ -97,6 +97,8 @@ pub struct Checkpoint {
     pub size: u64,
     /// The commit (git) or the checkpoint's folder (copy).
     pub handle: String,
+    /// Taken with the tracked files .gitignore names in it. One of an older leaf lacks them: they never count as added since.
+    pub holds_ignored: bool,
 }
 
 /// How a file differs between now and the checkpoint.
@@ -372,12 +374,12 @@ fn one_line(s: &str) -> String {
 }
 
 fn meta_text(time_ms: i64, note: &str, auto: bool, files: u64, size: u64) -> String {
-    format!("leaf checkpoint\n\ntime: {time_ms}\nnote: {}\nauto: {}\nfiles: {files}\nsize: {size}\n", one_line(note), u8::from(auto))
+    format!("leaf checkpoint\n\ntime: {time_ms}\nnote: {}\nauto: {}\nfiles: {files}\nsize: {size}\ntracked-ignored: 1\n", one_line(note), u8::from(auto))
 }
 
 /// Reads [`meta_text`] back (unknown lines are skipped).
 fn parse_meta(id: &str, handle: String, t: &str) -> Checkpoint {
-    let mut cp = Checkpoint { id: id.to_string(), time_ms: 0, note: String::new(), auto: false, files: 0, size: 0, handle };
+    let mut cp = Checkpoint { id: id.to_string(), time_ms: 0, note: String::new(), auto: false, files: 0, size: 0, handle, holds_ignored: false };
     for l in t.lines() {
         let Some((k, v)) = l.split_once(':') else { continue };
         let v = v.trim();
@@ -387,6 +389,7 @@ fn parse_meta(id: &str, handle: String, t: &str) -> Checkpoint {
             "auto" => cp.auto = v == "1",
             "files" => cp.files = v.parse().unwrap_or(0),
             "size" => cp.size = v.parse().unwrap_or(0),
+            "tracked-ignored" => cp.holds_ignored = v == "1",
             _ => {}
         }
     }
@@ -737,7 +740,7 @@ pub fn create(store: &Store, note: &str, auto: bool, cap: Option<u64>) -> Result
             let name = format!("{REF_ROOT}{key}/{id}");
             run(with_args(store_git(root, git_dir, empty_tree, false), &["update-ref", &name, &commit, ""]), &[0], Duration::from_secs(30))
                 .map_err(|e| Error::new("The checkpoint could not be written", e.details))?;
-            Ok(Checkpoint { id, time_ms, note: one_line(note), auto, files, size, handle: commit })
+            Ok(Checkpoint { id, time_ms, note: one_line(note), auto, files, size, handle: commit, holds_ignored: true })
         }
         Store::Copy { folder, base } => {
             let files = walk(folder, copy_skip(folder, base).as_deref())?;
@@ -765,7 +768,7 @@ pub fn create(store: &Store, note: &str, auto: bool, cap: Option<u64>) -> Result
                 Ok(done)
             })();
             match result {
-                Ok(done) => Ok(Checkpoint { id, time_ms, note: one_line(note), auto, files: files.len() as u64, size, handle: done.to_string_lossy().into_owned() }),
+                Ok(done) => Ok(Checkpoint { id, time_ms, note: one_line(note), auto, files: files.len() as u64, size, handle: done.to_string_lossy().into_owned(), holds_ignored: true }),
                 Err(e) => {
                     let _ = std::fs::remove_dir_all(&part);
                     Err(e)
@@ -848,6 +851,12 @@ fn plan_git(root: &Path, git_dir: &Path, empty_tree: &str, cp: &Checkpoint, now:
     let cp_tree = format!("{}^{{tree}}", cp.handle);
     let raw = run(with_args(store_git(root, git_dir, empty_tree, false), &["diff-tree", "-r", "-z", "--no-renames", "--raw", &now, &cp_tree]), &[0], LONG)?;
     let (mut items, unreadable) = parse_raw_diff(&raw);
+    if !cp.holds_ignored {
+        // an older checkpoint lacks the ignored files leaf's own index now holds by name: they were there, not added since
+        let raw = run(with_args(store_git(root, git_dir, empty_tree, true), &["ls-files", "-c", "-i", "--exclude-standard", "-z"]), &[0], LONG)?;
+        let ignored: std::collections::HashSet<String> = raw.split(|&b| b == 0).map(|r| String::from_utf8_lossy(r).into_owned()).collect();
+        items.retain(|i| i.change != Change::Added || !ignored.contains(&i.rel));
+    }
     items.sort_by(|a, b| a.rel.cmp(&b.rel));
     Ok(Plan { items, unreadable, now_tree: Some(now), cp_tree: Some(cp_tree), cp_files: None })
 }
@@ -1373,6 +1382,24 @@ mod tests {
         assert!(done.failed.is_empty(), "{:?}", done.failed);
         assert_eq!(std::fs::read(d.join("local.env")).unwrap(), b"changed, not committed");
         assert_eq!(std::fs::read(d.join("gone.env")).unwrap(), b"deleted later");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_older_checkpoint_never_counts_tracked_ignored_files_as_added() {
+        if !git_ok() {
+            return;
+        }
+        let d = repo("old-marker");
+        let store = store_for(&d, &temp("old-marker-data")).unwrap();
+        // (taken without the file, as an older leaf did with a tracked file that .gitignore names)
+        let mut cp = create(&store, "", false, None).unwrap();
+        assert!(list(&store).unwrap()[0].holds_ignored);
+        cp.holds_ignored = false;
+        write(&d, "kept.log", b"tracked all along");
+        assert!(Command::new("git").arg("-C").arg(&d).args(["add", "-f", "kept.log"]).status().unwrap().success());
+        let p = plan(&store, &cp).unwrap();
+        assert!(p.items.iter().all(|i| i.rel != "kept.log"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
