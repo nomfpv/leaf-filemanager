@@ -102,7 +102,55 @@ fn needles(src: &Path, before: &Inspection, fam: Family) -> Vec<Needle> {
             }
         }
     }
+    // a name that also stands in what the document shows (the company in a letterhead) stays there on purpose: finding it again
+    // proves nothing
+    let shown = shown_content(src, fam);
+    out.retain(|n| !n.forms.iter().any(|f| memchr::memmem::find(&shown, f).is_some()));
     out
+}
+
+/// The words a reader sees in a document or PDF: what cleaning keeps. Empty for other kinds and for a file that cannot be read.
+fn shown_content(src: &Path, fam: Family) -> Vec<u8> {
+    const PARTS: [&str; 8] = ["word/document", "word/header", "word/footer", "word/footnotes", "word/endnotes", "xl/sharedStrings", "xl/worksheets/", "ppt/slides/"];
+    let mut out = Vec::new();
+    match fam {
+        Family::Ooxml | Family::Odf => {
+            let Ok(Ok(mut z)) = fs::File::open(src).map(zip::ZipArchive::new) else { return out };
+            for i in 0..z.len() {
+                let Ok(mut e) = z.by_index(i) else { continue };
+                let name = e.name().to_string();
+                if !(name == "content.xml" || name == "styles.xml" || (name.ends_with(".xml") && PARTS.iter().any(|p| name.starts_with(p)))) {
+                    continue;
+                }
+                let mut b = Vec::new();
+                if (&mut e).take(MAX_UNPACK).read_to_end(&mut b).is_ok() {
+                    shown_text(&b, &mut out);
+                }
+            }
+        }
+        Family::Pdf => {
+            let Ok(doc) = lopdf::Document::load(src) else { return out };
+            for page in doc.get_pages().into_values() {
+                out.extend(doc.get_page_content(page));
+                out.push(0);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The text between the tags of an XML part, not what stands in attributes or in the elements that name a person.
+fn shown_text(xml: &[u8], out: &mut Vec<u8>) {
+    for piece in xml.split(|&c| c == b'<') {
+        let Some(end) = piece.iter().position(|&c| c == b'>') else { continue };
+        let name = piece[..end].split(|c| c.is_ascii_whitespace() || *c == b'/').next().unwrap_or_default();
+        if name.ends_with(b"creator") || name.ends_with(b"author") {
+            continue;
+        }
+        out.extend_from_slice(&piece[end + 1..]);
+        out.push(0);
+    }
 }
 
 // ---------------------------------------------------------------- the byte scan
