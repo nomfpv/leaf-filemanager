@@ -139,6 +139,8 @@ pub struct Workspace {
     editing_address: bool,
     /// The Omnibar is in search mode (Ctrl+F / its search button) instead of showing the path.
     search_mode: bool,
+    /// The pane and place the search box was last filled for (`sync_search_box`).
+    box_place: Option<(EntityId, Location)>,
     /// (dark, system appearance) last pushed to the window frame (see render).
     frame_dark: Option<(bool, WindowAppearance)>,
     /// Background material last applied to the window.
@@ -986,6 +988,24 @@ fn lands_after(from: usize, to: usize) -> bool {
     from < to
 }
 
+/// The words of the search `loc` shows.
+fn search_words(loc: &Location) -> Option<&str> {
+    match loc {
+        Location::Search { query, .. } | Location::RemoteSearch { query, .. } => Some(query),
+        _ => None,
+    }
+}
+
+/// What the search box holds for a pane: what narrows its list, else the words of the search it shows.
+fn box_text(loc: &Location, filter: &str) -> String {
+    if filter.is_empty() { search_words(loc).unwrap_or_default().to_string() } else { filter.to_string() }
+}
+
+/// Whether the box's text still says what is applied (a `content:` or `modified:` word narrows nothing before Enter).
+fn box_is_current(typed: &str, loc: &Location, filter: &str) -> bool {
+    rf_core::search_date::while_typing(typed) == filter || filter.is_empty() && search_words(loc) == Some(typed.trim())
+}
+
 /// What a chip's click does with the text it left in the search box.
 #[derive(Debug, PartialEq)]
 enum ChipStep {
@@ -1271,6 +1291,7 @@ impl Workspace {
             address,
             editing_address: false,
             search_mode: false,
+            box_place: None,
             frame_dark: None,
             applied_backdrop: None,
             backdrop_pref_seen: None,
@@ -1859,6 +1880,21 @@ impl Workspace {
             self.filter_input.update(cx, |s, cx| s.set_value(q.clone(), window, cx));
         }
         self.search.update(cx, |s, cx| s.set_value(q, window, cx));
+    }
+
+    /// The search box shows what is applied to the focused pane, however that came about (a folder opened from a filtered list,
+    /// the filter strip cleared, Back). Text that still waits for Enter stays while the place is the same.
+    fn sync_search_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.active_tab().clone();
+        let v = view.read(cx);
+        let place = (view.entity_id(), v.location().clone());
+        let filter = v.filter.query.clone();
+        if self.box_place.as_ref() == Some(&place) && box_is_current(&self.search.read(cx).value(), &place.1, &filter) {
+            return;
+        }
+        let text = box_text(&place.1, &filter);
+        self.box_place = Some(place);
+        self.search.update(cx, |s, cx| s.set_value(text, window, cx));
     }
 
     /// Tells every folder view whether it is on screen (the panes of the active tab): the others do not run git for file changes.
@@ -4195,6 +4231,7 @@ impl Workspace {
     /// "Search in file contents": the search box with `content:` already in it, for the text to be typed after it.
     fn enter_content_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_search(window, cx);
+        self.with_tab(cx, |v, cx| v.set_query(String::new(), cx));
         self.search.update(cx, |s, cx| s.set_value("content:", window, cx));
     }
 
@@ -6683,6 +6720,7 @@ impl Drop for Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_search_box(window, cx);
         {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| crate::start_mark("first render"));
@@ -8028,5 +8066,22 @@ mod search_chip_tests {
         assert_eq!(chip_step(&with_modified("modified:today", None)), ChipStep::End);
         assert_eq!(chip_step(&with_modified("trip modified:today", None)), ChipStep::Run);
         assert_eq!(chip_step(&with_modified("", Some("week"))), ChipStep::Run);
+    }
+}
+
+#[cfg(test)]
+mod search_box_tests {
+    use super::{box_is_current, box_text};
+    use rf_core::history::Location;
+
+    #[test]
+    fn the_box_shows_what_is_applied() {
+        let folder = Location::Path("top".into());
+        let search = Location::Search { root: "top".into(), query: "*.txt".into() };
+        assert_eq!((box_text(&folder, ""), box_text(&folder, "ab"), box_text(&search, "")), (String::new(), "ab".into(), "*.txt".into()));
+        assert!(!box_is_current("ab", &folder, ""), "the filter was taken off");
+        assert!(box_is_current("content:ab", &folder, ""), "waits for Enter");
+        assert!(box_is_current("*.txt", &search, ""));
+        assert!(!box_is_current("", &folder, "ab"));
     }
 }
