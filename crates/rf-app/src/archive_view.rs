@@ -172,8 +172,17 @@ fn read_only_by_name(archive: &Path) -> bool {
     volume || n.ends_with(".rar") || n.ends_with(".iso")
 }
 
+/// A copy leaf took out of another archive (it lies in [`temp_root`]).
+pub(crate) fn is_temp_copy(archive: &Path) -> bool {
+    archive.starts_with(temp_root())
+}
+
 /// Says that `archive` can't be changed, when it can't: asked before an edit is offered a question or a name box.
 pub(crate) fn refuse_read_only(cx: &mut gpui_kit::App, archive: &Path) -> bool {
+    if is_temp_copy(archive) {
+        notice_later(cx, t!("Read-only archive").to_string(), t!("This is a copy of an archive that lies inside another one, so changes would be lost. Extract it to change its files.").to_string());
+        return true;
+    }
     if !read_only_by_name(archive) {
         return false;
     }
@@ -376,10 +385,18 @@ pub fn list_inside(archive: &Path, inner: &Path) -> anyhow::Result<Vec<Entry>> {
     list_inside_while(archive, inner, &std::sync::atomic::AtomicBool::new(false))
 }
 
+/// `prefix` names a file of the archive (an archive inside it, typed or opened in a new tab), not a folder.
+fn is_a_file_inside(l: &[rf_archive::ArchiveEntry], prefix: &str) -> bool {
+    l.iter().any(|e| !e.is_dir && e.path.trim_matches('/') == prefix)
+}
+
 /// [`list_inside`] that gives up once `stop` is set.
 pub fn list_inside_while(archive: &Path, inner: &Path, stop: &std::sync::atomic::AtomicBool) -> anyhow::Result<Vec<Entry>> {
     let l = listing(archive, stop)?;
     let prefix: String = inner.to_string_lossy().replace('\\', "/").trim_matches('/').to_string();
+    if !prefix.is_empty() && is_a_file_inside(&l, &prefix) {
+        anyhow::bail!(t!("This is a file inside an archive, so it can't be browsed from here. Open it with a double-click, or extract it first.").to_string());
+    }
     let mut out: BTreeMap<String, Entry> = BTreeMap::new();
     for e in l.iter() {
         // (rf-archive hands out `/`; a backslash left in a tar's name is part of the name, except on Windows)
@@ -522,6 +539,37 @@ pub fn open_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
         }
         Ok(true)
     }, told);
+}
+
+/// An archive inside an archive: a copy of it is taken out (the Status Center shows that) and handed to `show`. Browsing
+/// the copy is read-only ([`refuse_read_only`]): a change would end in the copy and be lost.
+pub fn open_nested(cx: &mut gpui_kit::App, path: PathBuf, show: impl FnOnce(PathBuf, &mut gpui_kit::App) + 'static) {
+    let title = format!("{} {}", t!("Opening from archive:"), names(std::slice::from_ref(&path)));
+    let out = Arc::new(Mutex::new(None::<PathBuf>));
+    let out_work = out.clone();
+    let then = move |cx: &mut gpui_kit::App| {
+        let copy = out.lock().unwrap().take();
+        if let Some(copy) = copy {
+            show(copy, cx);
+        }
+    };
+    crate::status_center::start_extracting_then(cx, title, move |t, left| {
+        let cancel = t.cancel.clone();
+        let mut prog = crate::status_center::archive_progress_pub(&t);
+        let real = match extract_items(std::slice::from_ref(&path), &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
+            Ok((r, stats)) => {
+                *left.lock() = Some(stats);
+                r
+            }
+            Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if let Some(copy) = real.into_iter().next().filter(|p| p.is_file()) {
+            set_read_only(&copy, true);
+            *out_work.lock().unwrap() = Some(copy);
+        }
+        Ok(true)
+    }, then);
 }
 
 /// Says once per archive that what was opened from it is a read-only copy: without this an editor just refuses to save.
@@ -693,6 +741,20 @@ fn names(paths: &[PathBuf]) -> String {
     match paths {
         [one] => one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         _ => crate::i18n::items(paths.len()),
+    }
+}
+
+#[cfg(test)]
+mod nested_tests {
+    use super::is_a_file_inside;
+
+    #[test]
+    fn a_file_inside_an_archive_is_no_folder() {
+        let entry = |path: &str, is_dir: bool| rf_archive::ArchiveEntry { path: path.to_string(), size: 0, packed: 0, is_dir, modified_ms: 0, encrypted: false };
+        let l = [entry("docs/", true), entry("docs/setup.zip", false)];
+        assert!(is_a_file_inside(&l, "docs/setup.zip"));
+        assert!(!is_a_file_inside(&l, "docs"));
+        assert!(!is_a_file_inside(&l, "other"));
     }
 }
 

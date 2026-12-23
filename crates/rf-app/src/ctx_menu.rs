@@ -634,7 +634,8 @@ impl FolderView {
             image,
             runnable: items.len() == 1 && !image && leaf_sys::fileactions::is_runnable(&items[0]),
             fonts: !items.is_empty() && items.iter().all(|p| leaf_sys::fileactions::is_font(p)),
-            extractable: !items.is_empty() && items.iter().all(|p| rf_archive::is_supported(p)),
+            // (an archive inside an archive has no file to extract from: it is opened first)
+            extractable: !in_archive && !items.is_empty() && items.iter().all(|p| rf_archive::is_supported(p)),
             bluray: !in_archive && crate::bluray_ui::offers(items),
             scrubbable: !in_archive && crate::scrub_ui::offers(items),
             disc_image: !in_archive && crate::bluray_ui::is_image(items),
@@ -722,7 +723,21 @@ impl FolderView {
             ..Default::default()
         };
         let build = Build { me, v: self, cx, ctx: &ctx, dir: dir.to_path_buf(), items: &[], own };
-        Menu { quick: self.quick_clipboard(me, false), items: generate(&build) }
+        let mut items = generate(&build);
+        // inside an archive: extract the whole of it from here, without going up to select it
+        if let Some((archive, _)) = crate::archive_view::split(dir) {
+            use crate::status_center::ExtractTo;
+            items.push(Item::Separator);
+            // (not "here" for a copy taken out of another archive: that would be leaf's temp folder)
+            if !crate::archive_view::is_temp_copy(&archive) {
+                let here = archive.clone();
+                items.push(Item::action(t!("Extract here").to_string(), icon(L::FolderDown), move |_, cx| {
+                    crate::status_center::extract_to(cx, vec![here.clone()], ExtractTo::Here)
+                }));
+            }
+            items.push(Item::action(t!("Extract to…").to_string(), icon(L::FolderSearch), move |_, cx| crate::status_center::extract_pick(cx, vec![archive.clone()])));
+        }
+        Menu { quick: self.quick_clipboard(me, false), items }
     }
 
     /// F2 from the menu: bulk rename for several items, inline for one.

@@ -5262,6 +5262,10 @@ impl FolderView {
             && crate::archive_view::is_browsable(&path);
         // an archive goes where the setting says (its own tab or window, or here as a folder)
         let archive_to = if e.is_dir() { crate::settings::ArchiveOpen::Here } else { cx.global::<crate::settings::Settings>().archives_open_in };
+        if browse && crate::archive_view::split_inside(&path).is_some() {
+            self.open_nested_archive(path, archive_to, in_tab, cx);
+            return;
+        }
         if browse && archive_to == crate::settings::ArchiveOpen::NewWindow {
             cx.emit(FolderEvent::OpenInNewWindow(Location::Path(path)));
         } else if browse && archive_to == crate::settings::ArchiveOpen::NewTab {
@@ -5281,6 +5285,25 @@ impl FolderView {
         } else {
             open_in_background(path, cx);
         }
+    }
+
+    /// An archive inside an archive has no file to browse: a copy is taken out, and that opens where the setting says.
+    fn open_nested_archive(&mut self, path: PathBuf, to: crate::settings::ArchiveOpen, in_tab: bool, cx: &mut Context<Self>) {
+        let view = cx.weak_entity();
+        let from = self.location().clone();
+        let in_tab = in_tab || cx.global::<crate::settings::Settings>().open_folders_in_new_tab;
+        crate::archive_view::open_nested(cx, path, move |copy, cx| {
+            let _ = view.update(cx, |v, cx| {
+                let loc = Location::Path(copy);
+                match to {
+                    crate::settings::ArchiveOpen::NewWindow => cx.emit(FolderEvent::OpenInNewWindow(loc)),
+                    crate::settings::ArchiveOpen::NewTab => cx.emit(FolderEvent::OpenInNewTab(loc)),
+                    // (the user went elsewhere while it was taken out: not pulled away from there)
+                    _ if in_tab || v.location() != &from => cx.emit(FolderEvent::OpenInNewTab(loc)),
+                    _ => v.navigate(loc, cx),
+                }
+            });
+        });
     }
 
     /// A `.lnk` file: one that points at a folder opens that folder here, as a folder would (a user on Discord, 2026-11-20: it opened
