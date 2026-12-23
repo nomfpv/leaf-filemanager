@@ -49,7 +49,8 @@ pub fn ssh_args(v: &rf_core::vpath::VPath) -> Option<Vec<std::ffi::OsString>> {
     if let Some(port) = v.port() {
         args.extend(["-p".into(), port.to_string().into()]);
     }
-    args.extend(["-t".into(), "--".into(), v.host().into(), format!("cd -- {} && exec \"${{SHELL:-/bin/sh}}\" -l", sh_quote(v.path())).into()]);
+    // (`/~` is leaf's address of the login folder: the server has no folder of that name)
+    args.extend(["-t".into(), "--".into(), v.host().into(), format!("cd -- {} && exec \"${{SHELL:-/bin/sh}}\" -l", leaf_remote::checksum::shell_path(v.path())).into()]);
     Some(args)
 }
 
@@ -118,5 +119,9 @@ mod tests {
         assert_eq!(a[6], "nas.local");
         assert!(a[7].starts_with(r"cd -- '/srv/it'\''s here' && exec "));
         assert!(ssh_args(&rf_core::vpath::VPath::parse("sftp://-oProxyCommand=x/").unwrap()).is_none());
+        // the login folder and a folder under it
+        let cd = |address: &str| ssh_args(&rf_core::vpath::VPath::parse(address).unwrap()).unwrap().last().unwrap().to_string_lossy().into_owned();
+        assert!(cd("sftp://nas.local/~").starts_with(r#"cd -- "$HOME" && exec "#));
+        assert!(cd("sftp://nas.local/~/my logs").starts_with(r#"cd -- "$HOME"'/my logs' && exec "#));
     }
 }
