@@ -74,8 +74,23 @@ pub struct LookWindow {
     programmatic: (f32, f32),
     /// Kullanıcı pencereyi elle boyutladıysa o boyut (bu pencere açık kaldıkça korunur).
     user_size: Option<(f32, f32)>,
+    /// The same for the compact cards (a folder, a track: `Prepared::resizable` false), kept apart so that neither takes the
+    /// other's place.
+    user_card_size: Option<(f32, f32)>,
+    /// What is shown is no compact card.
+    resizable: bool,
     /// Az önce biz boyutladık: bu süre içindeki boyut değişikliği bizimdir, kullanıcının değil.
     resizing_until: Option<std::time::Instant>,
+}
+
+/// The size the window takes for new content, and the share of the work area it may fill. `user`: the size the user gave it for
+/// content of this sort, which wins over the content's own; `None`: it has that size already and stays exactly as it is.
+fn next_size(current: (f32, f32), preferred: (f32, f32), ratio: f32, user: Option<(f32, f32)>) -> Option<((f32, f32), f32)> {
+    match user {
+        Some(u) if (u.0 - current.0).abs() <= 2.0 && (u.1 - current.1).abs() <= 2.0 => None,
+        Some(u) => Some((u, 1.0)),
+        None => Some((preferred, ratio)),
+    }
 }
 
 /// Dosyanın klasöründe değişiklik oldu: yeniden yüklensin mi? Silinme ya da geri gelme her zaman
@@ -185,7 +200,11 @@ impl LookWindow {
                 && !window.is_maximized()
                 && ((now.0 - this.programmatic.0).abs() > 2.0 || (now.1 - this.programmatic.1).abs() > 2.0)
             {
-                this.user_size = Some(now);
+                if this.resizable {
+                    this.user_size = Some(now);
+                } else {
+                    this.user_card_size = Some(now);
+                }
                 this.programmatic = now;
             }
         }));
@@ -231,6 +250,8 @@ impl LookWindow {
             viewer,
             programmatic: (0.0, 0.0),
             user_size: None,
+            user_card_size: None,
+            resizable: true,
             resizing_until: None,
         };
         let b = window.bounds();
@@ -283,12 +304,21 @@ impl LookWindow {
         }));
     }
 
-    fn apply(&mut self, prepared: Prepared, resize: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply(&mut self, mut prepared: Prepared, resize: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.overlay_titlebar = prepared.overlay_titlebar;
         self.drag_by_body = prepared.drag_by_body;
-        // a size the user chose stays exactly as it is (re-applying it would lose the few pixels
-        // between the window's reported size and its frame)
-        let keep_user_size = self.user_size.is_some() && prepared.resizable;
+        // a size the user chose comes back after a card, and while the window has it, stays exactly as it is (re-applying it would
+        // lose the few pixels between the window's reported size and its frame)
+        self.resizable = prepared.resizable;
+        let user = if prepared.resizable { self.user_size } else { self.user_card_size };
+        let shown = window.bounds().size;
+        let keep_user_size = match next_size((f32::from(shown.width), f32::from(shown.height)), prepared.preferred, prepared.fit_ratio, user) {
+            Some((size, ratio)) => {
+                (prepared.preferred, prepared.fit_ratio) = (size, ratio);
+                false
+            }
+            None => true,
+        };
         if resize && !window.is_fullscreen() && !keep_user_size {
             let b = window.bounds();
             let cur = (f32::from(b.size.width), f32::from(b.size.height));
@@ -877,7 +907,17 @@ impl Render for LookWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{BAR_AWAY_LOOKS, BarAway, should_reload};
+    use super::{BAR_AWAY_LOOKS, BarAway, next_size, should_reload};
+
+    #[test]
+    fn the_users_size_comes_back_after_a_folder_card() {
+        let user = Some((900.0, 700.0));
+        // on a folder card's size, a picture follows: back to the user's size, not the picture's
+        assert_eq!(next_size((520.0, 210.0), (400.0, 300.0), 0.8, user), Some(((900.0, 700.0), 1.0)));
+        // at the user's size already: left as it is
+        assert_eq!(next_size((900.0, 701.0), (400.0, 300.0), 0.8, user), None);
+        assert_eq!(next_size((520.0, 210.0), (400.0, 300.0), 0.8, None), Some(((400.0, 300.0), 0.8)));
+    }
 
     #[test]
     fn the_bar_goes_after_the_pointer_was_away_a_few_looks_in_a_row() {
