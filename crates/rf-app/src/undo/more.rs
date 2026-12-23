@@ -18,6 +18,13 @@ pub fn push_final(what: &'static str) {
     push(UndoOp::Final { what });
 }
 
+/// [`push_final`], unless the newest record says the same already (a delete and its retry as administrator are one step).
+pub fn push_final_once(what: &'static str) {
+    if !matches!(STACK.lock().last(), Some(UndoOp::Final { what: top }) if *top == what) {
+        push_final(what);
+    }
+}
+
 /// The most recent record, taken off; for one that cannot be undone also the name of the record now on top.
 pub(super) fn pop_next(stack: &mut Vec<UndoOp>) -> Option<(UndoOp, Option<String>)> {
     let op = stack.pop()?;

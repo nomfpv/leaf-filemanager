@@ -238,7 +238,7 @@ pub fn retry_transfer(cx: &mut App, kind: Transfer, sources: Vec<PathBuf>, dest:
 
 /// A delete again as administrator. The administrator does not use the Recycle Bin (the helper refuses it: see `leaf-helper`'s
 /// exec.rs), so a delete that was meant for the bin asks first whether to delete for good; a permanent one was asked already.
-pub fn retry_delete(cx: &mut App, paths: Vec<PathBuf>, permanent: bool, _record: bool) {
+pub fn retry_delete(cx: &mut App, paths: Vec<PathBuf>, permanent: bool, record: bool) {
     if !permanent {
         let msg = format!(
             "{}\n\n{}",
@@ -252,7 +252,7 @@ pub fn retry_delete(cx: &mut App, paths: Vec<PathBuf>, permanent: bool, _record:
                 None,
                 vec![
                     crate::prompt::Button::new(t!("Delete for good as administrator"), crate::prompt::Kind::Danger, move |_, _, cx| {
-                        retry_delete(cx, paths.clone(), true, false);
+                        retry_delete(cx, paths.clone(), true, record);
                         Ok(())
                     }),
                     crate::prompt::Button::cancel(),
@@ -268,9 +268,16 @@ pub fn retry_delete(cx: &mut App, paths: Vec<PathBuf>, permanent: bool, _record:
         cx,
         title,
         move |t| {
+            // (before the call: no helper means nothing was touched)
+            session(true)?;
+            let asked = paths.clone();
             // (items already gone, from an earlier try that got part of the way, count as deleted)
-            let (ok, _, _) = done(call(Request::DeleteForGood { paths, asked_user: true }, &t, true, &mut Vec::new())?)?;
-            Ok(ok)
+            let r = call(Request::DeleteForGood { paths, asked_user: true }, &t, true, &mut Vec::new()).and_then(done);
+            // (gone for good: Ctrl+Z must say so, not undo something older)
+            if record && crate::undo::more::gone_for_good(!matches!(r, Ok((true, ..))), &asked) {
+                crate::undo::more::push_final_once(t!("Delete"));
+            }
+            r.map(|(ok, ..)| ok)
         },
         Some(Box::new(|_, cx| notify_status(cx))),
     );
