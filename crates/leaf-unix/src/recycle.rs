@@ -500,6 +500,8 @@ fn cannot_trash(e: &io::Error, t: &Trash, path: &Path) -> bool {
 /// [`NoTrash`] too, after the others have gone (they are in `Tracker.results`). `Tracker.results` gets (source, `Trash/files/<name>`)
 /// for every item moved. `Ok(false)` after a cancel.
 pub fn trash_tracked(paths: &[PathBuf], tracker: Arc<Tracker>) -> anyhow::Result<bool> {
+    // (before the "already gone" skip below, which would call such a delete done)
+    crate::fileops::require_text_names(paths)?;
     let mut plan = Vec::new();
     let mut none = Vec::new();
     for p in paths {

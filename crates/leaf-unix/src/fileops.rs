@@ -40,6 +40,7 @@ pub(crate) fn renameat2(from: &Path, to: &Path, flags: libc::c_uint) -> io::Resu
 /// Renames `path` to `new_name` in the same folder. `Ok(true)` when it was renamed; an error when an item of that name exists (never
 /// replaced), when the name is not a plain name, or when the system refuses.
 pub fn rename(path: &Path, new_name: &str) -> anyhow::Result<bool> {
+    require_text_names(&[path])?;
     anyhow::ensure!(
         !new_name.is_empty() && new_name != "." && new_name != ".." && !new_name.contains('/') && !new_name.contains('\0'),
         "Invalid file name"
@@ -66,6 +67,24 @@ pub fn rename(path: &Path, new_name: &str) -> anyhow::Result<bool> {
     }
     rename_no_replace(path, &to)?;
     Ok(true)
+}
+
+/// Listings show a name that is not UTF-8 with replacement characters, and a path built from that names nothing (or another file,
+/// one really called that). An operation on such a path is refused and says why: "not found", or a delete that finds nothing to
+/// do and reports success, would not.
+pub(crate) fn require_text_names<P: AsRef<Path>>(paths: &[P]) -> anyhow::Result<()> {
+    for p in paths {
+        let p = p.as_ref();
+        // (a path that carries the name's own bytes is not UTF-8 itself and passes)
+        let (Some(dir), Some(name)) = (p.parent(), p.file_name().and_then(|n| n.to_str())) else { continue };
+        if !name.contains(char::REPLACEMENT_CHARACTER) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        let stands_in = entries.filter_map(Result::ok).map(|e| e.file_name()).any(|n| n.to_str().is_none() && n.to_string_lossy() == name);
+        anyhow::ensure!(!stands_in, "{}: this name is not valid text (UTF-8), and leaf cannot handle it. Nothing was done; rename it in a terminal first.", p.display());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -263,6 +282,29 @@ mod tests {
         assert!(!root.join("a").exists());
         assert!(!root.join("b/b").exists(), "nothing made inside the folder");
         assert_eq!(std::fs::read(root.join("b/in/x")).unwrap(), b"x");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_name_that_is_not_text_is_refused_and_the_file_stays() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = std::env::temp_dir().join(format!("leaf-unix-nottext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("to")).unwrap();
+        let raw = root.join(std::ffi::OsStr::from_bytes(b"a\xff.txt"));
+        std::fs::write(&raw, b"x").unwrap();
+        // what a listing hands on
+        let shown = root.join("a\u{FFFD}.txt");
+        let t = || Arc::new(Tracker::new(Box::new(|_, _, _| {}), Default::default()));
+        assert!(delete_tracked(std::slice::from_ref(&shown), true, t()).is_err());
+        assert!(delete_tracked(std::slice::from_ref(&shown), false, t()).is_err());
+        assert!(rename(&shown, "b.txt").is_err());
+        assert!(transfer_tracked(Transfer::Copy, std::slice::from_ref(&shown), &root.join("to"), t()).is_err());
+        assert_eq!(std::fs::read(&raw).unwrap(), b"x");
+        // a file really called that, alone in its folder, is an ordinary one
+        std::fs::write(root.join("to/c\u{FFFD}"), b"c").unwrap();
+        assert!(require_text_names(&[root.join("to/c\u{FFFD}")]).is_ok());
+        assert!(require_text_names(&[raw]).is_ok());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

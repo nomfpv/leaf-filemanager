@@ -292,6 +292,7 @@ fn split(p: &Path) -> anyhow::Result<(OwnedFd, CString)> {
 /// Permanently deletes `paths` (and everything in them). `Ok(true)` when all are gone, `Ok(false)` after a cancel (what was removed
 /// up to then stays removed), an error naming what could not be removed (the rest is removed). `threads` is not used: one thread.
 pub fn delete_permanent(paths: &[PathBuf], tracker: Arc<Tracker>, _threads: usize) -> anyhow::Result<bool> {
+    crate::fileops::require_text_names(paths)?;
     let mut roots = Vec::new();
     for p in paths {
         roots.push((p, split(p)?));

@@ -35,6 +35,7 @@ pub(crate) fn which(name: &str) -> Option<PathBuf> {
 }
 
 pub fn open(path: &Path) -> anyhow::Result<()> {
+    crate::fileops::require_text_names(&[path])?;
     let exe = which("xdg-open").ok_or_else(|| anyhow::anyhow!("xdg-open is not installed"))?;
     let mut c = Command::new(exe);
     c.arg(path);

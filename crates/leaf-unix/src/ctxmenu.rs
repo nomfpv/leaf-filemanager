@@ -161,6 +161,7 @@ pub fn invoke(_owner: Owner, session: u64, id: u32, _screen: (i32, i32)) -> anyh
         let act = sess.acts.get((id as usize).wrapping_sub(1)).cloned().ok_or_else(|| anyhow::anyhow!("no such entry"))?;
         (sess.items.clone(), act)
     };
+    crate::fileops::require_text_names(&items)?;
     match act {
         Act::OpenWith(app) => {
             spawn_all(&app.exec, &app.name, "", None, &items)?;

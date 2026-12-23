@@ -311,6 +311,7 @@ pub(crate) fn choose_index(title: &str, text: &str, labels: &[String]) -> anyhow
 /// The chooser for `path`'s media type, then the chosen program is started (`launch`) or, with `make_default`, made the type's default
 /// (`xdg-mime default`) instead. `Ok(false)` = the user chose nothing.
 pub fn open_with(path: &Path, make_default: bool) -> anyhow::Result<bool> {
+    crate::fileops::require_text_names(&[path])?;
     let mime = mime_of(path).ok_or_else(|| anyhow::anyhow!("the file's type is not known"))?;
     let apps = apps_for(&mime);
     anyhow::ensure!(!apps.is_empty(), "no program lists {mime}");
