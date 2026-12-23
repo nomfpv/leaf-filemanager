@@ -270,6 +270,8 @@ pub struct PropsView {
     frame_dark: Option<bool>,
     cancel: Arc<AtomicBool>,
     focus: FocusHandle,
+    /// The new name whose changed extension the user said yes to.
+    ext_ok: Option<String>,
 }
 
 impl Drop for PropsView {
@@ -382,6 +384,7 @@ impl PropsView {
             cancel: Default::default(),
             focus: cx.focus_handle(),
             locked: false,
+            ext_ok: None,
         };
         v.load(window, cx);
         window.focus(&v.focus, cx);
@@ -861,6 +864,26 @@ impl PropsView {
                 cx.notify();
                 return;
             }
+        }
+        // "Warn when the extension changes": asked here as in the list
+        if let Some(n) = &new_name
+            && !self.is_dir()
+            && self.ext_ok.as_ref() != Some(n)
+            && cx.global::<crate::settings::Settings>().warn_extension_change
+            && crate::ops::extension_changes(&file_name(&self.paths[0]), n)
+        {
+            let n = n.clone();
+            let answer = crate::ops::ask_extension(window, cx);
+            cx.spawn_in(window, async move |this, cx| {
+                if answer.await.unwrap_or(false) {
+                    let _ = this.update_in(cx, |v, window, cx| {
+                        v.ext_ok = Some(n);
+                        v.apply(close, window, cx);
+                    });
+                }
+            })
+            .detach();
+            return;
         }
         // attribute bits to set / clear, compression and encryption to switch
         let a = self.attrs;
@@ -2321,6 +2344,7 @@ impl Render for PropsView {
                             .on_click(cx.listener(|v, _, window, cx| v.apply(false, window, cx))),
                     ),
             )
+            .children(crate::prompt::current(window, cx))
     }
 }
 

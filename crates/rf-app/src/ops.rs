@@ -217,6 +217,19 @@ fn bg(name: &'static str, f: impl FnOnce() -> anyhow::Result<bool> + Send + 'sta
         .ok();
 }
 
+/// Whether renaming a file from `old` to `new` changes its extension: what "Warn when the extension changes" asks about.
+pub(crate) fn extension_changes(old: &str, new: &str) -> bool {
+    let ext = |n: &str| std::path::Path::new(n).extension().map(|e| e.to_string_lossy().to_lowercase());
+    ext(old).is_some() && ext(old) != ext(new)
+}
+
+/// The question itself. (A dialog of our own, in the window: it was a Windows message box, which opened behind the window,
+/// issue 30.)
+pub(crate) fn ask_extension(window: &mut Window, cx: &mut App) -> oneshot::Receiver<bool> {
+    let msg = crate::t!("If you change a file name extension, the file might become unusable. Are you sure you want to change it?").to_string();
+    crate::prompt::ask(crate::t!("File name extension"), msg, window, cx)
+}
+
 impl FolderView {
     pub fn current_dir(&self) -> Option<PathBuf> {
         if let rf_core::Location::Library { file, .. } = self.location() {
@@ -940,6 +953,16 @@ impl FolderView {
         cx.notify();
     }
 
+    fn rename_on_server(&mut self, from: rf_core::vpath::VPath, new_name: String, cx: &mut Context<Self>) {
+        // (never over something that has the name)
+        if !self.is_search() {
+            self.set_reselect(new_name.clone());
+        }
+        let view = cx.entity().downgrade();
+        crate::remote::rename(cx, from, new_name, view);
+        cx.notify();
+    }
+
     /// The extension (with its dot) that the list hides for this entry, if any.
     fn hidden_extension(&self, ei: u32, cx: &App) -> Option<String> {
         let e = self.entry(ei);
@@ -985,13 +1008,19 @@ impl FolderView {
         }
         if !new_name.is_empty() && new_name != old {
             if let Some(from) = self.remote_of(ei) {
-                // on a server: renamed there (never over something that has the name)
-                if !self.is_search() {
-                    self.set_reselect(new_name.clone());
+                // on a server: renamed there, after the same question about the extension as here
+                let warn = cx.global::<crate::settings::Settings>().warn_extension_change;
+                if warn && !self.entry(ei).is_dir() && extension_changes(&old, &new_name) {
+                    let answer = ask_extension(window, cx);
+                    cx.spawn(async move |this, cx| {
+                        if answer.await.unwrap_or(false) {
+                            let _ = this.update(cx, |v, cx| v.rename_on_server(from, new_name, cx));
+                        }
+                    })
+                    .detach();
+                } else {
+                    self.rename_on_server(from, new_name, cx);
                 }
-                let view = cx.entity().downgrade();
-                crate::remote::rename(cx, from, new_name, view);
-                cx.notify();
                 return;
             }
             if let Some(dir) = self.parent_of(ei).map(|d| d.to_path_buf()) {
@@ -1005,16 +1034,9 @@ impl FolderView {
                     self.show_renamed(&old, &new_name);
                 }
                 // Explorer-style warning when a file's extension changes.
-                let ext = |n: &str| std::path::Path::new(n).extension().map(|e| e.to_string_lossy().to_lowercase());
                 let warn = cx.global::<crate::settings::Settings>().warn_extension_change;
-                // (a dialog of our own, in the window: it was a Windows message box, which opened behind the window, issue 30)
-                let asks = warn && !self.entry(ei).is_dir() && ext(&old).is_some() && ext(&old) != ext(&new_name);
-                let confirm_rx = if asks {
-                    let msg = crate::t!("If you change a file name extension, the file might become unusable. Are you sure you want to change it?").to_string();
-                    Some(crate::prompt::ask(crate::t!("File name extension"), msg, window, cx))
-                } else {
-                    None
-                };
+                let asks = warn && !self.entry(ei).is_dir() && extension_changes(&old, &new_name);
+                let confirm_rx = asks.then(|| ask_extension(window, cx));
                 let handle = window.window_handle();
                 let (f2, n2) = (from.clone(), new_name.clone());
                 cx.spawn(async move |this, cx| {
