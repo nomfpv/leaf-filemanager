@@ -197,6 +197,12 @@ fn root_ok(side: &Side) -> bool {
     side.fs.stat(side.root).is_ok_and(|m| m.kind == Kind::Dir)
 }
 
+/// Before removals: both folders are as the plan saw them. Only a "Run anyway" plan knows a side that is not there, and only
+/// while it still is not.
+fn still_as_planned(plan: &Plan, side: &Side, was_missing: bool) -> bool {
+    root_ok(side) || plan.anyway && was_missing && matches!(side.fs.stat(side.root), Err(FsError::NotFound))
+}
+
 struct Runner<'a, 'c> {
     plan: &'a Plan,
     ctl: &'a mut Control<'c>,
@@ -501,7 +507,7 @@ pub fn run(plan: &Plan, left_fs: &dyn Fs, right_fs: &dyn Fs, state_dir: &Path, c
     }
     if !rn.report.cancelled && !(deletes.is_empty() && empty_dirs.is_empty()) {
         // a side that went away during the copies removes nothing on the other
-        if !root_ok(&rn.left) || !root_ok(&rn.right) {
+        if !still_as_planned(plan, &rn.left, plan.left_missing) || !still_as_planned(plan, &rn.right, plan.right_missing) {
             for r in deletes.iter().chain(&empty_dirs) {
                 rn.report.failed.push((r.rel.clone(), "not removed: one of the two folders is not there any more".into()));
             }

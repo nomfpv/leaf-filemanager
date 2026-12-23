@@ -444,3 +444,18 @@ fn the_first_click_on_a_row_skips_it() {
     let p = plan(&job, &LocalFs, &LocalFs, &state, &|| false).unwrap();
     assert_eq!(p.choices(0), [Action::ToRight, Action::Skip, Action::ToLeft]);
 }
+
+#[test]
+fn run_anyway_removes_for_a_folder_that_was_deleted() {
+    let state = temp("anyway-gone");
+    let fs = MemFs::new();
+    fs.put_file(&v("mem://t/l/a.txt"), b"a".to_vec(), T0);
+    let job = Job::new("g", "mem://t/l", "mem://t/r");
+    let no = || false;
+    go(&plan(&job, &fs, &fs, &state, &no).unwrap(), &fs, &fs, &state, &no_trash);
+    fs.remove(&v("mem://t/l"), true).unwrap();
+    let p = crate::plan_anyway(&job, &fs, &fs, &state, &no).unwrap();
+    let rep = go(&p, &fs, &fs, &state, &no_trash);
+    assert!(rep.failed.is_empty() && rep.removed == 1, "{rep:?}");
+    assert!(read(&fs, "mem://t/r/a.txt").is_none());
+}
