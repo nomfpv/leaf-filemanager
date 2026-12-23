@@ -138,10 +138,23 @@ pub fn unc_login(path: &Path, err: &std::io::Error) -> Option<Result<(), String>
     })
 }
 
-/// "Disconnect" of a mounted network place (`gio mount -u`), off the UI thread; a refusal or a missing `gio` is told in a dialog.
+/// "Disconnect" of a network place, off the UI thread: leaf's own SMB session (Linux) is closed, and what the system mounted
+/// is let go (`gio mount -u`); a refusal or a missing `gio` is told in a dialog.
 pub fn disconnect(v: &VPath, cx: &mut App) {
     let uri = format!("{}://{}{}", v.scheme(), v.authority(), v.path());
-    let work = cx.background_executor().spawn(async move { leaf_sys::network::disconnect(&uri) });
+    let v = v.clone();
+    let work = cx.background_executor().spawn(async move {
+        let own = cfg!(unix) && v.scheme() == "smb";
+        let closed = own && leaf_remote::disconnect_smb(&v);
+        match leaf_sys::network::disconnect(&uri) {
+            // (nothing of the system's was there to let go of)
+            Err(e) if closed || (own && e.kind() == std::io::ErrorKind::Unsupported) => {
+                log::debug!("disconnect: {e}");
+                Ok(())
+            }
+            r => r,
+        }
+    });
     cx.spawn(async move |cx| {
         let Err(e) = work.await else { return };
         let (title, text) = if e.kind() == std::io::ErrorKind::Unsupported && cfg!(windows) {
@@ -1043,10 +1056,13 @@ pub fn copy_to_dialog(items: Vec<(VPath, bool)>, initial: Option<PathBuf>, windo
 /// Uploads of one file at least this big offer "Verify on server" when they are done.
 const VERIFY_MIN: u64 = 64 << 20;
 
-/// Whether the place of `v` can be written to (uploads, new folders, renames, deletes). `sftp://`, `ftp://` and `ftps://`
-/// only: the writes of other backends (rclone) have not been reviewed, so leaf does not offer them.
+/// Whether the place of `v` can be written to (uploads, new folders, renames, deletes). SFTP, FTP(S), WebDAV, SMB and NFS
+/// only: the writes of other backends (rclone) have not been reviewed, so leaf does not offer them. An SMB server's list
+/// of shares is no folder to write into.
 pub fn writable(v: &VPath) -> bool {
-    matches!(v.scheme(), "sftp" | "ftp" | "ftps" | "dav" | "davs") && leaf_vfs::fs_for(v.scheme()).is_ok_and(|f| f.caps().write)
+    matches!(v.scheme(), "sftp" | "ftp" | "ftps" | "dav" | "davs" | "smb" | "nfs")
+        && !(v.scheme() == "smb" && v.is_root())
+        && leaf_vfs::fs_for(v.scheme()).is_ok_and(|f| f.caps().write)
 }
 
 /// A server's address as people read it in a title (`host:/path`, no user, never a secret: addresses carry none).
@@ -1431,10 +1447,10 @@ pub fn rename(cx: &mut App, from: VPath, name: String, view: WeakEntity<crate::f
     );
 }
 
-/// Whether deletes on the server of `v` go into leaf's trash there (B7): SFTP and FTP hosts, unless the saved host has it
+/// Whether deletes on the server of `v` go into leaf's trash there (B7): SFTP, FTP, WebDAV and SMB hosts, unless the saved host has it
 /// turned off (`trash=off`).
 fn trash_on(v: &VPath, cx: &mut App) -> bool {
-    matches!(v.scheme(), "sftp" | "ftp" | "ftps" | "dav" | "davs") && !crate::hosts_ui::all(cx).iter().any(|h| h.no_trash && h.is_server_of(v))
+    matches!(v.scheme(), "sftp" | "ftp" | "ftps" | "dav" | "davs" | "smb") && !crate::hosts_ui::all(cx).iter().any(|h| h.no_trash && h.is_server_of(v))
 }
 
 /// Deletes items on a server. Into leaf's trash on that server (`.leaf-trash` in the login folder; Ctrl+Z puts them back)
@@ -1456,12 +1472,12 @@ pub fn delete(items: Vec<(VPath, bool)>, permanent: bool, view: WeakEntity<crate
             [(v, _)] => format!("\"{}\"", v.name()),
             _ => crate::i18n::items(items.len()),
         };
-        let msg = format!(
-            "{what} {} {}\n\n{}",
-            t!("will be deleted on"),
-            items[0].0.host(),
+        let kept = if items[0].0.scheme() == "smb" {
+            t!("Moves to leaf's trash on this server (.leaf-trash at the top of the share). Ctrl+Z puts it back; \"Empty server trash\" on the host's menu deletes it for good.")
+        } else {
             t!("Moves to leaf's trash on this server (.leaf-trash in the folder you log in to). Ctrl+Z puts it back; \"Empty server trash\" on the host's menu deletes it for good.")
-        );
+        };
+        let msg = format!("{what} {} {}\n\n{kept}", t!("will be deleted on"), items[0].0.host());
         let (a, b) = ((items.clone(), view.clone()), (items, view));
         crate::prompt::show(
             t!("Move to the server's trash?"),
