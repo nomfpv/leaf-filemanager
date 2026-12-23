@@ -1201,7 +1201,7 @@ impl FolderView {
 
     fn render_col_rows(&mut self, range: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let hover_select = cx.global::<crate::settings::Settings>().select_on_hover;
-        let p = Palette::for_window(window);
+        let p = Palette::for_window(window).list_text();
         let mut out = Vec::with_capacity(range.len());
         let secret_marks = cx.global::<crate::settings::Settings>().secret_marks;
         let git_marks = cx.global::<crate::settings::Settings>().git_marks;
@@ -1231,7 +1231,7 @@ impl FolderView {
                 h_flex()
                     .id(("crow", vi))
                     .w_full()
-                    .h(px(28.))
+                    .h(theme::list_px(28.))
                     .px_2()
                     .gap_2()
                     .items_center()
@@ -3394,9 +3394,9 @@ impl FolderView {
     fn grid_row_h(&self) -> Pixels {
         match self.grid_style {
             // the picture (4:3 inside the 8 px frame) and 64 px for the frame, the name and the size line and the air to the next row
-            GridStyle::Tiles => ((self.grid_card_w() - px(16.)) * 0.75).round() + px(56.) + GRID_GAP,
-            GridStyle::Cards => px(84.),
-            GridStyle::List => px(32.),
+            GridStyle::Tiles => ((self.grid_card_w() - px(16.)) * 0.75).round() + theme::list_px(56.) + GRID_GAP,
+            GridStyle::Cards => theme::list_px(84.),
+            GridStyle::List => theme::list_px(32.),
         }
     }
     fn grid_thumb_px(&self) -> u32 {
@@ -3415,9 +3415,9 @@ impl FolderView {
     pub fn row_h(&self) -> Pixels {
         // the default size is the theme's (Index is denser, Canopy and Stem roomier); the others are the slider's fixed steps
         if self.row_size == DEFAULT_ROW_SIZE {
-            return px(theme::default_row_h());
+            return theme::list_px(theme::default_row_h());
         }
-        px(ROW_SIZES[(self.row_size as usize).min(ROW_SIZES.len() - 1)])
+        theme::list_px(ROW_SIZES[(self.row_size as usize).min(ROW_SIZES.len() - 1)])
     }
 
     /// The "Size" slider's position for the current layout (`None`: it has no sizes).
@@ -3488,7 +3488,7 @@ impl FolderView {
 
     fn render_grid_rows(&mut self, range: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let hover_select = cx.global::<crate::settings::Settings>().select_on_hover;
-        let p = Palette::for_window(window);
+        let p = Palette::for_window(window).list_text();
         let cols = self.grid_cols.max(1);
         let style = self.grid_style;
         let tile_w = if style == GridStyle::Tiles { self.grid_card_w() } else { self.grid_tile_w() };
@@ -5626,7 +5626,7 @@ impl FolderView {
     }
 
     fn render_rows(&mut self, range: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let p = Palette::for_window(window);
+        let p = Palette::for_window(window).list_text();
         let search_mode = self.is_search();
         let prefs = cx.global::<crate::settings::Settings>();
         let show_ext = prefs.show_extensions;
@@ -6886,7 +6886,7 @@ fn static_column(
                         let row = h_flex()
                             .id(("scol", i))
                             .w_full()
-                            .h(px(28.))
+                            .h(theme::list_px(28.))
                             .px_2()
                             .gap_2()
                             .items_center()
@@ -7286,7 +7286,7 @@ impl Render for FolderView {
                 }
                 div().size_full().child(rv).into_any_element()
             }
-            _ => self.render_details(&p, cx),
+            _ => self.render_details(&p.list_text(), cx),
         };
         // the first-use tip of a page that belongs to a module (once per module, until dismissed)
         let content = crate::setup::with_tip(content, self.location(), &p, cx);

@@ -6520,6 +6520,7 @@ impl Render for Workspace {
         if f32::from(window.rem_size()) != rem {
             window.set_rem_size(px(rem));
         }
+        theme::set_text_scale(rem / 16.0);
         // Shortcuts (Ctrl+T, Ctrl+W, …) only reach elements on the focus path: with nothing
         // focused (a window opened from a desktop icon, a closed popup took focus with it) they
         // would do nothing. The current folder takes focus back.

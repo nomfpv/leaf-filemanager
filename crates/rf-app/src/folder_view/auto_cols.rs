@@ -167,7 +167,7 @@ impl FolderView {
             return;
         }
         // (the sizes the cells and headings are drawn at: the theme's small and extra-small text)
-        let pal = crate::theme::Palette::for_window(window);
+        let pal = crate::theme::Palette::for_window(window).list_text();
         let (sm, xs) = (px(pal.fs_small), px(pal.fs_xs));
         let font = style.font();
         // (dates and sizes drawn in the theme's monospace face are measured in it: Index's ISO dates were cut short)
