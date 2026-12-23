@@ -30,6 +30,8 @@ pub fn size_cache() -> &'static leaf_sys::foldersize::FolderSizeCache {
 
 pub struct Preview {
     target: Option<(PathBuf, Entry)>,
+    /// `image_cache::turns` when the target was read.
+    turns: u32,
     text: Option<(PathBuf, SharedString)>,
     /// The colours of `text` (syntect, as the Space viewer does), made on the same background thread; none for plain text.
     text_marks: Option<(PathBuf, std::sync::Arc<Vec<(std::ops::Range<usize>, HighlightStyle)>>)>,
@@ -138,6 +140,7 @@ impl Preview {
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
         Self {
             target: None,
+            turns: 0,
             text: None,
             text_marks: None,
             folder_size: None,
@@ -749,8 +752,10 @@ impl Preview {
 
     /// Called by the workspace whenever the focused item may have changed.
     pub fn set_target(&mut self, target: Option<(PathBuf, Entry)>, cx: &mut Context<Self>) {
+        // (a turned picture may keep its time and size: its width and height are read again)
+        let turns = crate::image_cache::turns();
         let same = match (&self.target, &target) {
-            (Some((a, ea)), Some((b, eb))) => a == b && ea.modified_ms == eb.modified_ms && ea.size == eb.size,
+            (Some((a, ea)), Some((b, eb))) => a == b && ea.modified_ms == eb.modified_ms && ea.size == eb.size && turns == self.turns,
             (None, None) => true,
             _ => false,
         };
@@ -758,6 +763,7 @@ impl Preview {
             return;
         }
         self.target = target;
+        self.turns = turns;
         self.changed_at = std::time::Instant::now();
         if let Some((_, e)) = &self.target {
             self.trace.selected(&e.ext, e.size);

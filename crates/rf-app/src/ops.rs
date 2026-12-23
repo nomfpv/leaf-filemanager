@@ -363,8 +363,9 @@ impl FolderView {
         let task = cx.background_spawn(async move {
             let mut errors = Vec::new();
             for p in &paths {
-                if let Err(e) = leaf_sys::rotate::rotate(p, clockwise) {
-                    errors.push(format!("{}: {e:#}", p.file_name().unwrap_or_default().to_string_lossy()));
+                match leaf_sys::rotate::rotate(p, clockwise) {
+                    Ok(_) => crate::image_cache::picture_turned(p),
+                    Err(e) => errors.push(format!("{}: {e:#}", p.file_name().unwrap_or_default().to_string_lossy())),
                 }
             }
             // (no undo record of its own: Ctrl+Z must not reach past it to something older)
@@ -377,6 +378,9 @@ impl FolderView {
             let errors = task.await;
             let _ = this.update_in(cx, |v, window, cx| {
                 v.soft_reload(cx);
+                // (a listing that looks the same draws nothing by itself: the list and the preview watch the pictures)
+                v.images.update(cx, |_, cx| cx.notify());
+                cx.notify();
                 if !errors.is_empty() {
                     log::warn!("rotate: {}", errors.join("; "));
                     crate::prompt::show(

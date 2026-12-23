@@ -65,6 +65,30 @@ fn file_picture_key(pane: bool, dir: &Path, name: &str, modified_ms: &impl Hash,
     key_of(&[&(if pane { "pane" } else { "thumb" }), &dir, &name, modified_ms, &size])
 }
 
+/// Pictures turned in this run, and how often each. A turn keeps the file's time on Linux, and often its size, so without this
+/// the key of its picture stays what it was and the unturned one is shown until leaf is started again.
+static TURNED: std::sync::LazyLock<std::sync::Mutex<HashMap<std::path::PathBuf, u32>>> = std::sync::LazyLock::new(Default::default);
+static TURNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The picture at `path` changed without a new time: its pictures are made anew.
+pub fn picture_turned(path: &Path) {
+    *TURNED.lock().unwrap_or_else(|e| e.into_inner()).entry(path.to_path_buf()).or_default() += 1;
+    TURNS.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// How many turns there were in all.
+pub fn turns() -> u32 {
+    TURNS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn turned(dir: &Path, name: &str) -> u32 {
+    // (asked for every tile drawn: no lock and no joined path while nothing was turned)
+    if turns() == 0 {
+        return 0;
+    }
+    TURNED.lock().unwrap_or_else(|e| e.into_inner()).get(&dir.join(name)).copied().unwrap_or(0)
+}
+
 /// Changes when the icons of customised folders are to be asked for again (`refresh_folder_icons`).
 static FOLDER_ICON_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -417,7 +441,7 @@ impl ImageCache {
         let key = if per_file && e.is_dir() && !wants_thumb {
             key_of(&[&"dirpathL", &dir, &&*e.name, &e.modified_ms, &e.attrs, &size])
         } else if per_file {
-            file_picture_key(urgent && wants_thumb, dir, &e.name, &e.modified_ms, size)
+            file_picture_key(urgent && wants_thumb, dir, &e.name, &(e.modified_ms, turned(dir, &e.name)), size)
         } else if e.is_dir() {
             key_of(&[&"dirL", &size])
         } else {
