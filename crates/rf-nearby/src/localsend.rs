@@ -994,6 +994,8 @@ async fn prepare(inner: &Arc<Inner>, q: &HashMap<String, String>, json: &[u8]) -
     let Ok(Ok(Some(dest))) = answer else { return (403, message("File request declined by recipient")) };
     if let Err(e) = std::fs::create_dir_all(&dest) {
         log::warn!("localsend: cannot make {}: {e}", dest.display());
+        // (the app has made its card when it accepted: it is told, or the card would run for ever)
+        inner.listener.finished(tid, LsResult { error: Some(format!("The folder cannot be made ({e})")), ..Default::default() });
         return (500, message("The folder cannot be made"));
     }
     let names: Vec<String> = entries.iter().map(|(_, f)| f.file_name.clone()).collect();
@@ -1009,6 +1011,21 @@ async fn prepare(inner: &Arc<Inner>, q: &HashMap<String, String>, json: &[u8]) -
     let sid = random_hex(16);
     let session = Session { id: sid.clone(), transfer: tid, dest, files, total, received: Arc::new(AtomicU64::new(0)), dead: Arc::new(AtomicBool::new(false)), touched: Instant::now() };
     *inner.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
+    // a sender that vanishes says nothing: the session and its card end by themselves
+    let (watch, watched) = (inner.clone(), sid.clone());
+    inner.handle.spawn(async move {
+        loop {
+            tokio::time::sleep(STALE / 4).await;
+            let idle = match watch.session.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                Some(s) if s.id == watched => s.touched.elapsed() > STALE,
+                _ => return,
+            };
+            if idle {
+                watch.end_session(false, Some("the sender stopped"));
+                return;
+            }
+        }
+    });
     (200, serde_json::to_vec(&serde_json::json!({ "sessionId": sid, "files": tokens })).unwrap_or_default())
 }
 
