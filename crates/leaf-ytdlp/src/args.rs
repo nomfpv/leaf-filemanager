@@ -131,11 +131,26 @@ pub fn args(job: &Job) -> Vec<OsString> {
         put("--cookies-from-browser");
         put(b);
     }
+    if job.playlist {
+        // the videos an earlier run of this job already handed over are not fetched again (see `crate::run::list_begin`)
+        for s in ["--print", "pre_process:LEAFN|%(n_entries)s", "--print", "after_move:LEAFID|%(extractor_key)s|%(id)s", "--download-archive"] {
+            a.push(s.into());
+        }
+        a.push(job.work_dir.join(crate::run::SKIP_FILE).into_os_string());
+    }
     // (`--ignore-config` above drops the user's and the system's config files but, as documented, not the ones named by
     // `--config-locations`; no `--proxy` follows on the command line, so nothing can override the file's)
     if job.proxy.is_some() {
         a.push("--config-locations".into());
         a.push(job.work_dir.join(PROXY_FILE).into_os_string());
+        // Only yt-dlp's own downloader takes the proxy. ffmpeg knows HTTP proxies only and goes straight out past a SOCKS
+        // one, and yt-dlp hands it some streams whatever `--downloader` says (live ones, some HLS encryption): so those
+        // are refused (live, and the protocols other programs fetch), and ffmpeg as a downloader may open no network
+        // address at all. Merging and converting work on local files and are not touched by this.
+        for s in ["--downloader", "native", "--hls-prefer-native", "--downloader-args", FFMPEG_OFFLINE, "--match-filters", DIRECT_ONLY, "--print"] {
+            a.push(s.into());
+        }
+        a.push(LIVE_PRINT.into());
     }
     // the template: a `%` in the folder's own name is doubled, or yt-dlp would read it as a field
     let stem = if job.playlist { LIST_STEM } else { SINGLE_STEM };
@@ -148,6 +163,11 @@ pub fn args(job: &Job) -> Vec<OsString> {
     a.push(job.url.clone().into());
     a
 }
+
+const FFMPEG_OFFLINE: &str = "ffmpeg_i:-protocol_whitelist file";
+const DIRECT_ONLY: &str = "!is_live & protocol!*=rtmp & protocol!*=rtsp & protocol!*=mms";
+/// Printed before the filter drops a video, so a live stream is told from a failure.
+const LIVE_PRINT: &str = "pre_process:LEAFLIVE|%(is_live)s";
 
 /// The name of the config file with the proxy, inside the job's work folder.
 pub const PROXY_FILE: &str = "leaf-proxy.conf";
@@ -165,9 +185,13 @@ impl Drop for ProxyFile {
 /// is removed and only the user is granted). `Ok(None)` when the job has no proxy. An error means the job must not start: it would
 /// go out without the proxy.
 pub fn write_proxy_config(job: &Job) -> std::io::Result<Option<ProxyFile>> {
+    job.proxy.as_deref().map(|p| write_proxy_file(&job.work_dir, p)).transpose()
+}
+
+/// [`write_proxy_config`] for a proxy and a folder.
+pub(crate) fn write_proxy_file(dir: &Path, proxy: &str) -> std::io::Result<ProxyFile> {
     use std::io::Write;
-    let Some(proxy) = job.proxy.as_deref() else { return Ok(None) };
-    let path = job.work_dir.join(PROXY_FILE);
+    let path = dir.join(PROXY_FILE);
     let _ = std::fs::remove_file(&path);
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
@@ -198,7 +222,7 @@ pub fn write_proxy_config(job: &Job) -> std::io::Result<Option<ProxyFile>> {
     let quoted = proxy.replace('\\', "\\\\").replace('"', "\\\"");
     writeln!(f, "--proxy \"{quoted}\"")?;
     f.flush()?;
-    Ok(Some(guard))
+    Ok(guard)
 }
 
 /// `text` with the proxy address, its user name and its password replaced (yt-dlp may repeat the address in an error line).
@@ -214,10 +238,11 @@ pub fn redact(text: &str, proxy: &str) -> String {
 }
 
 /// Removes proxy config files left in work folders directly under `dest` (a crash or kill before the job could delete its own).
-pub fn remove_stale_proxy_files(dest: &Path) {
+/// `live`: the work folders of jobs that run now keep theirs.
+pub fn remove_stale_proxy_files(dest: &Path, live: &[PathBuf]) {
     let Ok(rd) = std::fs::read_dir(dest) else { return };
     for e in rd.flatten() {
-        if e.file_name().to_string_lossy().starts_with(crate::WORK_PREFIX) && e.path().is_dir() {
+        if e.file_name().to_string_lossy().starts_with(crate::WORK_PREFIX) && e.path().is_dir() && !live.contains(&e.path()) {
             let _ = std::fs::remove_file(e.path().join(PROXY_FILE));
         }
     }
@@ -262,6 +287,19 @@ mod tests {
         let mut j = job("https://example.com/");
         j.cookies_from = Some("x --exec calc".into());
         assert!(!args(&j).iter().any(|a| a == "--cookies-from-browser"));
+    }
+
+    #[test]
+    fn through_a_proxy_nothing_else_fetches() {
+        let text = |j: &Job| args(j).iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join("\n");
+        let mut j = job("https://example.com/");
+        assert!(!text(&j).contains("protocol_whitelist"));
+        j.proxy = Some("socks5h://u:pw@127.0.0.1:1".into());
+        let t = text(&j);
+        for want in ["--downloader\nnative", "ffmpeg_i:-protocol_whitelist file", "!is_live"] {
+            assert!(t.contains(want), "{want}");
+        }
+        assert!(!t.contains("pw@"), "the password is on the command line");
     }
 
     #[test]

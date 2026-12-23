@@ -37,7 +37,13 @@ pub enum Line {
     Processing(String),
     Title(String),
     File(String),
+    /// The archive entry of the next finished video.
+    Id(String),
+    /// How many videos the list has.
+    Count(usize),
     Error(String),
+    /// A live stream that was left out (through the VPN only).
+    Live,
     Other,
 }
 
@@ -58,6 +64,15 @@ pub fn parse_line(line: &str) -> Line {
         let mut f = rest.split('|');
         let name = f.next().unwrap_or("").to_string();
         return if f.next() == Some("finished") { Line::Other } else { Line::Processing(name) };
+    }
+    if let Some(v) = line.strip_prefix("LEAFLIVE|") {
+        return if v == "True" { Line::Live } else { Line::Other };
+    }
+    if let Some(v) = line.strip_prefix("LEAFN|") {
+        return v.parse().map_or(Line::Other, Line::Count);
+    }
+    if let Some((site, id)) = line.strip_prefix("LEAFID|").and_then(|r| r.split_once('|')) {
+        return Line::Id(format!("{} {id}", site.to_ascii_lowercase()));
     }
     if let Some(t) = line.strip_prefix("LEAFTITLE|") {
         return Line::Title(t.to_string());
@@ -89,6 +104,12 @@ pub struct RunEnd {
     /// yt-dlp's error lines (the last few).
     pub errors: Vec<String>,
     pub items: Vec<(String, PathBuf)>,
+    /// A live stream was left out.
+    pub live: bool,
+    /// The archive entry of each finished video of a list, by its file.
+    pub ids: Vec<(PathBuf, String)>,
+    /// How many videos the list has (0: not told).
+    pub total: usize,
 }
 
 /// Stops the process and everything it started (ffmpeg).
@@ -117,13 +138,63 @@ fn wait_while_paused(ctl: &RunCtl) -> bool {
     !ctl.cancel.load(Ordering::Relaxed)
 }
 
+/// What the lines read so far said about the video being fetched.
+struct Reading {
+    title: Option<String>,
+    id: Option<String>,
+    stream: u32,
+    last_done: u64,
+}
+
+impl Reading {
+    fn line(&mut self, text: &str, end: &mut RunEnd, on: &mut dyn FnMut(Event)) {
+        match parse_line(text) {
+            Line::Progress(p) => {
+                // (a smaller count than before: the next stream began)
+                if let Some(d) = p.done {
+                    if d + 1024 < self.last_done {
+                        self.stream += 1;
+                    }
+                    self.last_done = d;
+                }
+                on(Event::Progress(p, self.stream));
+            }
+            Line::Processing(n) => on(Event::Processing(n)),
+            Line::Title(t) => self.title = Some(t),
+            Line::Id(i) => self.id = Some(i),
+            Line::Count(n) => end.total = n,
+            Line::File(f) => {
+                let file = PathBuf::from(f.trim());
+                if !file.as_os_str().is_empty() && !end.items.iter().any(|(_, p)| *p == file) {
+                    let t = self.title.take().unwrap_or_default();
+                    end.items.push((t.clone(), file.clone()));
+                    if let Some(id) = self.id.take() {
+                        end.ids.push((file.clone(), id));
+                    }
+                    on(Event::Item { title: t, file });
+                }
+                (self.stream, self.last_done) = (1, 0);
+            }
+            Line::Error(e) => {
+                if !end.errors.contains(&e) {
+                    end.errors.push(e);
+                    if end.errors.len() > 10 {
+                        end.errors.remove(0);
+                    }
+                }
+            }
+            Line::Live => end.live = true,
+            Line::Other => {}
+        }
+    }
+}
+
 /// Runs `exe` with `args` to its end. Blocks; `on` is called on this thread.
 pub fn run(exe: &Path, args: &[OsString], ctl: &RunCtl, on: &mut dyn FnMut(Event)) -> Result<RunEnd, Error> {
     let mut end = RunEnd::default();
-    let mut title: Option<String> = None;
-    let (mut stream, mut last_done) = (1u32, 0u64);
+    let mut read = Reading { title: None, id: None, stream: 1, last_done: 0 };
     'spawn: loop {
-        if ctl.cancel.load(Ordering::Relaxed) {
+        if !wait_while_paused(ctl) {
             end.cancelled = true;
             return Ok(end);
         }
@@ -140,38 +211,7 @@ pub fn run(exe: &Path, args: &[OsString], ctl: &RunCtl, on: &mut dyn FnMut(Event
         drop(tx);
         loop {
             match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok((_, text)) => match parse_line(&text) {
-                    Line::Progress(p) => {
-                        // (a smaller count than before: the next stream began)
-                        if let Some(d) = p.done {
-                            if d + 1024 < last_done {
-                                stream += 1;
-                            }
-                            last_done = d;
-                        }
-                        on(Event::Progress(p, stream));
-                    }
-                    Line::Processing(n) => on(Event::Processing(n)),
-                    Line::Title(t) => title = Some(t),
-                    Line::File(f) => {
-                        let file = PathBuf::from(f.trim());
-                        if !file.as_os_str().is_empty() && !end.items.iter().any(|(_, p)| *p == file) {
-                            let t = title.take().unwrap_or_default();
-                            end.items.push((t.clone(), file.clone()));
-                            on(Event::Item { title: t, file });
-                        }
-                        (stream, last_done) = (1, 0);
-                    }
-                    Line::Error(e) => {
-                        if !end.errors.contains(&e) {
-                            end.errors.push(e);
-                            if end.errors.len() > 10 {
-                                end.errors.remove(0);
-                            }
-                        }
-                    }
-                    Line::Other => {}
-                },
+                Ok((_, text)) => read.line(&text, &mut end, on),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     end.code = child.wait().ok().and_then(|s| s.code());
@@ -180,6 +220,10 @@ pub fn run(exe: &Path, args: &[OsString], ctl: &RunCtl, on: &mut dyn FnMut(Event
             }
             if ctl.cancel.load(Ordering::Relaxed) {
                 kill_tree(&mut child, &tree);
+                // (a video that finished just now is still in the pipe: it is the user's)
+                while let Ok((_, text)) = rx.recv_timeout(Duration::from_millis(300)) {
+                    read.line(&text, &mut end, on);
+                }
                 end.cancelled = true;
                 return Ok(end);
             }
@@ -191,7 +235,7 @@ pub fn run(exe: &Path, args: &[OsString], ctl: &RunCtl, on: &mut dyn FnMut(Event
                     return Ok(end);
                 }
                 on(Event::Resumed);
-                (stream, last_done) = (1, 0);
+                (read.stream, read.last_done) = (1, 0);
                 continue 'spawn;
             }
         }
@@ -200,6 +244,26 @@ pub fn run(exe: &Path, args: &[OsString], ctl: &RunCtl, on: &mut dyn FnMut(Event
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // the work folder
+
+/// What leaf has moved out of a list's work folder (yt-dlp's archive format), and the copy yt-dlp reads and adds to. Two files:
+/// yt-dlp notes a video as soon as it is downloaded, leaf only once it is out of the folder.
+const DONE_FILE: &str = "leaf-done.txt";
+pub(crate) const SKIP_FILE: &str = "leaf-skip.txt";
+
+/// Before a run of a list: what yt-dlp skips is what leaf has handed over. Returns how many videos that is.
+pub fn list_begin(work_dir: &Path) -> std::io::Result<usize> {
+    let done = std::fs::read_to_string(work_dir.join(DONE_FILE)).unwrap_or_default();
+    std::fs::write(work_dir.join(SKIP_FILE), &done)?;
+    Ok(done.lines().count())
+}
+
+/// The video with this archive entry is out of the work folder: a later run leaves it out.
+pub fn list_done(work_dir: &Path, entry: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(work_dir.join(DONE_FILE)) {
+        let _ = writeln!(f, "{entry}");
+    }
+}
 
 /// The folders leaf makes for a download in progress start with this; only such a folder is ever removed.
 pub const WORK_PREFIX: &str = ".leaf-video-";
@@ -244,6 +308,21 @@ mod tests {
         assert_eq!(parse_line("LEAFFILE|C:/x/leaf-video.mp4\r\n"), Line::File("C:/x/leaf-video.mp4".into()));
         assert_eq!(parse_line("ERROR: [youtube] abc: This video is DRM protected"), Line::Error("[youtube] abc: This video is DRM protected".into()));
         assert_eq!(parse_line("[info] something"), Line::Other);
+    }
+
+    #[test]
+    fn a_list_skips_only_what_was_handed_over() {
+        let dir = std::env::temp_dir().join(format!("leaf-ytdlp-list-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(list_begin(&dir).unwrap(), 0);
+        // yt-dlp notes two videos; only one got out of the folder before the run ended
+        std::fs::write(dir.join(SKIP_FILE), "site a\nsite b\n").unwrap();
+        list_done(&dir, "site a");
+        assert_eq!(list_begin(&dir).unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(dir.join(SKIP_FILE)).unwrap(), "site a\n");
+        assert_eq!(parse_line("LEAFID|Youtube|abc"), Line::Id("youtube abc".into()));
+        assert_eq!(parse_line("LEAFN|20"), Line::Count(20));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 struct Q {
@@ -64,5 +64,80 @@ pub fn wait_turn(max: usize, cancel: &AtomicBool, mut waiting: impl FnMut(usize)
             waiting(place);
         }
         q = CHANGED.wait_timeout(q, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()).0;
+    }
+}
+
+/// Runs a job that holds `turn` and can be paused (`user`, the card's switch): a paused job gives its place back, and takes a
+/// new one, at the end of the line, before it goes on. `work` gets the switch its engine has to obey: set while the job is
+/// paused or waits for its new place. `waiting` is [`wait_turn`]'s, `resumed` is called when the job goes on.
+pub fn run_pausable<R>(turn: Turn, max: usize, user: &AtomicBool, cancel: &AtomicBool, waiting: impl FnMut(usize) + Send, resumed: impl FnMut() + Send, work: impl FnOnce(Arc<AtomicBool>) -> R) -> R {
+    /// Set when `work` is over, also by a panic.
+    struct Over<'a>(&'a AtomicBool);
+    impl Drop for Over<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let held = Arc::new(AtomicBool::new(user.load(Ordering::Relaxed)));
+    let over = AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        let (hold, over_seen) = (held.clone(), &over);
+        let (mut waiting, mut resumed) = (waiting, resumed);
+        sc.spawn(move || {
+            let mut turn = Some(turn);
+            let stopped = || over_seen.load(Ordering::SeqCst) || cancel.load(Ordering::Relaxed);
+            while !stopped() {
+                if user.load(Ordering::Relaxed) {
+                    hold.store(true, Ordering::Relaxed);
+                    turn = None;
+                } else if turn.is_none() {
+                    turn = wait_turn(max, cancel, &mut waiting);
+                    // (paused again while it waited: the place goes back on the next look)
+                    if turn.is_some() && !user.load(Ordering::Relaxed) {
+                        hold.store(false, Ordering::Relaxed);
+                        resumed();
+                    }
+                    continue;
+                } else if hold.swap(false, Ordering::Relaxed) {
+                    resumed();
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            // (a cancelled job's engine must not stay held)
+            hold.store(false, Ordering::Relaxed);
+        });
+        let _over = Over(&over);
+        work(held)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_paused_job_gives_its_place_back() {
+        let (cancel, user) = (AtomicBool::new(false), AtomicBool::new(false));
+        let until = |what: &dyn Fn() -> bool| {
+            for _ in 0..200 {
+                if what() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            false
+        };
+        let turn = wait_turn(1, &cancel, |_| {}).unwrap();
+        run_pausable(turn, 1, &user, &cancel, |_| {}, || {}, |held| {
+            user.store(true, Ordering::Relaxed);
+            assert!(until(&|| held.load(Ordering::Relaxed)));
+            // the next one starts
+            let other = wait_turn(1, &cancel, |_| {}).unwrap();
+            user.store(false, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(400));
+            assert!(held.load(Ordering::Relaxed), "it went on without a place");
+            drop(other);
+            assert!(until(&|| !held.load(Ordering::Relaxed)));
+        });
     }
 }

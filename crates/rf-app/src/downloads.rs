@@ -206,6 +206,7 @@ pub fn from_message(rest: &str, cx: &mut App) -> bool {
 }
 
 pub fn start_cli(url: String, folder: Option<String>, cx: &mut App) {
+    restore_all(cx);
     let sort = folder.is_none();
     // `leaf download x.nzb [folder]`: a Usenet job
     if crate::usenet::is_nzb(Path::new(&url)) {
@@ -349,23 +350,17 @@ fn store() -> std::sync::MutexGuard<'static, Store> {
 
 /// Writes the saved list (the paused marks read from the downloads as they are now).
 pub fn persist_soon() {
-    let snapshot = {
-        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-        let mut st = store();
-        for s in &mut st.active {
-            if let Some(l) = live.iter().find(|l| l.key == s.key) {
-                s.paused = l.paused.load(Ordering::Relaxed) && !l.by_schedule && !crate::status_center::held_by_all(&l.paused);
-            }
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut st = store();
+    for s in &mut st.active {
+        if let Some(l) = live.iter().find(|l| l.key == s.key) {
+            s.paused = l.paused.load(Ordering::Relaxed) && !l.by_schedule && !crate::status_center::held_by_all(&l.paused);
         }
-        st.clone()
-    };
-    if let Some(path) = store_path() {
-        std::thread::spawn(move || {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            snapshot.save(&path);
-        });
+    }
+    if let Some(path) = store_path()
+        && let Ok(bytes) = serde_json::to_vec_pretty(&*st)
+    {
+        dl::store::save_soon(path, bytes);
     }
 }
 
@@ -411,9 +406,36 @@ pub fn settings_changed(cx: &App) {
     }
 }
 
+/// Reads the saved queues and takes up what was not finished: once per process, however it was started. Everything that can
+/// start a job calls this first, so a new job never gets the key (and with it the files and the saved entry) of a saved one.
+pub fn restore_all(cx: &mut App) {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // (the keys of all three queues, also of a module that is off: its saved jobs stay)
+    let next = store().active.iter().map(|s| s.key + 1).max().unwrap_or(1);
+    NEXT_KEY.fetch_max(next, Ordering::Relaxed);
+    crate::usenet::seed_keys();
+    crate::torrent::seed_keys();
+    // (before the jobs: a queue outside its scheduled time is closed before the first of them asks for a turn)
+    crate::download_schedule::start(cx);
+    // (a module that is off starts nothing: no download is taken up, no timer runs, no Usenet job is looked at)
+    if crate::modules::enabled(cx, crate::modules::Module::Downloads) {
+        restore(cx);
+    }
+    init_ui(cx);
+    if crate::modules::enabled(cx, crate::modules::Module::Usenet) {
+        crate::usenet::init(cx);
+    }
+    if crate::modules::enabled(cx, crate::modules::Module::Torrent) {
+        crate::torrent::init(cx);
+    }
+}
+
 /// The downloads that were not finished when leaf was last closed, started again: each resumes from its part file, the paused ones
 /// come back paused, the others wait their turn in the Status Center.
-pub fn restore(cx: &mut App) {
+fn restore(cx: &mut App) {
     let saved = std::mem::take(&mut store().active);
     for s in saved {
         if dl::has_password(&s.url) || !dl::is_http_url(&s.url) {
@@ -431,6 +453,7 @@ pub fn start(cx: &mut App, url: String, dest: PathBuf, after: Option<Box<dyn FnO
 }
 
 pub fn start_with(cx: &mut App, req: Request, after: Option<Box<dyn FnOnce(Vec<PathBuf>, &mut App)>>) {
+    restore_all(cx);
     if dl::has_password(&req.url) {
         log::warn!("download: an address with a password is not taken");
         return;
@@ -468,12 +491,9 @@ pub fn start_with(cx: &mut App, req: Request, after: Option<Box<dyn FnOnce(Vec<P
             {
                 let mut st = store();
                 st.forget(key);
-                if ok || was_failed {
-                    let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                    st.remember(Past { url: req.url.clone(), dest: req.dest.clone(), ok, when });
-                }
             }
-            persist_soon();
+            // (also a cancelled one: its "Retry" needs the VPN choice and the checksum)
+            remember_ended(&req, ok);
             if ok {
                 crate::download_schedule::note_finished();
                 if let Some(p) = v.first() {
@@ -534,6 +554,30 @@ pub fn start_with(cx: &mut App, req: Request, after: Option<Box<dyn FnOnce(Vec<P
 pub fn saved_of(arrived: &Arc<Mutex<Vec<PathBuf>>>) -> crate::xfer_history::Saved {
     let arrived = arrived.clone();
     Arc::new(move || arrived.lock().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
+/// Keeps an ended download (a video too) for "Retry" on the Downloads page.
+pub fn remember_ended(req: &Request, ok: bool) {
+    let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    store().remember(Past { url: req.url.clone(), dest: req.dest.clone(), ok, when, vpn: req.vpn, sha256: req.sha256.clone(), verify: req.verify });
+    persist_soon();
+}
+
+/// What "Retry" starts again for a row of the Downloads page (`plain`: its address without the query, `dest`: its folder): the
+/// whole address with the VPN choice and checksum it had, when that download is still remembered.
+pub fn past_request(plain: &str, dest: &Path) -> Request {
+    let kept = store();
+    let same = |url: &str, d: &Path| crate::xfer_history::plain_url(url) == plain && (d == dest || dest.starts_with(d));
+    let found = kept
+        .active
+        .iter()
+        .find(|s| same(&s.url, &s.dest))
+        .map(|s| (&s.url, s.vpn, &s.sha256, s.verify))
+        .or_else(|| kept.history.iter().find(|p| same(&p.url, &p.dest)).map(|p| (&p.url, p.vpn, &p.sha256, p.verify)));
+    match found {
+        Some((url, vpn, sha256, verify)) => Request { vpn, sha256: sha256.clone(), verify, ..Request::new(url.clone(), dest.to_path_buf()) },
+        None => Request::new(plain.to_string(), dest.to_path_buf()),
+    }
 }
 
 /// The whole address of a download of the saved list (running, or one of the last that ended), for "Retry" and "Copy the address": the
@@ -604,10 +648,11 @@ fn work(tr: &Tracker, req: &Request, key: u64, (segments, _, parallel, categorie
             return Ok(false);
         }
     }
-    let Some(_turn) = dl::queue::wait_turn(parallel, &tr.cancel, |place| {
+    let waiting = |place: usize| {
         let text = if dl::queue::is_open() { format!("{} ({place})", t!("Waiting for the downloads before it")) } else { t!("Waiting for the scheduled time").to_string() };
         (tr.on_progress)(0, 0, Some(text))
-    }) else {
+    };
+    let Some(turn) = dl::queue::wait_turn(parallel, &tr.cancel, waiting) else {
         return Ok(false);
     };
     // a browser download whose sign-in was not kept over a restart: the server would refuse it, or send a login page
@@ -617,7 +662,6 @@ fn work(tr: &Tracker, req: &Request, key: u64, (segments, _, parallel, categorie
     }
     (tr.on_progress)(0, 0, Some(t!("Connecting").to_string()));
     let link = Link { tr, label: Mutex::new(String::new()), asked_cancel: AtomicBool::new(false), key, no_resume: LIVE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|l| l.key == key).map(|l| l.no_resume.clone()).unwrap_or_default(), keep: Mutex::new(None) };
-    let ctl = dl::Control { cancel: tr.cancel.clone(), paused: tr.paused.clone(), limit: limit.clone() };
     let mut opts = dl::Options { segments, max_segments: 32, sha256: req.sha256.clone(), headers: req.headers.clone(), categories: categories.clone(), subfolder: req.subfolder.clone(), ..dl::Options::default() };
     if let Some(ua) = agent {
         opts.user_agent = ua;
@@ -646,14 +690,23 @@ fn work(tr: &Tracker, req: &Request, key: u64, (segments, _, parallel, categorie
             }
         }
     }
-    // (the VPN dropped while it ran, with the kill switch on: it waits, then carries on from the part already downloaded)
-    let mut result = loop_sign_in(tr, req, &mut opts, &ctl, &link);
-    while through_vpn && matches!(result, Err(dl::Error::Refused(_))) {
-        if !wait_for_vpn(tr, &host) {
-            return Ok(false);
+    let resumed = || {
+        // (the engine's line is sent again: the card shows the waiting one by now)
+        link.label.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        (tr.on_progress)(0, 0, Some(t!("Connecting").to_string()));
+    };
+    let result = dl::queue::run_pausable(turn, parallel, &tr.paused, &tr.cancel, waiting, resumed, |paused| {
+        let ctl = dl::Control { cancel: tr.cancel.clone(), paused, limit: limit.clone() };
+        // (the VPN dropped while it ran, with the kill switch on: it waits, then carries on from the part already downloaded)
+        let mut result = loop_sign_in(tr, req, &mut opts, &ctl, &link);
+        while through_vpn && matches!(result, Err(dl::Error::Refused(_))) {
+            if !wait_for_vpn(tr, &host) {
+                return Err(dl::Error::Cancelled);
+            }
+            result = loop_sign_in(tr, req, &mut opts, &ctl, &link);
         }
-        result = loop_sign_in(tr, req, &mut opts, &ctl, &link);
-    }
+        result
+    });
     match result {
         Ok(dl::Outcome::Saved(p)) => {
             arrived.lock().unwrap_or_else(|e| e.into_inner()).push(p);

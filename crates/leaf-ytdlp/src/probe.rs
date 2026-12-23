@@ -1,10 +1,12 @@
 //! Asking yt-dlp what an address holds: `--simulate --dump-single-json`, 20 seconds at most.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::args::{PROXY_FILE, ProxyFile, redact, write_proxy_file};
 use crate::{Error, command, run_limited};
 
 const LIMIT: Duration = Duration::from_secs(20);
@@ -90,8 +92,12 @@ pub(crate) fn classify(stderr: &str) -> Error {
     }
 }
 
-fn ask(exe: &Path, url: &str, extra: &[&str], no_generic: bool, cookies_from: Option<&str>) -> Result<Value, Error> {
+fn ask(exe: &Path, url: &str, extra: &[&str], no_generic: bool, cookies_from: Option<&str>, proxy: Option<&Proxy>) -> Result<Value, Error> {
     let mut c = command(exe);
+    if let Some(p) = proxy {
+        // (the config file and, as a second layer, the environment: see `args::proxy_env`)
+        c.arg("--config-locations").arg(p.dir.join(PROXY_FILE)).envs(crate::proxy_env(p.address));
+    }
     c.arg("--ignore-config").args(["--simulate", "--dump-single-json", "--no-warnings", "--flat-playlist"]).args(extra);
     if let Some(b) = cookies_from.filter(|b| crate::browser_ok(b)) {
         c.args(["--cookies-from-browser", b]);
@@ -105,8 +111,11 @@ fn ask(exe: &Path, url: &str, extra: &[&str], no_generic: bool, cookies_from: Op
     match code {
         None => Err(Error::TimedOut),
         Some(0) => serde_json::from_str(&out).map_err(|e| Error::Failed(e.to_string())),
-        Some(_) if no_generic && err.contains("no such option") => ask(exe, url, extra, false, cookies_from),
-        Some(_) => Err(classify(&err)),
+        Some(_) if no_generic && err.contains("no such option") => ask(exe, url, extra, false, cookies_from, proxy),
+        Some(_) => Err(classify(&match proxy {
+            Some(p) => redact(&err, p.address),
+            None => err,
+        })),
     }
 }
 
@@ -140,12 +149,36 @@ fn playlist_of(v: &Value) -> Option<Playlist> {
     Some(Playlist { title: text(v, "title"), count, titles })
 }
 
+/// The proxy of one probe and the folder of its config file (removed with it).
+struct Proxy<'a> {
+    address: &'a str,
+    dir: PathBuf,
+    _file: ProxyFile,
+}
+
+impl Drop for Proxy<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.dir.join(PROXY_FILE));
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+fn through(address: &str) -> std::io::Result<Proxy<'_>> {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!("leaf-probe-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&dir)?;
+    let _file = write_proxy_file(&dir, address)?;
+    Ok(Proxy { address, dir, _file })
+}
+
 /// What the address holds. `Err(Unsupported)`: yt-dlp does not handle it (go on as a plain download). `Err(Drm)`: refused.
-pub fn probe(exe: &Path, url: &str, cookies_from: Option<&str>) -> Result<Probe, Error> {
+/// `proxy`: everything the question sends goes through it (leaf's VPN), or nothing is asked.
+pub fn probe(exe: &Path, url: &str, cookies_from: Option<&str>, proxy: Option<&str>) -> Result<Probe, Error> {
     if is_drm_host(url) {
         return Err(Error::Drm);
     }
-    let v = ask(exe, url, &["--no-playlist"], true, cookies_from)?;
+    let proxy = proxy.map(through).transpose().map_err(|e| Error::Start(e.to_string()))?;
+    let v = ask(exe, url, &["--no-playlist"], true, cookies_from, proxy.as_ref())?;
     let mut p = Probe::default();
     match playlist_of(&v) {
         Some(list) => p.playlist = Some(list),
@@ -154,11 +187,36 @@ pub fn probe(exe: &Path, url: &str, cookies_from: Option<&str>) -> Result<Probe,
     // a video that is also in a list (`watch?v=..&list=..`): the list is looked at too, so "all N" can be offered
     let l = url.to_ascii_lowercase();
     if p.video.is_some() && (l.contains("list=") || l.contains("/playlist")) {
-        if let Ok(v) = ask(exe, url, &["--yes-playlist"], true, cookies_from)
+        if let Ok(v) = ask(exe, url, &["--yes-playlist"], true, cookies_from, proxy.as_ref())
             && let Some(list) = playlist_of(&v).filter(|l| l.count > 1)
         {
             p.playlist = Some(list);
         }
     }
     Ok(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    /// With yt-dlp installed: a probe given a proxy asks the proxy (a listener on 127.0.0.1), never the address itself.
+    #[test]
+    fn the_probe_goes_to_the_proxy() {
+        let Some(exe) = crate::find_exe("") else { return };
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (tx, seen) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut first = [0u8; 1];
+            l.accept().unwrap().0.read_exact(&mut first).unwrap();
+            let _ = tx.send(first[0]);
+        });
+        // (an address of a site yt-dlp has an extractor for, on a documentation host that never answers)
+        let r = super::probe(&exe, "peertube:192.0.2.1:9c9de5e8-0a1e-484a-b099-e80766180a6d", None, Some(&format!("socks5h://u:pw-4411@127.0.0.1:{port}")));
+        assert!(r.is_err());
+        assert!(!format!("{r:?}").contains("pw-4411"));
+        // (the first byte of a SOCKS5 greeting)
+        assert_eq!(seen.recv_timeout(std::time::Duration::from_secs(1)), Ok(5));
+    }
 }

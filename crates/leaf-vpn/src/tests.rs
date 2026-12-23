@@ -10,6 +10,10 @@ fn kill_switch_refuses_a_direct_connection_while_the_tunnel_is_down() {
     assert_eq!(route_with("example.com", true, true, false), Route::Tunnel);
     assert_eq!(route_with("192.168.1.5", false, true, false), Route::Direct);
     assert_eq!(route_with("nas.local", true, true, false), Route::Direct);
+    // on with a tunnel that died (not noticed yet) waits like connecting; off and failed do not
+    let on = State::On { country: String::new(), city: String::new(), server: String::new(), exit_ip: None, unverified: None };
+    assert!(on_its_way(&on) && on_its_way(&State::Connecting { place: String::new() }));
+    assert!(!on_its_way(&State::Off) && !on_its_way(&State::Failed(String::new())));
     // connecting: held even without the kill switch (the user asked for the VPN)
     assert_eq!(route_with("example.com", false, false, true), Route::Blocked);
 

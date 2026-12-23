@@ -19,7 +19,7 @@ mod engine;
 pub mod gateway;
 pub mod source;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -101,7 +101,7 @@ pub fn route() -> Route {
 fn tunnel_now() -> Tunnel {
     if leaf_vpn::tunnel().is_some() {
         Tunnel::Up
-    } else if matches!(leaf_vpn::state(), leaf_vpn::State::Connecting { .. }) {
+    } else if leaf_vpn::connecting() {
         Tunnel::Connecting
     } else {
         Tunnel::Down
@@ -121,6 +121,13 @@ pub struct Spec {
     /// The files to download, by their place in the torrent, when that was chosen before (a download carried on); else
     /// [`Host::choose`] is asked.
     pub only: Option<Vec<usize>>,
+    /// Where an earlier run of this job put its result ([`Host::placed`]): it goes on there.
+    pub at: Option<PathBuf>,
+    /// The job has never written anything: what is already at the result's name is somebody else's and is left alone. `false`
+    /// with no `at`: a job saved without its place, which goes on at the torrent's own name.
+    pub fresh: bool,
+    /// Where this torrent (the same info hash) was put before: added again, it goes on there.
+    pub known: Vec<PathBuf>,
 }
 
 /// The job's switches, read while it runs.
@@ -164,6 +171,8 @@ pub trait Host: Sync {
     fn choose(&self, _name: &str, files: &[(String, u64)]) -> Option<Vec<usize>> {
         Some((0..files.len()).collect())
     }
+    /// The file or folder the result goes to, told before anything is written there.
+    fn placed(&self, _result: &Path) {}
 }
 
 #[derive(Debug)]

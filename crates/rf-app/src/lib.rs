@@ -324,6 +324,8 @@ fn open_placed(
         leaf_sys::handover::trace("open window: failed");
         return false;
     }
+    // (a process started for the quick search takes up its downloads with its first window)
+    downloads::restore_all(cx);
     background::stays();
     settings::show_problems(cx);
     news_popup::offer(cx);
@@ -916,18 +918,8 @@ pub fn run_with(ext: ext::Extensions) {
             }
             fast_start::remember(cx);
             // downloads that were not finished last time: back in the Status Center, resuming from their part files
-            // (a module that is off starts nothing: no download is taken up, no timer runs, no Usenet job is looked at)
-            if modules::enabled(cx, modules::Module::Downloads) {
-                downloads::restore(cx);
-            }
-            download_schedule::start(cx);
-            downloads::init_ui(cx);
-            if modules::enabled(cx, modules::Module::Usenet) {
-                usenet::init(cx);
-            }
-            if modules::enabled(cx, modules::Module::Torrent) {
-                torrent::init(cx);
-            }
+            // (also without a window: opening one does it too, and so does whatever starts a job first)
+            downloads::restore_all(cx);
             // a copy or move cut off last time: ask to carry it on
             status_center::offer_resume(cx);
         }

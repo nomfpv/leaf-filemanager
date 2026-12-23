@@ -123,7 +123,8 @@ pub fn route(cx: &mut App, req: Request, after: After, batch: bool) {
         return notice(cx, t!("This service is protected"), drm_text().to_string());
     }
     let Some(exe) = exe(cx.global::<Settings>()) else { return crate::downloads::start_with(cx, req, after) };
-    let result: Arc<Mutex<Option<Result<yt::Probe, yt::Error>>>> = Arc::default();
+    let through_vpn = req.vpn.unwrap_or(cx.global::<Settings>().vpn_downloads);
+    let result: Arc<Mutex<Option<Asked>>> = Arc::default();
     let id_cell = Rc::new(Cell::new(0u64));
     let host = req.url.split_once("://").map_or("", |(_, r)| r).split(['/', '?', '#']).next().unwrap_or("").to_string();
     let (work_result, url) = (result.clone(), req.url.clone());
@@ -133,6 +134,13 @@ pub fn route(cx: &mut App, req: Request, after: After, batch: bool) {
         Box::new(move |_, cx| {
             crate::status_center::remove(cx, id_cell.get());
             let outcome = result.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let outcome = match outcome {
+                Some(Asked::NoVpn) => return notice(cx, t!("Video page"), no_vpn_text().to_string()),
+                // (the tunnel is up but other programs may not use it: yt-dlp is not asked, leaf's own download goes through it)
+                Some(Asked::NoProxy) => None,
+                Some(Asked::Answer(r)) => Some(r),
+                None => None,
+            };
             match outcome {
                 Some(Ok(probe)) if batch => start_media(cx, MediaRequest::defaults(cx, req, &probe), after),
                 Some(Ok(probe)) => show_dialog(cx, req, probe, after, None),
@@ -151,7 +159,7 @@ pub fn route(cx: &mut App, req: Request, after: After, batch: bool) {
         format!("{} {host}", t!("Checking")),
         move |tr| {
             (tr.on_progress)(0, 0, Some(t!("Asking yt-dlp what is on this page").to_string()));
-            *work_result.lock().unwrap_or_else(|e| e.into_inner()) = probe_limited(&tr, &exe, &url, None);
+            *work_result.lock().unwrap_or_else(|e| e.into_inner()) = probe_limited(&tr, &exe, &url, None, through_vpn);
             Ok(true)
         },
         Some(on_done),
@@ -296,14 +304,20 @@ pub fn from_browser(url: String, cookies_from: Option<String>, cx: &mut App) {
     if yt::is_drm_host(&req.url) {
         return notice(cx, t!("This service is protected"), drm_text().to_string());
     }
-    let result: Arc<Mutex<Option<Result<yt::Probe, yt::Error>>>> = Arc::default();
+    let through_vpn = cx.global::<Settings>().vpn_downloads;
+    let result: Arc<Mutex<Option<Asked>>> = Arc::default();
     let id_cell = Rc::new(Cell::new(0u64));
     let (work_result, url, cookies_probe) = (result.clone(), req.url.clone(), cookies_from.clone());
     let on_done: crate::status_center::OnDone = {
         let id_cell = id_cell.clone();
         Box::new(move |_, cx| {
             crate::status_center::remove(cx, id_cell.get());
-            match result.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let outcome = match result.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                Some(Asked::NoVpn | Asked::NoProxy) => return notice(cx, t!("Video page"), no_vpn_text().to_string()),
+                Some(Asked::Answer(r)) => Some(r),
+                None => None,
+            };
+            match outcome {
                 Some(Ok(probe)) => show_dialog(cx, req, probe, after, cookies_from),
                 Some(Err(yt::Error::Drm)) => notice(cx, t!("This service is protected"), drm_text().to_string()),
                 Some(Err(yt::Error::Unsupported)) | None => notice(cx, t!("Video page"), t!("yt-dlp does not know this page, so there is no video for leaf to download.").to_string()),
@@ -317,7 +331,7 @@ pub fn from_browser(url: String, cookies_from: Option<String>, cx: &mut App) {
         t!("Checking the video page").to_string(),
         move |tr| {
             (tr.on_progress)(0, 0, Some(t!("Asking yt-dlp what is on this page").to_string()));
-            *work_result.lock().unwrap_or_else(|e| e.into_inner()) = probe_limited(&tr, &exe, &url, cookies_probe.as_deref());
+            *work_result.lock().unwrap_or_else(|e| e.into_inner()) = probe_limited(&tr, &exe, &url, cookies_probe.as_deref(), through_vpn);
             Ok(true)
         },
         Some(on_done),
@@ -375,6 +389,7 @@ struct Plan {
 }
 
 pub fn start_media(cx: &mut App, m: MediaRequest, after: After) {
+    crate::downloads::restore_all(cx);
     let s = cx.global::<Settings>();
     let Some(exe) = exe(s) else {
         return notice(cx, t!("Video page"), format!("{} {}", t!("yt-dlp is not installed. To install it:"), yt::install_hint()));
@@ -399,6 +414,7 @@ pub fn start_media(cx: &mut App, m: MediaRequest, after: After) {
         Box::new(move |ok, cx| {
             let id = id_cell.get();
             let v = std::mem::take(&mut *arrived.lock().unwrap_or_else(|e| e.into_inner()));
+            crate::downloads::remember_ended(&m.req, ok);
             if ok {
                 if let Some(p) = v.first() {
                     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -455,46 +471,83 @@ fn vpn_proxy() -> Option<String> {
     })
 }
 
+/// The work folders of the jobs that run now: two jobs never share one.
+static WORKING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+struct Working(PathBuf);
+
+impl Working {
+    fn take(dir: &Path) -> Option<Working> {
+        let mut held = WORKING.lock().unwrap_or_else(|e| e.into_inner());
+        (!held.iter().any(|d| d == dir)).then(|| {
+            held.push(dir.to_path_buf());
+            Working(dir.to_path_buf())
+        })
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        WORKING.lock().unwrap_or_else(|e| e.into_inner()).retain(|d| *d != self.0);
+    }
+}
+
+fn live_work_dirs() -> Vec<PathBuf> {
+    WORKING.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 fn work(tr: &Tracker, m: &MediaRequest, plan: Plan, arrived: &Mutex<Vec<PathBuf>>, failed: &AtomicBool) -> anyhow::Result<bool> {
     let fail = |text: String| -> anyhow::Result<bool> {
         failed.store(true, Ordering::Relaxed);
         Err(anyhow::anyhow!(text))
     };
-    let Some(_turn) = leaf_download::queue::wait_turn(plan.parallel, &tr.cancel, |place| {
+    let choices = format!("{:?}|{}|{}", m.kind, m.subtitles, m.playlist);
+    let work_dir = yt::work_dir(&m.req.dest, &yt::key_for(&m.req.url, &choices));
+    let Some(_working) = Working::take(&work_dir) else {
+        return fail(t!("The same video with the same choices is already being downloaded.").to_string());
+    };
+    // (outside the download schedule's times it is paused like the other downloads)
+    let _gated = crate::download_schedule::follow(&tr.paused);
+    let waiting = |place: usize| {
         let text = if leaf_download::queue::is_open() { format!("{} ({place})", t!("Waiting for the downloads before it")) } else { t!("Waiting for the scheduled time").to_string() };
         (tr.on_progress)(0, 0, Some(text))
-    }) else {
+    };
+    let Some(turn) = leaf_download::queue::wait_turn(plan.parallel, &tr.cancel, waiting) else {
         return Ok(false);
     };
     // (through the VPN or not at all: yt-dlp is another program, so the VPN's proxy is the only way to send it through)
     let proxy = if plan.through_vpn {
-        match vpn_proxy() {
-            Some(p) => Some(p),
-            None => return fail(t!("This download is set to go through leaf's VPN, but the VPN is not connected or \"Let other programs use the VPN\" is off, so yt-dlp could not be sent through it. Nothing was downloaded.").to_string()),
+        match wait_vpn_proxy(tr) {
+            Some(Some(p)) => Some(p),
+            Some(None) => return fail(no_vpn_text().to_string()),
+            None => return Ok(false),
         }
     } else {
         None
     };
-    let choices = format!("{:?}|{}|{}", m.kind, m.subtitles, m.playlist);
-    let work_dir = yt::work_dir(&m.req.dest, &yt::key_for(&m.req.url, &choices));
     if let Err(e) = std::fs::create_dir_all(&work_dir) {
         return fail(format!("{}\n{e}", t!("The file could not be written in this folder")));
     }
     let job = yt::Job { url: m.req.url.clone(), work_dir: work_dir.clone(), kind: m.kind, subtitles: m.subtitles, playlist: m.playlist, ffmpeg: plan.ffmpeg, cookies_from: m.cookies_from.clone(), limit: plan.limit, proxy };
     // (a proxy file left by a job that was killed is removed; this job's own is written readable by the user only and goes when the job
     // ends, however it ends. Without the file the job does not start: it would go out directly)
-    yt::remove_stale_proxy_files(&m.req.dest);
+    yt::remove_stale_proxy_files(&m.req.dest, &live_work_dirs());
     let _proxy_file = match yt::write_proxy_config(&job) {
         Ok(f) => f,
         Err(e) => return fail(format!("{}
 {e}", t!("The VPN's proxy could not be handed to yt-dlp, so nothing was downloaded."))),
     };
+    let had = match m.playlist.then(|| yt::list_begin(&work_dir)).transpose() {
+        Ok(n) => n.unwrap_or(0),
+        Err(e) => return fail(format!("{}\n{e}", t!("The file could not be written in this folder"))),
+    };
     let args = yt::args(&job);
     // (the VPN proxy's password goes in the process's environment, not on its command line)
-    let ctl = yt::RunCtl { cancel: tr.cancel.clone(), paused: tr.paused.clone(), env: job.proxy.as_deref().map(yt::proxy_env).unwrap_or_default() };
+    let env = job.proxy.as_deref().map(yt::proxy_env).unwrap_or_default();
     (tr.on_progress)(0, 0, Some(t!("Connecting").to_string()));
     let name = if m.title.is_empty() { String::new() } else { m.title.clone() };
-    let end = yt::run(&plan.exe, &args, &ctl, &mut |ev| match ev {
+    let resumed = || (tr.on_progress)(0, 0, Some(t!("Connecting").to_string()));
+    let mut on = |ev| match ev {
         yt::Event::Progress(p, stream) => {
             let total = p.total.unwrap_or(0);
             tr.bytes.set(p.done.unwrap_or(0), total);
@@ -506,52 +559,90 @@ fn work(tr: &Tracker, m: &MediaRequest, plan: Plan, arrived: &Mutex<Vec<PathBuf>
         yt::Event::Paused => (tr.on_progress)(0, 0, Some(t!("Paused").to_string())),
         yt::Event::Resumed => (tr.on_progress)(0, 0, Some(t!("Connecting").to_string())),
         yt::Event::Item { .. } => {}
+    };
+    let end = leaf_download::queue::run_pausable(turn, plan.parallel, &tr.paused, &tr.cancel, waiting, resumed, |paused| {
+        let ctl = yt::RunCtl { cancel: tr.cancel.clone(), paused, env };
+        yt::run(&plan.exe, &args, &ctl, &mut on)
     });
     let end = match end {
         Ok(e) => e,
         Err(e) => return fail(format!("{}\n{e}", t!("yt-dlp could not be started."))),
     };
-    if end.cancelled || tr.cancel.load(Ordering::Relaxed) {
+    let cancelled = end.cancelled || tr.cancel.load(Ordering::Relaxed);
+    // (the finished videos of a list are the user's, also when the rest is cancelled; a single one goes with the cancel)
+    if cancelled && !m.playlist {
         yt::remove_work_dir(&work_dir);
         return Ok(false);
     }
-    if end.items.is_empty() {
-        log::warn!("videodl: {} -> code {:?}, {} error lines", m.req.url, end.code, end.errors.len());
+    // (through the VPN ffmpeg has no network and live streams are left out: said plainly, not as yt-dlp's error)
+    let direct_needed = job.proxy.is_some() && (end.live || end.errors.iter().any(|e| e.contains("ffmpeg exited")) || (end.errors.is_empty() && end.code == Some(0) && had == 0));
+    let list_failed = m.playlist && !cancelled && end.code != Some(0);
+    let why = || {
+        if direct_needed {
+            return t!("This is a live stream or a format only ffmpeg can fetch, and that cannot be sent through leaf's VPN. Nothing was downloaded.").to_string();
+        }
         // (yt-dlp may repeat the proxy address with its login in an error line)
         let errors: Vec<String> = match job.proxy.as_deref() {
             Some(p) => end.errors.iter().map(|e| yt::redact(e, p)).collect(),
             None => end.errors.clone(),
         };
-        return fail(fail_text(&errors));
+        fail_text(&errors)
+    };
+    if end.items.is_empty() && !cancelled {
+        // (a list whose videos were all handed over by an earlier run has nothing left to do)
+        if had > 0 && end.code == Some(0) {
+            yt::remove_work_dir(&work_dir);
+            return Ok(true);
+        }
+        log::warn!("videodl: {} -> code {:?}, {} error lines", m.req.url, end.code, end.errors.len());
+        if had == 0 {
+            return fail(why());
+        }
     }
-    // every finished video goes from the work folder to its place, named from its title
+    // every finished video goes from the work folder to its place, named from its title. After a cancel (of the job or of a
+    // name question) the rest of a list is placed without asking, beside what has its name.
     let mut saved: Vec<PathBuf> = Vec::new();
+    let mut ask = !cancelled;
+    let mut stopped = cancelled;
     for (title, file) in &end.items {
         let Some(file_name) = file.file_name() else { continue };
-        let file = work_dir.join(file_name);
-        if !file.is_file() {
+        let moved = work_dir.join(file_name);
+        if !moved.is_file() {
             continue;
         }
-        match place(tr, &m.req.dest, &plan.categories, &work_dir, &file, title) {
-            Placed::Saved(p) => saved.push(p),
-            Placed::Skipped => {}
-            Placed::Cancelled => {
+        let mut placed = place(tr, &m.req.dest, &plan.categories, &work_dir, &moved, title, ask);
+        if matches!(placed, Placed::Cancelled) {
+            if !m.playlist {
                 yt::remove_work_dir(&work_dir);
                 return Ok(false);
             }
+            (ask, stopped) = (false, true);
+            placed = place(tr, &m.req.dest, &plan.categories, &work_dir, &moved, title, ask);
+        }
+        match placed {
+            Placed::Saved(p) => saved.push(p),
+            Placed::Skipped | Placed::Cancelled => {}
             Placed::Failed(e) => return fail(format!("{}\n{e}", t!("The file could not be written in this folder"))),
         }
+        if let Some((_, id)) = end.ids.iter().find(|(f, _)| f == file) {
+            yt::list_done(&work_dir, id);
+        }
+    }
+    let done = had + saved.len();
+    let any = !saved.is_empty();
+    arrived.lock().unwrap_or_else(|e| e.into_inner()).extend(saved);
+    if list_failed && !stopped {
+        // (the work folder stays: Retry fetches what is missing, from the parts it has)
+        let count = if end.total >= done && end.total > 0 {
+            t!("{n} of {total} downloaded").replace("{n}", &done.to_string()).replace("{total}", &end.total.to_string())
+        } else {
+            t!("{n} videos downloaded, the others failed").replace("{n}", &done.to_string())
+        };
+        return fail(format!("{count}\n{}", why()));
     }
     // (what is left in the folder is leaf's own: stale parts of a skipped video)
     yt::remove_work_dir(&work_dir);
-    if saved.is_empty() {
-        return Ok(false);
-    }
-    arrived.lock().unwrap_or_else(|e| e.into_inner()).extend(saved);
-    if end.code.is_some_and(|c| c != 0) {
-        log::info!("videodl: some videos of the list failed ({} error lines)", end.errors.len());
-    }
-    Ok(true)
+    Ok(any && !stopped)
 }
 
 enum Placed {
@@ -572,8 +663,9 @@ fn free_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
 }
 
 /// Moves a finished file (and its subtitle files) out of the work folder: named from the title, into the category's folder when the
-/// settings sort, and, when that name is taken, after the conflict dialog's answer (never replacing without it).
-fn place(tr: &Tracker, dest: &Path, categories: &[(String, Vec<String>)], work_dir: &Path, file: &Path, title: &str) -> Placed {
+/// settings sort, and, when that name is taken, after the conflict dialog's answer (never replacing without it). `ask` off: a free
+/// name, without asking.
+fn place(tr: &Tracker, dest: &Path, categories: &[(String, Vec<String>)], work_dir: &Path, file: &Path, title: &str, ask: bool) -> Placed {
     let ext = file.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
     let dir = categories
         .iter()
@@ -601,7 +693,7 @@ fn place(tr: &Tracker, dest: &Path, categories: &[(String, Vec<String>)], work_d
             dst_time: meta.as_ref().and_then(|m| m.modified().ok()),
         };
         let mismatched = conflict.mismatched();
-        let answer = match tr.ask.as_ref() {
+        let answer = match tr.ask.as_ref().filter(|_| ask) {
             Some(ask) => match ask(std::slice::from_ref(&conflict)).and_then(|v| v.first().copied()) {
                 Some(Resolve::Replace) if !mismatched && !conflict.dst_dir && meta.as_ref().is_some_and(|m| m.is_file()) => Some(true),
                 Some(Resolve::Skip) => return Placed::Skipped,
@@ -720,8 +812,41 @@ pub fn settings_card(p: &crate::theme::Palette, s: &Settings) -> AnyElement {
     shell.into_any_element()
 }
 
+fn no_vpn_text() -> &'static str {
+    t!("This download is set to go through leaf's VPN, but the VPN is not connected or \"Let other programs use the VPN\" is off, so yt-dlp could not be sent through it. Nothing was downloaded.")
+}
+
+/// The VPN's proxy, waited for while the VPN is on its way. `None`: cancelled meanwhile; `Some(None)`: there is none.
+fn wait_vpn_proxy(tr: &Tracker) -> Option<Option<String>> {
+    if leaf_vpn::connecting() {
+        (tr.on_progress)(0, 0, Some(crate::vpn::held_text()));
+        while leaf_vpn::connecting() && !tr.cancel.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    (!tr.cancel.load(Ordering::Relaxed)).then(vpn_proxy)
+}
+
+/// What became of the question about a page.
+enum Asked {
+    Answer(Result<yt::Probe, yt::Error>),
+    /// It has to go through the VPN and there is no tunnel: nothing was asked.
+    NoVpn,
+    /// The tunnel is up, but "Let other programs use the VPN" is off: nothing was asked.
+    NoProxy,
+}
+
 /// At most two probes run at once (a batch of many addresses must not start as many yt-dlp processes).
-fn probe_limited(tr: &Tracker, exe: &Path, url: &str, cookies_from: Option<&str>) -> Option<Result<yt::Probe, yt::Error>> {
+fn probe_limited(tr: &Tracker, exe: &Path, url: &str, cookies_from: Option<&str>, through_vpn: bool) -> Option<Asked> {
+    let proxy = if through_vpn {
+        match wait_vpn_proxy(tr)? {
+            Some(p) => Some(p),
+            None if leaf_vpn::is_on() => return Some(Asked::NoProxy),
+            None => return Some(Asked::NoVpn),
+        }
+    } else {
+        None
+    };
     static RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     loop {
         let n = RUNNING.load(Ordering::SeqCst);
@@ -733,9 +858,9 @@ fn probe_limited(tr: &Tracker, exe: &Path, url: &str, cookies_from: Option<&str>
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    let r = yt::probe(exe, url, cookies_from);
+    let r = yt::probe(exe, url, cookies_from, proxy.as_deref());
     RUNNING.fetch_sub(1, Ordering::SeqCst);
-    Some(r)
+    Some(Asked::Answer(r))
 }
 
 /// Check scripts (`demo video`): the "Download video or audio" question for a made-up page, as if yt-dlp had answered. Nothing is

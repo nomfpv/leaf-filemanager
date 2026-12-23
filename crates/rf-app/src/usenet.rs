@@ -151,7 +151,7 @@ impl leaf_nzb::dial::Net for VpnNet {
     fn tunnel(&self) -> leaf_nzb::dial::Tunnel {
         if leaf_vpn::tunnel().is_some() {
             leaf_nzb::dial::Tunnel::Up
-        } else if matches!(leaf_vpn::state(), leaf_vpn::State::Connecting { .. }) {
+        } else if leaf_vpn::connecting() {
             leaf_nzb::dial::Tunnel::Connecting
         } else {
             leaf_nzb::dial::Tunnel::Down
@@ -264,31 +264,20 @@ fn store() -> std::sync::MutexGuard<'static, Store> {
 }
 
 fn persist() {
-    let snapshot = {
-        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-        let mut st = store();
-        for s in &mut st.active {
-            if let Some(l) = live.iter().find(|l| l.key == s.key) {
-                s.paused = l.paused.load(Ordering::Relaxed) && !l.by_schedule && !crate::status_center::held_by_all(&l.paused);
-                s.priority = l.priority;
-            }
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut st = store();
+    for s in &mut st.active {
+        if let Some(l) = live.iter().find(|l| l.key == s.key) {
+            s.paused = l.paused.load(Ordering::Relaxed) && !l.by_schedule && !crate::status_center::held_by_all(&l.paused);
+            s.priority = l.priority;
         }
-        let mut snapshot = st.clone();
-        snapshot.active.retain(|a| !a.transient);
-        snapshot
-    };
-    if let Some(path) = store_path() {
-        std::thread::spawn(move || {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if let Ok(b) = serde_json::to_vec_pretty(&snapshot) {
-                let tmp = path.with_extension("json.tmp");
-                if std::fs::write(&tmp, b).is_ok() {
-                    let _ = std::fs::rename(&tmp, &path);
-                }
-            }
-        });
+    }
+    let mut snapshot = st.clone();
+    snapshot.active.retain(|a| !a.transient);
+    if let Some(path) = store_path()
+        && let Ok(b) = serde_json::to_vec_pretty(&snapshot)
+    {
+        leaf_download::store::save_soon(path, b);
     }
 }
 
@@ -417,6 +406,7 @@ fn drop_passwords(gone: &[PastJob]) {
 
 /// [`start`] for an NZB whose file name is `name` (the watch folder renames what it takes).
 fn start_named(path: PathBuf, name: String, dest: PathBuf, sort: bool, cx: &mut App) {
+    crate::downloads::restore_all(cx);
     let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
     // (leaf keeps its own copy: the job survives a restart even when the NZB was a temporary download. The copy's name
     // has no `{{password}}`: that goes to the keyring, never into usenet.json)
@@ -443,13 +433,16 @@ fn start_named(path: PathBuf, name: String, dest: PathBuf, sort: bool, cx: &mut 
     run_job(job, cx);
 }
 
+/// New jobs count on from the keys the saved queue and history use.
+pub fn seed_keys() {
+    let st = store();
+    let next = st.active.iter().map(|a| a.key).chain(st.history.iter().map(|h| h.key)).max().map_or(1, |k| k + 1);
+    NEXT_KEY.fetch_max(next, Ordering::Relaxed);
+}
+
 /// The jobs that were not finished when leaf was closed, started again (each resumes from its folder).
-pub fn restore(cx: &mut App) {
-    let saved = std::mem::take(&mut store().active);
-    for s in &saved {
-        NEXT_KEY.fetch_max(s.key + 1, Ordering::Relaxed);
-    }
-    store().active = saved.clone();
+fn restore(cx: &mut App) {
+    let saved = store().active.clone();
     for s in saved.into_iter().filter(|s| s.nzb.exists()) {
         run_job(s, cx);
     }
@@ -466,8 +459,10 @@ fn run_job(job: SavedJob, cx: &mut App) {
     let title = format!("{} {}", t!("Usenet:"), job.title);
     let done_folder: Arc<Mutex<Option<PathBuf>>> = Arc::default();
     let failed = Arc::new(AtomicBool::new(false));
+    // (the destination was taken and the user skipped: the result stayed in the job's own folder)
+    let skipped = Arc::new(AtomicBool::new(false));
     let id_cell = std::rc::Rc::new(std::cell::Cell::new(0u64));
-    let (work_job, got, fail_flag) = (job.clone(), done_folder.clone(), failed.clone());
+    let (work_job, got, fail_flag, skip_flag) = (job.clone(), done_folder.clone(), failed.clone(), skipped.clone());
     let on_done: crate::status_center::OnDone = {
         let id_cell = id_cell.clone();
         let job = job.clone();
@@ -498,7 +493,11 @@ fn run_job(job: SavedJob, cx: &mut App) {
                     }
                 }
                 crate::download_schedule::note_finished();
-                crate::status_center::set_result(cx, id, Some(format!("{} {}", t!("Downloaded"), job.title)), None);
+                let title = match &folder {
+                    Some(f) if skipped.load(Ordering::Relaxed) => format!("{} {}", t!("Not moved, the files are in"), f.display()),
+                    _ => format!("{} {}", t!("Downloaded"), job.title),
+                };
+                crate::status_center::set_result(cx, id, Some(title), None);
                 if let Some(f) = &folder {
                     crate::status_center::set_extras(cx, id, None, Some(f.clone()), None);
                     crate::workspace::select_in_open_folder(f, cx);
@@ -518,7 +517,7 @@ fn run_job(job: SavedJob, cx: &mut App) {
         })
     };
     let saved_folder = got.clone();
-    let id = crate::status_center::start_with_id(cx, title, move |tr| work(&tr, &work_job, &s, &limit, &got, &fail_flag), Some(on_done));
+    let id = crate::status_center::start_with_id(cx, title, move |tr| work(&tr, &work_job, &s, &limit, &got, (&fail_flag, &skip_flag)), Some(on_done));
     id_cell.set(id);
     crate::status_center::set_pausable(cx, id);
     // (the download page lists it, and the history of transfers keeps it; the NZB file is what "Retry" starts again from)
@@ -727,20 +726,18 @@ fn incomplete_dir(s: &Settings) -> PathBuf {
     if custom.is_empty() { crate::downloads::default_folder(s).join("incomplete") } else { PathBuf::from(custom) }
 }
 
-fn work(tr: &Tracker, job: &SavedJob, s: &Settings, limit: &Arc<AtomicU64>, folder: &Arc<Mutex<Option<PathBuf>>>, failed: &AtomicBool) -> anyhow::Result<bool> {
+fn work(tr: &Tracker, job: &SavedJob, s: &Settings, limit: &Arc<AtomicU64>, folder: &Arc<Mutex<Option<PathBuf>>>, (failed, skipped): (&AtomicBool, &AtomicBool)) -> anyhow::Result<bool> {
     if let Some(l) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|l| l.key == job.key) {
         l.paused = tr.paused.clone();
     }
+    // (came back paused: it waits in the line, which passes it over, until it is resumed)
     if job.paused {
         tr.paused.store(true, Ordering::Relaxed);
-        (tr.on_progress)(0, 0, Some(t!("Paused").to_string()));
-        while tr.paused.load(Ordering::Relaxed) && !tr.cancel.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(150));
-        }
     }
-    let Some(_turn) = leaf_nzb::queue::wait_turn(job.key, &tr.cancel, &leaf_download::queue::is_open, |place| {
+    let Some(_turn) = leaf_nzb::queue::wait_turn(job.key, &tr.cancel, &tr.paused, &leaf_download::queue::is_open, |place| {
         let text = match place {
             Some(n) => format!("{} ({n})", t!("Waiting for the Usenet downloads before it")),
+            None if tr.paused.load(Ordering::Relaxed) && !leaf_nzb::queue::all_paused() && leaf_download::queue::is_open() => t!("Paused").to_string(),
             None if leaf_nzb::queue::all_paused() => t!("Paused (all Usenet downloads)").to_string(),
             None => t!("Waiting for the scheduled time").to_string(),
         };
@@ -787,7 +784,10 @@ fn work(tr: &Tracker, job: &SavedJob, s: &Settings, limit: &Arc<AtomicU64>, fold
         Ok(done) => {
             match done.folder {
                 Some(f) => *folder.lock().unwrap_or_else(|e| e.into_inner()) = Some(f),
-                None => (tr.on_progress)(0, 0, Some(format!("{} {}", t!("Kept in"), job_dir.display()))),
+                None => {
+                    skipped.store(true, Ordering::Relaxed);
+                    *folder.lock().unwrap_or_else(|e| e.into_inner()) = Some(job_dir.clone());
+                }
             }
             Ok(true)
         }
@@ -944,8 +944,7 @@ fn take_from_watch_folder(dir: &Path) -> Vec<(PathBuf, String)> {
         if e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(3)) {
             continue;
         }
-        let taken = PathBuf::from(format!("{}.taken", p.display()));
-        if !taken.exists() && std::fs::rename(&p, &taken).is_ok() {
+        if let Some(taken) = leaf_nzb::post::take_aside(&p) {
             out.push((taken, p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
         }
     }
@@ -1064,7 +1063,10 @@ fn edit_server(index: Option<usize>, window: &mut Window, cx: &mut App) {
             settings::update(cx, move |s| {
                 if i < s.usenet_servers.len() {
                     let gone = s.usenet_servers.remove(i);
-                    let _ = leaf_remote::vault().forget(&secret_id(&gone));
+                    // (on its own thread: a keyring can wait for the user)
+                    std::thread::spawn(move || {
+                        let _ = leaf_remote::vault().forget(&secret_id(&gone));
+                    });
                 }
             });
             Ok(())
@@ -1089,20 +1091,41 @@ fn edit_server(index: Option<usize>, window: &mut Window, cx: &mut App) {
 }
 
 fn ask_server_password(srv: UsenetServer, window: &mut Window, cx: &mut App) {
+    // (the keyring is asked off the UI thread, here and when saving: it can wait for the user)
     let id = secret_id(&srv);
-    let has = leaf_remote::vault().get(&id).is_some();
+    let look = cx.background_spawn(async move { leaf_remote::vault().get(&id).is_some() });
+    let w = window.window_handle();
+    cx.spawn(async move |cx| {
+        let has = look.await;
+        let _ = w.update(cx, move |_, window, cx| show_server_password(srv, has, window, cx));
+    })
+    .detach();
+}
+
+fn show_server_password(srv: UsenetServer, has: bool, window: &mut Window, cx: &mut App) {
+    let id = secret_id(&srv);
     let line = if has { t!("Leave it empty to keep the saved password.") } else { t!("It is kept in the system's keyring, never in leaf's settings.") };
     prompt::show_secret(
         format!("{} {}", t!("Password for"), srv.host),
         Some(format!("{}\n{}", srv.user, line)),
         t!("Password").to_string(),
         vec![
-            Button::new(t!("Save"), Kind::Primary, move |pw, _, _| {
+            Button::new(t!("Save"), Kind::Primary, move |pw, window, cx| {
                 let pw = pw.unwrap_or_default();
                 if pw.is_empty() {
                     return if has { Ok(()) } else { Err(t!("Enter the password").to_string()) };
                 }
-                leaf_remote::vault().keep(&id, &leaf_remote::Secret::new(pw)).map_err(|e| format!("{}\n{}", t!("The keyring did not take the password"), crate::i18n::td(&e)))
+                let (id, secret) = (id.clone(), leaf_remote::Secret::new(pw));
+                let keep = cx.background_spawn(async move { leaf_remote::vault().keep(&id, &secret) });
+                let w = window.window_handle();
+                cx.spawn(async move |cx| {
+                    if let Err(e) = keep.await {
+                        let text = format!("{}\n{}", t!("The keyring did not take the password"), crate::i18n::td(&e));
+                        let _ = w.update(cx, move |_, window, cx| prompt::notice(t!("Usenet server"), text, window, cx));
+                    }
+                })
+                .detach();
+                Ok(())
             }),
             Button::cancel(),
         ],
