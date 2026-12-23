@@ -369,7 +369,39 @@ impl FolderView {
             if self.dual {
                 let c = chosen.clone();
                 items.push(Item::action(t!("Copy to other pane"), icon(L::CopyPlus), act(&me, move |_, _, cx| cx.emit(FolderEvent::DownloadToOtherPane(c.clone(), false)))).hint("Shift+F5"));
+                if self.remote_items_writable() && !chosen.iter().any(|(v, _)| leaf_remote::moves::whole_share(v)) {
+                    items.push(Item::action(t!("Move to other pane"), icon(L::MoveRight), act(&me, |v, _, cx| v.to_other_pane(Transfer::Move, cx))).hint("Shift+F6"));
+                }
             }
+            // one folder: beside this one, in a tab or the other pane, and kept in the sidebar
+            if let [(folder, true)] = chosen.as_slice() {
+                let to = Location::Remote(folder.clone());
+                let t2 = to.clone();
+                items.push(Item::action(t!("Open in new tab"), icon(L::SquarePlus), act(&me, move |_, _, cx| cx.emit(FolderEvent::OpenInNewTab(to.clone())))));
+                if self.dual {
+                    items.push(Item::action(t!("Open in other pane"), icon(L::PanelRight), act(&me, move |_, _, cx| cx.emit(FolderEvent::OpenInOtherPane(t2.clone())))));
+                }
+                let at = folder.clone();
+                items.push(Item::action(t!("Bookmark"), icon(L::Bookmark), act(&me, move |_, window, cx| {
+                    if crate::hosts_ui::toggle_bookmark(&at, cx).is_none() {
+                        crate::prompt::notice(t!("Bookmark this folder"), t!("This works in a folder on a saved host (Settings > Hosts).").to_string(), window, cx);
+                    }
+                })));
+            }
+            if self.remote_items_writable() && !chosen.iter().any(|(v, _)| leaf_remote::moves::whole_share(v)) {
+                items.push(Item::action(t!("Duplicate"), icon(L::Files), act(&me, |v, _, cx| v.duplicate_selected(cx))).hint("Ctrl+D"));
+            }
+            if chosen.len() == 1 && self.remote_look_target().is_some() {
+                items.push(Item::action(t!("Quick look"), icon(L::Eye), act(&me, |v, _, _| {
+                    if let Some((at, size)) = v.remote_look_target() {
+                        crate::remote::look(at, size);
+                    }
+                })).hint("Space"));
+            }
+        }
+        // a terminal on an SSH server, in the folder shown
+        if background && matches!(self.location(), Location::Remote(v) if v.scheme() == "sftp") {
+            items.push(Item::action(t!("Open in terminal"), icon(L::SquareTerminal), |window, cx| window.dispatch_action(Box::new(crate::actions::OpenTerminal), cx)));
         }
         if self.remote_items_writable() {
             // (a search there has no folder of its own: nothing is pasted or made in it)
@@ -698,6 +730,10 @@ impl FolderView {
     /// F2 from the menu: bulk rename for several items, inline for one.
     pub(crate) fn rename_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths = self.selection_paths();
+        if self.on_server() && self.selected.len() > 1 {
+            crate::prompt::notice(t!("Rename"), t!("Items on a server are renamed one at a time.").to_string(), window, cx);
+            return;
+        }
         if paths.len() > 1 {
             // where the menu has no "Bulk rename", the key and the button say why
             if self.is_search() {

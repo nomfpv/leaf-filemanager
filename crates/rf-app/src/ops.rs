@@ -587,6 +587,13 @@ impl FolderView {
         if self.shell_read_only(cx) {
             return;
         }
+        if self.on_server() {
+            if self.remote_items_writable() {
+                let (items, view) = (self.selection_remote(), cx.entity().downgrade());
+                crate::remote::duplicate(cx, items, view);
+            }
+            return;
+        }
         let paths = self.selection_paths();
         let single = paths.len() == 1;
         // beside each original: in search results, a tag or a library the selected items lie in many folders, and the folder
@@ -742,10 +749,18 @@ impl FolderView {
             return;
         }
         if let Some(dir) = self.remote_writable_dir() {
-            let view = cx.entity().downgrade();
-            if let Some(w) = cx.active_window().or_else(|| crate::workspace::main_windows(cx).first().copied()) {
-                let _ = w.update(cx, |_, window, cx| crate::remote::new_item(dir, folder, view, window, cx));
-            }
+            // made at once under a free name, then named in the list, as locally
+            let work = cx.background_spawn(async move { crate::remote::make_new(&dir, folder) });
+            cx.spawn(async move |this, cx| match work.await {
+                Ok(name) => {
+                    let _ = this.update(cx, |v, cx| v.expect_new_item(Some(name), cx));
+                }
+                Err(e) => {
+                    let title = if folder { t!("New folder") } else { t!("New text document") };
+                    let _ = cx.update(|cx| crate::status_center::start(cx, title.to_string(), move |_| Err(anyhow::anyhow!(e))));
+                }
+            })
+            .detach();
             return;
         }
         let Some(dir) = self.current_dir() else { return };

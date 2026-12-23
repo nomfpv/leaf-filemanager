@@ -4031,11 +4031,13 @@ impl Workspace {
         let can_create = local || server_writable;
         // a tag's or a library's list: real paths from many folders, no folder of its own (no New, Paste, terminal or hidden-files here, as in
         // its right-click menu), but sort, view, filter and every item command work
-        let listed = matches!(tab.location(), Location::Tag(_) | Location::Library { .. });
+        let listed = matches!(tab.location(), Location::Tag(_) | Location::Library { .. } | Location::RemoteSearch { .. });
+        // a server that cannot be written to: the commands that would change it are not shown
+        let read_only_server = remote && !tab.remote_items_writable();
         let (sel, _, _) = tab.selection_summary();
         let has_sel = sel > 0;
         // a phone's folder is read-only here: changing commands are greyed out, not refused later
-        let writable_sel = has_sel && !matches!(tab.location(), Location::Shell { .. }) && (!remote || server_writable);
+        let writable_sel = has_sel && !matches!(tab.location(), Location::Shell { .. }) && (!remote || tab.remote_items_writable());
         let split = self.tabs.get(self.active).is_some_and(|t| t.right.is_some());
         // "To other pane" is off when the other pane takes nothing, or the items are inside an archive (the disk is only asked for
         // a name that looks like one)
@@ -4241,29 +4243,29 @@ impl Workspace {
                 })
             }))
             // Move (the mockups' name for cut): the items wait greyed until they are pasted where they go; Paste is under "More"
-            .children(on("cut").then(|| {
+            .children((on("cut") && !read_only_server).then(|| {
                 cmd("cb-cut", L::Scissors, Some("Cut"), "Cut  (Ctrl+X)", writable_sel, cx, |this, w, cx| {
                     this.with_tab(cx, |v, cx| v.copy_to_clipboard(leaf_sys::fileops::Transfer::Move, w, cx))
                 })
             }))
             // the mockups' "Move": straight into the other pane's folder; only while the tab is split
-            .children((on("cut") && split).then(|| {
+            .children((on("cut") && split && !read_only_server).then(|| {
                 // (its name from 1400 px on: in a narrower window the bar keeps the search field whole, the mockups', and this button
                 // its arrow and tooltip)
                 cmd("cb-to-pane", L::MoveRight, (self.viewport_w >= 1400.).then_some("To other pane"), "Move to other pane  (Shift+F6)", writable_sel && can_send, cx, |_, w, cx| {
                     w.dispatch_action(Box::new(crate::actions::MoveToOtherPane), cx)
                 })
             }))
-            .children(on("rename").then(|| {
+            .children((on("rename") && !read_only_server).then(|| {
                 cmd("cb-rename", L::TextCursorInput, Some("Rename"), "Rename  (F2)", writable_sel, cx, |this, w, cx| this.with_tab(cx, |v, cx| v.rename_selection(w, cx)))
             }))
-            .children(on("delete").then(|| {
+            .children((on("delete") && !read_only_server).then(|| {
                 cmd("cb-delete", L::Trash, Some("Delete"), "Delete  (Del)", writable_sel, cx, |this, w, cx| this.with_tab(cx, |v, cx| v.delete_selected(false, w, cx)))
             }))
-            .children(on("share").then(|| cmd("cb-share", L::Share2, None, "Share", writable_sel && !remote, cx, |this, w, cx| this.with_tab(cx, |v, cx| v.share(w, cx)))))
+            .children((on("share") && !remote).then(|| cmd("cb-share", L::Share2, None, "Share", writable_sel && !remote, cx, |this, w, cx| this.with_tab(cx, |v, cx| v.share(w, cx)))))
             .children(on("props").then(|| {
                 cmd("cb-props", L::Wrench, None, "Properties  (Alt+Enter)", in_folder || (listed && has_sel), cx, |this, _, cx| {
-                    this.with_tab(cx, |v, cx| if v.selection_paths().is_empty() { v.folder_properties(cx) } else { v.properties(cx) })
+                    this.with_tab(cx, |v, cx| if v.selection_summary().0 == 0 { v.folder_properties(cx) } else { v.properties(cx) })
                 })
             }))
             .children((extra("terminal") && !listed).then(|| cmd("cb-terminal", L::SquareTerminal, None, "Open in Terminal  (Ctrl+Shift+`)", local || server_shell, cx, |_, w, cx| w.dispatch_action(Box::new(OpenTerminal), cx))))

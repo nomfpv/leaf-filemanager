@@ -5103,6 +5103,15 @@ impl FolderView {
         .detach();
     }
 
+    /// For a command that works on this PC's files only: in a folder on a server it says so (and returns true).
+    fn not_on_a_server(&self, cx: &mut Context<Self>) -> bool {
+        let server = self.on_server();
+        if server {
+            say(cx, t!("Not on a server").to_string(), t!("This works on files on this PC. Copy them here first.").to_string());
+        }
+        server
+    }
+
     /// Copying leaves the links of a server out of the selection: said, not done in silence.
     pub(crate) fn note_links_left_out(&self, cx: &mut Context<Self>) {
         if self.on_server() && self.selected.iter().any(|&i| self.entries.get(i as usize).is_some_and(|e| e.link)) {
@@ -7273,8 +7282,16 @@ impl Render for FolderView {
                     crate::agent_rules::show_rules(d, window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &crate::actions::SendToDevice, _, cx| crate::nearby::send_selection(this.selection_paths(), cx)))
-            .on_action(cx.listener(|this, _: &crate::actions::AddToBasket, _, _| crate::basket::add(&this.selection_paths())))
+            .on_action(cx.listener(|this, _: &crate::actions::SendToDevice, _, cx| {
+                if !this.not_on_a_server(cx) {
+                    crate::nearby::send_selection(this.selection_paths(), cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::actions::AddToBasket, _, cx| {
+                if !this.not_on_a_server(cx) {
+                    crate::basket::add(&this.selection_paths())
+                }
+            }))
             .on_action(cx.listener(|this, _: &crate::actions::RemoveFromBasket, _, _| crate::basket::remove(&this.selection_paths())))
             .on_action(cx.listener(|this, _: &crate::actions::NewBasket, window, cx| {
                 let items = this.selection_paths();
@@ -7335,6 +7352,9 @@ impl Render for FolderView {
             }))
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom(1, cx)))
             .on_action(cx.listener(|this, _: &AddToShelf, _, cx| {
+                if this.not_on_a_server(cx) {
+                    return;
+                }
                 let paths = this.selection_paths();
                 if !paths.is_empty() {
                     cx.emit(FolderEvent::AddToShelf(paths));

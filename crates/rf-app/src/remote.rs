@@ -1470,50 +1470,77 @@ fn verify(local: PathBuf, remote: VPath, cx: &mut App) {
     });
 }
 
-/// A new folder (or an empty file) in `dir` on a server: its name asked, then made; a name that is taken is said plainly,
-/// nothing is replaced.
-pub fn new_item(dir: VPath, folder: bool, view: WeakEntity<crate::folder_view::FolderView>, window: &mut Window, cx: &mut App) {
-    use crate::prompt::{Button, Kind};
-    let (title, start) = if folder { (t!("New folder"), t!("New folder").to_string()) } else { (t!("New text document"), format!("{}.txt", t!("New text document"))) };
-    crate::prompt::show(
-        title,
-        Some(format!("{} {}", t!("In"), place_name(&dir))),
-        Some((start, t!("Name").to_string())),
-        vec![
-            Button::new(t!("Create"), Kind::Primary, move |text, _, cx| {
-                let name = text.unwrap_or_default().trim().to_string();
-                let to = leaf_vfs::names::address_child(&dir, &name).map_err(|why| format!("{} ({why})", t!("This name cannot be used")))?;
-                let title = format!("{} {name}", t!("Creating"));
-                let (view, done_name) = (view.clone(), name.clone());
-                let done: crate::status_center::OnDone = Box::new(move |_, cx| {
-                    let _ = view.update(cx, |v, cx| {
-                        v.refresh(cx);
-                        v.select_when_listed(vec![done_name], cx);
-                    });
-                });
-                crate::status_center::start_with(
-                    cx,
-                    title,
-                    move |_| {
-                        let fs = leaf_vfs::fs_for(to.scheme()).map_err(anyhow_of)?;
-                        let made = if folder { fs.mkdir(&to) } else { fs.open_write(&to, leaf_vfs::WriteOpts::CREATE_NEW).and_then(|w| w.finish()) };
-                        match made {
-                            Ok(()) => {
-                                crate::undo::push(crate::undo::UndoOp::RemoteCreated { path: to.clone(), folder });
-                                Ok(true)
-                            }
-                            Err(FsError::Exists) => Err(anyhow::anyhow!(t!("An item with this name already exists. Try another name."))),
-                            Err(e) => Err(anyhow_of(e)),
-                        }
-                    },
-                    Some(done),
-                );
-                Ok(())
-            }),
-            Button::cancel(),
-        ],
-        window,
+/// Makes a new folder (or an empty text file) in `dir` on a server under the first free name and returns that name; the list
+/// then has the rename box on it, as locally. Nothing that is there is replaced. Blocks: a worker thread.
+pub(crate) fn make_new(dir: &VPath, folder: bool) -> Result<String, String> {
+    let fs = leaf_vfs::fs_for(dir.scheme()).map_err(|e| crate::i18n::td(&e.to_string()))?;
+    let (stem, ext) = if folder { (t!("New folder"), "") } else { (t!("New text document"), ".txt") };
+    for n in 1..1000 {
+        let name = if n == 1 { format!("{stem}{ext}") } else { format!("{stem} ({n}){ext}") };
+        let to = leaf_vfs::names::address_child(dir, &name).map_err(|why| why.to_string())?;
+        // (asked first: not every server says "exists" when a folder is made over one)
+        match fs.stat(&to) {
+            Ok(_) => continue,
+            Err(FsError::NotFound) => {}
+            Err(e) => return Err(crate::i18n::td(&e.to_string())),
+        }
+        let made = if folder { fs.mkdir(&to) } else { fs.open_write(&to, leaf_vfs::WriteOpts::CREATE_NEW).and_then(|w| w.finish()) };
+        match made {
+            Ok(()) => {
+                crate::undo::push(crate::undo::UndoOp::RemoteCreated { path: to, folder });
+                return Ok(name);
+            }
+            Err(FsError::Exists) => continue,
+            Err(e) => return Err(crate::i18n::td(&e.to_string())),
+        }
+    }
+    Err(t!("An item with this name already exists. Try another name.").to_string())
+}
+
+/// "Duplicate" on a server: a copy of each item beside it (by the server itself where it can), then the copies selected.
+pub fn duplicate(cx: &mut App, items: Vec<(VPath, bool)>, view: WeakEntity<crate::folder_view::FolderView>) {
+    let items: Vec<(VPath, bool)> = items.into_iter().filter(|(v, _)| !leaf_remote::moves::whole_share(v)).collect();
+    let what = match items.as_slice() {
+        [] => return,
+        [(v, _)] => v.name().to_string(),
+        _ => crate::i18n::items(items.len()),
+    };
+    let made: Arc<Mutex<Vec<String>>> = Arc::default();
+    let names = made.clone();
+    let done: crate::status_center::OnDone = Box::new(move |_, cx| {
+        let names = std::mem::take(&mut *names.lock().unwrap_or_else(|e| e.into_inner()));
+        let _ = view.update(cx, |v, cx| {
+            if matches!(v.location(), Location::Remote(_)) {
+                v.select_when_listed(names, cx);
+            }
+        });
+    });
+    crate::status_center::start_with(
         cx,
+        format!("{} {what}", t!("Copying")),
+        move |tr| {
+            let cancelled = || tr.cancel.load(Ordering::Relaxed);
+            let paused = || tr.paused.load(Ordering::Relaxed);
+            for (v, is_dir) in &items {
+                let fs = leaf_vfs::fs_for(v.scheme()).map_err(anyhow_of)?;
+                let to = free_name(&*fs, v, *is_dir).map_err(anyhow_of)?;
+                (tr.on_progress)(0, 0, Some(v.name().to_string()));
+                let mut r = leaf_remote::copy_on_server(v, &to, false, &cancelled, &paused, &mut |_| {});
+                if r == Err(FsError::Unsupported) {
+                    let mut progress = |p: &leaf_vfs::copy::Progress| tr.bytes.set(p.bytes_done, p.bytes_done.max(1));
+                    let mut conflict = |_: &VPath, _: &leaf_vfs::Meta| leaf_vfs::copy::Conflict::Cancel;
+                    r = leaf_vfs::copy::Copy::new(&*fs, &*fs, &cancelled, &mut progress, &mut conflict).run(v, &to).map(|_| ());
+                }
+                match r {
+                    Ok(()) => made.lock().unwrap_or_else(|e| e.into_inner()).push(to.name().to_string()),
+                    Err(FsError::Cancelled) => return Ok(false),
+                    Err(e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
+                }
+            }
+            crate::undo::more::push_final(t!("Copy"));
+            Ok(true)
+        },
+        Some(done),
     );
 }
 
