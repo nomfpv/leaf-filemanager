@@ -397,7 +397,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, wide: bool, cx: 
         let ops = ops.clone();
         move |_: &ClickEvent, window: &mut Window, cx: &mut App| open_center(&ops, window, cx)
     };
-    let main = || {
+    let main = |tip: SharedString| {
         h_flex()
             .id("transfer-strip-main")
             .h_full()
@@ -408,7 +408,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, wide: bool, cx: 
             .rounded(theme::RADIUS_SM)
             .cursor_pointer()
             .hover(|s| s.bg(p.hover))
-            .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Status Center")).build(w, cx))
+            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
             .on_click(center.clone())
     };
     let words = |s: String, color: Hsla| div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(color).child(s);
@@ -423,8 +423,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, wide: bool, cx: 
         return Some(
             frame
                 .child(
-                    main()
-                        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(full.clone()).build(w, cx))
+                    main(full.into())
                         .child(Icon::new(L::CircleAlert).size(px(14.)).text_color(p.danger))
                         .child(words(one_line(&failure_text(v)), p.text)),
                 )
@@ -448,7 +447,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, wide: bool, cx: 
                 .border_color(p.accent.opacity(0.45))
                 .rounded(theme::RADIUS_SM)
                 .child(
-                    main()
+                    main(t!("Status Center").into())
                         .child(Icon::new(L::CircleAlert).size(px(14.)).text_color(p.accent))
                         .child(words(question_text(v), p.text)),
                 )
@@ -525,7 +524,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, wide: bool, cx: 
     Some(
         frame
             .child(
-                main()
+                main(t!("Status Center").into())
                     .child(Icon::new(mark).size(px(16.)).flex_shrink_0().text_color(p.text_tertiary))
                     .when(fit.text, |d| d.child(div().when(!wide, |d| d.max_w(px(STRIP_WORDS_W))).min_w_0().flex_shrink(1.).overflow_hidden().text_ellipsis().whitespace_nowrap().child(text)))
                     .child(job_bar(p, v, accent, Some(120.)))

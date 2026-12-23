@@ -1075,20 +1075,46 @@ fn shown_path(v: &VPath) -> PathBuf {
     if v.scheme() == "file" { LocalFs::native(v) } else { PathBuf::from(v.to_string()) }
 }
 
+/// Something on this server (its root address) was changed by leaf: every open folder of it is read again, in all tabs and windows.
+pub struct Touched(pub VPath);
+
+impl gpui_kit::Global for Touched {}
+
+pub fn touched(at: &VPath, cx: &mut App) {
+    cx.set_global(Touched(at.root()));
+}
+
+/// [`touched`] when the work is over, whatever came of it.
+pub fn touch_when_done(at: &VPath) -> Option<crate::status_center::OnDone> {
+    let at = at.root();
+    Some(Box::new(move |_, cx| touched(&at, cx)))
+}
+
 /// Refreshes `view` when the work is done (whatever came of it: a part may have arrived).
 pub fn refresh_when_done(view: WeakEntity<crate::folder_view::FolderView>) -> crate::status_center::OnDone {
     Box::new(move |_, cx| {
-        let _ = view.update(cx, |v, cx| v.refresh(cx));
+        let here = view.read_with(cx, |v, _| if let Location::Remote(at) = v.location() { Some(at.clone()) } else { None });
+        match here {
+            Ok(Some(at)) => touched(&at, cx),
+            _ => drop(view.update(cx, |v, cx| v.refresh(cx))),
+        }
     })
 }
 
 /// After items on a server were renamed or removed: a search there patches their rows (it is not run again), a folder is read
 /// again behind the list.
 pub(crate) fn settled(view: &WeakEntity<crate::folder_view::FolderView>, changes: Vec<(VPath, Option<VPath>)>, cx: &mut App) {
-    let _ = view.update(cx, |v, cx| match v.location() {
-        Location::RemoteSearch { .. } => v.remote_changed(changes, cx),
-        _ => v.refresh(cx),
+    let at = view.update(cx, |v, cx| match v.location().clone() {
+        Location::RemoteSearch { root, .. } => {
+            v.remote_changed(changes, cx);
+            Some(root)
+        }
+        Location::Remote(at) => Some(at),
+        _ => None,
     });
+    if let Ok(Some(at)) = at {
+        touched(&at, cx);
+    }
 }
 
 /// Local files and folders into the folder `dest` on a server (paste, a drop, Copy to other pane): a Status Center job.
@@ -1641,7 +1667,7 @@ pub fn delete(items: Vec<(VPath, bool)>, permanent: bool, view: WeakEntity<crate
         } else {
             t!("Moves to leaf's trash on this server (.leaf-trash in the folder you log in to). Ctrl+Z puts it back; \"Empty server trash\" on the host's menu deletes it for good.")
         };
-        let msg = format!("{what} {} {}\n\n{kept}", t!("will be deleted on"), items[0].0.host());
+        let msg = format!("{what} ({})\n\n{kept}", items[0].0.host());
         let (a, b) = ((items.clone(), view.clone()), (items, view));
         crate::prompt::show(
             t!("Move to the server's trash?"),
@@ -1832,7 +1858,8 @@ fn trash_now(items: Vec<(VPath, bool)>, view: WeakEntity<crate::folder_view::Fol
 /// Ctrl+Z of a delete into a server's trash: every item back where it was (never over something that took its place).
 pub fn undo_trashed(home: VPath, items: Vec<leaf_remote::trash::Trashed>, cx: &mut App) {
     let title = format!("{} {}", t!("Restoring from the server's trash:"), crate::i18n::items(items.len()));
-    crate::status_center::start(cx, title, move |_| {
+    let done = touch_when_done(&home);
+    let work = move |_| {
         let fs = leaf_vfs::fs_for(home.scheme()).map_err(anyhow_of)?;
         let mut failed = Vec::new();
         for t in items.iter().rev() {
@@ -1842,13 +1869,15 @@ pub fn undo_trashed(home: VPath, items: Vec<leaf_remote::trash::Trashed>, cx: &m
         }
         anyhow::ensure!(failed.is_empty(), "{}", failed.join("; "));
         Ok(true)
-    });
+    };
+    crate::status_center::start_with(cx, title, work, done);
 }
 
 /// Ctrl+Y of it: the same items into the same places of the trash again.
 pub fn redo_trashed(home: VPath, items: Vec<leaf_remote::trash::Trashed>, cx: &mut App) {
     let title = format!("{} {}", t!("Moving to the server's trash:"), crate::i18n::items(items.len()));
-    crate::status_center::start(cx, title, move |_| {
+    let done = touch_when_done(&home);
+    let work = move |_| {
         let fs = leaf_vfs::fs_for(home.scheme()).map_err(anyhow_of)?;
         let root = leaf_remote::trash::root(&home);
         for t in &items {
@@ -1860,7 +1889,8 @@ pub fn redo_trashed(home: VPath, items: Vec<leaf_remote::trash::Trashed>, cx: &m
             })?;
         }
         Ok(true)
-    });
+    };
+    crate::status_center::start_with(cx, title, work, done);
 }
 
 /// "Empty server trash" on a host's menu: counts what is in leaf's trash on that server (connecting when needed), asks with

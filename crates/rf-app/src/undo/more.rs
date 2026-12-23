@@ -214,10 +214,12 @@ fn fs_error(e: FsError) -> anyhow::Error {
 /// Renames on a server, never over something that is there.
 pub(super) fn rename_remote(from: VPath, to: VPath, cx: &mut App) {
     let title = format!("{} {} → {}", t!("Renaming"), from.name(), to.name());
-    crate::status_center::start(cx, title, move |_| {
+    let done = crate::remote::touch_when_done(&from);
+    let work = move |_| {
         server(&from)?.rename(&from, &to, false).map_err(fs_error)?;
         Ok(true)
-    });
+    };
+    crate::status_center::start_with(cx, title, work, done);
 }
 
 /// Removes an item leaf made on a server, only while it is still empty.
@@ -247,10 +249,12 @@ pub(super) fn undo(op: UndoOp, cx: &mut App) -> Option<UndoOp> {
         }
         UndoOp::RemoteCreated { path, folder } => {
             let title = format!("{}: {} {}", t!("Undo"), t!("Create"), path.name());
-            crate::status_center::start(cx, title, move |_| {
+            let done = crate::remote::touch_when_done(&path);
+            let work = move |_| {
                 remove_new(&*server(&path)?, &path, folder)?;
                 Ok(true)
-            });
+            };
+            crate::status_center::start_with(cx, title, work, done);
         }
         other => return Some(other),
     }

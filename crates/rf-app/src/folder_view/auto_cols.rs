@@ -126,7 +126,7 @@ pub(super) struct Key {
     probes: [String; 2],
     /// The interface language (a translated text's address: another language is another table).
     language: usize,
-    /// "Calculate size" can stand in the size column.
+    /// "Measure" can stand in the size column.
     calc_link: bool,
     /// The repository's status (its address: a refreshed status is another one), 0 outside a repository.
     git: usize,
@@ -157,7 +157,7 @@ impl FolderView {
             listing: self.entries_gen,
             probes: [format::datetime(now - 400 * DAY), format::size(1023)],
             language: t!("Size").as_ptr() as usize,
-            calc_link: !prefs.calculate_folder_sizes,
+            calc_link: !prefs.calculate_folder_sizes || self.on_server(),
             git: self.git.as_ref().map_or(0, |g| Arc::as_ptr(g) as usize),
             font: style.font_family.clone(),
             rem: rem.to_bits(),

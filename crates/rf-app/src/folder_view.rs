@@ -761,6 +761,13 @@ impl FolderView {
     pub fn new(location: Location, places: Entity<Places>, images: Entity<ImageCache>, cx: &mut Context<Self>) -> Self {
         cx.observe(&places, |_, _, cx| cx.notify()).detach();
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
+        cx.observe_global::<crate::remote::Touched>(|this, cx| {
+            let here = matches!(this.location(), Location::Remote(v) if v.root() == cx.global::<crate::remote::Touched>().0);
+            if here {
+                this.refresh(cx);
+            }
+        })
+        .detach();
         // a tag given or taken: the groups by tag follow
         cx.observe_global::<crate::tags::Tags>(|this, cx| {
             // (a sort by tag makes its ranks again; any other key: one comparison)
@@ -7833,7 +7840,7 @@ impl FolderView {
 impl FolderView {
     #[cfg(not(windows))]
     fn drag_out_value(&self, ei: u32, cx: &App) -> Option<ExternalPaths> {
-        // (a server's rows carry addresses, `remote_drag_value`; a second drag on one row ends the program)
+        // (a server's rows carry addresses, `remote_drag_value`; a row takes one drag only: debug builds panic at a second)
         if self.on_server() {
             return None;
         }
