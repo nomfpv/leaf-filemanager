@@ -616,6 +616,15 @@ fn recreate_dirs(dirs: &std::collections::BTreeSet<PathBuf>) -> anyhow::Result<(
     Ok(())
 }
 
+/// What is said of items the Trash does not show: with drives that did not answer, they may well be in it.
+fn not_found(silent: &[PathBuf]) -> String {
+    if silent.is_empty() {
+        return t!("items were not found in the Trash").to_string();
+    }
+    let names: Vec<String> = silent.iter().map(|d| d.display().to_string()).collect();
+    format!("{} {}", t!("Not found in the Trash, and these drives did not answer:"), names.join(", "))
+}
+
 /// Puts the previous version of `path` (in the Trash at `bin`) back: only while `path` is still what was written (`wrote`), that
 /// file going to the Trash first, never overwritten.
 fn undo_replaced(path: &std::path::Path, bin: &std::path::Path, wrote: Option<leaf_dev::review::Stamp>, t: std::sync::Arc<leaf_sys::fileops::Tracker>) -> anyhow::Result<()> {
@@ -628,7 +637,7 @@ fn undo_replaced(path: &std::path::Path, bin: &std::path::Path, wrote: Option<le
     }
     let key = bin.to_string_lossy().into_owned();
     let items: Vec<_> = leaf_sys::recycle::list()?.into_iter().filter(|it| leaf_sys::recycle::same_item(&key, &it.parsing_path)).collect();
-    anyhow::ensure!(!items.is_empty(), t!("items were not found in the Trash"));
+    anyhow::ensure!(!items.is_empty(), not_found(&leaf_sys::recycle::unanswered()));
     leaf_sys::recycle::restore(&items)?;
     Ok(())
 }
@@ -720,7 +729,15 @@ pub fn redo(cx: &mut App) {
                     }
                 };
                 let items = newest_in_bin(listed, &paths);
-                anyhow::ensure!(!items.is_empty(), t!("items were not found in the Trash"));
+                if items.is_empty() {
+                    let silent = leaf_sys::recycle::unanswered();
+                    let why = not_found(&silent);
+                    // (a drive that is silent now may answer the next time: the step stays)
+                    if !silent.is_empty() {
+                        keep(false, UndoOp::Restored { paths });
+                    }
+                    anyhow::bail!(why);
+                }
                 let (back, r) = leaf_sys::recycle::restore_reporting(&items);
                 // (what the bin still holds can be tried again)
                 let stayed: Vec<PathBuf> = items

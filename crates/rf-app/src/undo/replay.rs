@@ -415,7 +415,11 @@ pub(super) fn unrecycle(pairs: Pairs, marks: Marks, turn: Held, cx: &mut App) {
         for (orig, bin) in pairs {
             let key = bin.to_string_lossy().into_owned();
             let Some(item) = listed.iter().find(|it| leaf_sys::recycle::same_item(&key, &it.parsing_path)) else {
-                if drive_there(&bin) {
+                let silent = leaf_sys::recycle::unanswered();
+                if !silent.is_empty() {
+                    said.other(&orig, super::not_found(&silent));
+                    stayed.push((orig, bin));
+                } else if drive_there(&bin) {
                     said.other(&orig, t!("items were not found in the Trash"));
                 } else {
                     said.other(&orig, t!("its drive is not connected; connect it and undo again"));
