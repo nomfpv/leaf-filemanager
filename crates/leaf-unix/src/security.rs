@@ -96,35 +96,78 @@ pub fn chmod(path: &Path, mode: Mode) -> Result<()> {
     chmod_one(path, mode).map(|_| ())
 }
 
-/// `chmod` on `dir` and everything under it. Links are neither changed nor entered. The special bits go to `dir` only, and the contents
-/// get the nine read/write/execute bits. The first error stops; `cancel` is polled per item and ends the walk with what was done.
-/// Returns how many items changed.
-pub fn chmod_tree(dir: &Path, mode: Mode, cancel: &dyn Fn() -> bool) -> Result<usize> {
-    if cancel() {
-        return Ok(0);
+/// The mode a folder gets from a `chmod` of a whole tree that asked for `mode`: the x of `chmod -R X`. Its owner can always enter
+/// it (else the walk could not either), and so can every class that may read it.
+fn folder_mode(mode: Mode) -> u32 {
+    let m = mode.0 & 0o777;
+    m | (m & 0o444) >> 2 | 0o100
+}
+
+/// The mode a file of such a tree gets: x only when it had one before (`had`), so that documents do not become programs.
+fn file_mode(mode: Mode, had: u32) -> u32 {
+    let m = mode.0 & 0o777;
+    if had & 0o111 != 0 { m } else { m & 0o666 }
+}
+
+/// What [`chmod_tree`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeChmod {
+    /// Items whose mode changed, the folder itself included.
+    pub changed: usize,
+    /// The mode the folder itself has now.
+    pub top: Mode,
+    pub cancelled: bool,
+    /// The first thing that failed; the walk ended there.
+    pub error: Option<String>,
+}
+
+/// `chmod` on `dir` and everything under it, as `chmod -R` with `X`: folders stay enterable, files get x only if they had it. A
+/// folder whose mode already is `mode` is left as it is; the special bits go to `dir` only. Links are neither changed nor entered.
+/// The first error stops, `cancel` is polled per item; either way the answer says how far it came.
+pub fn chmod_tree(dir: &Path, mode: Mode, cancel: &dyn Fn() -> bool) -> TreeChmod {
+    let now = std::fs::symlink_metadata(dir).map(|m| m.mode() & 0o7777).unwrap_or(mode.0);
+    let mut done = TreeChmod { changed: 0, top: Mode::new(now), cancelled: false, error: None };
+    if let Err(e) = walk_chmod(dir, mode, cancel, &mut done) {
+        done.error = Some(format!("{e:#}"));
     }
-    let mut changed = usize::from(chmod_one(dir, mode)?);
-    let inner = Mode::new(mode.0 & 0o777);
+    done
+}
+
+fn walk_chmod(dir: &Path, mode: Mode, cancel: &dyn Fn() -> bool, done: &mut TreeChmod) -> Result<()> {
+    if cancel() {
+        done.cancelled = true;
+        return Ok(());
+    }
+    if done.top != mode {
+        let top = Mode::new(mode.0 & !0o777 | folder_mode(mode));
+        if chmod_one(dir, top)? {
+            done.changed += 1;
+            done.top = top;
+        }
+    }
+    let inner = Mode::new(folder_mode(mode));
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         for e in std::fs::read_dir(&d).map_err(|e| anyhow!("{}: {e}", d.display()))? {
             if cancel() {
-                return Ok(changed);
+                done.cancelled = true;
+                return Ok(());
             }
             let p = e?.path();
-            let m = std::fs::symlink_metadata(&p)?;
+            let m = std::fs::symlink_metadata(&p).map_err(|e| anyhow!("{}: {e}", p.display()))?;
             if m.file_type().is_symlink() {
                 continue;
             }
-            if m.is_dir() {
-                stack.push(p.clone());
+            let want = if m.is_dir() { inner } else { Mode::new(file_mode(mode, m.mode())) };
+            if chmod_one(&p, want)? {
+                done.changed += 1;
             }
-            if chmod_one(&p, inner)? {
-                changed += 1;
+            if m.is_dir() {
+                stack.push(p);
             }
         }
     }
-    Ok(changed)
+    Ok(())
 }
 
 /// The output of `getfacl` for `path` when that tool is installed (a few lines of text); `None` when it is not, or has nothing to say.
@@ -191,11 +234,20 @@ mod tests {
         chmod(&dir.join("a.txt"), Mode::new(0o600)).unwrap();
         assert_eq!(unix_info(&dir.join("a.txt")).unwrap().mode.octal(), "600");
         assert!(unix_info(&dir.join("a.txt")).unwrap().can_change);
-        let n = chmod_tree(&dir, Mode::new(0o755), &|| false).unwrap();
-        assert!(n >= 2, "{n}");
-        assert_eq!(std::fs::metadata(dir.join("sub/b.txt")).unwrap().mode() & 0o777, 0o755);
+        let mode_of = |p: &str| std::fs::metadata(dir.join(p)).unwrap().mode() & 0o777;
+        std::fs::write(dir.join("run.sh"), b"x").unwrap();
+        chmod(&dir.join("run.sh"), Mode::new(0o700)).unwrap();
+        let done = chmod_tree(&dir, Mode::new(0o755), &|| false);
+        assert!(done.error.is_none() && !done.cancelled && done.changed >= 2, "{done:?}");
+        assert_eq!((mode_of("sub"), mode_of("sub/b.txt"), mode_of("run.sh")), (0o755, 0o644, 0o755));
+        // without any x asked for, folders stay enterable and programs stop being ones
+        let done = chmod_tree(&dir, Mode::new(0o644), &|| false);
+        assert!(done.error.is_none(), "{done:?}");
+        assert_eq!(done.top.0, 0o755);
+        assert_eq!((mode_of("sub"), mode_of("sub/b.txt"), mode_of("run.sh")), (0o755, 0o644, 0o644));
         assert!(unix_info(&dir.join("link")).unwrap().is_link);
-        assert_eq!(chmod_tree(&dir, Mode::new(0o700), &|| true).unwrap(), 0);
+        let none = chmod_tree(&dir, Mode::new(0o700), &|| true);
+        assert!(none.cancelled && none.changed == 0, "{none:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

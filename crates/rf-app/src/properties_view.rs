@@ -604,31 +604,38 @@ impl PropsView {
     #[cfg(unix)]
     fn apply_perm(&mut self, cx: &mut Context<Self>) {
         let Some(pv) = &self.perm else { return };
-        if self.perm_busy || pv.mode == pv.loaded {
+        let (mode, path, tree) = (pv.mode, self.paths[0].clone(), self.perm_tree && self.is_dir());
+        // (the contents can differ while the folder's own mode is as asked)
+        if self.perm_busy || pv.mode == pv.loaded && !tree {
             return;
         }
-        let (mode, path, tree) = (pv.mode, self.paths[0].clone(), self.perm_tree && self.is_dir());
         self.perm_busy = true;
         self.perm_msg = None;
         self.perm_cancel.store(false, Ordering::Relaxed);
         let cancel = self.perm_cancel.clone();
         let task = cx.background_spawn(async move {
-            let r = if tree {
-                leaf_sys::security::chmod_tree(&path, mode, &|| cancel.load(Ordering::Relaxed)).map(|n| format!("{n} items changed"))
-            } else {
-                leaf_sys::security::chmod(&path, mode).map(|_| String::new())
-            };
-            r.map_err(|e| format!("{e:#}"))
+            // Ok: the folder's mode now and what to say; Err: not all of it happened, and why
+            if !tree {
+                return leaf_sys::security::chmod(&path, mode).map(|_| (mode, String::new())).map_err(|e| format!("{e:#}"));
+            }
+            let done = leaf_sys::security::chmod_tree(&path, mode, &|| cancel.load(Ordering::Relaxed));
+            let count = format!("{}: {}", t!("Items changed"), done.changed);
+            match done.error {
+                Some(e) => Err(format!("{e}. {count}")),
+                None if done.cancelled => Err(format!("{} {count}", t!("Cancelled, not all permissions were set."))),
+                None => Ok((done.top, count)),
+            }
         });
         cx.spawn(async move |this, cx| {
             let r = task.await;
             let _ = this.update(cx, |v, cx| {
                 v.perm_busy = false;
                 match r {
-                    Ok(m) => {
+                    Ok((now, m)) => {
                         if let Some(pv) = &mut v.perm {
-                            pv.loaded = pv.mode;
+                            (pv.mode, pv.loaded) = (now, now);
                         }
+                        v.perm_tree = false;
                         v.perm_msg = (!m.is_empty()).then_some(m);
                     }
                     Err(e) => v.perm_msg = Some(e),
@@ -731,19 +738,21 @@ impl PropsView {
                 v.perm_cancel.store(true, Ordering::Relaxed);
                 cx.notify();
             })).into_any_element());
-        } else if pv.mode != pv.loaded {
+        } else if pv.mode != pv.loaded || is_dir && self.perm_tree {
             acts.push(link_button(p, "perm-apply", L::Check, t!("Apply permissions")).on_click(cx.listener(|_v, _, _, _cx| {
                 #[cfg(unix)]
                 _v.apply_perm(_cx)
             })).into_any_element());
-            acts.push(
-                link_button(p, "perm-reset", L::X, t!("Revert")).on_click(cx.listener(|v, _, _, cx| {
-                    if let Some(pv) = &mut v.perm {
-                        pv.mode = pv.loaded;
-                    }
-                    cx.notify();
-                })).into_any_element(),
-            );
+            if pv.mode != pv.loaded {
+                acts.push(
+                    link_button(p, "perm-reset", L::X, t!("Revert")).on_click(cx.listener(|v, _, _, cx| {
+                        if let Some(pv) = &mut v.perm {
+                            pv.mode = pv.loaded;
+                        }
+                        cx.notify();
+                    })).into_any_element(),
+                );
+            }
         }
         if !acts.is_empty() {
             out.push(card(p, acts));
