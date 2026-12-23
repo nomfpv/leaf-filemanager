@@ -11,6 +11,7 @@ use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui_kit::assets::IconName as L;
 use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use leaf_share::{Config, Invite, Role, ShareInfo, ShareListener, ShareService, State};
 use rf_core::format;
@@ -329,11 +330,10 @@ pub fn join_dialog(window: &mut Window, cx: &mut App) {
             let Ok(Some(parent)) = rx.await else { return };
             let _ = cx.update(|cx| {
                 let folder = parent.join(&name);
-                let r = ensure(cx).ok_or_else(|| cx.global::<ShareUi>().problem.clone().unwrap_or_default()).and_then(|s| s.join(&text, &folder));
-                refresh(cx);
-                cx.refresh_windows();
-                if let Err(e) = r {
-                    in_window(cx, move |window, cx| crate::prompt::notice(t!("The shared folder could not be joined"), e, window, cx));
+                if leaf_share::has_content(&folder) {
+                    in_window(cx, move |window, cx| ask_existing(text, parent, name, window, cx));
+                } else {
+                    join_into(text, folder, false, cx);
                 }
             });
         })
@@ -348,6 +348,42 @@ pub fn join_dialog(window: &mut Window, cx: &mut App) {
         window,
         cx,
     );
+}
+
+/// Joins into `folder`; `existing`: the user chose a folder that has files in it.
+fn join_into(invite: String, folder: PathBuf, existing: bool, cx: &mut App) {
+    let r = ensure(cx)
+        .ok_or_else(|| cx.global::<ShareUi>().problem.clone().unwrap_or_default())
+        .and_then(|s| if existing { s.join_existing(&invite, &folder) } else { s.join(&invite, &folder) });
+    refresh(cx);
+    cx.refresh_windows();
+    if let Err(e) = r {
+        in_window(cx, move |window, cx| crate::prompt::notice(t!("The shared folder could not be joined"), e, window, cx));
+    }
+}
+
+/// The chosen place already has a folder of that name with files: never used silently (the first sync sends them all to the
+/// friend). The default is a folder of its own.
+fn ask_existing(invite: String, parent: PathBuf, name: String, window: &mut Window, cx: &mut App) {
+    let taken = parent.join(&name);
+    let free = leaf_share::free_folder(&parent, &name);
+    let message = format!(
+        "{}\n\n{}\n\n{}\n{}",
+        t!("This folder is there already and has files in it. If you use it, those files are sent to the other person."),
+        taken.display(),
+        t!("A new folder keeps them apart:"),
+        free.display()
+    );
+    let (text, existing) = (invite.clone(), taken);
+    let new = Button::new(t!("Make a new folder"), Kind::Primary, move |_, _, cx| {
+        join_into(invite.clone(), free.clone(), false, cx);
+        Ok(())
+    });
+    let old = Button::new(t!("Use it and send its files"), Kind::Normal, move |_, _, cx| {
+        join_into(text.clone(), existing.clone(), true, cx);
+        Ok(())
+    });
+    crate::prompt::show(t!("That folder already has files"), Some(message), None, vec![new, old, Button::cancel()], window, cx);
 }
 
 // ------------------------------------------------------------------------------------------------------------------ the list
@@ -521,7 +557,16 @@ pub fn section(p: &Palette, cx: &mut App) -> Option<Div> {
                         .min_w_0()
                         .child(div().text_sm().text_color(p.text).truncate().child(format!("{} \u{b7} {} {who}", s.name, t!("with"))))
                         .child(div().text_xs().text_color(p.text_secondary).truncate().child(s.folder.display().to_string()))
-                        .child(div().text_xs().text_color(if paused { p.warning } else { p.text_tertiary }).truncate().child(line)),
+                        .child(div().text_xs().text_color(if paused { p.warning } else { p.text_tertiary }).truncate().child(line))
+                        // (the sharing PC switched "They can change files" off: said here, where the friend looks)
+                        .when(!host && !s.friend_can_write, |d| {
+                            // (an older leaf on the sharing PC replaces them: nothing is promised then)
+                            d.child(div().text_xs().text_color(p.warning).child(if s.keeps_own {
+                                t!("Read-only: what you change here is not sent. Files you changed or added are kept beside the received ones, with \"(not sent)\" in their name.")
+                            } else {
+                                t!("Read-only: what you change here is not sent, and it is replaced by what the other PC has.")
+                            }))
+                        }),
                 )
                 .child(buttons),
         );

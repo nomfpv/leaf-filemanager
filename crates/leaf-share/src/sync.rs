@@ -26,6 +26,8 @@ fn excludes(rec: &ShareRec) -> Vec<String> {
         v.extend(text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string));
     }
     v.push(format!("*{}", rf_nearby::PART));
+    // the friend's own work put aside in a one-way share ([`own_name`]): it stays on their PC, never removed and never sent
+    v.push("* (not sent ????-??-??*)*".to_string());
     v
 }
 
@@ -75,8 +77,17 @@ pub(crate) fn sync_share(inner: &Arc<Inner>, id: &str, link: Arc<dyn Link>) {
     set_syncing(inner, id, Some(0));
     let mut summary = String::new();
     for _round in 0..3 {
-        let plan = match leaf_sync::plan_scheduled(&job, &LocalFs, &remote, &state_dir, &cancelled) {
-            Ok(p) => p,
+        // one way ("They can change files" is off): what the friend changed or made there is put aside before anything else
+        let planned = if rec.friend_can_write {
+            leaf_sync::plan_scheduled(&job, &LocalFs, &remote, &state_dir, &cancelled).map(|p| (p, Vec::new()))
+        } else {
+            leaf_sync::plan_scheduled_keeping(&job, &LocalFs, &remote, &state_dir, &cancelled)
+        };
+        let plan = match planned {
+            Ok((mut p, own)) => {
+                put_aside(&mut p, &own, &remote, &state_dir);
+                p
+            }
             Err(e) if is_refusal(&e) => {
                 finish(inner, id, false, e.message.clone());
                 inner.pause(id, &e.message);
@@ -151,6 +162,68 @@ fn hash_local(p: &Path) -> std::io::Result<Vec<u8>> {
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// `report.docx` -> `report (not sent 2026-11-21).docx` (a number after the date when that is taken; a folder's name is kept
+/// whole). A long name is cut before the mark, never in it: the mark is what keeps the copy out of the share ([`excludes`]).
+pub fn own_name(name: &str, date: &str, n: u32, folder: bool) -> String {
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 && !folder && name.len() - i <= 16 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    let tail = if n > 1 { format!(" {n}") } else { String::new() };
+    let mark = format!(" (not sent {date}{tail}){ext}");
+    // (`safe_local_name` cuts over 120 UTF-16 units, Linux takes 255 bytes; one of each is left for a `_` it may put in front)
+    let mut room = 119usize.saturating_sub(mark.encode_utf16().count());
+    let mut bytes = 254usize.saturating_sub(mark.len());
+    let stem: String = stem
+        .chars()
+        .take_while(|c| {
+            let fits = c.len_utf16() <= room && c.len_utf8() <= bytes;
+            // (nothing shorter slips in after the first that did not fit)
+            room = if fits { room - c.len_utf16() } else { 0 };
+            bytes = bytes.saturating_sub(c.len_utf8());
+            fits
+        })
+        .collect();
+    names::safe_local_name(&format!("{stem}{mark}"))
+}
+
+/// Gives the friend's own files of a one-way share a name of their own, beside what is received. What cannot be renamed is not
+/// replaced or removed either.
+fn put_aside(plan: &mut Plan, own: &[usize], remote: &RemoteFs, state_dir: &Path) {
+    let date = today();
+    for &i in own {
+        let row = &plan.rows[i];
+        let (replaced, folder) = (row.action == Action::ToRight, row.is_dir());
+        let rp = row.right_rel.split('/').try_fold(plan.right_root.clone(), |p, part| names::vchild(&p, part));
+        let name = row.right_rel.rsplit('/').next().unwrap_or(&row.right_rel).to_string();
+        let done = rp.ok().and_then(|rp| {
+            let parent = rp.parent()?;
+            for n in 1..100 {
+                let to = names::vchild(&parent, &own_name(&name, &date, n, folder)).ok()?;
+                match remote.rename(&rp, &to, false) {
+                    Ok(()) => return Some(()),
+                    Err(FsError::Exists) => continue,
+                    Err(e) => {
+                        log::warn!("share: the friend's {name} could not be put aside: {e}");
+                        return None;
+                    }
+                }
+            }
+            None
+        });
+        if done.is_some() {
+            plan.moved_aside(i, state_dir);
+        }
+        let row = &mut plan.rows[i];
+        match done {
+            // the received file now takes a free name
+            Some(()) if replaced => row.right = None,
+            Some(()) => {}
+            None => row.action = Action::Skip,
+        }
+    }
 }
 
 /// `report.docx` -> `report (conflict from Neo's PC 2026-11-21).docx` (a number after the date when that is taken).

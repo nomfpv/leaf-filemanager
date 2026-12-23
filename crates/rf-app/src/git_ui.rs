@@ -79,14 +79,27 @@ fn commit_dialog(view: View, root: PathBuf, window: &mut Window, cx: &mut App) {
         }
         let (root, view) = (root.clone(), view.clone());
         let title = format!("{} {}", t!("Committing:"), repo_name(&root));
+        // (a refusal over merge conflicts names the files: shown as a dialog, a Status Center line cannot hold the list)
+        let refused = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let said = refused.clone();
         crate::status_center::start_with(
             cx,
             title,
             move |_| {
-                git::commit_all(&root, &msg)?;
+                git::commit_all(&root, &msg).inspect_err(|e| {
+                    let e = e.to_string();
+                    if e.starts_with("Nothing was committed:") {
+                        *said.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                    }
+                })?;
                 Ok(true)
             },
-            Some(Box::new(move |_, cx| refresh(&view, cx))),
+            Some(Box::new(move |_, cx| {
+                refresh(&view, cx);
+                if let Some(e) = refused.lock().ok().and_then(|mut g| g.take()) {
+                    crate::ask_window::front(cx, move |window, cx| error_dialog(t!("Couldn't commit"), e, window, cx));
+                }
+            })),
         );
         Ok(())
     });
@@ -269,19 +282,52 @@ fn checkout(view: View, root: PathBuf, branch: String, mode: CheckoutMode, windo
     let handle = window.window_handle();
     let task = cx.background_executor().spawn({
         let (root, branch) = (root.clone(), branch.clone());
-        async move { git::checkout(&root, &branch, mode).map_err(|e| format!("{e:#}")) }
+        async move {
+            let r = git::checkout(&root, &branch, mode).map_err(|e| format!("{e:#}"));
+            // what the question names, read here (off the UI thread); when it cannot be read, nothing is offered
+            match r {
+                Err(e) if e.starts_with("Couldn't switch the branch: local changes") && matches!(mode, CheckoutMode::Normal) => {
+                    match git::pending_changes(&root) {
+                        Ok(p) => (Err(e), Some(p)),
+                        Err(read) => (Err(format!("{e}\n{read:#}")), None),
+                    }
+                }
+                r => (r, None),
+            }
+        }
     });
     cx.spawn(async move |cx| {
-        let r = task.await;
+        let (r, pending) = task.await;
         let _ = cx.update_window(handle, |_, window, cx| match r {
-            Ok(()) => refresh(&view, cx),
-            Err(e) if e.starts_with("Couldn't switch the branch: local changes") && matches!(mode, CheckoutMode::Normal) => {
+            Ok(kept) => {
+                refresh(&view, cx);
+                // (only when there is a stash; the command names exactly that one)
+                if let Some(k) = kept {
+                    prompt::notice(
+                        t!("The changes are set aside"),
+                        format!("{}\n\n{}", t!("To get them back, switch to the branch you came from and run the command below."), k.how_back()),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            Err(e) => {
+                let Some(pending) = pending else {
+                    error_dialog(t!("Couldn't switch branch"), e, window, cx);
+                    return;
+                };
                 // Files asks what to do with uncommitted changes
                 let (v1, r1, b1) = (view.clone(), root.clone(), branch.clone());
                 let (v2, r2, b2) = (view.clone(), root.clone(), branch.clone());
                 prompt::show(
                     t!("You have uncommitted changes"),
-                    Some(format!("{} \"{branch}\"", t!("What should happen to your changes? Switching to"))),
+                    Some(format!(
+                        "{} \"{branch}\"{}{}\n\n{}",
+                        t!("What should happen to your changes? Switching to"),
+                        named(t!("Changed files"), &pending.changed),
+                        named(t!("New files, never committed"), &pending.new),
+                        t!("Discard changes takes all of these out of the folder. They are kept in a git stash, so they can be brought back.")
+                    )),
                     None,
                     vec![
                         Button::new(t!("Bring them along"), Kind::Primary, move |_, window, cx| {
@@ -298,10 +344,25 @@ fn checkout(view: View, root: PathBuf, branch: String, mode: CheckoutMode, windo
                     cx,
                 );
             }
-            Err(e) => error_dialog(t!("Couldn't switch branch"), e, window, cx),
         });
     })
     .detach();
+}
+
+/// A heading with the count and the first of the paths, for a question.
+fn named(what: &str, paths: &[String]) -> String {
+    if paths.is_empty() {
+        return String::new();
+    }
+    let mut s = format!("\n\n{what} ({}):", paths.len());
+    for p in paths.iter().take(10) {
+        s.push_str("\n  ");
+        s.push_str(p);
+    }
+    if paths.len() > 10 {
+        s.push_str(&format!("\n  {} {}", paths.len() - 10, t!("more")));
+    }
+    s
 }
 
 /// Asks, then deletes a local branch. A branch with commits that are in no other branch is

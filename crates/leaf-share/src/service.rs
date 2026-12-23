@@ -112,6 +112,8 @@ pub struct ShareInfo {
     pub peer_ext: bool,
     pub address: String,
     pub friend_can_write: bool,
+    /// On a joined share: the sharing PC keeps what is changed here while changes are not sent.
+    pub keeps_own: bool,
     pub state: State,
     pub last_sync_ms: i64,
     pub last_result: String,
@@ -294,6 +296,7 @@ impl ShareService {
                 role: Role::Host,
                 peer: None,
                 friend_can_write: true,
+                keeps_own: false,
                 paused: None,
                 last_sync_ms: 0,
                 last_result: String::new(),
@@ -341,8 +344,17 @@ impl ShareService {
         Ok(Invite { device: self.inner.me.id.clone(), share: share.to_string(), secret, expires_ms, address, name }.to_text())
     }
 
-    /// Joins a friend's shared folder into `folder` (made when missing). The end comes to [`ShareListener::joined`].
+    /// Joins a friend's shared folder into `folder` (made when missing). The end comes to [`ShareListener::joined`]. A folder with
+    /// something in it is refused: the first sync would send it all to the other PC (see [`ShareService::join_existing`]).
     pub fn join(&self, invite: &str, folder: &Path) -> Result<String, String> {
+        if has_content(folder) {
+            return Err(format!("{} already has files in it; they would be sent to the other PC", folder.display()));
+        }
+        self.join_existing(invite, folder)
+    }
+
+    /// [`ShareService::join`] into a folder that may have files: only after the user chose that, knowing they are sent.
+    pub fn join_existing(&self, invite: &str, folder: &Path) -> Result<String, String> {
         let inv = Invite::parse(invite)?;
         if inv.expires_ms <= crate::now_ms() {
             return Err("The invite ran out (an invite is good for 24 hours). Ask your friend for a new one".into());
@@ -519,6 +531,26 @@ impl ShareService {
     }
 }
 
+/// Whether `folder` is there and holds something (or cannot be looked into, so nobody knows that it does not).
+pub fn has_content(folder: &Path) -> bool {
+    match std::fs::read_dir(folder) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// `parent/name`, or the first of `name (2)`, `name (3)`... that is not there or is an empty folder.
+pub fn free_folder(parent: &Path, name: &str) -> PathBuf {
+    let mut p = parent.join(name);
+    for n in 2..1000 {
+        if !has_content(&p) {
+            break;
+        }
+        p = parent.join(format!("{name} ({n})"));
+    }
+    p
+}
+
 impl Drop for ShareService {
     fn drop(&mut self) {
         self.stop();
@@ -555,6 +587,7 @@ impl Inner {
             peer_ext: connected && self.session(&s.id).is_some_and(|x| x.peer_ext.load(Ordering::Relaxed)),
             address,
             friend_can_write: s.friend_can_write,
+            keeps_own: s.keeps_own,
             state,
             last_sync_ms: s.last_sync_ms,
             last_result: s.last_result.clone(),
@@ -850,7 +883,7 @@ impl Inner {
                 anyhow::bail!("the other PC did not take the connection (it may have paused or stopped sharing the folder)");
             }
         };
-        let OpenReply::Welcome { name, can_write, ext: host_ext, .. } = reply else {
+        let OpenReply::Welcome { name, can_write, ext: host_ext, keeps_own, .. } = reply else {
             link.close();
             anyhow::bail!("an unexpected answer");
         };
@@ -858,6 +891,7 @@ impl Inner {
             let mut store = lock(&self.store);
             if let Some(s) = store.get_mut(&rec.id) {
                 s.friend_can_write = can_write;
+                s.keeps_own = keeps_own;
                 if let Some(p) = s.peer.as_mut() {
                     p.name = name;
                 }
@@ -949,7 +983,7 @@ impl Inner {
                 }
             };
         }
-        let OpenReply::Welcome { name, folder: shared_name, can_write, ext: host_ext } = reply else {
+        let OpenReply::Welcome { name, folder: shared_name, can_write, ext: host_ext, keeps_own } = reply else {
             link.close();
             return Err(refused());
         };
@@ -962,6 +996,7 @@ impl Inner {
                 role: Role::Guest,
                 peer: Some(PeerRec { id: inv.device.clone(), fingerprint: fp, name, address: inv.address.clone() }),
                 friend_can_write: can_write,
+                keeps_own,
                 paused: None,
                 last_sync_ms: 0,
                 last_result: String::new(),
@@ -1023,7 +1058,7 @@ impl Inner {
                                 p.address = link.remote_address();
                                 p.name = name;
                             }
-                            let w = OpenReply::Welcome { name: self.cfg.name.clone(), folder: rec.name.clone(), can_write: rec.friend_can_write, ext: true };
+                            let w = OpenReply::Welcome { name: self.cfg.name.clone(), folder: rec.name.clone(), can_write: rec.friend_can_write, ext: true, keeps_own: true };
                             store.save();
                             Some(w)
                         }
@@ -1078,7 +1113,7 @@ impl Inner {
                         return;
                     };
                     rec.peer = Some(PeerRec { id: kit::id_of(&fp), fingerprint: fp.clone(), name, address: link.remote_address() });
-                    let w = OpenReply::Welcome { name: self.cfg.name.clone(), folder: rec.name.clone(), can_write: rec.friend_can_write, ext: true };
+                    let w = OpenReply::Welcome { name: self.cfg.name.clone(), folder: rec.name.clone(), can_write: rec.friend_can_write, ext: true, keeps_own: true };
                     store.save();
                     w
                 };

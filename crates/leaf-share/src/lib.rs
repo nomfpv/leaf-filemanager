@@ -27,7 +27,7 @@ pub mod wire;
 #[cfg(test)]
 mod tests;
 
-pub use service::{Config, ShareInfo, ShareListener, ShareService, State};
+pub use service::{Config, ShareInfo, ShareListener, ShareService, State, free_folder, has_content};
 pub use store::{Invite, Role};
 pub use transport::own_addresses;
 

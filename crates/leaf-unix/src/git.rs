@@ -446,7 +446,7 @@ pub enum CheckoutMode {
     Normal,
     /// Stash (including untracked files), switch, then pop the stash.
     Stash,
-    /// `--force`: throw away conflicting local changes.
+    /// Take every uncommitted change (new files too) out of the way, then switch. It is kept in a stash: never destroyed.
     Discard,
 }
 
@@ -477,11 +477,10 @@ fn resolve_target(root: &Path, branch: &str) -> Result<Target> {
     bail!("Branch not found: {branch}")
 }
 
-fn switch_to(root: &Path, target: &Target, force: bool) -> Result<()> {
-    let mut args: Vec<&str> = vec!["switch"];
-    if force {
-        args.push("--force");
-    }
+/// Never `--force`: git itself refuses to touch what is not committed, and with the flag ignored files too (it overwrites them
+/// without a word otherwise).
+fn switch_to(root: &Path, target: &Target) -> Result<()> {
+    let mut args: Vec<&str> = vec!["switch", "--no-overwrite-ignore"];
     match target {
         Target::Local(n) => args.push(n),
         Target::Track(r) => {
@@ -501,38 +500,149 @@ fn switch_to(root: &Path, target: &Target, force: bool) -> Result<()> {
     bail!("Couldn't switch the branch: {err}")
 }
 
-/// Switches to `branch`. A remote-tracking name (`origin/foo`) creates and tracks local `foo`
-/// (or just switches to it when it already exists).
-pub fn checkout(root: &Path, branch: &str, mode: CheckoutMode) -> Result<()> {
-    let target = resolve_target(root, branch)?;
-    match mode {
-        CheckoutMode::Normal => switch_to(root, &target, false),
-        CheckoutMode::Discard => switch_to(root, &target, true),
-        CheckoutMode::Stash => {
-            let dirty = !git_text(root, &["status", "--porcelain"], "git status failed")?.trim().is_empty();
-            if dirty {
-                git_text(
-                    root,
-                    &["stash", "push", "--include-untracked", "-m", "leaf checkout"],
-                    "Couldn't stash the changes",
-                )?;
-            }
-            if let Err(e) = switch_to(root, &target, false) {
-                if dirty {
-                    let _ = run_git(root, &["stash", "pop"]);
-                }
-                return Err(e);
-            }
-            if dirty {
-                git_text(
-                    root,
-                    &["stash", "pop"],
-                    "The branch was switched but the stashed changes couldn't be applied again (they are still in git stash list)",
-                )?;
-            }
-            Ok(())
+/// What is not committed, by path: files git has from an earlier commit that differ now, and new files never committed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Pending {
+    pub changed: Vec<String>,
+    pub new: Vec<String>,
+}
+
+pub fn pending_changes(root: &Path) -> Result<Pending> {
+    let out = git_text(root, &["status", "--porcelain", "-z", "--untracked-files=all"], "git status failed")?;
+    let mut p = Pending::default();
+    let mut records = out.split('\0');
+    while let Some(r) = records.next() {
+        let (Some(xy), Some(path)) = (r.get(..2), r.get(3..)) else { continue };
+        // (a rename or copy is followed by the path it came from)
+        if xy.contains(['R', 'C']) {
+            records.next();
+        }
+        if xy == "??" || matches!(xy, "A " | "AM" | "AD" | " A") {
+            p.new.push(path.to_string());
+        } else {
+            p.changed.push(path.to_string());
         }
     }
+    Ok(p)
+}
+
+/// Ignored files here that the other branch has a file of its own for. Asked before anything is stashed or switched: a stash does
+/// not take them, so bringing changes along or discarding them cannot help.
+fn refuse_ignored_in_the_way(root: &Path, target: &Target) -> Result<()> {
+    let rev = match target {
+        Target::Local(n) => format!("refs/heads/{n}"),
+        Target::Track(r) => format!("refs/remotes/{r}"),
+    };
+    // (no commit yet: nothing to compare, git's own refusal is left)
+    let Ok(added) = git_text(root, &["diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", "HEAD", &rev, "--"], "") else { return Ok(()) };
+    let mut found: Vec<String> = Vec::new();
+    for path in added.split('\0').filter(|p| !p.is_empty()) {
+        // what is there at that path, or the file where the other branch has a folder
+        let there = Path::new(path)
+            .ancestors()
+            .filter(|a| !a.as_os_str().is_empty())
+            .find_map(|a| std::fs::symlink_metadata(root.join(a)).ok().map(|m| (a, m.is_dir())));
+        let Some((at, dir)) = there else { continue };
+        if dir && at != Path::new(path) {
+            continue;
+        }
+        let at = at.to_string_lossy().into_owned();
+        if !found.contains(&at) && run_git(root, &["check-ignore", "-q", "--", &at])?.status.success() {
+            found.push(at);
+        }
+    }
+    if !found.is_empty() {
+        bail!(
+            "Couldn't switch the branch: an ignored file is in the way. The other branch has its own file there: move or rename yours, then switch again.\n{}",
+            listed(&found)
+        );
+    }
+    Ok(())
+}
+
+/// A stash leaf made: its commit, and the message it is listed under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kept {
+    pub sha: String,
+    pub name: String,
+}
+
+impl Kept {
+    pub fn how_back(&self) -> String {
+        format!("The changes are in the git stash \"{}\". To get them back: git stash apply --index {}", self.name, self.sha)
+    }
+}
+
+/// The stash list, newest first, as (commit, message). It is one list for all worktrees of a repository, and other programs add to
+/// it at any time: ours is found by what it is, never taken for "the newest".
+fn stashes(root: &Path) -> Result<Vec<(String, String)>> {
+    let list = git_text(root, &["stash", "list", "--format=%H %gs"], "Couldn't read the stash list (the changes may be in it: git stash list)")?;
+    Ok(list.lines().filter_map(|l| l.split_once(' ')).map(|(h, s)| (h.to_string(), s.to_string())).collect())
+}
+
+/// Stashes everything, new files included, under a message nobody else uses. `None` when git made no stash: there was nothing it
+/// can take (changes inside a submodule alone).
+fn stash_all(root: &Path, message: &str, what: &str) -> Result<Option<Kept>> {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let name = format!("{message} [{}-{stamp}]", std::process::id());
+    let r = git_text(root, &["stash", "push", "--include-untracked", "-m", &name], what);
+    let kept = stashes(root)?.into_iter().find(|(_, s)| s.ends_with(&name)).map(|(sha, _)| Kept { sha, name });
+    match (r, kept) {
+        (Ok(_), kept) => Ok(kept),
+        (Err(e), Some(k)) => bail!("{e}\n{}", k.how_back()),
+        (Err(e), None) => Err(e),
+    }
+}
+
+/// Puts our stash back and, only when that worked, takes it off the list.
+fn stash_back(root: &Path, kept: &Kept) -> Result<()> {
+    if let Err(e) = git_text(root, &["stash", "apply", "--index", &kept.sha], "git stash apply failed") {
+        // (what was staged may not fit another branch: without it then, when the first try touched nothing)
+        if has_changes(root) {
+            return Err(e);
+        }
+        git_text(root, &["stash", "apply", &kept.sha], "git stash apply failed")?;
+    }
+    if let Some(n) = stashes(root)?.iter().position(|(sha, _)| *sha == kept.sha) {
+        let _ = run_git(root, &["stash", "drop", "-q", &format!("stash@{{{n}}}")]);
+    }
+    Ok(())
+}
+
+/// Switches to `branch`. A remote-tracking name (`origin/foo`) creates and tracks local `foo`
+/// (or just switches to it when it already exists). Gives back the stash left in place, when one is (a discard).
+pub fn checkout(root: &Path, branch: &str, mode: CheckoutMode) -> Result<Option<Kept>> {
+    let target = resolve_target(root, branch)?;
+    refuse_ignored_in_the_way(root, &target)?;
+    match mode {
+        CheckoutMode::Normal => switch_to(root, &target).map(|()| None),
+        CheckoutMode::Discard => {
+            let message = format!("leaf: set aside when switching to {branch}");
+            let kept = stash_all(root, &message, "Couldn't keep the changes, so nothing was discarded")?;
+            switch_or_put_back(root, &target, kept.as_ref())?;
+            Ok(kept)
+        }
+        CheckoutMode::Stash => {
+            let kept = stash_all(root, "leaf checkout", "Couldn't stash the changes")?;
+            switch_or_put_back(root, &target, kept.as_ref())?;
+            if let Some(k) = &kept
+                && let Err(e) = stash_back(root, k)
+            {
+                bail!("The branch was switched but the stashed changes couldn't be applied again. {}\n{e}", k.how_back());
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn switch_or_put_back(root: &Path, target: &Target, kept: Option<&Kept>) -> Result<()> {
+    let r = switch_to(root, target);
+    if let (Err(e), Some(k)) = (&r, kept)
+        && let Err(back) = stash_back(root, k)
+    {
+        bail!("{e}\nThe changes could not be put back. {}\n{back}", k.how_back());
+    }
+    r
 }
 
 /// Local check mirroring `git check-ref-format --branch` (without spawning git).
@@ -757,12 +867,61 @@ pub fn has_changes(root: &Path) -> bool {
     git_text(root, &["status", "--porcelain"], "").is_ok_and(|t| !t.trim().is_empty())
 }
 
+/// `-z` output of `ls-files -u` / `--resolve-undo` (`mode oid stage<TAB>path`) as its paths, each once.
+fn index_paths(raw: &str) -> Vec<String> {
+    let mut v: Vec<String> = raw.split('\0').filter_map(|r| r.split_once('\t')).map(|(_, p)| p.to_string()).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// One path a line, cut off where a dialog has no more room.
+fn listed(paths: &[String]) -> String {
+    let mut s = paths.iter().take(15).map(String::as_str).collect::<Vec<_>>().join("\n");
+    if paths.len() > 15 {
+        s.push_str(&format!("\nand {} more", paths.len() - 15));
+    }
+    s
+}
+
+fn has_conflict_markers(file: &Path) -> bool {
+    std::fs::read(file).is_ok_and(|b| b.split(|&c| c == b'\n').any(|l| l.starts_with(b"<<<<<<< ") || l.starts_with(b">>>>>>> ")))
+}
+
+/// A merge (or rebase, cherry-pick, revert) must be really resolved before everything is committed: `add -A` would take a
+/// conflicted file as it is, markers included, and end the merge.
+fn refuse_open_conflicts(root: &Path) -> Result<()> {
+    let open = index_paths(&git_text(root, &["ls-files", "-u", "-z"], "Couldn't check for conflicts")?);
+    if !open.is_empty() {
+        bail!(
+            "Nothing was committed: these files are still in conflict. Resolve them, mark each as resolved (git add <file>), then commit again.\n{}",
+            listed(&open)
+        );
+    }
+    // (a rebase is known by its folder: REBASE_HEAD stays behind after it is over. `--git-path` finds it in a worktree too)
+    let rebasing = ["rebase-merge", "rebase-apply"]
+        .iter()
+        .any(|d| git_text(root, &["rev-parse", "--git-path", d], "").is_ok_and(|p| root.join(p.trim_end_matches(['\r', '\n'])).is_dir()));
+    let merging = rebasing
+        || ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"].iter().any(|h| run_git(root, &["rev-parse", "-q", "--verify", h]).is_ok_and(|o| o.status.success()));
+    if merging {
+        // (files that were conflicted and are marked resolved: git remembers which)
+        let mut left = index_paths(&git_text(root, &["ls-files", "--resolve-undo", "-z"], "Couldn't check for conflicts")?);
+        left.retain(|p| has_conflict_markers(&root.join(p)));
+        if !left.is_empty() {
+            bail!("Nothing was committed: these files still have conflict markers (<<<<<<<). Remove them, then commit again.\n{}", listed(&left));
+        }
+    }
+    Ok(())
+}
+
 /// Stages everything and commits it with `message`.
 pub fn commit_all(root: &Path, message: &str) -> Result<()> {
     let message = message.trim();
     if message.is_empty() {
         bail!("The commit message is empty");
     }
+    refuse_open_conflicts(root)?;
     if !has_changes(root) {
         bail!("Nothing to commit");
     }
