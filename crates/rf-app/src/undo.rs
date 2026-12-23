@@ -250,7 +250,7 @@ mod tests {
 
     /// Undo of a move: a removed source folder is made again.
     #[test]
-    fn undo_of_a_move_recreates_folders_and_keeps_what_stayed() {
+    fn undo_of_a_move_recreates_the_folders_it_removed() {
         let dir = std::env::temp_dir().join(format!("rf-undo-move-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
