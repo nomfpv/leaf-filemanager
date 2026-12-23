@@ -41,6 +41,22 @@ enum Ev {
     Done(Result<Hashes, String>, bool, Option<String>),
 }
 
+/// A hash on its way into the SHA-256 compare field.
+enum Offer {
+    /// From the `.sha256` file beside the file: only offered.
+    Sidecar(String),
+    /// From the server the user just asked.
+    Server(String),
+}
+
+/// What goes into a compare field that holds `typed`: a hash the user put there is never replaced by the sidecar.
+fn filled(fill: Offer, typed: &str) -> Option<String> {
+    match fill {
+        Offer::Server(h) => Some(h),
+        Offer::Sidecar(h) => typed.trim().is_empty().then_some(h),
+    }
+}
+
 #[derive(Clone, PartialEq)]
 enum HostCheck {
     Idle,
@@ -58,8 +74,8 @@ pub struct HashPanel {
     cancel: Arc<AtomicBool>,
     compare: Vec<Entity<InputState>>,
     copied: Option<usize>,
-    /// The SHA-256 a `.sha256` file beside the file holds, put into the compare field of SHA-256 once.
-    fill: Option<String>,
+    /// Put into the compare field of SHA-256 once.
+    fill: Option<Offer>,
     host_input: Option<Entity<InputState>>,
     host: HostCheck,
     /// What saving the `.sha256` file said.
@@ -109,6 +125,11 @@ impl HashPanel {
         self.cancel.store(true, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = cancel.clone();
+        // the same file calculated again keeps what was typed into the compare fields
+        if path != self.path {
+            self.compare.clear();
+            self._subs.clear();
+        }
         self.path = path.clone();
         self.phase = Phase::Running;
         self.done = 0;
@@ -119,9 +140,6 @@ impl HashPanel {
         self.host = HostCheck::Idle;
         self._host_task = None;
         self.saved = None;
-        // Reset compare fields (created lazily on first render).
-        self.compare.clear();
-        self._subs.clear();
 
         let (tx, mut rx) = mpsc::unbounded::<Ev>();
         std::thread::Builder::new()
@@ -167,7 +185,7 @@ impl HashPanel {
                                 }
                                 Ev::Done(r, cancelled, side) => {
                                     finished = true;
-                                    v.fill = side.or(v.fill.take());
+                                    v.fill = v.fill.take().or(side.map(Offer::Sidecar));
                                     match r {
                                         Ok(h) => {
                                             v.done = h.size;
@@ -247,7 +265,7 @@ impl HashPanel {
             let _ = this.update(cx, |v, cx| {
                 match r {
                     Ok(h) => {
-                        v.fill = Some(h);
+                        v.fill = Some(Offer::Server(h));
                         v.host = HostCheck::Done;
                     }
                     Err(m) => v.host = HostCheck::Failed(m),
@@ -392,7 +410,7 @@ impl Render for HashPanel {
         };
 
         // a hash from the `.sha256` file or from the server goes into the SHA-256 compare field (once)
-        if let Some(h) = self.fill.take() {
+        if let Some(h) = self.fill.take().and_then(|f| filled(f, &self.compare[2].read(cx).value())) {
             self.compare[2].update(cx, |s, cx| s.set_value(h, window, cx));
         }
         let values = self.values();
@@ -496,5 +514,17 @@ impl Render for HashPanel {
             );
 
         v_flex().w_full().gap_3().p_3().child(header).child(status).child(rows).child(extras)
+    }
+}
+
+#[cfg(test)]
+mod fill_tests {
+    use super::{Offer, filled};
+
+    #[test]
+    fn a_pasted_hash_is_not_replaced_by_the_sha256_file() {
+        assert_eq!(filled(Offer::Sidecar("aa".into()), "bb"), None);
+        assert_eq!(filled(Offer::Sidecar("aa".into()), "  "), Some("aa".into()));
+        assert_eq!(filled(Offer::Server("aa".into()), "bb"), Some("aa".into()));
     }
 }
