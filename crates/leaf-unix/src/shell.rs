@@ -46,6 +46,11 @@ pub fn open_with(path: &Path) -> anyhow::Result<()> {
     crate::openwith::open_with(path, false).map(|_| ())
 }
 
+/// [`open_with`] for a selection: one chooser, and the chosen program gets every file.
+pub fn open_all_with(paths: &[PathBuf]) -> anyhow::Result<()> {
+    crate::openwith::open_all_with(paths).map(|_| ())
+}
+
 /// The file manager's own properties window through the freedesktop `org.freedesktop.FileManager1.ShowItemProperties` call (Nautilus,
 /// Dolphin, Nemo and others answer it), made with `gdbus` or `dbus-send`. An error when neither tool or no such service is there.
 pub fn properties(path: &Path) -> anyhow::Result<()> {

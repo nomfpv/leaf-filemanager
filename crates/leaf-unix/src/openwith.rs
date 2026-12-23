@@ -308,6 +308,19 @@ pub(crate) fn choose_index(title: &str, text: &str, labels: &[String]) -> anyhow
     anyhow::bail!("neither kdialog nor zenity is installed to choose from a list")
 }
 
+/// The chooser, once, for the media type of the first of `paths`; the chosen program is started on all of them, as the programs
+/// named beside it in the menu are. `Ok(false)` = the user chose nothing.
+pub fn open_all_with(paths: &[PathBuf]) -> anyhow::Result<bool> {
+    let first = paths.first().ok_or_else(|| anyhow::anyhow!("nothing to open"))?;
+    let mime = mime_of(first).ok_or_else(|| anyhow::anyhow!("the file's type is not known"))?;
+    let apps = apps_for(&mime);
+    anyhow::ensure!(!apps.is_empty(), "no program lists {mime}");
+    let Some(i) = choose(&apps, first)? else { return Ok(false) };
+    let app = apps.get(i).ok_or_else(|| anyhow::anyhow!("no such choice"))?;
+    crate::ctxmenu::spawn_all(&app.exec, &app.name, "", None, paths)?;
+    Ok(true)
+}
+
 /// The chooser for `path`'s media type, then the chosen program is started (`launch`) or, with `make_default`, made the type's default
 /// (`xdg-mime default`) instead. `Ok(false)` = the user chose nothing.
 pub fn open_with(path: &Path, make_default: bool) -> anyhow::Result<bool> {

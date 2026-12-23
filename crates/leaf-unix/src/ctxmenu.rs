@@ -40,7 +40,7 @@ pub fn show_for_background(_owner: Owner, _dir: &Path, _screen: (i32, i32), _ext
 enum Act {
     /// Start this desktop entry's program on the items.
     OpenWith(crate::openwith::DesktopApp),
-    /// Ask which program (kdialog / zenity) for the first item.
+    /// Ask which program (kdialog / zenity), once, and start it on all the items.
     Choose,
     /// A service-menu action: its `Exec=`, the entry's name and icon (for `%c` / `%i`) and the file it came from (`%k`).
     Service { exec: String, name: String, icon: String, file: PathBuf },
@@ -158,7 +158,7 @@ pub fn invoke(_owner: Owner, session: u64, id: u32, _screen: (i32, i32)) -> anyh
             Ok(MenuOutcome::Invoked("openas".into()))
         }
         Act::Choose => {
-            crate::openwith::open_with(&items[0], false)?;
+            crate::openwith::open_all_with(&items)?;
             Ok(MenuOutcome::Invoked("openas".into()))
         }
         Act::Service { exec, name, icon, file } => {
@@ -182,7 +182,7 @@ pub fn show_simple(_owner: Owner, _screen: (i32, i32), _items: &[ExtraItem]) -> 
 // ---- running an Exec line
 
 /// Starts `exec` for `items` (once for all of them with `%F`/`%U`, once per item with `%f`/`%u`), detached, in the first item's folder.
-fn spawn_all(exec: &str, name: &str, icon: &str, file: Option<&Path>, items: &[PathBuf]) -> anyhow::Result<()> {
+pub(crate) fn spawn_all(exec: &str, name: &str, icon: &str, file: Option<&Path>, items: &[PathBuf]) -> anyhow::Result<()> {
     let cmds = expand_exec(exec, items, name, icon, file);
     anyhow::ensure!(!cmds.is_empty(), "{name} has no command");
     for words in cmds {

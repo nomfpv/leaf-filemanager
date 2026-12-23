@@ -60,7 +60,7 @@ mod tests {
                     let text = std::fs::read_to_string(&p).unwrap();
                     let lines: Vec<&str> = text.lines().collect();
                     for (i, l) in lines.iter().enumerate() {
-                        let calls = ["shell::open(", "shell::open_with(", "openrules::open(", "default_fm::open_in_explorer("];
+                        let calls = ["shell::open(", "shell::open_with(", "shell::open_all_with(", "openrules::open(", "default_fm::open_in_explorer("];
                         if l.trim_start().starts_with("//") || !calls.iter().any(|c| l.contains(&format!("leaf_sys::{c}"))) {
                             continue;
                         }

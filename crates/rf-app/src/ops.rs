@@ -1458,9 +1458,10 @@ impl FolderView {
     }
 
     pub fn open_with(&self) {
-        if let Some(p) = self.selection_paths().into_iter().next() {
+        let paths = self.selection_paths();
+        if !paths.is_empty() {
             leaf_sys::sta::run(move |_| {
-                let _ = leaf_sys::shell::open_with(&p);
+                let _ = leaf_sys::shell::open_all_with(&paths);
             });
         }
     }
