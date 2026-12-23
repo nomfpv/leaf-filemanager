@@ -905,9 +905,22 @@ impl SyncView {
 
     fn purge_job(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
         use crate::prompt::{Button, Kind};
+        if is_running(&job.id) {
+            return refuse_running(cx);
+        }
         let go = Button::new(t!("Purge"), Kind::Danger, move |_, window, cx| {
             let job = job.clone();
+            // a run sets files aside in the very folder Purge deletes: neither starts while the other goes
+            match RUNNING.lock() {
+                Ok(mut g) if !g.contains(&job.id) => g.push(job.id.clone()),
+                _ => {
+                    refuse_running(cx);
+                    return Ok(());
+                }
+            }
+            let running = Running(job.id.clone());
             let work = cx.background_spawn(async move {
+                let _running = running;
                 let (l, r) = job.sides()?;
                 let mut n = 0;
                 for v in [l, r] {
