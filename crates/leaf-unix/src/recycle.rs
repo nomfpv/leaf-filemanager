@@ -319,7 +319,7 @@ fn candidate(name: &std::ffi::OsStr, i: u32) -> std::ffi::OsString {
 
 /// Moves one item into `t`: info file first (`O_EXCL`), then the no-replace rename. The item's place in `files/`.
 pub(crate) fn put(t: &Trash, path: &Path) -> io::Result<PathBuf> {
-    put_with(t, path, &|from, to| crate::fileops::renameat2(from, to, libc::RENAME_NOREPLACE)).map(|(dst, _)| dst)
+    put_with(t, path, &crate::fileops::rename_no_replace).map(|(dst, _)| dst)
 }
 
 /// [`put`] with another way of moving the item into `files/` (`mover` must never replace, and answers `AlreadyExists` for a taken
@@ -355,7 +355,8 @@ fn put_with(t: &Trash, path: &Path, mover: &dyn Fn(&Path, &Path) -> io::Result<(
                 let _ = std::fs::remove_file(&info);
             }
             // (only a whole copy is a trashed item: a partial one that could not be removed gets no record)
-            Err(e) if std::fs::symlink_metadata(&dst).is_ok() && !e.get_ref().is_some_and(|i| i.is::<crate::fastcopy::Partial>()) => return Ok((dst, Some(e))),
+            // (nor a rename that failed, which the system answers with its own error number: what is at `dst` then is not this item)
+            Err(e) if e.raw_os_error().is_none() && std::fs::symlink_metadata(&dst).is_ok() && !e.get_ref().is_some_and(|i| i.is::<crate::fastcopy::Partial>()) => return Ok((dst, Some(e))),
             Err(e) => {
                 let _ = std::fs::remove_file(&info);
                 return Err(e);
@@ -365,8 +366,17 @@ fn put_with(t: &Trash, path: &Path, mover: &dyn Fn(&Path, &Path) -> io::Result<(
     Err(io::Error::other("no free name in the trash"))
 }
 
+/// Whether the move into `t` failed because this file system cannot do it at all (a bind mount or a subvolume between the item and
+/// its trash: EXDEV; a mount that refuses the rename): the user is then asked, as on a drive with no trash.
+fn cannot_trash(e: &io::Error, t: &Trash, path: &Path) -> bool {
+    matches!(e.raw_os_error(), Some(libc::EXDEV | libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP))
+        // (EINVAL also answers a folder that holds the trash itself: that is no reason to offer its deletion)
+        && absolute(path).is_ok_and(|p| !std::fs::canonicalize(&t.dir).unwrap_or_else(|_| t.dir.clone()).starts_with(&p))
+}
+
 /// Moves `paths` to the trash with in-app progress. Each item goes to the trash of its own device. When any of them has no usable
-/// trash, nothing at all is moved and the answer is [`NoTrash`] (the app asks). `Tracker.results` gets (source, `Trash/files/<name>`)
+/// trash, nothing at all is moved and the answer is [`NoTrash`] (the app asks). One that shows only at the move itself answers
+/// [`NoTrash`] too, after the others have gone (they are in `Tracker.results`). `Tracker.results` gets (source, `Trash/files/<name>`)
 /// for every item moved. `Ok(false)` after a cancel.
 pub fn trash_tracked(paths: &[PathBuf], tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     let mut plan = Vec::new();
@@ -386,6 +396,7 @@ pub fn trash_tracked(paths: &[PathBuf], tracker: Arc<Tracker>) -> anyhow::Result
     }
     let total = plan.len() as u32;
     let mut failed = Vec::new();
+    let mut unable = Vec::new();
     for (i, (p, t)) in plan.iter().enumerate() {
         while tracker.paused.load(Ordering::Relaxed) && !tracker.cancel.load(Ordering::Relaxed) {
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -396,10 +407,16 @@ pub fn trash_tracked(paths: &[PathBuf], tracker: Arc<Tracker>) -> anyhow::Result
         (tracker.on_progress)(total, i as u32, p.file_name().map(|n| n.to_string_lossy().into_owned()));
         match put(t, p) {
             Ok(dst) => tracker.results.lock().unwrap().push(((*p).clone(), dst)),
+            Err(e) if cannot_trash(&e, t, p) => unable.push((*p).clone()),
             Err(e) => failed.push(format!("{}: {e}", p.display())),
         }
     }
     (tracker.on_progress)(total, total, None);
+    // (with another failure the job reports that one, and names these with it)
+    if failed.is_empty() && !unable.is_empty() {
+        return Err(NoTrash { paths: unable }.into());
+    }
+    failed.extend(unable.iter().map(|p| format!("{}: this drive cannot move it to the trash", p.display())));
     anyhow::ensure!(failed.is_empty(), "{} item(s) could not be moved to the trash: {}", failed.len(), failed.join("; "));
     Ok(true)
 }
@@ -514,7 +531,7 @@ fn restore_one(t: &Trash, at: &Path) -> anyhow::Result<PathBuf> {
     if let Some(parent) = orig.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    match crate::fileops::renameat2(at, &orig, libc::RENAME_NOREPLACE) {
+    match crate::fileops::rename_no_replace(at, &orig) {
         Ok(()) => {}
         // an item that came into the home trash from another device: copied back whole, then removed from the trash
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
@@ -711,6 +728,33 @@ mod tests {
         assert!(list_one(&t).is_empty());
         assert_eq!(std::fs::read_dir(t.info()).unwrap().count(), 0);
         assert_eq!(parse_info("[Trash Info]\nPath=sub/f%C3%BC.txt\nDeletionDate=2026-11-21T07:00:00\n", Some(Path::new("/media/usb"))).unwrap().0, PathBuf::from("/media/usb/sub/fü.txt"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn trash_and_restore_work_where_renames_take_no_flags() {
+        let root = std::env::temp_dir().join(format!("leaf-unix-trash-noflags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("work/folder")).unwrap();
+        std::fs::write(root.join("work/folder/x"), b"x").unwrap();
+        std::fs::write(root.join("work/f"), b"f").unwrap();
+        let t = Trash { dir: root.join("Trash"), top: None };
+        ready(&t, std::fs::metadata(&root).unwrap().dev()).unwrap();
+        crate::fileops::NO_RENAME2.with(|f| f.set(true));
+        let d = put(&t, &root.join("work/folder"));
+        let f = put(&t, &root.join("work/f"));
+        let back = (restore_one(&t, &t.files().join("folder")), restore_one(&t, &t.files().join("f")));
+        crate::fileops::NO_RENAME2.with(|f| f.set(false));
+        assert!(d.is_ok() && f.is_ok());
+        assert!(back.0.is_ok() && back.1.is_ok());
+        assert_eq!(std::fs::read(root.join("work/folder/x")).unwrap(), b"x");
+        assert_eq!(std::fs::read(root.join("work/f")).unwrap(), b"f");
+        assert_eq!(std::fs::read_dir(t.info()).unwrap().count(), 0);
+        // what only the move itself can find out is asked about; a folder holding the trash is not
+        let other = io::Error::from_raw_os_error(libc::EXDEV);
+        assert!(cannot_trash(&other, &t, &root.join("work/f")));
+        assert!(!cannot_trash(&io::Error::from_raw_os_error(libc::EINVAL), &t, &root));
+        assert!(!cannot_trash(&io::Error::from_raw_os_error(libc::EACCES), &t, &root.join("work/f")));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -724,46 +724,6 @@ fn verified(src: &Path, dst: &Path, len: u64, verify: Verify) -> io::Result<bool
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Tests: act as a file system without `renameat2` flags (NFS, FUSE without rename2).
-    static NO_RENAME2: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Renames `from` to `to` without replacing anything there (`AlreadyExists` then, nothing touched). Where the file system refuses
-/// `RENAME_NOREPLACE` (NFS rejects any rename flag; FUSE file systems without rename2, such as ntfs-3g, sshfs and gvfs mounts, answer
-/// EINVAL), the name is claimed first with an empty file made `O_EXCL` and the part renamed over that placeholder; the placeholder goes
-/// again if the rename fails.
-fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
-    #[cfg(test)]
-    let forced = NO_RENAME2.with(|f| f.get());
-    #[cfg(not(test))]
-    let forced = false;
-    let e = if forced { io::Error::from_raw_os_error(libc::EINVAL) } else {
-        match crate::fileops::renameat2(from, to, libc::RENAME_NOREPLACE) {
-            Ok(()) => return Ok(()),
-            Err(e) => e,
-        }
-    };
-    if !matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
-        return Err(e);
-    }
-    // a folder is claimed with an empty folder (a rename of a folder over an empty one works, over a file it does not)
-    let is_dir = std::fs::symlink_metadata(from).is_ok_and(|m| m.is_dir());
-    if is_dir {
-        std::fs::DirBuilder::new().mode(0o700).create(to)?;
-    } else {
-        drop(std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(to)?);
-    }
-    let ino = std::fs::symlink_metadata(to)?.ino();
-    std::fs::rename(from, to).inspect_err(|_| {
-        // (only our placeholder: a name someone put there meanwhile is theirs)
-        if std::fs::symlink_metadata(to).is_ok_and(|m| m.ino() == ino && if is_dir { m.is_dir() } else { m.len() == 0 }) {
-            let _ = if is_dir { std::fs::remove_dir(to) } else { std::fs::remove_file(to) };
-        }
-    })
-}
-
 /// Copies one regular file to `dst` through its part file (see the module text): a fresh part, or on a resume the part carried on
 /// where the journal says, or nothing when `dst` already is the finished copy. The part is fsynced, checked as `verify` says and
 /// renamed to `dst`: without replacing anything, unless `replace` (the user chose it; never when `dst` is the source itself under
@@ -907,7 +867,7 @@ fn copy_file_part(job: &mut Job, src: &Path, dst: &Path, verify: Verify, replace
             }
             std::fs::rename(&part, dst)
         } else {
-            rename_noreplace(&part, dst)
+            crate::fileops::rename_no_replace(&part, dst)
         }
     })();
     drop(to);
@@ -1196,7 +1156,7 @@ fn copy_new(job: &mut Job, kind_of_job: Transfer, src: &Path, sm: &std::fs::Meta
             // the user chose to replace this file: a plain rename replaces it in one step
             std::fs::rename(src, &dst)
         } else {
-            rename_noreplace(src, &dst)
+            crate::fileops::rename_no_replace(src, &dst)
         };
         match r {
             Ok(()) => {
@@ -1688,6 +1648,7 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fileops::NO_RENAME2;
     use std::sync::atomic::AtomicBool;
 
     fn tree(root: &Path) {
@@ -2042,7 +2003,7 @@ mod tests {
         assert!(parts_in(&root.join("dest")).is_empty());
         // a name that is taken: refused, both left as they were
         std::fs::write(root.join("p"), b"part").unwrap();
-        let e = rename_noreplace(&root.join("p"), &root.join("dest/b.txt")).unwrap_err();
+        let e = crate::fileops::rename_no_replace(&root.join("p"), &root.join("dest/b.txt")).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(root.join("dest/b.txt")).unwrap(), b"old");
         assert_eq!(std::fs::read(root.join("p")).unwrap(), b"part");

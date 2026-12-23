@@ -211,7 +211,8 @@ impl Recycler for ShellRecycler {
             results[before.min(results.len())..].to_vec()
         };
         match r {
-            Err(e) if e.is::<crate::recycle::NoTrash>() => Err(e),
+            // (one that showed only at the move comes after others have gone: those are answered, below)
+            Err(e) if e.is::<crate::recycle::NoTrash>() && sent.is_empty() => Err(e),
             Err(e) => {
                 log::warn!("organizer: trash: {e:#}");
                 Ok(sent)
