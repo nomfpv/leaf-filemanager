@@ -568,6 +568,12 @@ fn session_text(loc: &Location) -> String {
     }
 }
 
+/// The place of a pane the session keeps: the one shown, and under Settings the one it showed before.
+fn kept_place(history: &rf_core::history::History) -> Location {
+    let mut places = std::iter::once(history.current()).chain(history.back_entries());
+    places.find(|l| !matches!(l, Location::Settings)).unwrap_or(history.current()).clone()
+}
+
 /// What the session keeps of the tabs: the left pane of each, and for the tabs that are split the right pane with whether it had
 /// the focus. `tabs` is each tab's left place and, when it is split, its right place and that flag.
 fn session_record(tabs: &[(Location, Option<(Location, bool)>)]) -> (Vec<String>, Vec<crate::settings::SessionPane>) {
@@ -1421,8 +1427,8 @@ impl Workspace {
 
     /// The tabs as the session keeps them, now ([`session_record`]).
     fn session_now(&self, cx: &App) -> (Vec<String>, Vec<crate::settings::SessionPane>) {
-        let tabs: Vec<(Location, Option<(Location, bool)>)> =
-            self.tabs.iter().map(|t| (t.left.read(cx).location().clone(), t.right.as_ref().map(|r| (r.read(cx).location().clone(), t.right_active)))).collect();
+        let kept = |v: &Entity<FolderView>| kept_place(&v.read(cx).history);
+        let tabs: Vec<(Location, Option<(Location, bool)>)> = self.tabs.iter().map(|t| (kept(&t.left), t.right.as_ref().map(|r| (kept(r), t.right_active)))).collect();
         session_record(&tabs)
     }
 
