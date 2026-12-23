@@ -522,3 +522,17 @@ fn a_copy_that_fails_the_hash_check_never_takes_the_name() {
     assert_eq!((rep.copied, rep.failed.len()), (0, 1), "{rep:?}");
     assert_eq!(read(&fs, "mem://t/r/doc.txt").as_deref(), Some(&b"old"[..]));
 }
+
+#[test]
+fn what_one_sides_gitignore_ignores_is_not_removed_on_the_other() {
+    let state = temp("ignored");
+    let fs = MemFs::new();
+    fs.put_file(&v("mem://t/l/.gitignore"), b"node_modules\n".to_vec(), T0);
+    fs.put_file(&v("mem://t/r/node_modules/x.js"), b"x".to_vec(), T0);
+    fs.put_file(&v("mem://t/r/gone.txt"), b"g".to_vec(), T0);
+    let mut job = Job::new("i", "mem://t/l", "mem://t/r");
+    job.gitignore = true;
+    let p = plan(&job, &fs, &fs, &state, &|| false).unwrap();
+    assert_eq!(p.counts().delete_right, 1, "{:?}", p.rows);
+    assert!(p.rows.iter().all(|r| !r.rel.starts_with("node_modules")), "{:?}", p.rows);
+}

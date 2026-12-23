@@ -115,6 +115,10 @@ impl GitStack {
 
     pub fn ignores(&self, rel: &str, is_dir: bool) -> bool {
         for (d, g) in self.layers.iter().rev() {
+            // (only the files of folders above the path speak about it)
+            if !d.is_empty() && !rel.strip_prefix(d.as_str()).is_some_and(|r| r.starts_with('/')) {
+                continue;
+            }
             let sub = if d.is_empty() { rel } else { rel.strip_prefix(d.as_str()).and_then(|r| r.strip_prefix('/')).unwrap_or(rel) };
             let m = g.matched(Path::new(sub), is_dir);
             if m.is_ignore() {

@@ -242,6 +242,8 @@ struct Scan {
     refused: Vec<String>,
     files: u64,
     missing: bool,
+    /// The `.gitignore` files read, by their folder.
+    ignores: BTreeMap<String, String>,
 }
 
 pub(crate) fn key_of(rel: &str, fold: bool) -> String {
@@ -310,6 +312,7 @@ fn scan(which: &str, fs: &dyn Fs, root: &VPath, filter: &Filter, fold: bool, can
                 let mut text = String::new();
                 if r.by_ref().take(1 << 20).read_to_string(&mut text).is_ok() {
                     git.push(&rel, &text);
+                    s.ignores.insert(rel.clone(), text);
                 }
             }
         }
@@ -354,6 +357,19 @@ fn scan(which: &str, fs: &dyn Fs, root: &VPath, filter: &Filter, fold: bool, can
         }
     }
     Ok(s)
+}
+
+/// Leaves out of `s` what the other side's `.gitignore` files ignore too: a side without the file (or with an older one) must
+/// not have items that are ignored on the other removed as "not there".
+fn leave_out_ignored(s: &mut Scan, other: &BTreeMap<String, String>) {
+    let mut git = GitStack::default();
+    // (in the order of the paths: a folder comes before what is in it, so the deepest file has the last word)
+    for (dir, text) in other {
+        git.push(dir, text);
+    }
+    let ignored: Vec<String> = s.items.iter().filter(|(_, i)| git.ignores(&i.rel, i.info.dir)).map(|(k, _)| k.clone()).collect();
+    s.out.extend(ignored);
+    s.files = s.items.iter().filter(|(k, i)| !i.info.dir && !i.info.link && !under(k, &s.out)).count() as u64;
 }
 
 fn cancelled_error() -> Error {
@@ -581,8 +597,13 @@ fn plan_with(job: &Job, left_fs: &dyn Fs, right_fs: &dyn Fs, state_dir: &Path, c
     let fold = folds(&lroot, &rroot);
     let filter = Filter::of(job);
     let state = State::load(state_dir, &job.id);
-    let l = scan("left", left_fs, &lroot, &filter, fold, cancelled)?;
-    let r = scan("right", right_fs, &rroot, &filter, fold, cancelled)?;
+    let mut l = scan("left", left_fs, &lroot, &filter, fold, cancelled)?;
+    let mut r = scan("right", right_fs, &rroot, &filter, fold, cancelled)?;
+
+    if filter.gitignore {
+        leave_out_ignored(&mut l, &r.ignores);
+        leave_out_ignored(&mut r, &l.ignores);
+    }
 
     // a missing or empty side that had files at the last run: the drive is not there, the share is not mounted...
     let gone = |which: &str, s: &Scan, before: u64| -> Result<(), Error> {
