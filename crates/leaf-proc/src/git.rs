@@ -71,6 +71,8 @@ pub fn args<S: AsRef<OsStr>>(c: &mut Command, dir: &Path, args: &[S]) -> Result<
     if reads {
         config.extend(READ_CONFIG.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         c.env("GIT_NO_LAZY_FETCH", "1");
+        // (git before 2.45 does not know that one: with no protocol allowed, a missing object cannot be fetched either)
+        c.env("GIT_ALLOW_PROTOCOL", "");
     } else {
         config.push(("core.fsmonitor".into(), "false".into()));
         config.push(("core.untrackedCache".into(), "false".into()));
@@ -86,7 +88,7 @@ pub fn args<S: AsRef<OsStr>>(c: &mut Command, dir: &Path, args: &[S]) -> Result<
         }
         config.extend(f.overrides);
     }
-    set_config(c, &config);
+    set_config(c, dir, &config)?;
     for (i, a) in args.iter().enumerate() {
         c.arg(a);
         if i == at && reads {
@@ -103,12 +105,15 @@ pub fn args<S: AsRef<OsStr>>(c: &mut Command, dir: &Path, args: &[S]) -> Result<
 }
 
 /// `-c key=value`; a key with a `=` of its own (a filter may be named so) goes through the environment, where it cannot be
-/// split in the wrong place.
-fn set_config(c: &mut Command, config: &[(String, String)]) {
+/// split in the wrong place. git before 2.31 does not read that: `Err`, rather than run what could not be switched off.
+fn set_config(c: &mut Command, dir: &Path, config: &[(String, String)]) -> Result<(), String> {
     let mut n: usize = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let before = n;
     for (k, v) in config {
         if k.contains('=') {
+            if !git_reads_env_config(dir) {
+                return Err(format!("{REFUSED}, under a name this version of git cannot switch off ({k}). Nothing was run. Update git."));
+            }
             c.env(format!("GIT_CONFIG_KEY_{n}"), k).env(format!("GIT_CONFIG_VALUE_{n}"), v);
             n += 1;
         } else {
@@ -118,6 +123,23 @@ fn set_config(c: &mut Command, config: &[(String, String)]) {
     if n != before {
         c.env("GIT_CONFIG_COUNT", n.to_string());
     }
+    Ok(())
+}
+
+fn git_reads_env_config(dir: &Path) -> bool {
+    static NEW_ENOUGH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(known) = NEW_ENOUGH.get() {
+        return *known;
+    }
+    // (a call that failed is not remembered)
+    let Ok((Some(0), out)) = query(dir, &["version"]) else { return false };
+    *NEW_ENOUGH.get_or_init(|| reads_env_config(&String::from_utf8_lossy(&out)))
+}
+
+/// `git version 2.54.0.windows.1`: 2.31 or later. Unreadable counts as older.
+fn reads_env_config(version: &str) -> bool {
+    let mut numbers = version.split_whitespace().nth(2).unwrap_or("").split('.').map(|n| n.parse::<u32>().ok());
+    matches!((numbers.next().flatten(), numbers.next().flatten()), (Some(major), Some(minor)) if (major, minor) >= (2, 31))
 }
 
 struct Unallowed {
@@ -212,8 +234,7 @@ pub fn no_filters(c: &mut Command, dir: &Path) -> Result<(), String> {
         }
         config.push((format!("filter.{name}.required"), "false".into()));
     }
-    set_config(c, &config);
-    Ok(())
+    set_config(c, dir, &config)
 }
 
 /// The repository (the same for all its worktrees).
@@ -256,4 +277,31 @@ pub fn allow_filters(dir: &Path, shown: &[String]) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     std::fs::write(&path, text).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_may_fetch_over_no_protocol() {
+        let set = |sub: &str| {
+            let mut c = Command::new("git");
+            // (a folder without a repository: no filters)
+            args(&mut c, &std::env::temp_dir(), &[sub]).unwrap();
+            c.get_envs().any(|(k, v)| k == "GIT_ALLOW_PROTOCOL" && v == Some(OsStr::new("")))
+        };
+        assert!(set("log") && set("cat-file") && set("rev-parse"));
+        assert!(!set("fetch") && !set("push") && !set("clone"));
+    }
+
+    #[test]
+    fn git_before_2_31_does_not_read_config_from_the_environment() {
+        assert!(reads_env_config("git version 2.31.0"));
+        assert!(reads_env_config("git version 2.54.0.windows.1\n"));
+        assert!(reads_env_config("git version 2.39.5 (Apple Git-154)"));
+        assert!(!reads_env_config("git version 2.30.9"));
+        assert!(!reads_env_config("git version 1.99.0"));
+        assert!(!reads_env_config("something else"));
+    }
 }
