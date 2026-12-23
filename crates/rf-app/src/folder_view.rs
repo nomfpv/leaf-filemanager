@@ -5260,6 +5260,8 @@ impl FolderView {
             extractable: !items.is_empty() && items.iter().all(|p| rf_archive::is_supported(p)),
             pinned: (items.is_empty() || single_dir) && self.places_pinned_paths(cx).contains(&dir),
             alias: if single_dir && crate::archive_view::split(&dir).is_none() { crate::aliases::name_of(&dir) } else { None },
+            // (with no tag the menu has no "Tags" row; the command says so itself)
+            tags_defined: true,
             ..Default::default()
         };
         // (the menu has "Unpin" in the place of "Pin" for a pinned folder)
