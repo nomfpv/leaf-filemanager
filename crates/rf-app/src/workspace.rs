@@ -3384,6 +3384,42 @@ impl Workspace {
         crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
     }
 
+    /// Right-click on a tag or a library in the sidebar.
+    fn listed_menu(&mut self, place: Location, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::fluent_menu::{Item, Menu, MenuIcon};
+        let (me, me2) = (cx.entity().downgrade(), cx.entity().downgrade());
+        let (a, b) = (place.clone(), place.clone());
+        let mut items = vec![
+            Item::action(t!("Open"), MenuIcon::Lucide(L::SquareArrowOutUpRight), move |w: &mut Window, cx: &mut App| {
+                let _ = me.update(cx, |ws, cx| ws.navigate(a.clone(), w, cx));
+            }),
+            Item::action(t!("Open in new tab"), MenuIcon::Lucide(L::SquarePlus), move |w: &mut Window, cx: &mut App| {
+                let _ = me2.update(cx, |ws, cx| ws.open_tab(b.clone(), w, cx));
+            }),
+        ];
+        if let Location::Tag(id) = place
+            && let Some(def) = cx.global::<crate::tags::Tags>().0.def(id).cloned()
+        {
+            let colors = crate::settings_view::TAG_COLORS
+                .iter()
+                .map(|&(name, color)| {
+                    Item::action(crate::i18n::t(name), MenuIcon::Dot(crate::tags::color(color)), move |_: &mut Window, cx: &mut App| {
+                        crate::tags::update(cx, |t| t.recolor(id, color))
+                    })
+                    .checked(color == def.color)
+                })
+                .collect();
+            let name = def.name.clone();
+            items.push(Item::Separator);
+            items.push(Item::action(t!("Rename tag"), MenuIcon::Lucide(L::Pencil), move |w: &mut Window, cx: &mut App| {
+                crate::settings_view::tag_name_dialog(Some((id, name.clone())), w, cx)
+            }));
+            items.push(Item::sub(t!("Color"), MenuIcon::Dot(crate::tags::color(def.color)), colors));
+            items.push(Item::action(t!("Delete tag"), MenuIcon::Lucide(L::Trash), move |w: &mut Window, cx: &mut App| crate::settings_view::ask_delete_tag(id, w, cx)));
+        }
+        crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
+    }
+
     /// Right-click on a sidebar folder/drive: the Explorer menu (eject, properties, format…)
     /// plus open in new tab/window and pin/unpin.
     fn sidebar_menu(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -4870,6 +4906,8 @@ impl Workspace {
             _ => None,
         };
         let tag_dot = target3.path().filter(|p| p.parent().is_some()).and_then(|p| crate::tags::first_color(p, cx));
+        // tags and libraries have no path, so none of the folder menus below is theirs
+        let listed = matches!(target3, Location::Tag(_) | Location::Library { .. }).then(|| target3.clone());
         h_flex()
             .id(id)
             .flex_shrink_0()
@@ -4963,6 +5001,15 @@ impl Workspace {
                         } else {
                             this.sidebar_menu(path.clone(), window, cx);
                         }
+                    }),
+                )
+            })
+            .when_some(listed, |d, place| {
+                d.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.listed_menu(place.clone(), window, cx);
                     }),
                 )
             })

@@ -2904,22 +2904,7 @@ fn tags(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                 .child(button(("tag-edit", id as usize), p, t!("Rename"), move |window, cx| {
                     tag_name_dialog(Some((id, rename_name.clone())), window, cx)
                 }))
-                .child(button(("tag-del", id as usize), p, t!("Delete"), move |window, cx| {
-                    crate::prompt::show(
-                        t!("Delete tag?"),
-                        Some(t!("The tag is removed from all items. Files are not deleted.").to_string()),
-                        None,
-                        vec![
-                            crate::prompt::Button::new(t!("Delete"), crate::prompt::Kind::Danger, move |_, _, cx| {
-                                crate::tags::update(cx, |t| t.remove(id));
-                                Ok(())
-                            }),
-                            crate::prompt::Button::cancel(),
-                        ],
-                        window,
-                        cx,
-                    )
-                })),
+                .child(button(("tag-del", id as usize), p, t!("Delete"), move |window, cx| ask_delete_tag(id, window, cx))),
         );
     }
     vec![
@@ -2937,7 +2922,31 @@ fn tags(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     ]
 }
 
-const TAG_COLORS: [(&str, u32); 8] = [
+/// "Delete tag" asks first and says how many items have it.
+pub(crate) fn ask_delete_tag(id: u32, window: &mut Window, cx: &mut App) {
+    let store = &cx.global::<crate::tags::Tags>().0;
+    let Some(name) = store.def(id).map(|d| crate::i18n::td(&d.name)) else { return };
+    let message = match store.count_with(id) {
+        0 => t!("No item has this tag.").to_string(),
+        n => t!("Tagged with it: {items}. The tag is removed from them; no files are deleted.").replace("{items}", &crate::i18n::items(n)),
+    };
+    crate::prompt::show(
+        t!("Delete the tag \"{name}\"?").replace("{name}", &name),
+        Some(message),
+        None,
+        vec![
+            crate::prompt::Button::new(t!("Delete"), crate::prompt::Kind::Danger, move |_, _, cx| {
+                crate::tags::update(cx, |t| t.remove(id));
+                Ok(())
+            }),
+            crate::prompt::Button::cancel(),
+        ],
+        window,
+        cx,
+    )
+}
+
+pub(crate) const TAG_COLORS: [(&str, u32); 8] = [
     ("Red", 0xFF453A),
     ("Orange", 0xFF9F0A),
     ("Yellow", 0xFFD60A),
@@ -2948,7 +2957,7 @@ const TAG_COLORS: [(&str, u32); 8] = [
     ("Gray", 0x8E8E93),
 ];
 
-fn tag_name_dialog(existing: Option<(u32, String)>, window: &mut Window, cx: &mut App) {
+pub(crate) fn tag_name_dialog(existing: Option<(u32, String)>, window: &mut Window, cx: &mut App) {
     let title = if existing.is_some() { t!("Rename tag") } else { t!("New tag") };
     let initial = existing.as_ref().map(|e| e.1.clone()).unwrap_or_default();
     crate::prompt::show(
