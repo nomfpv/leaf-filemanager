@@ -49,6 +49,12 @@ fn rect(r: [f32; 4]) -> Rect {
     Rect { x: r[0], y: r[1], w: r[2], h: r[3] }
 }
 
+/// The visible part of a screen the toolkit reports, for [`geometry::work_area`].
+pub(crate) fn screen_rect(screen: Option<std::rc::Rc<dyn gpui_kit::PlatformDisplay>>) -> Option<Rect> {
+    let b = screen?.visible_bounds();
+    Some(Rect { x: f32::from(b.origin.x), y: f32::from(b.origin.y), w: f32::from(b.size.width), h: f32::from(b.size.height) })
+}
+
 fn backdrop(s: &LookSettings) -> WindowBackgroundAppearance {
     crate::theme::window_material(match s.look_backdrop {
         LookBackdrop::Mica => WindowBackgroundAppearance::MicaBackdrop,
@@ -125,7 +131,9 @@ impl LookManager {
 
     fn open(path: PathBuf, opts: ShowOpts, cx: &mut App) {
         let s = cx.global::<LookSettings>().clone();
-        let work = rect(leaf_sys::look::win::work_area_at_cursor());
+        // (Linux does not say where the pointer is: the primary screen, or the first one)
+        let screen = screen_rect(cx.primary_display().or_else(|| cx.displays().into_iter().next()));
+        let work = geometry::work_area(rect(leaf_sys::look::win::work_area_at_cursor()), screen);
         // a file in a slow place (a network drive) opens off the UI thread, in the window
         let slow = leaf_sys::drives::slow_to_read(&path);
         let (viewer, prepared): (Box<dyn viewer::Viewer>, _) =

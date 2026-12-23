@@ -15,6 +15,13 @@ fn round1(v: f32) -> f32 {
     (v * 10.0).round() / 10.0
 }
 
+/// The work area to size a window against: what the system says, else the screen the toolkit knows (Linux: the system call is not
+/// there), else a modest one. Never empty.
+pub fn work_area(asked: Rect, screen: Option<Rect>) -> Rect {
+    let usable = |r: &Rect| r.w >= 1.0 && r.h >= 1.0;
+    Some(asked).filter(usable).or_else(|| screen.filter(usable)).unwrap_or(Rect { x: 0.0, y: 0.0, w: 1280.0, h: 720.0 })
+}
+
 /// İçeriğin istediği boyut, en-boy korunarak çalışma alanının `ratio` katına sığdırılır (büyütülmez).
 pub fn fit(preferred: (f32, f32), work: Rect, ratio: f32) -> (f32, f32) {
     let (w, h) = (preferred.0.max(1.0), preferred.1.max(1.0));
@@ -59,6 +66,15 @@ mod tests {
 
     fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
         Rect { x, y, w, h }
+    }
+
+    #[test]
+    fn an_empty_work_area_is_never_used() {
+        let (none, screen, asked) = (rect(0., 0., 0., 0.), rect(0., 0., 1920., 1080.), rect(0., 0., 2560., 1400.));
+        assert_eq!(work_area(asked, Some(screen)), asked);
+        assert_eq!(work_area(none, Some(screen)), screen);
+        assert_eq!(work_area(none, Some(none)), rect(0., 0., 1280., 720.));
+        assert_eq!(work_area(none, None), rect(0., 0., 1280., 720.));
     }
 
     #[test] fn fits_to_80_percent() { assert_eq!(fit((3840., 2160.), rect(0.,0.,1920.,1040.), 0.8), (1479.1, 832.0)); }
