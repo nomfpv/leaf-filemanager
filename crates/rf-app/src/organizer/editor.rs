@@ -74,8 +74,8 @@ pub(crate) fn cmp_label(field: Field, cmp: Cmp) -> &'static str {
     match (field, cmp) {
         (Field::Size, Cmp::Greater) => t!("is larger than"),
         (Field::Size, Cmp::Less) => t!("is smaller than"),
-        (_, Cmp::Greater) => t!("older"),
-        (_, Cmp::Less) => t!("newer"),
+        (_, Cmp::Greater) => t!("older than"),
+        (_, Cmp::Less) => t!("newer than"),
     }
 }
 
@@ -697,14 +697,12 @@ impl Render for EditorView {
                     .flex_1()
                     .min_w_0()
                     .child(div().flex_1().min_w_0().child(input_box(&row.text, &p)))
-                    .child(div().text_sm().text_color(p.text_secondary).child(t!("days ago:")))
+                    .child(div().text_sm().text_color(p.text_secondary).child(t!("days")))
                     .into_any_element(),
                 Field::Name | Field::Extension => div().flex_1().min_w_0().child(input_box(&row.text, &p)).into_any_element(),
             };
-            let is_age = matches!(field, Field::Modified | Field::Created);
-            // (Turkish puts the number first: "30 günden daha eski")
-            let mut line = h_flex().gap_2().items_start().child(div().w(px(FIELD_COL)).flex_shrink_0().child(field_box));
-            line = if is_age { line.child(value).child(div().flex_shrink_0().child(op_box)) } else { line.child(div().flex_shrink_0().child(op_box)).child(value) };
+            // read in order, as the rule's card says it: "Date modified, older than, 30, days"
+            let line = h_flex().gap_2().items_start().child(div().w(px(FIELD_COL)).flex_shrink_0().child(field_box)).child(div().flex_shrink_0().child(op_box)).child(value);
             cond_rows = cond_rows.child(
                 line
                     .child(
