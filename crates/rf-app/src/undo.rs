@@ -248,6 +248,25 @@ mod tests {
         assert!(top_made(&[bin, copy], &made));
     }
 
+    /// Another file at an old place is not one the step put back: a redo must not move it.
+    #[test]
+    fn a_half_undone_flatten_records_only_what_was_renamed() {
+        let dir = std::env::temp_dir().join(format!("rf-undo-flatten-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let pair = |n: &str| (dir.join("sub").join(n), dir.join(n));
+        let rec = crate::ops::Flattened { moves: vec![pair("a"), pair("b")], removed: Vec::new() };
+        std::fs::write(dir.join("a"), b"a").unwrap();
+        // "b" is gone from where the flatten put it, and an unrelated one has its old name
+        std::fs::write(dir.join("sub").join("b"), b"other").unwrap();
+        let mut did = Vec::new();
+        assert!(crate::ops::unflatten(&rec, &mut did).is_err());
+        let (went, left) = super::split_flatten(rec, &did, true);
+        assert_eq!(went.moves, [pair("a")]);
+        assert!(left.moves.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Undo of a move: a removed source folder is made again.
     #[test]
     fn undo_of_a_move_recreates_the_folders_it_removed() {
@@ -448,15 +467,13 @@ fn flatten_step(undo: bool, dir: PathBuf, rec: crate::ops::Flattened, cx: &mut A
     let done = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let done_out = done.clone();
     crate::status_center::start_with(cx, title, move |_| {
-        let r = if undo { crate::ops::unflatten(&rec) } else { crate::ops::reflatten(&rec) };
+        let mut did = Vec::new();
+        let r = if undo { crate::ops::unflatten(&rec, &mut did) } else { crate::ops::reflatten(&rec, &mut did) };
         *done_out.lock().unwrap() = crate::tags::settled(moves);
         if r.is_ok() {
             keep(!undo, UndoOp::Flattened { dir, rec });
         } else {
-            // where each item is now: still where this step found it, or moved
-            let (mut left, mut went) = (rec.clone(), rec);
-            left.moves.retain(|(old, new)| if undo { new.exists() } else { old.exists() });
-            went.moves.retain(|(old, new)| if undo { old.exists() && !new.exists() } else { new.exists() && !old.exists() });
+            let (went, left) = split_flatten(rec, &did, undo);
             if !went.moves.is_empty() {
                 keep(!undo, UndoOp::Flattened { dir: dir.clone(), rec: went });
             }
@@ -466,6 +483,14 @@ fn flatten_step(undo: bool, dir: PathBuf, rec: crate::ops::Flattened, cx: &mut A
         }
         r
     }, Some(Box::new(move |_, cx| crate::tags::follow(cx, &std::mem::take(&mut *done.lock().unwrap())))));
+}
+
+/// A flatten step that failed in part: what it really renamed (`did`), and what still waits where the step found it.
+fn split_flatten(rec: crate::ops::Flattened, did: &[(PathBuf, PathBuf)], undo: bool) -> (crate::ops::Flattened, crate::ops::Flattened) {
+    let (mut went, mut left) = (rec.clone(), rec);
+    went.moves.retain(|m| did.contains(m));
+    left.moves.retain(|m @ (old, new)| !did.contains(m) && if undo { new.exists() } else { old.exists() });
+    (went, left)
 }
 
 fn recreate_dirs(dirs: &std::collections::BTreeSet<PathBuf>) -> anyhow::Result<()> {

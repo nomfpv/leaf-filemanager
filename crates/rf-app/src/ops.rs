@@ -107,8 +107,9 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
 }
 
 /// Undo of a flatten: the folders come back, every file goes back to where it was. A file
-/// that is gone, or whose old place is taken by a new one, is left alone (and reported).
-pub(crate) fn unflatten(rec: &Flattened) -> anyhow::Result<bool> {
+/// that is gone, or whose old place is taken by a new one, is left alone (and reported). `done` gets the (old, new) pairs that
+/// were really renamed.
+pub(crate) fn unflatten(rec: &Flattened, done: &mut Vec<(PathBuf, PathBuf)>) -> anyhow::Result<bool> {
     // shallowest first (create_dir_all would manage anyway; this keeps it obvious)
     let mut dirs = rec.removed.clone();
     dirs.sort_by_key(|d| d.components().count());
@@ -126,6 +127,8 @@ pub(crate) fn unflatten(rec: &Flattened) -> anyhow::Result<bool> {
         }
         if std::fs::rename(new, old).is_err() {
             failed += 1;
+        } else {
+            done.push((old.clone(), new.clone()));
         }
     }
     anyhow::ensure!(failed == 0, "{failed} {}", t!("files could not be moved back"));
@@ -133,11 +136,13 @@ pub(crate) fn unflatten(rec: &Flattened) -> anyhow::Result<bool> {
 }
 
 /// Redo of a flatten: the same moves again, then the same folders removed (if still empty).
-pub(crate) fn reflatten(rec: &Flattened) -> anyhow::Result<bool> {
+pub(crate) fn reflatten(rec: &Flattened, done: &mut Vec<(PathBuf, PathBuf)>) -> anyhow::Result<bool> {
     let mut failed = 0usize;
     for (old, new) in &rec.moves {
         if new.exists() || !old.exists() || std::fs::rename(old, new).is_err() {
             failed += 1;
+        } else {
+            done.push((old.clone(), new.clone()));
         }
     }
     let mut dirs = rec.removed.clone();
@@ -1600,15 +1605,15 @@ mod tests {
         assert_eq!(rec.moves.len(), 3);
         assert_eq!(rec.removed.len(), 4); // Gün1, Gün1/derin, Gün2, bos
 
-        assert!(unflatten(&rec).unwrap());
+        assert!(unflatten(&rec, &mut Vec::new()).unwrap());
         assert_eq!(listing(&root), before); // folders (also the empty one) and files back
 
-        assert!(reflatten(&rec).unwrap());
+        assert!(reflatten(&rec, &mut Vec::new()).unwrap());
         assert_eq!(listing(&root), flat);
 
         // a file deleted after flattening: the rest still goes back, the miss is reported
         std::fs::remove_file(root.join("b.mp4")).unwrap();
-        assert!(unflatten(&rec).is_err());
+        assert!(unflatten(&rec, &mut Vec::new()).is_err());
         assert!(root.join("Gün1/derin/a.mp4").exists() && root.join("Gün1/a.mp4").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
