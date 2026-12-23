@@ -43,10 +43,43 @@ fn marks_of<'a>(paths: impl Iterator<Item = &'a PathBuf>, mark: fn(&Path) -> Opt
     paths.filter_map(|p| mark(p).map(|m| (p.clone(), m))).collect()
 }
 
+/// The mark of a copy, only while everything in it still is what the source has. The job's record is made when the whole job is
+/// done: a file written to or put into a copied folder meanwhile is not the job's, so there is no mark and undo leaves it all.
+fn mark_copy(src: &Path, made: &Path) -> Option<u64> {
+    // (first: what is written while the two are compared then shows at undo)
+    let mark = mark_whole(made)?;
+    let mut inside = vec![PathBuf::new()];
+    while let Some(rel) = inside.pop() {
+        let of = |base: &Path| fileops::verbatim(&if rel.as_os_str().is_empty() { base.to_path_buf() } else { base.join(&rel) });
+        let b = of(made).symlink_metadata().ok()?;
+        // (a link copied as what it points at is compared with that)
+        let a = if b.file_type().is_symlink() { of(src).symlink_metadata() } else { of(src).metadata() }.ok()?;
+        if a.is_dir() != b.is_dir() {
+            return None;
+        }
+        if b.is_dir() {
+            for e in std::fs::read_dir(of(made)).ok()? {
+                inside.push(rel.join(e.ok()?.file_name()));
+            }
+        } else {
+            // (the copy keeps the source's time; FAT and exFAT keep it to 2 s)
+            let (x, y) = (a.modified().ok()?, b.modified().ok()?);
+            let apart = x.duration_since(y).unwrap_or_else(|e| e.duration());
+            if a.len() != b.len() || apart > std::time::Duration::from_secs(2) {
+                return None;
+            }
+        }
+    }
+    Some(mark)
+}
+
+fn copy_marks(pairs: &[(PathBuf, PathBuf)]) -> Marks {
+    pairs.iter().filter_map(|(src, made)| mark_copy(src, made).map(|m| (made.clone(), m))).collect()
+}
+
 /// The record of a finished copy or move. Reads the items: not on the UI thread.
 pub fn transferred(kind: Transfer, pairs: Pairs) -> UndoOp {
-    let mark = if kind == Transfer::Copy { mark_whole } else { mark_same };
-    let marks = marks_of(pairs.iter().map(|(_, made)| made), mark);
+    let marks = if kind == Transfer::Copy { copy_marks(&pairs) } else { marks_of(pairs.iter().map(|(_, made)| made), mark_same) };
     UndoOp::Transferred { kind, pairs, marks }
 }
 
@@ -554,7 +587,7 @@ pub(super) fn recopy(pairs: Pairs, cx: &mut App) {
             sources,
             dir,
             move |results| {
-                let marks = marks_of(results.iter().map(|(_, made)| made), mark_whole);
+                let marks = copy_marks(results);
                 let mut s = filled.lock().unwrap();
                 s.marks.extend(marks);
                 s.made.extend_from_slice(results);
@@ -609,7 +642,11 @@ mod tests {
         std::fs::write(&file, b"a").unwrap();
         std::fs::create_dir(&tree).unwrap();
         std::fs::write(&deleted, b"d").unwrap();
-        let pairs = [&file, &tree, &deleted].map(|p| (dir.join("x"), p.clone())).to_vec();
+        let src = |name: &str| dir.join("x").join(name);
+        std::fs::write(src("a"), b"a").unwrap();
+        std::fs::create_dir(src("tree")).unwrap();
+        std::fs::write(src("deleted"), b"d").unwrap();
+        let pairs = [("a", &file), ("tree", &tree), ("deleted", &deleted)].map(|(n, p)| (src(n), p.clone())).to_vec();
         let seen = marks(transferred(Transfer::Copy, pairs));
         let all = [file.clone(), tree.clone(), deleted.clone()];
         assert_eq!(pick_unchanged(&all, &seen, mark_whole, false).0, all);
@@ -636,6 +673,24 @@ mod tests {
         let (go, _, said) = pick_unchanged(&all, &marks, mark_whole, true);
         assert!(go.is_empty());
         assert_eq!(said.changed, ["tree"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_was_written_or_added_while_the_copy_ran_is_not_the_copy() {
+        let dir = temp("meanwhile");
+        let (src, made) = (dir.join("x").join("t"), dir.join("y").join("t"));
+        for d in [&src, &made] {
+            std::fs::create_dir(d).unwrap();
+            std::fs::write(d.join("a"), b"a").unwrap();
+        }
+        let pair = [(src.clone(), made.clone())];
+        assert!(marks(transferred(Transfer::Copy, pair.to_vec())).contains_key(&made));
+        std::fs::write(made.join("a"), b"edited").unwrap();
+        assert!(marks(transferred(Transfer::Copy, pair.to_vec())).is_empty());
+        std::fs::write(made.join("a"), b"a").unwrap();
+        std::fs::write(made.join("mine"), b"m").unwrap();
+        assert!(marks(transferred(Transfer::Copy, pair.to_vec())).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
