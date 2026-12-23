@@ -411,3 +411,34 @@ fn an_emptied_share_is_asked_about_once() {
     wait("the next sync", 40, || p.host.list().iter().any(|s| s.last_sync_ms > after || s.held.is_some()));
     assert!(p.host.list().iter().all(|s| s.held.is_none() && !matches!(s.state, State::Paused { .. })));
 }
+
+#[test]
+fn a_moved_folder_does_not_sync_with_a_sharing_pc_that_cannot_be_told() {
+    let p = joined_pair();
+    wait("the friend's mark", 20, || p.gf.join(MARK).is_file());
+    p.host.stop();
+    // in its place a leaf from before: its welcome says nothing about taking `moved`
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let me = Identity::load_or_create(&p.root.join("h").join("id")).unwrap();
+    let q = {
+        let _g = rt.enter();
+        Quic::bind(&me, 0, true).unwrap()
+    };
+    let port = q.local_port();
+    rt.spawn(async move {
+        while let Some(Ok(link)) = q.accept().await {
+            let Ok((mut s, mut r)) = link.accept().await else { continue };
+            if wire::read_frame::<_, Open>(&mut r).await.is_err() {
+                continue;
+            }
+            let old = serde_json::json!({ "t": "welcome", "name": "Host", "folder": "shared", "can_write": true });
+            let _ = wire::write_frame(&mut s, &old).await;
+            link.closed().await;
+        }
+    });
+    let moved = p.root.join("moved");
+    wait("the rename", 10, || std::fs::rename(&p.gf, &moved).is_ok());
+    p.guest.relocate(&p.id, &moved).unwrap();
+    p.guest.set_address(&p.id, &format!("127.0.0.1:{port}"));
+    wait("the reason on the row", 60, || p.guest.list().iter().any(|s| matches!(&s.state, State::Paused { reason } if reason.contains("newer leaf"))));
+}

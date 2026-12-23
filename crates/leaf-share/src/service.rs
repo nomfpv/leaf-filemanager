@@ -1089,10 +1089,16 @@ impl Inner {
                 anyhow::bail!("the other PC did not take the connection (it may have paused or stopped sharing the folder)");
             }
         };
-        let OpenReply::Welcome { name, can_write, ext: host_ext, keeps_own, .. } = reply else {
+        let OpenReply::Welcome { name, can_write, ext: host_ext, keeps_own, takes_moved, .. } = reply else {
             link.close();
             anyhow::bail!("an unexpected answer");
         };
+        // an older leaf there would read what is not at the new place as removed here: nothing is served to it
+        if rec.relocated && !takes_moved {
+            link.close();
+            self.pause(&rec.id, "This folder was moved: the other PC needs a newer leaf before it can sync from the new place");
+            return Ok(());
+        }
         {
             let mut store = lock(&self.store);
             // (the folder was pointed elsewhere while this connected: that one dials for itself)
@@ -1203,7 +1209,7 @@ impl Inner {
                 }
             };
         }
-        let OpenReply::Welcome { name, folder: shared_name, can_write, ext: host_ext, keeps_own } = reply else {
+        let OpenReply::Welcome { name, folder: shared_name, can_write, ext: host_ext, keeps_own, .. } = reply else {
             link.close();
             return Err(refused());
         };
@@ -1285,7 +1291,7 @@ impl Inner {
                                 p.name = name;
                             }
                             rec.relocated |= moved;
-                            let w = OpenReply::Welcome { name: self.cfg.name.clone(), folder: rec.name.clone(), can_write: rec.friend_can_write, ext: true, keeps_own: true };
+                            let w = OpenReply::Welcome { name: self.cfg.name.clone(), folder: rec.name.clone(), can_write: rec.friend_can_write, ext: true, keeps_own: true, takes_moved: true };
                             store.save();
                             Some(w)
                         }
@@ -1340,7 +1346,7 @@ impl Inner {
                         return;
                     };
                     rec.peer = Some(PeerRec { id: kit::id_of(&fp), fingerprint: fp.clone(), name, address: link.remote_address() });
-                    let w = OpenReply::Welcome { name: self.cfg.name.clone(), folder: rec.name.clone(), can_write: rec.friend_can_write, ext: true, keeps_own: true };
+                    let w = OpenReply::Welcome { name: self.cfg.name.clone(), folder: rec.name.clone(), can_write: rec.friend_can_write, ext: true, keeps_own: true, takes_moved: true };
                     store.save();
                     w
                 };

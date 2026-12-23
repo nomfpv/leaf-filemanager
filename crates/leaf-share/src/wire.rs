@@ -33,7 +33,8 @@ pub enum OpenReply {
     Pair,
     /// `folder`: the shared folder's name on the sharing PC. `can_write`: the friend's changes come back. `keeps_own`: in a one-way
     /// share the sharing PC puts the friend's own changes aside instead of replacing them (an older leaf does not send the field).
-    Welcome { name: String, folder: String, can_write: bool, #[serde(default)] ext: bool, #[serde(default)] keeps_own: bool },
+    /// `takes_moved`: it understands `moved` in [`Open::Resume`] (an older leaf does not, and keeps its record of the old place).
+    Welcome { name: String, folder: String, can_write: bool, #[serde(default)] ext: bool, #[serde(default)] keeps_own: bool, #[serde(default)] takes_moved: bool },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
