@@ -1245,8 +1245,8 @@ fn end_page(p: &Palette, window: &mut Window, cx: &mut App) -> AnyElement {
     body.push(link("setup-palette", L::Command, "The command palette", "Ctrl+Shift+P finds every command by name.", |cx| to_main(Box::new(crate::actions::ToggleCommandPalette), cx)));
     body.push(link("setup-guide", L::BookOpen, "The guide", "Short steps for things you may want to do. F1 opens it any time.", |cx| to_settings(Page::Guide, cx)));
     body.push(link("setup-can-do", L::Search, "What leaf can do", "Every command with its shortcut.", |cx| to_settings(Page::Features, cx)));
-    // (the real card of Settings > Advanced, with its own file dialog)
-    body.extend(settings_view::pick(Page::Advanced, &[t!("Export settings")], p, &s, cx).into_iter().flatten());
+    // (the real cards of Settings > Advanced, with their own file dialogs)
+    body.extend(settings_view::pick(Page::Advanced, &[t!("Export settings"), t!("Import settings")], p, &s, cx).into_iter().flatten());
 
     let list = div().id("tour-end").size_full().overflow_y_scroll().track_scroll(&scroll).pr_1().child(v_flex().w_full().gap_2().pb_3().children(body));
     let size = window.viewport_size();
