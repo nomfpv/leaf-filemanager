@@ -118,7 +118,7 @@ fn shown_content(src: &Path, fam: Family) -> Vec<u8> {
             let Ok(Ok(mut z)) = fs::File::open(src).map(zip::ZipArchive::new) else { return out };
             for i in 0..z.len() {
                 let Ok(mut e) = z.by_index(i) else { continue };
-                let name = e.name().to_string();
+                let name = e.name().map(|c| c.into_owned()).unwrap_or_default();
                 if !(name == "content.xml" || name == "styles.xml" || (name.ends_with(".xml") && PARTS.iter().any(|p| name.starts_with(p)))) {
                     continue;
                 }
