@@ -578,7 +578,7 @@ impl FolderView {
 
     fn quick_clipboard(&self, me: &Me, with_items: bool) -> Vec<Quick> {
         // (a list with no folder of its own has nowhere to paste to)
-        let paste_ok = leaf_sys::clipboard::can_paste() && self.current_dir().is_some();
+        let paste_ok = self.current_dir().is_some() && leaf_sys::clipboard::can_paste_into_folder();
         if !with_items {
             return vec![
                 Quick::new(L::ClipboardPaste, t!("Paste  (Ctrl+V)"), paste_ok, act(me, |v, w, cx| v.paste(w, cx))),
@@ -916,7 +916,7 @@ impl FolderView {
                 // (the commands the tool bar leaves out to stay as short as the mockups': paste, cut by its own name, share)
                 let remote = matches!(self.location(), Location::Remote(_));
                 let server_writable = self.remote_writable_dir().is_some();
-                let paste_ok = (self.location().path().is_some() && leaf_sys::clipboard::can_paste())
+                let paste_ok = (self.location().path().is_some() && leaf_sys::clipboard::can_paste_into_folder())
                     || (server_writable && (crate::remote::clipboard_items(cx).is_some() || leaf_sys::clipboard::can_paste()));
                 let mut more = vec![
                     Item::action(t!("Paste"), icon(L::ClipboardPaste), act(&me, |v, w, cx| v.paste(w, cx))).hint("Ctrl+V").enabled(paste_ok),

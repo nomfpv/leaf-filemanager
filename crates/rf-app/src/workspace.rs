@@ -3754,7 +3754,7 @@ impl Workspace {
             vec![
                 Quick::new(L::Scissors, t!("Cut  (Ctrl+X)"), !root, clip(leaf_sys::fileops::Transfer::Move)),
                 Quick::new(L::Copy, t!("Copy  (Ctrl+C)"), true, clip(leaf_sys::fileops::Transfer::Copy)),
-                Quick::new(L::ClipboardPaste, t!("Paste  (Ctrl+V)"), leaf_sys::clipboard::can_paste(), with(|ws, p, w, cx| {
+                Quick::new(L::ClipboardPaste, t!("Paste  (Ctrl+V)"), leaf_sys::clipboard::can_paste_into_folder(), with(|ws, p, w, cx| {
                     ws.active_tab().clone().update(cx, |v, cx| v.paste_to(p, w, cx))
                 })),
                 Quick::new(L::TextCursorInput, t!("Rename  (F2)"), !root, with(|ws, p, w, cx| ws.rename_place(p, w, cx))),

@@ -1161,7 +1161,7 @@ impl FolderView {
             vec![
                 item(MENU_NEW_FOLDER, t!("New folder\tCtrl+Shift+N")),
                 item(MENU_NEW_TEXT, t!("New text document")),
-                ExtraItem { id: MENU_PASTE, label: t!("Paste\tCtrl+V").into(), enabled: leaf_sys::clipboard::can_paste() },
+                ExtraItem { id: MENU_PASTE, label: t!("Paste\tCtrl+V").into(), enabled: leaf_sys::clipboard::can_paste_into_folder() },
                 item(MENU_TERMINAL, t!("Open in terminal")),
                 item(MENU_COPY_PATH, t!("Copy path")),
             ]
