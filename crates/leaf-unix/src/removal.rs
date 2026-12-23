@@ -32,16 +32,23 @@ fn device_of(mountinfo: &str, mount_point: &Path) -> Option<String> {
         .next_back()
 }
 
-/// The whole disk a partition lives on (`/dev/sdb1` -> `/dev/sdb`, `/dev/nvme0n1p2` -> `/dev/nvme0n1`) when it is removable
-/// (`/sys/block/<disk>/removable` is 1); None for anything else (a fixed disk is never powered off).
-fn removable_parent(dev: &str) -> Option<String> {
-    let name = dev.strip_prefix("/dev/")?;
-    let part = std::fs::canonicalize(format!("/sys/class/block/{name}")).ok()?;
-    if !part.join("partition").exists() {
-        return None;
-    }
-    let disk = part.parent()?.file_name()?.to_string_lossy().into_owned();
-    (std::fs::read_to_string(format!("/sys/block/{disk}/removable")).ok()?.trim() == "1").then(|| format!("/dev/{disk}"))
+/// The whole disk behind a block device (`/dev/sdb1` -> `/dev/sdb`, `/dev/nvme0n1p2` -> `/dev/nvme0n1`, a disk without
+/// partitions is its own) when it can be taken away: marked removable, or on USB (many USB disks do not say they are removable).
+/// None for anything else: a fixed disk is never powered off.
+pub(crate) fn removable_disk(dev: &str) -> Option<String> {
+    let real = std::fs::canonicalize(dev).ok()?;
+    let part = std::fs::canonicalize(Path::new("/sys/class/block").join(real.file_name()?)).ok()?;
+    let sys = if part.join("partition").exists() { part.parent()?.to_path_buf() } else { part };
+    let removable = std::fs::read_to_string(sys.join("removable")).is_ok_and(|t| t.trim() == "1");
+    let usb = sys.components().any(|c| c.as_os_str().to_string_lossy().starts_with("usb"));
+    (removable || usb).then(|| format!("/dev/{}", sys.file_name().unwrap_or_default().to_string_lossy()))
+}
+
+/// Whether another partition of `disk` is still mounted: then the disk is not powered off under it.
+fn still_in_use(mountinfo: &str, disk: &str) -> bool {
+    mountinfo.lines().filter_map(crate::drives::parse_mount_line).any(|(_, _, source)| {
+        source.strip_prefix(disk).is_some_and(|rest| rest.strip_prefix('p').unwrap_or(rest).chars().all(|c| c.is_ascii_digit()))
+    })
 }
 
 fn run(mut c: Command) -> Result<(), String> {
@@ -65,7 +72,12 @@ pub fn unmount(mount_point: &Path, eject: bool) -> Result<(), String> {
         let mut c = Command::new(&ud);
         c.args(["unmount", "-b", &dev]);
         run(c)?;
-        if eject && let Some(disk) = removable_parent(&dev) {
+        // (an optical drive is not powered off: `drives::release` ejects its disc)
+        if eject
+            && let Some(disk) = removable_disk(&dev)
+            && !disk.starts_with("/dev/sr")
+            && !still_in_use(&std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(), &disk)
+        {
             let mut c = Command::new(&ud);
             c.args(["power-off", "-b", &disk]);
             run(c)?;
@@ -83,6 +95,14 @@ pub fn unmount(mount_point: &Path, eject: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disk_with_another_mounted_partition_is_still_in_use() {
+        let t = "36 25 8:18 / /run/media/me/B rw - vfat /dev/sdb2 rw\n";
+        assert!(still_in_use(t, "/dev/sdb"));
+        assert!(!still_in_use(t, "/dev/sd"));
+        assert!(!still_in_use(t, "/dev/sdc"));
+    }
 
     #[test]
     fn the_device_of_a_mount_point_is_read_from_mountinfo() {

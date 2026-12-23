@@ -421,6 +421,34 @@ pub fn drives(v: &mut FolderView, w: &WidgetCx, cx: &mut Context<FolderView>) ->
                 .on_click(cx.listener(move |this, _, _, cx| this.navigate(Location::Path(root.clone()), cx))),
         );
     }
+    // volumes that are not mounted: greyed, and a click mounts and opens them
+    for (i, vol) in v.places.read(cx).volumes.clone().into_iter().enumerate() {
+        grid = grid.child(
+            card(("volume", i).into(), p)
+                .opacity(0.55)
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .items_center()
+                        .child(Icon::new(places::volume_icon(&vol)).size(px(28.)).text_color(p.text_secondary))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(div().text_sm().overflow_hidden().text_ellipsis().whitespace_nowrap().child(places::volume_name(&vol)))
+                                .child(div().text_xs().text_color(p.text_secondary).child(t!("Not mounted"))),
+                        ),
+                )
+                .on_click(cx.listener(move |_, _, window, cx| {
+                    let me = cx.entity().downgrade();
+                    let open = move |root: std::path::PathBuf, _: &mut Window, cx: &mut App| {
+                        let _ = me.update(cx, |this, cx| this.navigate(Location::Path(root), cx));
+                    };
+                    places::mount_volume(vol.clone(), open, window, cx);
+                })),
+        );
+    }
     Some(grid.into_any_element())
 }
 

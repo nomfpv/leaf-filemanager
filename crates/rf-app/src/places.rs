@@ -4,7 +4,50 @@ use std::path::PathBuf;
 
 use gpui_kit::assets::IconName as L;
 use gpui_kit::*;
+use leaf_sys::drives::{Release, ReleaseError, Unmounted};
 use leaf_sys::{Drive, DriveKind, KnownFolder};
+
+/// The name of a volume that is not mounted: its label, else its size.
+pub fn volume_name(v: &Unmounted) -> String {
+    if v.label.is_empty() { format!("{} {}", rf_core::format::size(v.size), crate::t!("volume")) } else { v.label.clone() }
+}
+
+pub fn volume_icon(v: &Unmounted) -> L {
+    if v.removable { L::Usb } else { L::HardDrive }
+}
+
+/// Mounts a volume off the UI thread; `then` gets the folder it shows in (to open it).
+pub fn mount_volume(v: Unmounted, then: impl FnOnce(PathBuf, &mut Window, &mut App) + 'static, window: &mut Window, cx: &mut App) {
+    let work = cx.background_spawn(async move { leaf_sys::drives::mount_volume(&v.device) });
+    window
+        .spawn(cx, async move |cx| {
+            let got = work.await;
+            let _ = cx.update(|window, cx| match got {
+                Ok(root) => then(root, window, cx),
+                Err(e) => crate::prompt::notice(crate::t!("The drive could not be mounted"), e, window, cx),
+            });
+        })
+        .detach();
+}
+
+/// "Eject" / "Unmount" of a drive's menu.
+pub fn release_drive(root: PathBuf, how: Release, window: &mut Window, cx: &mut App) {
+    let work = cx.background_spawn(async move { leaf_sys::drives::release(&root) });
+    window
+        .spawn(cx, async move |cx| {
+            let Err(e) = work.await else { return };
+            let title = match how {
+                Release::Eject => crate::t!("The drive could not be ejected"),
+                Release::Unmount => crate::t!("The drive could not be unmounted"),
+            };
+            let why = match e {
+                ReleaseError::Busy => crate::t!("The drive is in use. Close the files and programs that use it, then try again.").to_string(),
+                ReleaseError::Failed(words) => words,
+            };
+            let _ = cx.update(|window, cx| crate::prompt::notice(title, why, window, cx));
+        })
+        .detach();
+}
 
 /// Drive display name with the generic fallback labels translated ("Yerel Disk (C:)").
 pub fn drive_name(d: &Drive) -> String {
@@ -118,6 +161,8 @@ fn load_cloud_and_wsl() -> Vec<Pinned> {
 
 pub struct Places {
     pub drives: Vec<Drive>,
+    /// Volumes that are not mounted (Linux; Windows mounts them itself).
+    pub volumes: Vec<Unmounted>,
     pub cloud: Vec<Pinned>,
     pub pinned: Vec<Pinned>,
     pub recent: Vec<Recent>,
@@ -139,7 +184,7 @@ pub struct Places {
 impl Places {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let mut this =
-            Self { drives: Vec::new(), cloud: Vec::new(), pinned: Vec::new(), recent: Vec::new(), libraries: Vec::new(), network: Vec::new(), servers: None, devices: Vec::new(), loaded: false, extras_loaded: false, _task: None, _disco: None };
+            Self { drives: Vec::new(), volumes: Vec::new(), cloud: Vec::new(), pinned: Vec::new(), recent: Vec::new(), libraries: Vec::new(), network: Vec::new(), servers: None, devices: Vec::new(), loaded: false, extras_loaded: false, _task: None, _disco: None };
         this.refresh(cx);
         this.discover_servers(cx);
         // the drives the user hides (Settings > Files and folders, a drive's own menu) leave and come back at once
@@ -164,6 +209,19 @@ impl Places {
                 cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
                 let now = leaf_sys::drives::drive_mask();
                 beat += 1;
+                // (a list the backend keeps: reading it waits for nothing)
+                let volumes = leaf_sys::drives::unmounted();
+                if this
+                    .update(cx, |p, cx| {
+                        if p.volumes != volumes {
+                            p.volumes = volumes;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
                 // (with an extension registered the drives are also read every half minute, so it hears of free space changing)
                 if now != mask || (beat % 10 == 0 && crate::ext::active()) {
                     mask = now;
@@ -332,6 +390,7 @@ impl Places {
                     crate::ext::note_drives(&space, cx);
                 }
                 p.drives = drives;
+                p.volumes = leaf_sys::drives::unmounted();
                 p.libraries = libraries;
                 p.network = network;
                 p.loaded = true;

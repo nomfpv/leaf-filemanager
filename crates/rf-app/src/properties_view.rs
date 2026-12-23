@@ -1072,7 +1072,8 @@ impl PropsView {
         }
         if info.is_dir {
             pages.push((Page::Sharing, t!("Sharing")));
-            if self.drive.is_none() && !is_root(path) {
+            // (only "Change icon" is on it, and Linux has no dialog for that: leaf's list does not draw `.directory` icons either)
+            if cfg!(windows) && self.drive.is_none() && !is_root(path) {
                 pages.push((Page::Customize, t!("Customize")));
             }
         } else {
@@ -1459,7 +1460,10 @@ impl PropsView {
                     h_flex()
                         .gap_4()
                         .py_1()
-                        .child(link_button(p, "lnk-icon", L::Palette, t!("Change icon…")).on_click(cx.listener(move |v, _, window, cx| v.pick_icon(icon_start.clone(), true, window, cx))))
+                        // (Windows' own dialog: there is none on Linux)
+                        .when(cfg!(windows), |d| {
+                            d.child(link_button(p, "lnk-icon", L::Palette, t!("Change icon…")).on_click(cx.listener(move |v, _, window, cx| v.pick_icon(icon_start.clone(), true, window, cx))))
+                        })
                         .child(link_button(p, "lnk-open", L::FolderOpen, t!("Open file location")).on_click(move |_, _, cx| {
                             let dir = t2.parent().map(Path::to_path_buf).unwrap_or_else(|| t2.clone());
                             crate::workspace::route_ipc(dir.to_string_lossy().into_owned(), cx);

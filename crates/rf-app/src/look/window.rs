@@ -294,7 +294,8 @@ impl LookWindow {
             let cur = (f32::from(b.size.width), f32::from(b.size.height));
             // (a size the user dragged to is recorded by the bounds observer, see `new`)
             let w = leaf_sys::look::win::work_area_of(self.hwnd);
-            let work = Rect { x: w[0], y: w[1], w: w[2], h: w[3] };
+            let screen = super::screen_rect(window.display(cx).or_else(|| cx.primary_display()));
+            let work = geometry::work_area(Rect { x: w[0], y: w[1], w: w[2], h: w[3] }, screen);
             let size = geometry::fit(prepared.preferred, work, prepared.fit_ratio);
             let old = Rect { x: f32::from(b.origin.x), y: f32::from(b.origin.y), w: cur.0, h: cur.1 };
             let r = geometry::relocate(old, size, work);
@@ -539,10 +540,13 @@ impl LookWindow {
                     cx.defer(super::LookManager::pin_current);
                 }),
             ))
-            .child(self.button("look-top", L::Layers, t!("Keep on top").into(), self.topmost, p).on_click(cx.listener(|v, _, _, cx| {
-                let on = !v.topmost;
-                v.set_topmost(on, cx);
-            })))
+            // (not on Linux: a window cannot ask to stay on top there)
+            .when(cfg!(windows), |d| {
+                d.child(self.button("look-top", L::Layers, t!("Keep on top").into(), self.topmost, p).on_click(cx.listener(|v, _, _, cx| {
+                    let on = !v.topmost;
+                    v.set_topmost(on, cx);
+                })))
+            })
             .child(self.button("look-share", L::Share, t!("Share").into(), false, p).on_click(cx.listener(|v, _, window, cx| v.share(window, cx))))
             .child(
                 self.button("look-openwith", L::AppWindow, t!("Open with").into(), false, p)

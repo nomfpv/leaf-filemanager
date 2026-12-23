@@ -85,6 +85,11 @@ pub fn open_with(path: &Path) -> anyhow::Result<()> {
     exec(path, Some("openas"), None)
 }
 
+/// [`open_with`] for a selection. Windows' "Open with" dialog takes one file: the first one's (leaf-unix's takes them all).
+pub fn open_all_with(paths: &[std::path::PathBuf]) -> anyhow::Result<()> {
+    paths.first().map_or(Ok(()), |p| open_with(p))
+}
+
 /// Shows the Windows properties dialog for the item.
 pub fn properties(path: &Path) -> anyhow::Result<()> {
     exec(path, Some("properties"), None)

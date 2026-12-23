@@ -13,6 +13,34 @@ pub enum DriveKind {
     Unknown,
 }
 
+/// What a drive's menu offers to let go of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Release {
+    /// Removable media: unmounted, then powered off or ejected.
+    Eject,
+    Unmount,
+}
+
+/// Why a drive was not let go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleaseError {
+    /// A program still has something open on it.
+    Busy,
+    /// The system tool's own words.
+    Failed(String),
+}
+
+/// A volume that is there but not mounted: listed greyed, mounted by a click.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unmounted {
+    /// "/dev/sdb1"
+    pub device: String,
+    /// The file system's label, "" when it has none.
+    pub label: String,
+    pub size: u64,
+    pub removable: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Drive {
     /// "C:\" (Windows), the mount point elsewhere
