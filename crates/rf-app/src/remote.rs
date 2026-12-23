@@ -611,7 +611,7 @@ pub fn open_file(cx: &mut App, v: VPath, size: u64) {
     static TOLD: Mutex<Vec<VPath>> = Mutex::new(Vec::new());
     let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
     if !told.contains(&said) {
-        let how = if said.scheme() == "sftp" {
+        let how = if writable(&said) {
             t!("To change it on the server, use Edit in the file's right-click menu.")
         } else {
             t!("This kind of server has no Edit: save your changes on this PC and upload the file.")

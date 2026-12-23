@@ -418,9 +418,7 @@ impl FolderView {
             let one_file = (!background && self.selected.len() == 1).then(|| self.remote_look_target()).flatten();
             if let Some((v, size)) = one_file {
                 // fetched, opened in the local editor, every save uploaded (refused when the server's copy changed)
-                let sftp = v.scheme() == "sftp";
-                let item = Item::action(t!("Edit"), icon(L::FilePen), act(&me, move |_, _, cx| crate::remote::edit_file(cx, v.clone(), size)));
-                items.push(if sftp { item } else { item.hint(t!("SFTP servers only")).enabled(false) });
+                items.push(Item::action(t!("Edit"), icon(L::FilePen), act(&me, move |_, _, cx| crate::remote::edit_file(cx, v.clone(), size))));
             }
             if !background && self.selected.len() == 1 && !share {
                 items.push(Item::action(t!("Rename"), icon(L::PencilLine), act(&me, |v, window, cx| v.begin_rename(window, cx))).hint("F2"));
