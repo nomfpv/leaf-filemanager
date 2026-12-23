@@ -307,6 +307,16 @@ impl Runner<'_, '_> {
             if to.fs.caps().set_times && src_info.mtime_ms > 0 {
                 to.fs.set_meta(&part, &MetaChange { modified_ms: Some(src_info.mtime_ms), mode: None }).map_err(|e| err_text("the time could not be set", &e))?;
             }
+            // checked while it still has its temporary name: a bad copy never takes the real one (the next run would call it the same)
+            if verify {
+                let no = || false;
+                let (from, to) = self.sides(to_right);
+                match (hash(from.fs, &src, &no), hash(to.fs, &part, &no)) {
+                    (Ok(a), Ok(b)) if a == b => self.report.verified += 1,
+                    (Ok(_), Ok(_)) => return Err("the copy does not match the original (checked by hash)".into()),
+                    (Err(e), _) | (_, Err(e)) => return Err(err_text("the copy could not be checked", &e)),
+                }
+            }
             if exists && keep_old {
                 kept = Some(self.trash(!to_right, &target, to_rel).map_err(|e| format!("the old file could not be kept: {e}"))?);
             }
@@ -317,18 +327,10 @@ impl Runner<'_, '_> {
             Some(w) => format!("{e}; the old file is in {w}"),
             None => e,
         };
-        let (from, to) = self.sides(to_right);
+        let (_, to) = self.sides(to_right);
         if let Err(e) = r {
             let _ = to.fs.remove(&part, false);
             return Err(where_old(e));
-        }
-        if verify {
-            let no = || false;
-            match (hash(from.fs, &src, &no), hash(to.fs, &target, &no)) {
-                (Ok(a), Ok(b)) if a == b => self.report.verified += 1,
-                (Ok(_), Ok(_)) => return Err(where_old("the copy does not match the original (checked by hash)".into())),
-                (Err(e), _) | (_, Err(e)) => return Err(where_old(err_text("the copy could not be checked", &e))),
-            }
         }
         let (from, to) = self.sides(to_right);
         let (a, b) = (from.fs.stat(&src).ok(), to.fs.stat(&target).ok());

@@ -474,3 +474,51 @@ fn a_left_over_part_file_does_not_stop_a_folder_removal() {
     assert!(rep.failed.is_empty() && rep.removed == 1, "{rep:?}");
     assert!(read(&fs, "mem://t/r/old/a.txt").is_none());
 }
+
+/// A place where a temporary file reads back other than it was written.
+struct BadReadBack<'a>(&'a MemFs);
+
+impl Fs for BadReadBack<'_> {
+    fn caps(&self) -> leaf_vfs::Caps {
+        self.0.caps()
+    }
+    fn list(&self, dir: &VPath, batch: usize, cancelled: &dyn Fn() -> bool, on_batch: &mut dyn FnMut(Vec<leaf_vfs::Entry>)) -> Result<usize, leaf_vfs::FsError> {
+        self.0.list(dir, batch, cancelled, on_batch)
+    }
+    fn stat(&self, p: &VPath) -> Result<leaf_vfs::Meta, leaf_vfs::FsError> {
+        self.0.stat(p)
+    }
+    fn open_read(&self, p: &VPath, offset: u64) -> Result<Box<dyn Read + Send>, leaf_vfs::FsError> {
+        let r = self.0.open_read(p, offset)?;
+        Ok(if p.name().ends_with(".leaf-part") { Box::new(r.take(3)) } else { r })
+    }
+    fn open_write(&self, p: &VPath, o: leaf_vfs::WriteOpts) -> Result<Box<dyn leaf_vfs::WriteSink>, leaf_vfs::FsError> {
+        self.0.open_write(p, o)
+    }
+    fn mkdir(&self, p: &VPath) -> Result<(), leaf_vfs::FsError> {
+        self.0.mkdir(p)
+    }
+    fn rename(&self, from: &VPath, to: &VPath, replace: bool) -> Result<(), leaf_vfs::FsError> {
+        self.0.rename(from, to, replace)
+    }
+    fn remove(&self, p: &VPath, recursive: bool) -> Result<(), leaf_vfs::FsError> {
+        self.0.remove(p, recursive)
+    }
+    fn set_meta(&self, p: &VPath, m: &leaf_vfs::MetaChange) -> Result<(), leaf_vfs::FsError> {
+        self.0.set_meta(p, m)
+    }
+}
+
+#[test]
+fn a_copy_that_fails_the_hash_check_never_takes_the_name() {
+    let state = temp("verify");
+    let fs = MemFs::new();
+    fs.put_file(&v("mem://t/l/doc.txt"), b"the new text".to_vec(), T0 + 10_000);
+    fs.put_file(&v("mem://t/r/doc.txt"), b"old".to_vec(), T0);
+    let mut job = Job::new("v", "mem://t/l", "mem://t/r");
+    job.verify = true;
+    let p = plan(&job, &fs, &fs, &state, &|| false).unwrap();
+    let rep = go(&p, &fs, &BadReadBack(&fs), &state, &no_trash);
+    assert_eq!((rep.copied, rep.failed.len()), (0, 1), "{rep:?}");
+    assert_eq!(read(&fs, "mem://t/r/doc.txt").as_deref(), Some(&b"old"[..]));
+}
