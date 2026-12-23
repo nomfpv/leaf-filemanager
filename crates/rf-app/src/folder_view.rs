@@ -5216,6 +5216,17 @@ impl FolderView {
         crate::fluent_menu::show(crate::fluent_menu::Menu { quick: Vec::new(), items }, pos, window, cx);
     }
 
+    /// For a row whose action is made only inside the menu: builds the menu of the selection, unshown, and runs that entry.
+    fn run_menu_row(&mut self, slot: Slot, title: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = self.menu_row(slot, title, cx) else { return };
+        let me = cx.entity().downgrade();
+        let menu = self.items_menu(&me, &at.list_dir, &at.items, cx);
+        match entry_run(&menu.items, &at.row.label(&at.ctx)) {
+            Some(run) => run(window, cx),
+            None => say(cx, title.to_string(), t!("The right-click menu does not offer this for the selection.").to_string()),
+        }
+    }
+
     /// Copying leaves the links of a server out of the selection: said, not done in silence.
     pub(crate) fn note_links_left_out(&self, cx: &mut Context<Self>) {
         if self.on_server() && self.selected.iter().any(|&i| self.entries.get(i as usize).is_some_and(|e| e.link)) {
@@ -7590,6 +7601,36 @@ impl Render for FolderView {
                 }
             }))
             .on_action(cx.listener(|this, _: &ChooseTags, window, cx| this.choose_tags(window, cx)))
+            .on_action(cx.listener(|this, _: &CreateShortcut, _, cx| {
+                if let Some(at) = this.menu_row(Slot::Shortcut, t!("Create shortcut"), cx) {
+                    crate::ctx_menu::create_shortcuts(at.items, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NewFolderWithSelection, _, cx| {
+                if let Some(at) = this.menu_row(Slot::FolderWithSelection, t!("New folder with selection"), cx) {
+                    this.folder_with_selection(at.items, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ShowDiskUsage, _, cx| {
+                if let Some(at) = this.menu_row(Slot::DiskUsage, t!("Show disk usage"), cx) {
+                    cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(at.dir)));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FlattenFolder, window, cx| {
+                if let Some(at) = this.menu_row(Slot::Flatten, t!("Flatten folder"), cx) {
+                    this.flatten_folder(at.dir, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PinOrUnpin, _, cx| {
+                if let Some(at) = this.menu_row(Slot::Pin, t!("Pin or unpin folder"), cx) {
+                    if at.ctx.pinned { this.unpin(at.dir, cx) } else { this.pin(at.dir, cx) }
+                }
+            }))
+            .on_action(cx.listener(|this, _: &EditFolderAlias, window, cx| this.run_menu_row(Slot::Alias, t!("Add or edit alias"), window, cx)))
+            .on_action(cx.listener(|this, _: &LeaveOutOfIndex, window, cx| this.run_menu_row(Slot::IndexOut, t!("Leave out of the search index"), window, cx)))
+            .on_action(cx.listener(|this, _: &SetAsBackground, window, cx| this.run_menu_row(Slot::Wallpaper, t!("Set as desktop background"), window, cx)))
+            .on_action(cx.listener(|this, _: &RunAsAdministrator, window, cx| this.run_menu_row(Slot::RunAdmin, t!("Run as administrator"), window, cx)))
+            .on_action(cx.listener(|this, _: &InstallFont, window, cx| this.run_menu_row(Slot::InstallFont, t!("Install font"), window, cx)))
             .on_action(cx.listener(|this, _: &ShowContextMenu, window, cx| {
                 let bg = this.selected.is_empty();
                 this.menu_at = this.keyboard_menu_point();
@@ -8091,6 +8132,21 @@ fn why_not(slot: Slot, ctx: &MenuContext) -> &'static str {
         Slot::InstallFont => t!("Select only font files."),
         _ => t!("Select one or more items first."),
     }
+}
+
+/// What the menu's entry with this text does; the top level first, then the submenus.
+fn entry_run(items: &[crate::fluent_menu::Item], label: &str) -> Option<crate::fluent_menu::Run> {
+    use crate::fluent_menu::{Item, Sub};
+    let here = items.iter().find_map(|i| match i {
+        Item::Action { label: l, run, .. } if l.as_ref() == label => Some(run.clone()),
+        _ => None,
+    });
+    here.or_else(|| {
+        items.iter().find_map(|i| match i {
+            Item::Sub { items: Sub::Items(sub), .. } => entry_run(sub, label),
+            _ => None,
+        })
+    })
 }
 
 /// A short message in the Status Center.

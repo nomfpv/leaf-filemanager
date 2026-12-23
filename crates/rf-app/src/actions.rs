@@ -176,6 +176,16 @@ gpui_kit::actions!(
         ExtractHere,
         ExtractToFolder,
         ChooseTags,
+        CreateShortcut,
+        NewFolderWithSelection,
+        ShowDiskUsage,
+        FlattenFolder,
+        EditFolderAlias,
+        LeaveOutOfIndex,
+        SetAsBackground,
+        RunAsAdministrator,
+        InstallFont,
+        PinOrUnpin,
     ]
 );
 

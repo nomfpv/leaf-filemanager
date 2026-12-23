@@ -603,7 +603,7 @@ impl FolderView {
     }
 
     /// The menu of a selection (a file, a folder or several items): made from the rows of `menu_model` for this context.
-    fn items_menu(&self, me: &Me, dir: &std::path::Path, items: &[PathBuf], cx: &mut Context<Self>) -> Menu {
+    pub(crate) fn items_menu(&self, me: &Me, dir: &std::path::Path, items: &[PathBuf], cx: &mut Context<Self>) -> Menu {
         let single_dir = items.len() == 1 && self.selected_is_single_dir();
         let target = MenuContext::target_of(items.len(), single_dir);
         let ctx_dir = if single_dir { items[0].clone() } else { dir.to_path_buf() };
@@ -1240,7 +1240,7 @@ fn open_terminal(d: PathBuf, cx: &mut App) {
 }
 
 /// "<name> - Kısayol.lnk" next to each item (unique name), like Explorer's "Create shortcut".
-fn create_shortcuts(items: Vec<PathBuf>, cx: &mut App) {
+pub(crate) fn create_shortcuts(items: Vec<PathBuf>, cx: &mut App) {
     let (tx, rx) = futures::channel::oneshot::channel();
     std::thread::spawn(move || {
         leaf_sys::shell::ensure_com();

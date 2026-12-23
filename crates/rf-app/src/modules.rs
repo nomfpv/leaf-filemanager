@@ -362,6 +362,7 @@ pub fn of_command(id: &str) -> Option<Module> {
         | "CopyBasketAsMentions" | "ShowProjectBrain" | "OpenDocker" | "ToggleHideIgnored" => Module::Dev,
         "ReviewChanges" | "ShowAgents" | "NewLane" | "EndLane" | "ShowAgentRules" | "ProtectFromAgents" | "AllowAgentsHere" => Module::Agents,
         "ConvertToVideo" | "MountImage" | "EjectImage" | "MountDiscs" => Module::Media,
+        "ShowDiskUsage" => Module::DiskUsage,
         _ => return None,
     })
 }
