@@ -32,7 +32,8 @@ pub(crate) fn space(path: &Path) -> std::io::Result<(u64, u64)> {
 pub fn volume_info(root: &Path) -> anyhow::Result<VolumeInfo> {
     let (total, free) = space(root)?;
     // the mount that holds `root`: the longest mount point that is a prefix
-    let drives = crate::drives::list_drives();
+    // (the table only: a dead network mount elsewhere must not be asked for this one)
+    let drives = crate::drives::table();
     let d = drives.iter().filter(|d| root.starts_with(&d.root)).max_by_key(|d| d.root.as_os_str().len());
     let (label, filesystem, drive_type) = match d {
         Some(d) => (

@@ -2,8 +2,11 @@
 //!
 //! No drive letters here: `letter` is always `None`, and the hidden mask is an in-process value that nothing maps to a mount.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 pub use leaf_common::drives::{Drive, DriveKind};
 
@@ -119,13 +122,92 @@ fn from_mountinfo(text: &str) -> Vec<Drive> {
 /// The mounted file systems, the root first.
 pub fn list_drives() -> Vec<Drive> {
     let text = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-    let mut v = from_mountinfo(&text);
-    for d in &mut v {
-        (d.total, d.free) = crate::volume::space(&d.root).unwrap_or((0, 0));
+    let mut v = drives_of(&text);
+    // (phones have no size here: they are not asked)
+    let roots: Vec<PathBuf> = v.iter().filter(|d| !is_phone(d)).map(|d| d.root.clone()).collect();
+    let sizes = sizes_of(&SPACES, &roots, SPACE_LIMIT, |root| crate::volume::space(root).ok());
+    for (d, (total, free)) in v.iter_mut().filter(|d| !is_phone(d)).zip(sizes) {
+        (d.total, d.free) = (total, free);
     }
-    v.sort_by_key(|d| d.root != Path::new("/"));
-    v.extend(phones(&text));
     v
+}
+
+fn drives_of(mountinfo: &str) -> Vec<Drive> {
+    let mut v = from_mountinfo(mountinfo);
+    v.sort_by_key(|d| d.root != Path::new("/"));
+    v.extend(phones(mountinfo));
+    v
+}
+
+fn is_phone(d: &Drive) -> bool {
+    matches!(d.fs.as_str(), "fuse.gvfsd-fuse" | "fuse.kio-fuse")
+}
+
+/// The drives without their sizes: the mount table only, so a mount whose server is gone costs nothing.
+pub(crate) fn table() -> Vec<Drive> {
+    drives_of(&std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default())
+}
+
+// ---------------------------------------------------------------- sizes, each mount on a thread of its own
+
+/// How long a list of drives waits for a mount to say its size.
+const SPACE_LIMIT: Duration = Duration::from_millis(600);
+/// A mount that has not answered after this long is taken for gone: [`pending`] stops counting it.
+const GIVE_UP: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct Space {
+    /// Since when a thread has been asking. `statvfs` on a dead network mount cannot be cancelled, so while this is set no second
+    /// thread is started for the mount.
+    asked: Option<Instant>,
+    /// The last answer: (total, free).
+    known: Option<(u64, u64)>,
+}
+
+#[derive(Default)]
+struct Spaces {
+    mounts: Mutex<HashMap<PathBuf, Space>>,
+    answered: Condvar,
+}
+
+static SPACES: LazyLock<Arc<Spaces>> = LazyLock::new(Arc::default);
+
+/// (total, free) of each of `roots`, in their order, waiting `limit` at most. A mount that does not answer keeps its last numbers
+/// (else 0, 0); once it has been silent for `limit` no later call waits for it.
+fn sizes_of(
+    spaces: &Arc<Spaces>,
+    roots: &[PathBuf],
+    limit: Duration,
+    ask: impl Fn(&Path) -> Option<(u64, u64)> + Clone + Send + 'static,
+) -> Vec<(u64, u64)> {
+    let mut mounts = spaces.mounts.lock().unwrap_or_else(|e| e.into_inner());
+    for root in roots {
+        let space = mounts.entry(root.clone()).or_default();
+        if space.asked.is_some() {
+            continue;
+        }
+        let (shared, root, ask) = (spaces.clone(), root.clone(), ask.clone());
+        let spawned = std::thread::Builder::new().name("leaf-statvfs".into()).spawn(move || {
+            let got = ask(&root);
+            if let Some(space) = shared.mounts.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&root) {
+                (space.asked, space.known) = (None, got);
+            }
+            shared.answered.notify_all();
+        });
+        if spawned.is_ok() {
+            space.asked = Some(Instant::now());
+        }
+    }
+    let until = Instant::now() + limit;
+    loop {
+        let waiting = roots.iter().any(|r| mounts.get(r).and_then(|s| s.asked).is_some_and(|t| t.elapsed() < limit));
+        let left = until.saturating_duration_since(Instant::now());
+        if !waiting || left.is_zero() {
+            break;
+        }
+        mounts = spaces.answered.wait_timeout(mounts, left).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    roots.iter().map(|r| mounts.get(r).and_then(|s| s.known).unwrap_or((0, 0))).collect()
 }
 
 /// Phones and cameras that the desktop exposes as folders: GNOME's gvfs (`/run/user/<uid>/gvfs/mtp:host=...`, `gphoto2:...`) and
@@ -196,9 +278,10 @@ pub fn policy_hidden() -> u32 {
     0
 }
 
-/// Linux asks every mount at once (`statvfs` in `from_mountinfo`): nothing is left to answer later.
+/// Whether a mount that was listed without its size may still give it: the list is then worth reading once more.
 pub fn pending() -> bool {
-    false
+    let mounts = SPACES.mounts.lock().unwrap_or_else(|e| e.into_inner());
+    mounts.values().any(|s| s.known.is_none() && s.asked.is_some_and(|t| t.elapsed() < GIVE_UP))
 }
 
 pub fn visible_drives() -> Vec<Drive> {
@@ -210,13 +293,19 @@ pub fn is_cloud_placeholder(_path: &Path) -> bool {
     false
 }
 
-/// Network and optical mounts are slow to ask.
+/// Network and optical mounts are slow to ask. Asked on the UI thread: the mount table only, no mount is touched.
 pub fn slow_to_read(path: &Path) -> bool {
-    list_drives()
-        .iter()
-        .filter(|d| path.starts_with(&d.root))
-        .max_by_key(|d| d.root.as_os_str().len())
-        .is_some_and(|d| matches!(d.kind, DriveKind::Network | DriveKind::Optical))
+    slow_in(&std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(), path)
+}
+
+fn slow_in(mountinfo: &str, path: &Path) -> bool {
+    mountinfo
+        .lines()
+        .filter_map(parse_mount_line)
+        .filter(|(mount, _, _)| path.starts_with(mount))
+        // (of two mounts at one place the later one is on top, and `max_by_key` takes the last)
+        .max_by_key(|(mount, _, _)| mount.len())
+        .is_some_and(|(_, fs, _)| is_network_fs(&fs) || fs == "iso9660" || fs == "udf")
 }
 
 /// On Windows the letters that are there; here a number that changes when a listed mount appears, goes or gets another source, which
@@ -296,6 +385,36 @@ mod tests {
         assert_eq!(d[1].kind, DriveKind::Removable);
         assert_eq!(d[2].root, Path::new("/home"));
         assert_eq!(d[2].fs, "btrfs");
+    }
+
+    #[test]
+    fn a_mount_that_does_not_answer_costs_only_its_own_size_and_one_thread() {
+        use std::sync::atomic::AtomicUsize;
+        let spaces: Arc<Spaces> = Arc::default();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let ask = move |root: &Path| {
+            if root == Path::new("/dead") {
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = held.lock().unwrap().recv();
+            }
+            Some((10, 5))
+        };
+        let roots = [PathBuf::from("/dead"), PathBuf::from("/good")];
+        let limit = Duration::from_millis(200);
+        assert_eq!(sizes_of(&spaces, &roots, limit, ask.clone()), [(0, 0), (10, 5)]);
+        assert_eq!(sizes_of(&spaces, &roots, limit, ask), [(0, 0), (10, 5)]);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        drop(release);
+    }
+
+    #[test]
+    fn a_local_file_is_not_slow_because_of_another_mount() {
+        let t = "26 1 8:2 / / rw - ext4 /dev/sda2 rw\n40 26 0:40 / /mnt/nas rw - nfs4 nas:/x rw\n";
+        assert!(!slow_in(t, Path::new("/home/me/a.txt")));
+        assert!(slow_in(t, Path::new("/mnt/nas/a.txt")));
     }
 
     #[test]
