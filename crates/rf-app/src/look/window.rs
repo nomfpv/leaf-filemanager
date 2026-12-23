@@ -758,6 +758,12 @@ impl Render for LookWindow {
                 }
                 let k = ev.keystroke.key.as_str();
                 let m = &ev.keystroke.modifiers;
+                // (the open menu goes first, the window only with the next Esc)
+                if v.more_open && k == "escape" {
+                    v.more_open = false;
+                    cx.notify();
+                    return;
+                }
                 // While a file is being edited its keys are the editor's (Space and the arrows must not close or step): only Esc,
                 // which the editor passes on when it has nothing to close, and the modified keys (Ctrl+S) reach the viewer.
                 if v.viewer.editing(cx) {
@@ -821,7 +827,26 @@ impl Render for LookWindow {
                     )
                 }
             })
-            .when_some(more, |d, m| d.child(m))
+            .when_some(more, |d, m| {
+                // click-away layer under the menu: a press outside closes it and does nothing else (also on "⋯", which would
+                // otherwise open it again)
+                let away = cx.listener(|v: &mut Self, _: &MouseDownEvent, _, cx| {
+                    v.more_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                });
+                let away = std::rc::Rc::new(away);
+                let right = away.clone();
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, move |ev, window, cx| away(ev, window, cx))
+                        .on_mouse_down(MouseButton::Right, move |ev, window, cx| right(ev, window, cx)),
+                )
+                .child(m)
+            })
             .when(self.hint && !self.viewer.editing(cx), |d| {
                 // (a video has its controls at the bottom: the line stands above them)
                 let lift = if self.viewer.name() == "video" { 64. } else { 10. };
