@@ -259,9 +259,7 @@ pub fn bin_accepts(s: BinSettings, size: u64) -> bool {
 /// up, until they are too much. Not with a path too long for the shell in it, and not when something cannot be read: the shell
 /// would ask about deleting for good.
 fn bin_holds(s: BinSettings, path: &Path) -> bool {
-    use std::os::windows::fs::MetadataExt as _;
     const MAX_PATH: usize = 260;
-    const REPARSE_POINT: u32 = 0x400;
     if !bin_accepts(s, 0) {
         return false;
     }
@@ -273,8 +271,8 @@ fn bin_holds(s: BinSettings, path: &Path) -> bool {
             return false;
         }
         let Ok(m) = std::fs::symlink_metadata(verbatim(&p)) else { return false };
-        // (a junction or link goes as itself: what it points to is not counted)
-        if m.file_attributes() & REPARSE_POINT != 0 {
+        // (a junction or link goes as itself: what it points to is not counted. A cloud folder is no link and is counted)
+        if is_link_meta(&m) {
             continue;
         }
         if m.is_dir() {
