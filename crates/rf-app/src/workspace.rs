@@ -931,11 +931,16 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
         crate::quick_search::toggle(cx);
         return true;
     }
-    // leaf started again without a folder: the window that is open comes to the front, with no new tab
-    if msg.trim().is_empty() && !force_tab {
-        for (handle, _) in windows_by_use(cx) {
-            if handle.update(cx, |_, window, _| window.activate_window()).is_ok() {
-                return true;
+    // leaf started again without a folder (Win+E) while another program is in front: its window comes forward, with no new tab
+    if !force_tab {
+        let open = windows_by_use(cx);
+        let in_front = cx.active_window().is_some_and(|a| open.iter().any(|(h, _)| h.window_id() == a.window_id()));
+        let new_window = cx.global::<crate::settings::Settings>().launch_in_new_window;
+        if second_start(!msg.trim().is_empty(), in_front, new_window) == SecondStart::ComeForward {
+            for (handle, _) in open {
+                if handle.update(cx, |_, window, _| window.activate_window()).is_ok() {
+                    return true;
+                }
             }
         }
     }
@@ -967,6 +972,21 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
         add_start_tab(cx);
     }
     made
+}
+
+/// What a second start of leaf does with the windows that are open.
+#[derive(Debug, PartialEq)]
+enum SecondStart {
+    /// What it names (a folder, or Home) opens as the settings say: a tab, or a window of its own.
+    Open,
+    /// The window comes to the front, as it is.
+    ComeForward,
+}
+
+/// Without a folder, a window that is already in front would not change by coming forward: it gets a new Home tab. With "open in
+/// a new window" chosen a window of its own opens either way.
+fn second_start(has_path: bool, in_front: bool, new_window: bool) -> SecondStart {
+    if has_path || in_front || new_window { SecondStart::Open } else { SecondStart::ComeForward }
 }
 
 /// The new Home tab asked for together with the window itself (`--new-tab` without a folder); a window that came up with
@@ -8120,5 +8140,21 @@ mod search_box_tests {
         assert!(box_is_current("content:ab", &folder, ""), "waits for Enter");
         assert!(box_is_current("*.txt", &search, ""));
         assert!(!box_is_current("", &folder, "ab"));
+    }
+}
+
+#[cfg(test)]
+mod second_start_tests {
+    use super::{SecondStart, second_start};
+
+    #[test]
+    fn only_a_window_behind_comes_forward_without_opening_anything() {
+        for in_front in [false, true] {
+            for new_window in [false, true] {
+                assert_eq!(second_start(true, in_front, new_window), SecondStart::Open);
+                let want = if !in_front && !new_window { SecondStart::ComeForward } else { SecondStart::Open };
+                assert_eq!(second_start(false, in_front, new_window), want, "{in_front} {new_window}");
+            }
+        }
     }
 }
