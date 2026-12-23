@@ -7607,12 +7607,12 @@ impl Render for FolderView {
                     crate::nearby::send_selection(this.selection_paths(), cx)
                 }
             }))
-            .on_action(cx.listener(|this, _: &crate::actions::AddToBasket, _, cx| {
+            .on_action(cx.listener(|this, _: &crate::actions::AddToBasket, window, cx| {
                 if !this.not_on_a_server(cx) {
-                    crate::basket::add(&this.selection_paths())
+                    crate::basket::add(&this.selection_paths(), window, cx)
                 }
             }))
-            .on_action(cx.listener(|this, _: &crate::actions::RemoveFromBasket, _, _| crate::basket::remove(&this.selection_paths())))
+            .on_action(cx.listener(|this, _: &crate::actions::RemoveFromBasket, window, cx| crate::basket::remove(&this.selection_paths(), window, cx)))
             .on_action(cx.listener(|this, _: &crate::actions::NewBasket, window, cx| {
                 let items = this.selection_paths();
                 if let Some(at) = items.first().cloned().or_else(|| this.current_dir()) {
