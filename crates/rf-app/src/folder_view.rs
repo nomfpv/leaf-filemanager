@@ -1395,6 +1395,9 @@ impl FolderView {
         if let (Location::RecycleBin, Some(rv)) = (self.location(), self.recycle.clone()) {
             rv.update(cx, |r, cx| r.reload(cx));
         }
+        if matches!(self.location(), Location::Tag(_)) {
+            crate::tags::refresh_now(cx);
+        }
         // folders whose size was asked for are measured again, not forgotten
         let measured: Vec<PathBuf> = self.folder_sizes.keys().cloned().collect();
         // a folder that is listed is read again behind the list, which keeps the selection and the scroll; anything else (a
@@ -1873,6 +1876,9 @@ impl FolderView {
     /// applied once the listing is in: a listing started over at every change never finished in a large folder that was written
     /// to, and a change that came during the first listing was lost.
     fn folder_changed(&mut self, patch: Option<Vec<(String, Option<Entry>)>>, cx: &mut Context<Self>) {
+        if let Some(dir) = self.location().path().map(std::path::Path::to_path_buf) {
+            crate::tags::watch_changed(cx, &dir, patch.as_deref());
+        }
         if !self.is_search() && (self.loading || self.soft_pending.is_some()) {
             self.held.add(patch);
             return;
@@ -2074,24 +2080,38 @@ impl FolderView {
             self.load_started = Instant::now();
             let generation = self.generation;
             let (tx, mut rx) = mpsc::unbounded::<Msg>();
+            let looked_out = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let looked_in = looked_out.clone();
             std::thread::spawn(move || {
                 use leaf_sys::fileattr::MetadataExt;
                 let mut es = Vec::new();
                 let mut ps: Vec<Arc<std::path::Path>> = Vec::new();
+                let mut looked = Vec::with_capacity(paths.len());
                 for p in paths {
-                    let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
-                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    let kind = if m.is_dir() { rf_core::EntryKind::Dir } else { rf_core::EntryKind::File };
-                    es.push(Entry::new(
-                        &name,
-                        kind,
-                        m.file_size(),
-                        format::filetime_to_unix_ms(m.last_write_time()),
-                        format::filetime_to_unix_ms(m.creation_time()),
-                        m.file_attributes(),
-                    ));
-                    ps.push(p.parent().unwrap_or(&p).into());
+                    match std::fs::symlink_metadata(&p) {
+                        Ok(m) => {
+                            looked.push((p.clone(), Some((m.file_attributes(), m.is_dir()))));
+                            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            let kind = if m.is_dir() { rf_core::EntryKind::Dir } else { rf_core::EntryKind::File };
+                            es.push(Entry::new(
+                                &name,
+                                kind,
+                                m.file_size(),
+                                format::filetime_to_unix_ms(m.last_write_time()),
+                                format::filetime_to_unix_ms(m.creation_time()),
+                                m.file_attributes(),
+                            ));
+                            ps.push(p.parent().unwrap_or(&p).into());
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            if crate::tags::drive_is_present(&p) {
+                                looked.push((p, None));
+                            }
+                        }
+                        Err(_) => {}
+                    }
                 }
+                *looked_in.lock().unwrap_or_else(|e| e.into_inner()) = looked;
                 let n = es.len();
                 let _ = tx.unbounded_send(Msg::Hits(es, ps));
                 let _ = tx.unbounded_send(Msg::Done(Ok(n)));
@@ -2101,7 +2121,11 @@ impl FolderView {
                 while let Some(m) = rx.next().await {
                     msgs.push(m);
                 }
-                let _ = this.update(cx, |v, cx| v.apply(generation, msgs, cx));
+                let looked = std::mem::take(&mut *looked_out.lock().unwrap_or_else(|e| e.into_inner()));
+                let _ = this.update(cx, |v, cx| {
+                    crate::tags::record_looked(cx, looked);
+                    v.apply(generation, msgs, cx);
+                });
             }));
             cx.notify();
             return;
