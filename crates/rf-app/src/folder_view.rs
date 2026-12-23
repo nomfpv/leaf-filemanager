@@ -684,6 +684,8 @@ pub struct FolderView {
     git_commits: Option<Arc<std::collections::HashMap<String, leaf_sys::git::Commit>>>,
     /// Columns view: listings of ancestor / next folders (sorted, filtered).
     column_cache: std::collections::HashMap<PathBuf, Arc<Vec<Entry>>>,
+    /// The sorting the cached columns were made with.
+    column_sort: SortSpec,
     column_pending: HashSet<PathBuf>,
     /// Folder sizes for the Size column: clicked ("Boyutu hesapla") or all visible ones
     /// (Settings → "Calculate folder sizes").
@@ -788,6 +790,10 @@ impl FolderView {
             if this.group == GroupBy::Tag {
                 this.refresh_tag_snap(cx);
                 this.rebuild_visible(cx);
+            }
+            // (the side columns sorted by tag were made from the old tags)
+            if this.column_sort.key == SortKey::Tag {
+                this.column_cache.clear();
             }
             cx.notify();
         })
@@ -970,6 +976,7 @@ impl FolderView {
             ghost_note: None,
             git_commits: None,
             column_cache: Default::default(),
+            column_sort: SortSpec::default(),
             column_pending: HashSet::new(),
             folder_sizes: Default::default(),
             remote_sizes: Default::default(),
@@ -1169,6 +1176,12 @@ impl FolderView {
     }
 
     fn ensure_column(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        // every column follows the chosen sorting (not the one a Downloads folder shown newest first is listed with)
+        let spec = self.newest_kept.map_or(self.sort, |kept| kept.0);
+        if self.column_sort != spec {
+            self.column_sort = spec;
+            self.column_cache.clear();
+        }
         if self.column_cache.contains_key(&dir) || !self.column_pending.insert(dir.clone()) {
             return;
         }
@@ -1184,19 +1197,21 @@ impl FolderView {
             ..Default::default()
         };
         let d2 = dir.clone();
+        let tags = if spec.key == SortKey::Tag { sort_ext::tag_table_in(&cx.global::<crate::tags::Tags>().0, &dir) } else { Default::default() };
         let work = cx.background_spawn(async move {
             let mut v = Vec::new();
             let _ = leaf_sys::list_dir(&d2, 4096, &|| false, &mut |b| v.extend(b));
             v.retain(|e| shown.accepts(e));
-            let spec = SortSpec::default();
-            v.sort_by(|a, b| spec.compare(a, b));
-            v
+            sorted_column(v, spec, d2, &tags)
         });
         cx.spawn(async move |this, cx| {
             let v = work.await;
             let _ = this.update(cx, |t, cx| {
                 t.column_pending.remove(&dir);
-                t.column_cache.insert(dir, Arc::new(v));
+                // (the sorting changed meanwhile: the next frame asks again)
+                if t.column_sort == spec {
+                    t.column_cache.insert(dir, Arc::new(v));
+                }
                 cx.notify();
             });
         })
@@ -3036,6 +3051,42 @@ impl FolderView {
         self.adaptive_pending = adaptive;
     }
 
+}
+
+/// The entries of one side column of the Columns view, in the order `spec` gives them. `tags`: the tag ranks of the folder's own
+/// items (`sort_ext::tag_table_in`), for a sort by tag.
+fn sorted_column(mut v: Vec<Entry>, spec: SortSpec, dir: PathBuf, tags: &std::collections::HashMap<String, u32>) -> Vec<Entry> {
+    if !spec.key.needs_ranks() {
+        v.sort_by(|a, b| spec.compare(a, b));
+        return v;
+    }
+    let ranks = sort_ext::make_ranks(spec.key, &v, &sort_ext::Folders::Same(dir), tags);
+    let mut order: Vec<u32> = (0..v.len() as u32).collect();
+    spec.sort_indices_ranked(&v, &ranks, &mut order);
+    order.into_iter().map(|i| v[i as usize].clone()).collect()
+}
+
+#[cfg(test)]
+mod column_sort_tests {
+    use rf_core::{Entry, EntryKind, SortDir, SortKey, SortSpec};
+
+    use super::sorted_column;
+
+    #[test]
+    fn a_side_column_follows_the_chosen_sorting() {
+        let list = || {
+            vec![
+                Entry::new("b.txt", EntryKind::File, 30, 1, 1, 0),
+                Entry::new("c", EntryKind::Dir, 0, 1, 1, 0),
+                Entry::new("a.txt", EntryKind::File, 10, 1, 1, 0),
+            ]
+        };
+        let names = |spec| sorted_column(list(), spec, "x".into(), &Default::default()).iter().map(|e| e.name.to_string()).collect::<Vec<_>>();
+        let by_size = SortSpec { key: SortKey::Size, dir: SortDir::Desc, dirs_first: false, files_first: false };
+        assert_eq!(names(by_size), ["b.txt", "a.txt", "c"]);
+        assert_eq!(names(SortSpec { files_first: true, ..SortSpec { dirs_first: false, ..SortSpec::default() } }), ["a.txt", "b.txt", "c"]);
+        assert_eq!(names(SortSpec::default()), ["c", "a.txt", "b.txt"]);
+    }
 }
 
 /// `group` as it is applied: grouping by folder only where the items come from several folders (a saved layout or the default can
