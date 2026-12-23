@@ -37,6 +37,11 @@ pub fn all(cx: &mut App) -> Vec<Host> {
     hosts
 }
 
+/// Whether the row `h` is a remote of rclone's own configuration (see `all`): there is nothing of leaf's to remove.
+fn from_rclone(saved: &[Host], h: &Host) -> bool {
+    h.scheme == "rclone" && !saved.iter().any(|s| s.scheme == "rclone" && s.host == h.host)
+}
+
 fn change(cx: &mut App, f: impl FnOnce(&mut Hosts)) {
     all(cx);
     let store = cx.global_mut::<Store>();
@@ -441,10 +446,11 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     }
     for (i, h) in hosts.into_iter().enumerate() {
         let (edit, remove) = (h.clone(), h.clone());
+        let rclones = from_rclone(&cx.global::<Store>().0.hosts, &h);
         let controls = h_flex()
             .gap_2()
             .child(button(("host-edit", i), p, t!("Edit"), move |w, cx| edit_dialog(Some(edit.clone()), w, cx)))
-            .child(button(("host-remove", i), p, t!("Remove"), move |w, cx| ask_remove(remove.clone(), w, cx)))
+            .when(!rclones, |d| d.child(button(("host-remove", i), p, t!("Remove"), move |w, cx| ask_remove(remove.clone(), w, cx))))
             // B7: deletes into leaf's trash on the server, or permanent (per host)
             .when(crate::remote::has_server_trash(&h.scheme), |d| {
                 let name = h.name.clone();
@@ -476,6 +482,9 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         }
         if let Some(k) = &h.key_file {
             desc.push_str(&format!("  ·  {} {k}", t!("key")));
+        }
+        if rclones {
+            desc.push_str(&format!("  ·  {}", t!("from rclone's configuration (\"rclone config\" changes or removes it)")));
         }
         let icon = host_icon(&h, 20., p, crate::logos::on(cx));
         v.push(shell(p).child(card_body_with(p, icon, h.name.clone().into(), Some(desc.into()), Some(controls))).into_any_element());
@@ -850,9 +859,18 @@ pub fn demo_hosts(cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Host, entry_for, removal_note};
+    use super::{Host, entry_for, from_rclone, removal_note};
     use rf_core::hosts::Hosts;
     use rf_core::vpath::VPath;
+
+    #[test]
+    fn a_remote_of_rclones_configuration_offers_no_remove() {
+        let mut listed = Host::new("rclone: drive", "drive");
+        listed.scheme = "rclone".into();
+        assert!(from_rclone(&[], &listed));
+        assert!(!from_rclone(std::slice::from_ref(&listed), &listed), "one saved in leaf can be removed");
+        assert!(!from_rclone(&[], &Host::new("nas", "nas.local")));
+    }
 
     #[test]
     fn a_server_saved_from_its_folder_takes_the_bookmark() {
