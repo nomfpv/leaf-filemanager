@@ -1331,7 +1331,7 @@ fn hidden_drives_card(p: &Palette, s: &Settings) -> AnyElement {
     let mut row = h_flex().flex_wrap().gap_2().items_center().justify_end();
     // no letters elsewhere: a button per mounted drive (and per folder the setting names), by the folder it is mounted at
     if !cfg!(windows) {
-        let mut roots: Vec<(std::path::PathBuf, String)> = leaf_sys::drives::list_drives().into_iter().map(|d| (d.root.clone(), crate::places::drive_name(&d))).collect();
+        let mut roots: Vec<(std::path::PathBuf, String)> = leaf_sys::drives::mounted().into_iter().map(|d| (d.root.clone(), crate::places::drive_name(&d))).collect();
         for h in s.hidden_drives.iter().filter(|h| h.starts_with('/')) {
             if !roots.iter().any(|(r, _)| r == std::path::Path::new(h)) {
                 roots.push((std::path::PathBuf::from(h), h.clone()));

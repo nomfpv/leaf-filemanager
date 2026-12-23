@@ -18,6 +18,16 @@ pub fn release(_root: &std::path::Path) -> Result<(), ReleaseError> {
     Err(ReleaseError::Failed("Explorer ejects drives on Windows".to_string()))
 }
 
+/// (Linux) the mount table without sizes; drives go by their letters here.
+pub fn mounted() -> Vec<Drive> {
+    Vec::new()
+}
+
+/// The drive whose root is `root`. Off the window thread, as [`list_drives`].
+pub fn volume(root: &std::path::Path) -> Option<Drive> {
+    list_drives().into_iter().find(|d| d.root == root)
+}
+
 pub fn unmounted() -> Vec<Unmounted> {
     Vec::new()
 }

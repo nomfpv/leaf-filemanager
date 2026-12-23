@@ -148,6 +148,25 @@ pub(crate) fn table() -> Vec<Drive> {
     drives_of(&std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default())
 }
 
+/// The mounted file systems by the mount table alone, the root first: no size is asked and no folder read (phones, which show
+/// only as folders, are left out), so nothing here can hang. For what runs while the window draws.
+pub fn mounted() -> Vec<Drive> {
+    let mut v = from_mountinfo(&std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default());
+    v.sort_by_key(|d| d.root != Path::new("/"));
+    v
+}
+
+/// The drive mounted at `root`, with its size: that one mount is asked, [`SPACE_LIMIT`] at most. Not on the window thread.
+pub fn volume(root: &Path) -> Option<Drive> {
+    let mut d = table().into_iter().find(|d| d.root == root)?;
+    if !is_phone(&d) {
+        if let Some(&(total, free)) = sizes_of(&SPACES, std::slice::from_ref(&d.root), SPACE_LIMIT, |r| crate::volume::space(r).ok()).first() {
+            (d.total, d.free) = (total, free);
+        }
+    }
+    Some(d)
+}
+
 // ---------------------------------------------------------------- sizes, each mount on a thread of its own
 
 /// How long a list of drives waits for a mount to say its size.
@@ -555,6 +574,12 @@ pub fn mount_volume(device: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_mount_table_alone_names_the_root_first_and_asks_no_size() {
+        let v = super::mounted();
+        assert!(v.first().is_some_and(|d| d.root == std::path::Path::new("/") && d.total == 0), "{v:?}");
+    }
 
     #[test]
     fn mountinfo_lines_are_read_and_pseudo_systems_skipped() {

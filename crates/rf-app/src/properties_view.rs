@@ -1979,7 +1979,8 @@ fn load_one(p: &Path) -> Loaded {
         l.drive = leaf_sys::drives::list_drives().into_iter().find(|d| d.letter.is_some_and(|l| l.to_ascii_uppercase() == letter));
     } else if is_dir && !cfg!(windows) {
         // no letters: a volume is the folder it is mounted at, and only that folder (not one inside it)
-        l.drive = leaf_sys::drives::list_drives().into_iter().find(|d| d.root == p);
+        // (only this volume is asked for its size, not every mount of the machine)
+        l.drive = leaf_sys::drives::volume(p);
     }
     if is_dir {
         l.share = leaf_sys::fileinfo::share_of(p);
