@@ -148,6 +148,12 @@ pub fn revert_file(root: &Path, rel: &str, put_away: &dyn Fn(&Path) -> Result<()
 /// takes longer than `timeout`.
 pub(crate) fn run(dir: &Path, args: &[&str], timeout: Duration, cap: usize) -> Option<(Vec<u8>, bool)> {
     let _turn = leaf_proc::GIT.enter();
+    run_now(dir, args, timeout, cap)
+}
+
+/// [`run`] without waiting for a turn: for the short reads of refs that a click waits for (worktrees, branches), which must
+/// not stand behind a long `git log` or `status`.
+fn run_now(dir: &Path, args: &[&str], timeout: Duration, cap: usize) -> Option<(Vec<u8>, bool)> {
     let (mut child, tree) = leaf_proc::spawn_helper_tree(git(dir).args(args)).ok()?;
     let mut out = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
@@ -421,7 +427,7 @@ impl Worktree {
 
 /// Every worktree of the repository at `root`, the main one first (`git worktree list --porcelain`).
 pub fn worktrees(root: &Path) -> Option<Vec<Worktree>> {
-    let (raw, _) = run(root, &["worktree", "list", "--porcelain", "-z"], TIMEOUT, MAX_OUT)?;
+    let (raw, _) = run_now(root, &["worktree", "list", "--porcelain", "-z"], TIMEOUT, MAX_OUT)?;
     Some(parse_worktrees(&raw))
 }
 
@@ -460,13 +466,14 @@ pub fn parse_worktrees(raw: &[u8]) -> Vec<Worktree> {
 
 /// The local branches of the repository, by name.
 pub fn local_branches(root: &Path) -> Option<Vec<String>> {
-    let (raw, _) = run(root, &["for-each-ref", "--format=%(refname:short)", "refs/heads"], Duration::from_secs(5), MAX_OUT)?;
+    let (raw, _) = run_now(root, &["for-each-ref", "--format=%(refname:short)", "refs/heads"], Duration::from_secs(5), MAX_OUT)?;
     Some(String::from_utf8_lossy(&raw).lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
 }
 
 /// The branch checked out at `root`, `None` on a detached head.
 pub fn current_branch(root: &Path) -> Option<String> {
-    run_text(root, &["symbolic-ref", "--short", "-q", "HEAD"]).filter(|b| !b.is_empty())
+    let (raw, _) = run_now(root, &["symbolic-ref", "--short", "-q", "HEAD"], Duration::from_secs(5), 64 * 1024)?;
+    Some(String::from_utf8_lossy(&raw).trim().to_string()).filter(|b| !b.is_empty())
 }
 
 /// One commit of the log: when (unix seconds) and its subject line.

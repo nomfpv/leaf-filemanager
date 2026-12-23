@@ -857,11 +857,19 @@ pub fn sync(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
 
 /// URL of `origin` (or the first remote); `None` when there is no remote.
 pub fn remote_url(root: &Path) -> Option<String> {
-    let r = remotes(root).ok()?;
-    let name = r.iter().find(|n| *n == "origin").or_else(|| r.first())?;
-    let out = run_git(root, &["remote", "get-url", name]).ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && !s.is_empty()).then_some(s)
+    // (the Pull / Push menu waits for this: two reads of the config, which take no turn behind the long gits)
+    let ask = |args: &[&str]| {
+        let mut c = git_cmd(root);
+        c.args(args);
+        let out = leaf_proc::output_helper(&mut c, Some(RUN_LIMIT)).ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let list = ask(&["remote"])?;
+    let mut r = list.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = r.next()?;
+    let name = if first == "origin" || r.any(|n| n == "origin") { "origin" } else { first };
+    let s = ask(&["remote", "get-url", name])?.trim().to_string();
+    (!s.is_empty()).then_some(s)
 }
 
 /// Points `origin` at `url` (adds it, or changes its address).
