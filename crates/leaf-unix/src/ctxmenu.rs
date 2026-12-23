@@ -42,6 +42,8 @@ enum Act {
     OpenWith(crate::openwith::DesktopApp),
     /// Ask which program (kdialog / zenity) for the first item.
     Choose,
+    /// Make this program the user's default for the media type, then start it on the items.
+    Always(crate::openwith::DesktopApp, String),
     /// A service-menu action: its `Exec=`, the entry's name and icon (for `%c` / `%i`) and the file it came from (`%k`).
     Service { exec: String, name: String, icon: String, file: PathBuf },
     /// Nothing to run (the `NewFolder` entry is the app's own).
@@ -84,11 +86,18 @@ pub fn build(_owner: Owner, target: &ShellTarget, _extended: bool) -> anyhow::Re
     if !background {
         // "Open with": one list when every item has the same type
         if let Some(first) = mimes.first().filter(|f| *f != "inode/directory" && mimes.iter().all(|m| m == *f)) {
-            let mut kids: Vec<ShellItem> = crate::openwith::apps_for(first).into_iter().take(12).map(|a| add(&mut acts, a.name.clone(), "openas", Act::OpenWith(a))).collect();
+            let apps: Vec<crate::openwith::DesktopApp> = crate::openwith::apps_for(first).into_iter().take(12).collect();
+            let mut kids: Vec<ShellItem> = apps.iter().map(|a| add(&mut acts, a.name.clone(), "openas", Act::OpenWith(a.clone()))).collect();
             if !kids.is_empty() {
                 kids.push(ShellItem { separator: true, ..empty_item() });
             }
             kids.push(add(&mut acts, "Other application...".to_string(), "openas", Act::Choose));
+            // (a type nobody knows is every unknown file at once: no default for that)
+            if !apps.is_empty() && first != "application/octet-stream" {
+                // (the verbs `leaf.always*` are how the app knows these two: it translates the label and reports a failure)
+                let always: Vec<ShellItem> = apps.into_iter().map(|a| add(&mut acts, a.name.clone(), "leaf.always", Act::Always(a, first.clone()))).collect();
+                kids.push(ShellItem { label: "Always use this program".to_string(), verb: "leaf.always.menu".to_string(), children: always, ..empty_item() });
+            }
             out.push(ShellItem { label: "Open with".to_string(), children: kids, ..empty_item() });
         }
     } else {
@@ -159,6 +168,11 @@ pub fn invoke(_owner: Owner, session: u64, id: u32, _screen: (i32, i32)) -> anyh
         }
         Act::Choose => {
             crate::openwith::open_with(&items[0], false)?;
+            Ok(MenuOutcome::Invoked("openas".into()))
+        }
+        Act::Always(app, mime) => {
+            crate::default_fm::set_default(&mime, &app.id)?;
+            spawn_all(&app.exec, &app.name, "", None, &items)?;
             Ok(MenuOutcome::Invoked("openas".into()))
         }
         Act::Service { exec, name, icon, file } => {

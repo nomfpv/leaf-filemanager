@@ -1522,11 +1522,14 @@ fn to_items(me: &Me, session: u64, items: &[ShellItem], cx: &mut App) -> Vec<Ite
                 return Item::Separator;
             }
             let icon = it.icon.as_ref().and_then(|i| fluent_menu::shell_icon(i, cx)).map(MenuIcon::Image).unwrap_or(MenuIcon::None);
+            let label: SharedString = if it.verb == "leaf.always.menu" { t!("Always use this program").into() } else { it.label.clone().into() };
             if !it.children.is_empty() {
-                return Item::Sub { label: it.label.clone().into(), icon, items: Sub::Items(Rc::new(to_items(me, session, &tidy(it.children.clone()), cx))), click: None };
+                return Item::Sub { label, icon, items: Sub::Items(Rc::new(to_items(me, session, &tidy(it.children.clone()), cx))), click: None };
             }
             let (id, me) = (it.id, me.clone());
-            let mut item = Item::action(it.label.clone(), icon, move |_, cx| invoke_shell(&me, session, id, cx)).enabled(it.enabled);
+            // a default that was not set would go unnoticed until the next file opens: say it
+            let tell = it.verb == "leaf.always";
+            let mut item = Item::action(label, icon, move |_, cx| invoke_shell(&me, session, id, tell, cx)).enabled(it.enabled);
             if let Some(h) = &it.hint {
                 item = item.hint_exact(h.clone());
             }
@@ -1535,18 +1538,26 @@ fn to_items(me: &Me, session: u64, items: &[ShellItem], cx: &mut App) -> Vec<Ite
         .collect()
 }
 
-fn invoke_shell(me: &Me, session: u64, id: u32, cx: &mut App) {
+fn invoke_shell(me: &Me, session: u64, id: u32, tell: bool, cx: &mut App) {
     let (tx, rx) = oneshot::channel();
     leaf_sys::sta::run(move |owner| {
         let r = leaf_sys::ctxmenu::invoke(owner, session, id, cursor());
         if let Err(e) = &r {
             log::warn!("shell command: {e:#}");
         }
-        let _ = tx.send(r.ok());
+        let _ = tx.send(r.map_err(|e| format!("{e:#}")));
     });
     let me = me.clone();
     cx.spawn(async move |cx| {
-        let outcome = rx.await;
+        let outcome = rx.await.map(|r| {
+            r.map_err(|e| {
+                if tell {
+                    let text = format!("{}\n\n{e}", t!("The program could not be set as the default or started."));
+                    let _ = cx.update(|cx| crate::hosts_ui::notice_anywhere(t!("Open with"), text, cx));
+                }
+            })
+            .ok()
+        });
         let _ = me.update(cx, |v, cx| {
             let shell_folder = matches!(v.location(), Location::Shell { .. });
             match outcome {

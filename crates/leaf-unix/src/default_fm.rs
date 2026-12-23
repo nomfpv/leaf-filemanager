@@ -101,9 +101,36 @@ fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
     let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let tmp = path.with_extension(format!("leaf-tmp-{}", std::process::id()));
     std::fs::write(&tmp, text)?;
+    // (the user's own rights on the file stay: a list closed to others does not open up)
+    if let Ok(m) = std::fs::metadata(path) {
+        let _ = std::fs::set_permissions(&tmp, m.permissions());
+    }
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })?;
+    Ok(())
+}
+
+/// The text of the list at `path`; empty when there is none. A list that cannot be read is an error: writing anew would lose it.
+fn read_list(path: &Path) -> anyhow::Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => Ok(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(anyhow::anyhow!("{}: {e}", path.display())),
+    }
+}
+
+/// Makes the desktop entry `id` the user's default for the media type `mime`; the programs listed before stay behind it.
+pub(crate) fn set_default(mime: &str, id: &str) -> anyhow::Result<()> {
+    set_default_in(&mimeapps_path(), mime, id)
+}
+
+fn set_default_in(path: &Path, mime: &str, id: &str) -> anyhow::Result<()> {
+    let old = read_list(path)?;
+    let new = edit_default(&old, mime, |ids| std::iter::once(id.to_string()).chain(ids.into_iter().filter(|i| i != id)).collect());
+    if new != old {
+        write_atomic(path, &new)?;
+    }
     Ok(())
 }
 
@@ -150,7 +177,7 @@ pub fn enable(exe: &str, _classes_root: &str) -> anyhow::Result<()> {
         write_atomic(&own_entry_path(), &own_entry_text(exe)?)?;
     }
     let path = mimeapps_path();
-    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let old = read_list(&path)?;
     let new = edit_default(&old, MIME, |ids| std::iter::once(ID.to_string()).chain(ids.into_iter().filter(|i| i != ID)).collect());
     if new != old {
         write_atomic(&path, &new)?;
@@ -283,6 +310,25 @@ mod tests {
         // no line of the type yet: it is added at the end of the section, not of the file
         let t2 = "[Default Applications]\ntext/plain=ed.desktop;\n\n[Removed Associations]\nx=y;\n";
         assert_eq!(put(t2), "[Default Applications]\ntext/plain=ed.desktop;\ninode/directory=leaf.desktop;\n\n[Removed Associations]\nx=y;\n");
+    }
+
+    #[test]
+    fn a_program_chosen_for_always_is_written_and_the_rest_of_the_list_is_kept() {
+        let root = std::env::temp_dir().join(format!("leaf-always-{}", std::process::id()));
+        let list = root.join("mimeapps.list");
+        set_default_in(&list, "text/plain", "kate.desktop").unwrap();
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), "[Default Applications]\ntext/plain=kate.desktop;\n");
+        std::fs::write(&list, "# mine\n[Added Associations]\na/b=c.desktop;\n\n[Default Applications]\ntext/plain=ed.desktop;kate.desktop;\na/b=c.desktop;\n").unwrap();
+        set_default_in(&list, "text/plain", "kate.desktop").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&list).unwrap(),
+            "# mine\n[Added Associations]\na/b=c.desktop;\n\n[Default Applications]\ntext/plain=kate.desktop;ed.desktop;\na/b=c.desktop;\n"
+        );
+        // a list that is not text is not replaced by one of ours
+        std::fs::write(&list, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(set_default_in(&list, "text/plain", "kate.desktop").is_err());
+        assert_eq!(std::fs::read(&list).unwrap(), [0xff, 0xfe, 0x00]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
