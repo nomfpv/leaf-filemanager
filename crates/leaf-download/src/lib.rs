@@ -16,6 +16,7 @@ pub mod store;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -370,22 +371,47 @@ fn exists(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok()
 }
 
-/// A name in `dir` that is free: `name`, else `stem (2).ext`, ...; a name whose partial file belongs to another address is not free,
-/// one whose partial file belongs to this address is (the earlier run is carried on).
-fn unique_target(dir: &Path, name: &str, url: &str) -> PathBuf {
-    let (stem, ext) = match name.rfind('.') {
-        Some(i) if i > 0 => (&name[..i], &name[i..]),
-        _ => (name, ""),
-    };
-    for i in 2.. {
-        let cand = dir.join(format!("{stem} ({i}){ext}"));
-        let part = part_path(&cand);
-        let mine = !exists(&part) || read_state(&part).is_some_and(|s| s.url == url);
-        if !exists(&cand) && mine {
-            return cand;
-        }
+/// The names downloads of this process write under: a job that has not written a state yet holds its name here.
+static CLAIMED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn claim_key(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    // (Windows names are the same file in any case)
+    if cfg!(windows) { s.to_lowercase() } else { s.into_owned() }
+}
+
+/// One download's hold on a target name (and so on its partial file); given back when dropped, also on an error or a panic.
+struct Claim {
+    target: PathBuf,
+}
+
+impl Claim {
+    /// A name in `dir` for `url`: the one whose partial file an earlier run of this address left, else the first free one of
+    /// `name`, `stem (2).ext`, ... A name is not free while a file has it (`replace`: `name` itself may be taken), while another
+    /// job holds it, or while its partial file belongs to another address.
+    fn take(dir: &Path, name: &str, url: &str, replace: bool) -> Claim {
+        let (stem, ext) = match name.rfind('.') {
+            Some(i) if i > 0 => (&name[..i], &name[i..]),
+            _ => (name, ""),
+        };
+        let candidate = |i: usize| if i == 1 { dir.join(name) } else { dir.join(format!("{stem} ({i}){ext}")) };
+        let mine = |p: &Path| read_state(&part_path(p)).is_some_and(|s| s.url == url);
+        let mut held = CLAIMED.lock().unwrap_or_else(|e| e.into_inner());
+        let usable = |p: &Path, i: usize, held: &BTreeSet<String>| !held.contains(&claim_key(p)) && ((replace && i == 1) || !exists(p));
+        let earlier = (1..=64).map(|i| (i, candidate(i))).find(|(i, p)| usable(p, *i, &held) && exists(&part_path(p)) && mine(p));
+        let target = match earlier {
+            Some((_, p)) => p,
+            None => (1..).map(|i| (i, candidate(i))).find(|(i, p)| usable(p, *i, &held) && !exists(&part_path(p))).map(|(_, p)| p).expect("an endless range"),
+        };
+        held.insert(claim_key(&target));
+        Claim { target }
     }
-    unreachable!()
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        CLAIMED.lock().unwrap_or_else(|e| e.into_inner()).remove(&claim_key(&self.target));
+    }
 }
 
 #[cfg(unix)]
@@ -483,17 +509,20 @@ fn run(agent: &ureq::Agent, url: &str, dir: &Path, opts: &Options, ctl: &Control
         std::fs::create_dir_all(&sorted)?;
     }
     let dir = sorted.as_path();
-    let mut target = dir.join(&name);
+    let plain = dir.join(&name);
     let mut replace = false;
-    if exists(&target) {
-        match host.exists(&target, probe.len) {
+    if exists(&plain) {
+        match host.exists(&plain, probe.len) {
             Resolve::Replace => replace = true,
-            Resolve::KeepBoth => target = unique_target(dir, &name, url),
+            Resolve::KeepBoth => {}
             Resolve::Skip => return Ok(Outcome::Skipped),
         }
     }
+    // the name this download writes under is its own until it ends: no other job, and no other address's partial file
+    let slot = Claim::take(dir, &name, url, replace);
+    let target = if replace { plain } else { slot.target.clone() };
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(name);
-    let part = part_path(&target);
+    let part = part_path(&slot.target);
     let want = match probe.len {
         Some(len) if probe.ranges && len > 0 => start_count(opts, len),
         _ => 1,
@@ -516,8 +545,10 @@ fn run(agent: &ureq::Agent, url: &str, dir: &Path, opts: &Options, ctl: &Control
     match r {
         Ok(()) => {
             let mut dest = target;
+            let other;
             if !replace && exists(&dest) {
-                dest = unique_target(dir, &name, url);
+                other = Claim::take(dir, &name, url, false);
+                dest = other.target.clone();
             }
             std::fs::rename(&part, &dest)?;
             remove_state(&part);
@@ -644,6 +675,7 @@ impl Job<'_> {
             file.set_len(len)?;
         }
         let table = Mutex::new(segs);
+        self.save(&table, len);
         let failure: Mutex<Option<Error>> = Mutex::new(None);
         let stop = AtomicBool::new(false);
         let alive = AtomicUsize::new(0);
@@ -759,6 +791,8 @@ impl Job<'_> {
         let mut attempt = 0;
         loop {
             let file = OpenOptions::new().write(true).create(true).truncate(true).open(self.part)?;
+            // (no pieces: nothing to resume, but the partial file says which address it belongs to)
+            write_state(self.part, &State { url: self.url.to_string(), len: len.unwrap_or(0), etag: None, last_modified: None, segs: Vec::new() });
             let r = self.single_try(&file, len);
             match r {
                 Err(e) if e.retriable() && attempt < self.net.opts.retries => {

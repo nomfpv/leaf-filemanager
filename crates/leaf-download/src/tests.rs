@@ -533,3 +533,30 @@ fn a_download_through_the_vpn_does_not_use_the_proxy() {
     assert!(heads.lock().unwrap().is_empty(), "the proxy was used");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn downloads_of_one_name_never_share_a_partial_file() {
+    let (a, b) = (data(3 << 20), data(2 << 20));
+    let (sa, sb) = (serve(a.clone()), serve(b.clone()));
+    let dir = tmp("same-name");
+    // the first stops half way and leaves its partial file
+    sa.cut_after.store(100 << 10, Ordering::SeqCst);
+    assert!(download(&url(&sa, "/f.bin"), &dir, &opts(0), &Control::default(), &host(Resolve::KeepBoth)).is_err());
+    let kept = std::fs::read(dir.join("f.bin.leaf-part")).unwrap();
+    // another address with the same file name takes another name and leaves that one alone
+    let out = download(&url(&sb, "/f.bin"), &dir, &opts(0), &Control::default(), &host(Resolve::KeepBoth)).unwrap();
+    assert!(matches!(out, Outcome::Saved(ref p) if p == &dir.join("f (2).bin")), "{out:?}");
+    assert_eq!(std::fs::read(dir.join("f.bin.leaf-part")).unwrap(), kept);
+    // two at once, neither with a file or a state yet
+    let one = Claim::take(&dir, "g.bin", "http://h/1", false);
+    let two = Claim::take(&dir, "g.bin", "http://h/2", false);
+    assert_ne!(one.target, two.target);
+    drop(one);
+    assert_eq!(Claim::take(&dir, "g.bin", "http://h/3", false).target, dir.join("g.bin"));
+    // and the first one carries on into its own
+    sa.cut_after.store(usize::MAX, Ordering::SeqCst);
+    let out = download(&url(&sa, "/f.bin"), &dir, &opts(0), &Control::default(), &host(Resolve::KeepBoth)).unwrap();
+    assert!(matches!(out, Outcome::Saved(ref p) if p == &dir.join("f.bin")), "{out:?}");
+    assert_eq!((std::fs::read(dir.join("f.bin")).unwrap(), std::fs::read(dir.join("f (2).bin")).unwrap()), (a, b));
+    let _ = std::fs::remove_dir_all(&dir);
+}
