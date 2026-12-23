@@ -2371,12 +2371,15 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     switch("h2", &pp, sys, move |_, cx| settings::update(cx, |s| s.show_system_files = !sys)),
                 ));
             }
-            rows.push(sub(
-                &pp,
-                t!("Show files that start with a dot"),
-                Some(t!("When off, items such as .git and .config are treated as hidden")),
-                switch("h3", &pp, dot, move |_, cx| settings::update(cx, |s| s.show_dot_files = !dot)),
-            ));
+            // (and every name with a leading dot is already a hidden item there: "Show hidden items" decides)
+            if cfg!(windows) {
+                rows.push(sub(
+                    &pp,
+                    t!("Show files that start with a dot"),
+                    Some(t!("When off, items such as .git and .config are treated as hidden")),
+                    switch("h3", &pp, dot, move |_, cx| settings::update(cx, |s| s.show_dot_files = !dot)),
+                ));
+            }
             rows
         },
         cx,
