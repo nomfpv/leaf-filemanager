@@ -360,6 +360,12 @@ async fn receive(
     for stage in &stages {
         clear_links(&dest, stage);
     }
+    // and any further down an earlier attempt's staging folder (its rename failed): this offer may not name them, so nothing
+    // would check where they lead now
+    let tops: std::collections::HashSet<PathBuf> = targets.iter().map(|t| staging(&dest, &top_of(&dest, t))).collect();
+    for top in &tops {
+        drop_links_below(top);
+    }
     let resume: Vec<u64> = items
         .iter()
         .zip(&stages)
@@ -573,6 +579,24 @@ fn clear_links(dest: &Path, path: &Path) {
         if std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) && std::fs::remove_file(&at).is_err() {
             // (Windows: a link to a folder is removed as a folder)
             let _ = std::fs::remove_dir(&at);
+        }
+    }
+}
+
+/// Removes every link inside the folder `dir`, without following any.
+fn drop_links_below(dir: &Path) {
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        let Ok(list) = std::fs::read_dir(&d) else { continue };
+        for entry in list.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_symlink() {
+                if std::fs::remove_file(entry.path()).is_err() {
+                    let _ = std::fs::remove_dir(entry.path());
+                }
+            } else if kind.is_dir() {
+                todo.push(entry.path());
+            }
         }
     }
 }
@@ -1012,5 +1036,25 @@ mod tests {
         assert_eq!(std::fs::read(&stages[4]).unwrap(), b"r", "a link inside the folder stays");
         assert!(!dir.path().join("planted").exists() && std::fs::symlink_metadata(dest.join("planted")).is_err());
         assert!(std::fs::symlink_metadata(dir.path().join("planted")).is_err());
+    }
+
+    /// Links an earlier attempt left in its staging folder go before a retry writes anything; what they point at stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_retry_starts_without_the_links_of_the_staging_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("t.nearby-part");
+        std::fs::create_dir_all(stage.join("sub")).unwrap();
+        let outside = dir.path().join("keep");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("f"), b"x").unwrap();
+        std::fs::write(stage.join("sub").join("file"), b"y").unwrap();
+        std::os::unix::fs::symlink(&outside, stage.join("sub").join("out")).unwrap();
+        std::os::unix::fs::symlink("sub/file", stage.join("in")).unwrap();
+        drop_links_below(&stage);
+        assert!(std::fs::symlink_metadata(stage.join("sub").join("out")).is_err());
+        assert!(std::fs::symlink_metadata(stage.join("in")).is_err());
+        assert_eq!(std::fs::read(outside.join("f")).unwrap(), b"x");
+        assert_eq!(std::fs::read(stage.join("sub").join("file")).unwrap(), b"y");
     }
 }
