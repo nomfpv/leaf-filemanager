@@ -516,19 +516,16 @@ fn remove_signatures(doc: &mut Document) {
         doc.objects.remove(&id);
     }
     for o in doc.objects.values_mut() {
-        let d = match o {
-            Object::Dictionary(d) => d,
-            Object::Stream(s) => &mut s.dict,
-            _ => continue,
-        };
-        if is_sig_field(d) {
-            d.remove(b"V");
-            d.remove(b"AP");
-        }
-        // a direct signature dictionary as a field value
-        if matches!(d.get(b"V"), Ok(Object::Dictionary(v)) if is_sig_dict(v)) {
-            d.remove(b"V");
-        }
+        for_each_dict_mut(o, &|d| {
+            if is_sig_field(d) {
+                d.remove(b"V");
+                d.remove(b"AP");
+            }
+            // a direct signature dictionary as a field value
+            if matches!(d.get(b"V"), Ok(Object::Dictionary(v)) if is_sig_dict(v)) {
+                d.remove(b"V");
+            }
+        });
     }
     if let Ok(c) = doc.catalog_mut() {
         c.remove(b"Perms");
