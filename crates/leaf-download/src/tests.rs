@@ -231,8 +231,11 @@ fn a_checksum_mismatch_keeps_the_part_file_and_makes_no_file() {
     assert!(matches!(r, Err(Error::Checksum { .. })), "{r:?}");
     assert!(!dir.join("f.bin").exists());
     assert_eq!(std::fs::read(dir.join("f.bin.leaf-part")).unwrap(), body, "the part file stays");
-    // the right digest (given in capitals) finishes the same download
+    // the right digest (given in capitals) downloads it again from the start: what the part holds is not taken up
     let right = sha256_of(&dir.join("f.bin.leaf-part"), &ctl.cancel).unwrap();
+    let kept = read_state(&dir.join("f.bin.leaf-part")).expect("the part still says whose it is");
+    assert!(kept.segs.is_empty(), "nothing of it counts as fetched");
+    std::fs::write(dir.join("f.bin.leaf-part"), vec![0u8; body.len()]).unwrap();
     let good = Options { sha256: Some(right.to_ascii_uppercase()), ..opts(0) };
     download(&url(&srv, "/f.bin"), &dir, &good, &ctl, &host(Resolve::KeepBoth)).unwrap();
     assert_eq!(std::fs::read(dir.join("f.bin")).unwrap(), body);
