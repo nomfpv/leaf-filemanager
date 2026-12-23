@@ -2877,6 +2877,26 @@ impl FolderView {
         crate::settings::update(cx, move |s| keep_as_default(s, l));
     }
 
+    /// "Use the default view here": the folder forgets the layout it remembered, so the Settings defaults (and changes to them)
+    /// reach it again.
+    pub fn use_default_view(&mut self, cx: &mut Context<Self>) {
+        let Location::Path(p) = self.location().clone() else { return };
+        crate::layouts::forget(&p, cx);
+        self.newest_end();
+        self.props_drop_sort();
+        self.props_drop_group();
+        self.apply_folder_layout_inner(cx);
+        if !self.loading {
+            self.apply_adaptive();
+        }
+        self.newest_begin(cx);
+        self.sortx_ensure(cx);
+        if !self.sortx_must_wait() {
+            self.rebuild_visible(cx);
+        }
+        cx.notify();
+    }
+
     /// Per-folder memory: the user changed the view, sort or grouping of this folder.
     fn remember_layout(&mut self, cx: &mut Context<Self>) {
         self.adaptive_pending = false;

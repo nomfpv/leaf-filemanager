@@ -961,9 +961,15 @@ impl FolderView {
                     Item::Separator,
                 ];
                 v.extend(order_items(&me, self.sort));
-                if !cx.global::<crate::settings::Settings>().sync_layout && matches!(self.location(), Location::Path(_)) {
+                let synced = cx.global::<crate::settings::Settings>().sync_layout;
+                if let Location::Path(folder) = self.location().clone()
+                    && !synced
+                {
                     v.push(Item::Separator);
                     v.push(Item::action(t!("Make default for all folders"), icon(L::CopyCheck), act(&me, |v, _, cx| v.make_layout_default(cx))));
+                    if crate::layouts::get(&folder, cx).is_some() {
+                        v.push(Item::action(t!("Use the default view here"), icon(L::Undo2), act(&me, |v, _, cx| v.use_default_view(cx))));
+                    }
                 }
                 v
             }
