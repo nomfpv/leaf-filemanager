@@ -1052,9 +1052,10 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     )];
     v.extend(ls_cards(p, s, cx));
     v.extend(crate::share_ui::settings_cards(p, s, cx));
-    if !on {
+    if !on && !crate::settings_view::collecting() {
         return v;
     }
+    let _behind = (!on).then(|| crate::settings_view::behind_switch(t!("Use Nearby")));
     let (nearby, peers, problem) = cx.try_global::<NearbyService>().map(|f| (f.nearby.clone(), f.peers.clone(), f.problem.clone())).unwrap_or_default();
     if let Some(problem) = problem {
         v.push(card(p, L::TriangleAlert, t!("Can't look for nearby devices"), Some(problem.as_str()), div().into_any_element()));

@@ -26,15 +26,28 @@ fn save(b: &Baskets) {
     }
 }
 
+/// Says what happened to the basket `name`, and to how many items: quietly in the status bar, or in a dialog when the bar is hidden.
+fn done(what: &str, name: &str, n: Option<usize>, window: &mut Window, cx: &mut App) {
+    let count = n.map(|n| format!(": {}", crate::i18n::items(n))).unwrap_or_default();
+    let msg = format!("{what} \"{name}\"{count}");
+    if !crate::status_note::show(msg.clone(), window, cx) {
+        prompt::notice(t!("Basket"), msg, window, cx);
+    }
+}
+
 /// Adds the items to the active basket of their project.
-pub fn add(items: &[PathBuf]) {
+pub fn add(items: &[PathBuf], window: &mut Window, cx: &mut App) {
     let Some(first) = items.first() else { return };
     let project = project_of(first);
     let mut all = load();
     let name = all.active_name(&project);
-    all.add(&project, &name, items);
+    let added = all.add(&project, &name, items);
     all.set_active(&project, &name);
     save(&all);
+    match added {
+        0 => done(t!("Already in basket"), &name, None, window, cx),
+        n => done(t!("Added to basket"), &name, Some(n), window, cx),
+    }
 }
 
 /// Baskets follow renames and moves (nothing is read when no basket was ever made).
@@ -45,15 +58,19 @@ pub fn follow(pairs: &[(PathBuf, PathBuf)]) {
     all.save(&f);
 }
 
-/// Takes the items out of every basket of their project that holds them.
-pub fn remove(items: &[PathBuf]) {
+/// Takes the items out of the active basket of their project.
+pub fn remove(items: &[PathBuf], window: &mut Window, cx: &mut App) {
     let Some(first) = items.first() else { return };
     let project = project_of(first);
     let mut all = load();
-    for n in all.names(&project) {
-        all.remove(&project, &n, items);
+    let name = all.active_name(&project);
+    match all.remove(&project, &name, items) {
+        0 => done(t!("Not in basket"), &name, None, window, cx),
+        n => {
+            save(&all);
+            done(t!("Removed from basket"), &name, Some(n), window, cx)
+        }
     }
-    save(&all);
 }
 
 /// Asks for a name, makes that basket the project's current one and puts the items (if any) in it.
@@ -117,9 +134,11 @@ pub fn menu_items(items: &[PathBuf], dir: &Path) -> Vec<Item> {
     let mut v = Vec::new();
     if !items.is_empty() {
         let it = items.to_vec();
-        v.push(Item::action(format!("{} \"{name}\"", t!("Add to")), icon(L::Plus), move |_, _| add(&it)));
+        v.push(Item::action(format!("{} \"{name}\"", t!("Add to")), icon(L::Plus), move |w, cx| add(&it, w, cx)));
         let it = items.to_vec();
-        v.push(Item::action(t!("Remove from basket"), icon(L::Minus), move |_, _| remove(&it)).enabled(!held.is_empty()));
+        // (only for items the basket holds: probed with a copy, which compares paths as removing does)
+        let holds = all.clone().remove(&project, &name, items) > 0;
+        v.push(Item::action(t!("Remove from basket"), icon(L::Minus), move |w, cx| remove(&it, w, cx)).enabled(holds));
         let (p, it) = (project.clone(), items.to_vec());
         v.push(Item::action(t!("New basket…"), icon(L::FolderPlus), move |w, cx| new_named(p.clone(), it.clone(), w, cx)));
     } else {

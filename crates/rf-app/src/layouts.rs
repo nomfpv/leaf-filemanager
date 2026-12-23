@@ -214,6 +214,14 @@ pub fn set(path: &Path, layout: FolderLayout, cx: &mut App) {
     save_soon(cx);
 }
 
+/// The folder goes back to having no layout of its own.
+pub fn forget(path: &Path, cx: &mut App) {
+    let s = store(cx);
+    if s.map.remove(&key(path)).is_some() {
+        save_soon(cx);
+    }
+}
+
 fn save_soon(cx: &mut App) {
     let s = store(cx);
     s.dirty_gen += 1;

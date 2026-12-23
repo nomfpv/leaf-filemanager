@@ -387,7 +387,7 @@ pub static MENU_ONLY: &[MenuPlace] = &[
     place(K::InstallFont, "Install font", L::Type, T::ITEMS, S::Organize, 180).when(|c| c.fonts),
     place(K::Compress, "Compress", L::Archive, T::ITEMS, S::Pack, 10).sub().switch(SW_COMPRESS).when(|c| !c.in_archive),
     place(K::Extract, "Extract", L::FolderOutput, T::ITEMS, S::Pack, 20).sub().switch(SW_COMPRESS).when(|c| c.extractable),
-    place(K::Tags, "Tags", L::Tag, T::ITEMS, S::Pack, 30).sub().switch(SW_TAGS).when(|c| !c.in_archive && c.tags_defined),
+    place(K::Tags, "Tags", L::Tag, T::ITEMS, S::Pack, 30).sub().switch(SW_TAGS).when(|c| !c.in_archive),
     place(K::Nearby, "Send with Nearby", L::Send, T::ITEMS, S::Pack, 50).sub().when(|c| !c.in_archive && c.nearby),
     place(K::BulkRename, "Bulk rename…", L::PencilLine, T::MULTI, S::Pack, 60).hint("F2").when(|c| !c.in_search && !c.in_archive),
     place(K::DiskUsage, "Show disk usage", L::ChartPie, T::BACKGROUND, S::Organize, 80).group(MORE_TOOLS).when(|c| !c.in_search && !c.archive_path && !c.ftp),
@@ -621,7 +621,10 @@ mod tests {
         let off = MenuContext { prefs: MenuPrefs { pin: false, terminal: false, ..Default::default() }, ..Default::default() };
         let text = render(&off);
         assert!(!text.contains("Pin to sidebar") && !text.contains("Open in terminal"), "{text}");
+        // (an item's menu keeps "Tags" with no tag: "New tag…" is in it; the sidebar's folders have no row then)
         let untagged = render(&MenuContext { tags_defined: false, ..file() });
+        assert!(untagged.contains("Tags"), "{untagged}");
+        let untagged = render(&MenuContext { target: Target::Sidebar, ..Default::default() });
         assert!(!untagged.contains("Tags"), "{untagged}");
     }
 

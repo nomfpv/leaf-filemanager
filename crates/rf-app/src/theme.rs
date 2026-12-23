@@ -517,6 +517,17 @@ impl Palette {
         }
     }
 
+    /// The palette for the file list: its texts and column header follow Settings > "Text size". (Texts given in rem follow it by
+    /// themselves; the theme's sizes are in pixels.)
+    pub fn list_text(mut self) -> Self {
+        let k = text_scale();
+        self.fs *= k;
+        self.fs_small *= k;
+        self.fs_xs *= k;
+        self.header_h = (self.header_h * k).round();
+        self
+    }
+
     /// The theme in use, dark, for windows that do not ask `for_window` (they follow the theme too).
     pub fn dark() -> Self {
         current().dark
@@ -772,6 +783,25 @@ pub fn iso_dates() -> bool {
 pub fn tile_width() -> f32 {
     // (0 before the settings chose a theme: the view's own size)
     f32::from_bits(THEME_TILE_W.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Settings > "Text size" as a factor (1.0 until a window has drawn).
+static TEXT_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn set_text_scale(k: f32) {
+    TEXT_SCALE.store(k.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn text_scale() -> f32 {
+    match TEXT_SCALE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => 1.0,
+        bits => f32::from_bits(bits),
+    }
+}
+
+/// `px` of a row of the file list, grown or shrunk with its text.
+pub fn list_px(v: f32) -> Pixels {
+    px((v * text_scale()).round())
 }
 
 /// The details list's row height at the default size, from the theme in use.

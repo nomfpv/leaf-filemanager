@@ -105,7 +105,7 @@ fn build_item(p: &MenuPlace, b: &Build) -> Item {
         Slot::Layout => Item::sub(label, ic, layout_items(me, v.shown_mode(), v.grid_style, v.current_dir().is_some())),
         Slot::Sort => Item::sub(label, ic, sort_items(me, v.sort, v.sort_offers(cx))),
         Slot::GroupBy => {
-            let mut group_menu = group_items(me, v.group);
+            let mut group_menu = group_items(me, v.effective_group(), v.several_folders());
             group_menu.extend(v.property_group_items(me, cx));
             Item::sub(label, ic, group_menu)
         }
@@ -879,9 +879,9 @@ fn order_items(me: &Me, sort: rf_core::SortSpec) -> Vec<Item> {
     ]
 }
 
-fn group_items(me: &Me, group: GroupBy) -> Vec<Item> {
+fn group_items(me: &Me, group: GroupBy, several_folders: bool) -> Vec<Item> {
     let grp = |label: &str, g: GroupBy| Item::action(label.to_string(), MenuIcon::None, act(me, move |v, _, cx| v.set_group(g, cx))).checked(group == g);
-    vec![
+    let mut items = vec![
         grp(t!("None"), GroupBy::None),
         grp(t!("Name"), GroupBy::Name),
         grp(t!("Type"), GroupBy::Type),
@@ -892,8 +892,12 @@ fn group_items(me: &Me, group: GroupBy) -> Vec<Item> {
         grp(t!("Date created"), GroupBy::Created),
         grp(t!("Size"), GroupBy::Size),
         grp(t!("Tag"), GroupBy::Tag),
-        grp(t!("Folder"), GroupBy::Folder),
-    ]
+    ];
+    // (in one folder, grouping by folder is one group headed by that folder)
+    if several_folders {
+        items.push(grp(t!("Folder"), GroupBy::Folder));
+    }
+    items
 }
 
 /// Drop-down menus of the command bar.
@@ -979,16 +983,22 @@ impl FolderView {
                     Item::sub(t!("Sort"), icon(L::ArrowUpDown), sort_items(&me, self.sort, self.sort_offers(cx))),
                     Item::sub(t!("Group by"), icon(L::ListTree), {
                         // (the chosen property columns follow the fixed keys; none chosen: nothing is added)
-                        let mut g = group_items(&me, self.group);
+                        let mut g = group_items(&me, self.effective_group(), self.several_folders());
                         g.extend(self.property_group_items(&me, cx));
                         g
                     }),
                     Item::Separator,
                 ];
                 v.extend(order_items(&me, self.sort));
-                if !cx.global::<crate::settings::Settings>().sync_layout && matches!(self.location(), Location::Path(_)) {
+                let synced = cx.global::<crate::settings::Settings>().sync_layout;
+                if let Some(folder) = crate::folder_view::layout_key(self.location())
+                    && !synced
+                {
                     v.push(Item::Separator);
                     v.push(Item::action(t!("Make default for all folders"), icon(L::CopyCheck), act(&me, |v, _, cx| v.make_layout_default(cx))));
+                    if crate::layouts::get(&folder, cx).is_some() {
+                        v.push(Item::action(t!("Use the default view here"), icon(L::Undo2), act(&me, |v, _, cx| v.use_default_view(cx))));
+                    }
                 }
                 v
             }
@@ -1044,7 +1054,7 @@ fn own_new_items(me: &Me) -> Vec<Item> {
 
 pub(crate) fn tag_items(me: &Me, items: &[PathBuf], cx: &App) -> Vec<Item> {
     let store = &cx.global::<crate::tags::Tags>().0;
-    store
+    let mut menu: Vec<Item> = store
         .defs
         .iter()
         .map(|d| {
@@ -1057,7 +1067,9 @@ pub(crate) fn tag_items(me: &Me, items: &[PathBuf], cx: &App) -> Vec<Item> {
             }))
             .checked(all)
         })
-        .collect()
+        .collect();
+    crate::tags::add_new_item(&mut menu, items);
+    menu
 }
 
 /// Default archive name for `items`: the item's name (one) or the folder's name (several).

@@ -161,7 +161,9 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
         .child(row(
             t!("Hide git-ignored files"),
             crate::settings_view::switch("lt-ignored", p, hide_ignored, move |window, cx| {
-                window.dispatch_action(Box::new(crate::actions::ToggleHideIgnored), cx);
+                // (the handler is the main window's: nothing in the flyout's own window answers the action)
+                let _ = owner.update(cx, |_, w, cx| w.dispatch_action(Box::new(crate::actions::ToggleHideIgnored), cx));
+                window.refresh();
             }),
         ))
         .child(row(

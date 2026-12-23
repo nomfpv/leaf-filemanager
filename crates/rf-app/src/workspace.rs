@@ -484,6 +484,11 @@ fn workspace_of(window: AnyWindowHandle, cx: &App) -> Option<Entity<Workspace>> 
     cx.try_global::<OpenWorkspaces>()?.0.iter().find(|(h, _)| h.window_id() == window.window_id())?.1.upgrade()
 }
 
+/// Whether `window` is a main window (has a status bar).
+pub(crate) fn is_main_window(window: AnyWindowHandle, cx: &App) -> bool {
+    workspace_of(window, cx).is_some()
+}
+
 /// The oldest main window that is still open, with its workspace.
 pub(crate) fn first_main_window(cx: &App) -> Option<(AnyWindowHandle, Entity<Workspace>)> {
     let open = cx.windows();
@@ -3698,6 +3703,42 @@ impl Workspace {
         crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
     }
 
+    /// Right-click on a tag or a library in the sidebar.
+    fn listed_menu(&mut self, place: Location, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::fluent_menu::{Item, Menu, MenuIcon};
+        let (me, me2) = (cx.entity().downgrade(), cx.entity().downgrade());
+        let (a, b) = (place.clone(), place.clone());
+        let mut items = vec![
+            Item::action(t!("Open"), MenuIcon::Lucide(L::SquareArrowOutUpRight), move |w: &mut Window, cx: &mut App| {
+                let _ = me.update(cx, |ws, cx| ws.navigate(a.clone(), w, cx));
+            }),
+            Item::action(t!("Open in new tab"), MenuIcon::Lucide(L::SquarePlus), move |w: &mut Window, cx: &mut App| {
+                let _ = me2.update(cx, |ws, cx| ws.open_tab(b.clone(), w, cx));
+            }),
+        ];
+        if let Location::Tag(id) = place
+            && let Some(def) = cx.global::<crate::tags::Tags>().0.def(id).cloned()
+        {
+            let colors = crate::settings_view::TAG_COLORS
+                .iter()
+                .map(|&(name, color)| {
+                    Item::action(crate::i18n::t(name), MenuIcon::Dot(crate::tags::color(color)), move |_: &mut Window, cx: &mut App| {
+                        crate::tags::update(cx, |t| t.recolor(id, color))
+                    })
+                    .checked(color == def.color)
+                })
+                .collect();
+            let name = def.name.clone();
+            items.push(Item::Separator);
+            items.push(Item::action(t!("Rename tag"), MenuIcon::Lucide(L::Pencil), move |w: &mut Window, cx: &mut App| {
+                crate::settings_view::tag_name_dialog(Some((id, name.clone())), Vec::new(), w, cx)
+            }));
+            items.push(Item::sub(t!("Color"), MenuIcon::Dot(crate::tags::color(def.color)), colors));
+            items.push(Item::action(t!("Delete tag"), MenuIcon::Lucide(L::Trash), move |w: &mut Window, cx: &mut App| crate::settings_view::ask_delete_tag(id, w, cx)));
+        }
+        crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
+    }
+
     /// Right-click on a sidebar folder/drive: the Explorer menu (eject, properties, format…)
     /// plus open in new tab/window and pin/unpin.
     fn sidebar_menu(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -5252,6 +5293,8 @@ impl Workspace {
             _ => None,
         };
         let tag_dot = target3.path().filter(|p| p.parent().is_some()).and_then(|p| crate::tags::first_color(p, cx));
+        // tags and libraries have no path, so none of the folder menus below is theirs
+        let listed = matches!(target3, Location::Tag(_) | Location::Library { .. }).then(|| target3.clone());
         h_flex()
             .id(id)
             .flex_shrink_0()
@@ -5354,6 +5397,15 @@ impl Workspace {
                     cx.listener(|this, _: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         this.bin_menu(window, cx);
+                    }),
+                )
+            })
+            .when_some(listed, |d, place| {
+                d.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.listed_menu(place.clone(), window, cx);
                     }),
                 )
             })
@@ -5798,7 +5850,7 @@ impl Workspace {
             let loc = Location::Tag(d.id);
             let active = cur == loc;
             // how many items wear the tag, at the right (none: no number)
-            let n = cx.global::<crate::tags::Tags>().0.count_with(d.id);
+            let n = crate::tags::shown_count(cx, d.id);
             let item = self.sidebar_item(
                 ("sb-tag", d.id as usize).into(),
                 L::Tag,
@@ -6006,7 +6058,7 @@ impl Workspace {
         out
     }
 
-    fn render_statusbar(&mut self, p: &Palette, strip_bar_w: Option<f32>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_statusbar(&mut self, p: &Palette, strip_bar_w: Option<f32>, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         // the status line's own colours (Index: an inverted readout)
         let p = &p.for_status();
         // Settings > "Selection details": read off the UI thread, asked for only while something is selected
@@ -6143,7 +6195,17 @@ impl Workspace {
                         .hover(|s| s.bg(p.hover).text_color(p.text))
                         .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Show the git-ignored items")).build(w, cx))
                         .child(format!("{} {}", ignored, t!("ignored items hidden")))
-                        .on_click(|_, _, cx| crate::settings::update(cx, |s| s.hide_ignored = false)),
+                        // (the switch holds for every folder: a click down here asks before it turns it off)
+                        .on_click(|_, window, cx| {
+                            let question = t!("This turns \"Hide git-ignored files\" off for every folder. You can turn it on again in the Layout menu.");
+                            let answer = crate::prompt::ask(t!("Show the git-ignored items?"), question.to_string(), window, cx);
+                            cx.spawn(async move |cx| {
+                                if answer.await.unwrap_or(false) {
+                                    let _ = cx.update(|cx| crate::settings::update(cx, |s| s.hide_ignored = false));
+                                }
+                            })
+                            .detach();
+                        }),
                 );
             }
             if let Some(free) = free {
@@ -6180,6 +6242,13 @@ impl Workspace {
                 left = left.child(s);
                 busy = true;
             }
+        }
+        // a short passing note for this window (e.g. basket add/remove)
+        if let Some(note) = crate::status_note::current(window, cx) {
+            if in_folder {
+                left = left.child(dot());
+            }
+            left = left.child(div().text_color(p.text).overflow_hidden().text_ellipsis().whitespace_nowrap().child(note));
         }
         // a running operation's strip, given what else this bar holds (it takes the room that is left)
         let strip = strip_bar_w.and_then(|bar_w| {
@@ -6944,6 +7013,7 @@ impl Render for Workspace {
         if f32::from(window.rem_size()) != rem {
             window.set_rem_size(px(rem));
         }
+        theme::set_text_scale(rem / 16.0);
         // Shortcuts (Ctrl+T, Ctrl+W, …) only reach elements on the focus path: with nothing
         // focused (a window opened from a desktop icon, a closed popup took focus with it) they
         // would do nothing. The current folder takes focus back.
@@ -7216,7 +7286,7 @@ impl Render for Workspace {
         let cards = (surface == crate::transfer_view::Surface::Card)
             .then(|| crate::transfer_view::cards(&self.ops, &p, if show_statusbar { 44.0 } else { 12.0 }, cx))
             .flatten();
-        let status = self.render_statusbar(&p, strip_bar_w, cx);
+        let status = self.render_statusbar(&p, strip_bar_w, window, cx);
         if crate::ext::active() {
             let (count, bytes, _) = self.active_tab().read(cx).selection_summary();
             crate::ext::note_selection(count, bytes, cx);

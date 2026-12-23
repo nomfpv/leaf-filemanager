@@ -107,6 +107,7 @@ mod share;
 mod share_ui;
 mod shelf_view;
 mod status_center;
+mod status_note;
 mod sync_ui;
 mod mcp_host;
 mod capture;
@@ -1058,6 +1059,8 @@ pub fn run_with(ext: ext::Extensions) {
             setup::window_closed(id, cx);
             workspace::save_closed_placement(id, cx);
             conflict_dialog::window_closed(id, cx);
+            settings_view::window_closed(id, cx);
+            status_note::window_closed(id, cx);
             last_window::settle(cx);
         })
         .detach();

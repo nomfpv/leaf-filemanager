@@ -31,7 +31,7 @@ fn place_now(window: AnyWindowHandle, active: bool, cx: &App) -> Option<Place> {
         return active.then_some(Place { window, page: crate::settings_view::Page::General });
     }
     let shown = active && crate::workspace::shows_settings(window, cx);
-    shown.then(|| Place { window, page: crate::settings_view::current_page(cx) })
+    shown.then(|| Place { window, page: crate::settings_view::current_page(window, cx) })
 }
 
 /// Whether the last key pressed while recording was refused (a key that needs a modifier).
@@ -159,7 +159,7 @@ pub fn start(action: String, window: &Window, cx: &mut App) {
         // the current global shortcut would swallow the keys being recorded
         crate::quick_search::release_for_capture();
     }
-    let at = Place { window: window.window_handle(), page: crate::settings_view::current_page(cx) };
+    let at = Place { window: window.window_handle(), page: crate::settings_view::current_page(window.window_handle(), cx) };
     cx.set_global(KeyCapture(Some((action, started)), Some(at), false));
     // while it records, look whether the user is still there: leaving ends it even when no key follows
     cx.spawn(async move |cx| {

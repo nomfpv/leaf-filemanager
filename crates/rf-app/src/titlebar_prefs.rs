@@ -147,7 +147,7 @@ fn vpn_menu(window: &mut Window, cx: &mut App) {
     }
     items.push(Item::Separator);
     items.push(Item::action(t!("VPN settings"), MenuIcon::Lucide(L::Settings), |w, cx| {
-        crate::settings_view::open_page(crate::settings_view::Page::Vpn, cx);
+        crate::settings_view::open_page_in(w, crate::settings_view::Page::Vpn, cx);
         w.dispatch_action(Box::new(crate::actions::GoSettings), cx)
     }));
     crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
@@ -199,7 +199,7 @@ fn appearance_menu(window: &mut Window, cx: &mut App) {
             .collect(),
     ));
     items.push(Item::action(t!("Appearance settings"), MenuIcon::Lucide(L::Settings), |w, cx| {
-        crate::settings_view::open_page(crate::settings_view::Page::Appearance, cx);
+        crate::settings_view::open_page_in(w, crate::settings_view::Page::Appearance, cx);
         w.dispatch_action(Box::new(crate::actions::GoSettings), cx)
     }));
     crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
