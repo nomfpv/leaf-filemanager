@@ -596,13 +596,16 @@ impl DownloadView {
         if !matches!(r.st, St::Failed(_) | St::Cancelled) {
             return false;
         }
-        r.retry.is_some() || (r.op.is_none() && matches!(r.via, Via::Web | Via::Video | Via::Usenet | Via::Torrent) && !r.from.is_empty())
+        // (a .torrent job whose copy is gone has nothing to start from)
+        let gone = r.via == Via::Torrent && !r.from.starts_with("magnet:") && !Path::new(&r.from).is_file();
+        r.retry.is_some() || (r.op.is_none() && matches!(r.via, Via::Web | Via::Video | Via::Usenet | Via::Torrent) && !r.from.is_empty() && !gone)
     }
 
     fn retry(&mut self, cx: &mut Context<Self>) {
         let rows: Vec<Row> = self.selected_rows().into_iter().filter(Self::can_retry).collect();
         let mut started = 0;
         let mut gone = Vec::new();
+        let mut link_needed = false;
         for r in &rows {
             if let Some((_, run)) = &r.retry {
                 // (the card's own button: it also takes the failed card off the Status Center)
@@ -617,6 +620,9 @@ impl DownloadView {
                 crate::usenet::start(PathBuf::from(&r.from), r.folder.clone(), false, cx);
                 started += 1;
                 gone.push(r.clone());
+            } else if r.via == Via::Torrent && r.from.starts_with("magnet:") {
+                // (the history has the hash alone: a magnet link's trackers can hold a passkey and are not written down)
+                link_needed = true;
             } else if r.via == Via::Torrent && crate::torrent::start_again(&r.from, r.folder.clone(), cx) {
                 started += 1;
                 gone.push(r.clone());
@@ -624,7 +630,9 @@ impl DownloadView {
         }
         // (the ended row it replaces goes: the new job has its own row)
         forget_entries(&gone, cx);
-        self.status = Some(if started == 1 { t!("Started again").to_string() } else { format!("{started} {}", t!("started again")) });
+        self.status = Some(if link_needed {
+            t!("Add the magnet link again: leaf does not keep the full link").to_string()
+        } else if started == 1 { t!("Started again").to_string() } else { format!("{started} {}", t!("started again")) });
         self.rows_changed(cx);
     }
 

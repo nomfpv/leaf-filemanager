@@ -187,6 +187,19 @@ pub fn seed_keys() {
     let copied = copies.filter_map(|e| e.path().file_stem()?.to_str()?.parse::<u64>().ok());
     let next = store().active.iter().map(|a| a.key).chain(copied).max().map_or(1, |k| k + 1);
     NEXT_KEY.fetch_max(next, Ordering::Relaxed);
+    prune_copies();
+}
+
+/// Removes the copies of .torrent files that neither a saved job nor an entry of the Downloads page names.
+fn prune_copies() {
+    let Some(dir) = copies_dir() else { return };
+    let named: Vec<PathBuf> = store().active.iter().filter_map(|a| a.file.clone()).chain(crate::xfer_history::recent().into_iter().map(|r| PathBuf::from(r.from))).collect();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.extension().is_some_and(|x| x == "torrent") && !named.contains(&p) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 /// The torrents that were not finished when leaf was closed, started again (what is on disk is checked and kept).
@@ -349,10 +362,9 @@ fn run_job(job: SavedJob, cx: &mut App) {
                     }),
                 );
                 crate::status_center::set_result(cx, id, None, Some(retry));
-            } else {
-                // cancelled: what was downloaded stays in the folder; leaf's copy of the .torrent file goes
-                forget_copy(&job);
             }
+            // (cancelled: what was downloaded stays in the folder, and leaf's copy of the .torrent file stays for "Retry"
+            // on the Downloads page until no entry there names it, see `prune_copies`)
         })
     };
     let saved = got.clone();
