@@ -312,12 +312,34 @@ fn info_dict<'a>(doc: &'a Document) -> Option<&'a Dictionary> {
     }
 }
 
-fn dicts(doc: &Document) -> impl Iterator<Item = &Dictionary> {
-    doc.objects.values().filter_map(|o| match o {
-        Object::Dictionary(d) => Some(d),
-        Object::Stream(s) => Some(&s.dict),
-        _ => None,
-    })
+/// Every dictionary of the document, also those written inside another object (a page's annotations are often written inline
+/// in its `/Annots` list, with the author's name in them). The loader bounds how deep objects nest.
+pub(crate) fn dicts(doc: &Document) -> impl Iterator<Item = &Dictionary> {
+    fn walk<'a>(o: &'a Object, out: &mut Vec<&'a Dictionary>) {
+        let d = match o {
+            Object::Dictionary(d) => d,
+            Object::Stream(s) => &s.dict,
+            Object::Array(a) => return a.iter().for_each(|o| walk(o, out)),
+            _ => return,
+        };
+        out.push(d);
+        d.iter().for_each(|(_, o)| walk(o, out));
+    }
+    let mut out = Vec::new();
+    doc.objects.values().for_each(|o| walk(o, &mut out));
+    out.into_iter()
+}
+
+/// The same walk, to change them.
+fn for_each_dict_mut(o: &mut Object, f: &dyn Fn(&mut Dictionary)) {
+    let d = match o {
+        Object::Dictionary(d) => d,
+        Object::Stream(s) => &mut s.dict,
+        Object::Array(a) => return a.iter_mut().for_each(|o| for_each_dict_mut(o, f)),
+        _ => return,
+    };
+    f(d);
+    d.iter_mut().for_each(|(_, o)| for_each_dict_mut(o, f));
 }
 
 fn analyse(doc: &Document, raw: &[u8]) -> (Vec<Finding>, Vec<String>) {
@@ -559,24 +581,21 @@ pub(crate) fn produce(src: &Path, dst: &Path, opts: &Options) -> Result<()> {
         }
     }
     for o in doc.objects.values_mut() {
-        let d = match o {
-            Object::Dictionary(d) => d,
-            Object::Stream(s) => &mut s.dict,
-            _ => continue,
-        };
-        for k in DROP_KEYS {
-            d.remove(k);
-        }
-        if is_markup(d) {
-            for k in ANNOT_KEYS {
+        for_each_dict_mut(o, &|d| {
+            for k in DROP_KEYS {
                 d.remove(k);
             }
-        }
-        if let Ok(Object::Dictionary(p)) = d.get_mut(b"Params") {
-            for k in PARAM_KEYS {
-                p.remove(k);
+            if is_markup(d) {
+                for k in ANNOT_KEYS {
+                    d.remove(k);
+                }
             }
-        }
+            if let Ok(Object::Dictionary(p)) = d.get_mut(b"Params") {
+                for k in PARAM_KEYS {
+                    p.remove(k);
+                }
+            }
+        });
     }
     doc.prune_objects();
     let mut f = crate::access::create_temp(src, dst)?;
