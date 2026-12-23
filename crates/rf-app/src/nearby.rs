@@ -252,12 +252,13 @@ fn ls_start(cx: &mut App) {
 
 /// Receiving from LocalSend devices follows its setting (and the name they see follows the device name).
 fn ls_apply(cx: &mut App) {
-    let receive = cx.global::<Settings>().nearby_localsend_receive;
+    // (the shared-folders module switched off: nothing is received, as its page with the switch is gone then)
+    let receive = cx.global::<Settings>().nearby_localsend_receive && crate::modules::enabled_in(cx.global::<Settings>(), crate::modules::Module::Shares);
     let Some(ls) = (if receive { localsend(cx) } else { cx.global::<NearbyService>().ls.clone() }) else { return };
     let s = cx.global::<Settings>();
     ls.set_alias(&name_of(s));
     ls.set_pin(Some(&s.nearby_localsend_pin));
-    let want = s.nearby_localsend_receive;
+    let want = receive;
     if want == ls.is_receiving() {
         return;
     }
