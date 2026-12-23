@@ -256,6 +256,9 @@ pub enum FolderEvent {
     BulkRename(Vec<PathBuf>),
     /// Right-click on a tile or row of the Home page (`true`: a folder or drive).
     HomeMenu(PathBuf, bool),
+    /// Right-click on a saved server on the Servers page (by its name), or on one of its bookmarks (name, path).
+    ServerMenu(String),
+    ServerBookmarkMenu(String, String),
     AddToShelf(Vec<PathBuf>),
     /// Dual pane: copy/move the items into the other pane's folder.
     ToOtherPane(leaf_sys::fileops::Transfer, Vec<PathBuf>),
@@ -637,6 +640,9 @@ pub struct FolderView {
     pub renaming: Option<(u32, Entity<gpui_kit::component::input::InputState>)>,
     recycle: Option<Entity<crate::recycle_view::RecycleView>>,
     downloads: Option<Entity<crate::download_view::DownloadView>>,
+    servers: Option<Entity<crate::servers_page::ServersView>>,
+    /// The page shown for a server's folder that would not open (made again when the place or the text changes).
+    server_error: Option<Entity<crate::server_error::ServerError>>,
     /// The disk usage page of this tab (kept while the tab stays on that folder).
     disk_usage: Option<Entity<crate::disk_usage::DiskUsageView>>,
     /// The duplicate finder page and the file it has selected (for the preview pane).
@@ -915,6 +921,8 @@ impl FolderView {
             typeahead: (String::new(), Instant::now()),
             recycle: None,
             downloads: None,
+            servers: None,
+            server_error: None,
             disk_usage: None,
             dups: None,
             junk: None,
@@ -1029,6 +1037,7 @@ impl FolderView {
             Location::Downloads => L::ArrowDownToLine,
             Location::SyncJobs => L::FolderSync,
             Location::Agents => L::Brain,
+            Location::Servers => L::Server,
             Location::Ext { ext, page, .. } => crate::ext::page_icon(ext, page),
             Location::Remote(_) => L::Server,
             Location::Path(p) if leaf_sys::network::server_root(p).is_some() => L::Server,
@@ -1876,6 +1885,7 @@ impl FolderView {
             self.marquee = None;
             self.drag_origin = None;
             self.error = None;
+            self.server_error = None;
             self.reread_error = None;
             self.load_ms = None;
             // The list is drawn with no rows for the first frames of a listing, and a list with no rows throws a pending "scroll to the
@@ -4841,6 +4851,7 @@ impl FolderView {
             Location::SyncJobs => self.sync.as_ref()?.read(cx).status_text(cx),
             Location::Downloads => self.downloads.as_ref()?.read(cx).status_text(),
             Location::Agents => self.agents.as_ref()?.read(cx).status_text(cx),
+            Location::Servers => self.servers.as_ref()?.read(cx).status_text(),
             Location::DiskUsage(_) => self.disk_usage.as_ref()?.read(cx).status_text(),
             _ => return None,
         };
@@ -6130,11 +6141,35 @@ impl FolderView {
         out
     }
 
+    /// A server's folder that would not open has its own page, with what can be done about it (`server_error`).
+    fn server_error_page(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // (an archive on a share that asks for its password is not the server's fault; a name check, no disk access here)
+        let in_archive = self.location().path().is_some_and(crate::archive_view::is_browsable_path_by_name);
+        let found = self.error.clone().filter(|_| !in_archive).and_then(|e| crate::server_error::server_of(self.location()).map(|s| (e, s)));
+        let Some((error, server)) = found else {
+            self.server_error = None;
+            return None;
+        };
+        let of = (self.location().clone(), error);
+        if self.server_error.as_ref().is_none_or(|v| v.read(cx).of != of) {
+            let v = cx.new(|cx| crate::server_error::ServerError::new(of, server, cx));
+            cx.subscribe(&v, |this, _, ev: &crate::server_error::ErrorEvent, cx| match ev {
+                crate::server_error::ErrorEvent::Retry => this.refresh(cx),
+                crate::server_error::ErrorEvent::Go(loc) => this.navigate(loc.clone(), cx),
+            })
+            .detach();
+            self.server_error = Some(v);
+        }
+        self.server_error.clone().map(|v| div().flex_1().size_full().min_h_0().child(v).into_any_element())
+    }
+
     fn render_details(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let count = self.visible.len();
         // Details and Grid get a scrollbar over the list (Columns has one list per column).
         let mut list_body = false;
-        let body: AnyElement = if let Some(msg) = self.error.as_deref().and_then(crate::remote::retry_message) {
+        let body: AnyElement = if let Some(page) = self.server_error_page(cx) {
+            page
+        } else if let Some(msg) = self.error.as_deref().and_then(crate::remote::retry_message) {
             // a server that cannot be reached or refused the login: said quietly, with a way to try again
             let msg = msg.to_string();
             empty_state(p, L::CloudOff, msg, "")
@@ -7005,6 +7040,25 @@ impl Render for FolderView {
                     }
                 };
                 div().size_full().child(av).into_any_element()
+            }
+            Location::Servers => {
+                let sv = match &self.servers {
+                    Some(sv) => sv.clone(),
+                    None => {
+                        let sv = cx.new(|cx| crate::servers_page::ServersView::new(window, cx));
+                        cx.subscribe(&sv, |this, _, ev: &crate::servers_page::ServersEvent, cx| match ev {
+                            crate::servers_page::ServersEvent::Go(loc) => this.navigate(loc.clone(), cx),
+                            crate::servers_page::ServersEvent::NewTab(loc) => cx.emit(FolderEvent::OpenInNewTab(loc.clone())),
+                            crate::servers_page::ServersEvent::HostMenu(name) => cx.emit(FolderEvent::ServerMenu(name.clone())),
+                            crate::servers_page::ServersEvent::BookmarkMenu(name, path) => cx.emit(FolderEvent::ServerBookmarkMenu(name.clone(), path.clone())),
+                        })
+                        .detach();
+                        cx.observe(&sv, |_, _, cx| cx.notify()).detach();
+                        self.servers = Some(sv.clone());
+                        sv
+                    }
+                };
+                div().size_full().child(sv).into_any_element()
             }
             Location::SyncJobs => {
                 let sv = match &self.sync {

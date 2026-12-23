@@ -33,6 +33,8 @@ pub enum Location {
     SyncJobs,
     /// What the coding agents on this computer are doing (`leaf-agents`): running and recent sessions.
     Agents,
+    /// Everything remote: connect, the saved servers, those found on the network.
+    Servers,
     /// A folder that is not a local one, listed through the virtual filesystem (`leaf-vfs`): `sftp://`, `mem://`...
     Remote(crate::vpath::VPath),
     /// A full page of an extension (`rf_app::ext`): the extension's id, the page's id and the title its tab shows.
@@ -61,6 +63,7 @@ impl Location {
             "leaf:downloads" => Some(Location::Downloads),
             "leaf:sync" => Some(Location::SyncJobs),
             "leaf:agents" => Some(Location::Agents),
+            "leaf:servers" => Some(Location::Servers),
             _ => None,
         }
     }
@@ -129,7 +132,7 @@ impl Location {
             Location::Changes(p) => Some(Location::Path(p.clone())),
             Location::Brain(p) => Some(Location::Path(p.clone())),
             Location::Duplicates(v) => Some(v.first().map_or(Location::Home, |p| Location::Path(p.clone()))),
-            Location::RecycleBin | Location::Settings | Location::Tag(_) | Location::Library { .. } | Location::Downloads | Location::SyncJobs | Location::Agents | Location::Ext { .. } => {
+            Location::RecycleBin | Location::Settings | Location::Tag(_) | Location::Library { .. } | Location::Downloads | Location::SyncJobs | Location::Agents | Location::Servers | Location::Ext { .. } => {
                 Some(Location::Home)
             }
             Location::Shell { parsing, .. } => Some(shell_parent(parsing)),
@@ -156,6 +159,7 @@ impl Location {
             Location::Downloads => "Downloads".into(),
             Location::SyncJobs => "Sync jobs".into(),
             Location::Agents => "Agents".into(),
+            Location::Servers => "Servers".into(),
             Location::Ext { title, .. } => title.clone(),
             Location::Remote(v) if v.is_root() && v.authority().is_empty() => v.scheme().to_string(),
             Location::Remote(v) if v.is_root() => v.authority().to_string(),

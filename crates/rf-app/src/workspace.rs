@@ -523,6 +523,7 @@ fn session_text(loc: &Location) -> String {
         Location::Downloads => "leaf:downloads".into(),
         Location::SyncJobs => "leaf:sync".into(),
         Location::Agents => "leaf:agents".into(),
+        Location::Servers => "leaf:servers".into(),
         Location::Shell { parsing, name } => format!("{SHELL_PREFIX}{parsing}\t{name}"),
         // (an address never holds a password: VPath refuses one)
         Location::Remote(v) if crate::remote::usable(v.scheme()) => v.to_string(),
@@ -1031,6 +1032,13 @@ impl Workspace {
         })
         .detach();
         cx.observe_global::<crate::tags::Tags>(|_, cx| cx.notify()).detach();
+        // the connect box has set up a server: this window goes there
+        cx.observe_global_in::<crate::connect_box::Pending>(window, |this, window, cx| {
+            if let Some(loc) = crate::connect_box::take_pending(window, cx) {
+                this.navigate(loc, window, cx);
+            }
+        })
+        .detach();
         // The system's light / dark switch reaches the window as an event only; nothing else redraws it. The palette and the glass's tint
         // (`set_dark`) are decided in `render`, so a window left alone would keep the old theme until the next click.
         cx.observe_window_appearance(window, |_: &mut Self, window, cx| {
@@ -1417,7 +1425,7 @@ impl Workspace {
                 let keep = this.active;
                 this.open_tab(loc.clone(), window, cx);
                 // a view asked for by name (disk usage) is what the user wants to see now
-                let wanted = matches!(loc, Location::DiskUsage(_) | Location::Duplicates(_) | Location::BuildJunk(_) | Location::Changes(_) | Location::Brain(_) | Location::SyncJobs | Location::Agents);
+                let wanted = matches!(loc, Location::DiskUsage(_) | Location::Duplicates(_) | Location::BuildJunk(_) | Location::Changes(_) | Location::Brain(_) | Location::SyncJobs | Location::Agents | Location::Servers);
                 if !wanted && !cx.global::<crate::settings::Settings>().focus_new_tab {
                     this.activate(keep, window, cx);
                 }
@@ -1451,6 +1459,20 @@ impl Workspace {
             // a folder or drive has the sidebar's menu; a recent file a short one of its own
             FolderEvent::HomeMenu(path, true) => this.sidebar_menu(path.clone(), window, cx),
             FolderEvent::HomeMenu(path, false) => this.home_file_menu(path.clone(), window, cx),
+            FolderEvent::ServerMenu(name) => {
+                let at = crate::hosts_ui::all(cx).iter().find(|h| h.name == *name).and_then(|h| rf_core::vpath::VPath::parse(&h.address()).ok());
+                if let Some(v) = at {
+                    this.host_menu(v, name, window, cx);
+                }
+            }
+            FolderEvent::ServerBookmarkMenu(name, path) => {
+                let h = crate::hosts_ui::all(cx).into_iter().find(|h| h.name == *name);
+                if let Some((h, place)) = h.and_then(|h| crate::hosts_ui::bookmark_location(&h, path).map(|l| (h, l))) {
+                    let look = h.looks.get(path);
+                    let label = look.and_then(|l| l.label.clone()).unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path).to_string());
+                    this.host_bookmark_menu(h.name.clone(), path.clone(), label, look.and_then(|l| l.icon.clone()), place, window, cx);
+                }
+            }
             FolderEvent::AddToShelf(paths) => {
                 let paths = paths.clone();
                 this.shelf.update(cx, |s, cx| {
@@ -4680,6 +4702,14 @@ impl Workspace {
         if self.sidebar_rail {
             return div().id(id).mx_2().my_2().h(px(1.)).bg(p.divider);
         }
+        // the Hosts heading's name opens the Servers page; the rest of the row folds, as every heading does
+        let title = div().id(SharedString::from(format!("sb-section-title-{key}"))).child(title).when(key == "hosts", |d| {
+            // (in this tab, as a click on any place in the sidebar)
+            d.hover(|s| s.text_color(p.text)).on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.navigate(Location::Servers, window, cx);
+            }))
+        });
         let folded = self.section_folded(key, cx);
         div()
             .id(id)
@@ -5171,8 +5201,10 @@ impl Workspace {
             }
         }
         // saved hosts (Settings > Hosts), only while there are any
-        let hosts = if shown("hosts") && places_loaded && crate::modules::enabled(cx, crate::modules::Module::Servers) { crate::hosts_ui::all(cx) } else { Vec::new() };
-        if !hosts.is_empty() {
+        // (the heading is there without servers too: its + and its name are the way to the first one)
+        let has_hosts_section = shown("hosts") && places_loaded && crate::modules::enabled(cx, crate::modules::Module::Servers);
+        let hosts = if has_hosts_section { crate::hosts_ui::all(cx) } else { Vec::new() };
+        if has_hosts_section && (!hosts.is_empty() || (!rail && !crate::mockup_demo::on())) {
             let add = div()
                 .id("sb-host-add")
                 .size(px(20.))
@@ -6798,7 +6830,7 @@ impl Render for Workspace {
         let pane_shown = self.preview_open && self.compact.is_none() && room_for_preview;
         // the hosted preview handler is a separate window: hide it whenever something of ours
         // could be under it (pane closed, a dialog or the Status Center open, palette, bulk rename)
-        let overlay_open = crate::prompt::current(window, cx).is_some() || crate::conflict_dialog::current(window, cx).is_some() || self.ops.read(cx).open || self.palette.is_some() || self.bulk.is_some() || crate::organizer::is_open(window, cx) || crate::prop_chooser::is_open(window, cx);
+        let overlay_open = crate::connect_box::current(window, cx).is_some() || crate::prompt::current(window, cx).is_some() || crate::conflict_dialog::current(window, cx).is_some() || self.ops.read(cx).open || self.palette.is_some() || self.bulk.is_some() || crate::organizer::is_open(window, cx) || crate::prop_chooser::is_open(window, cx);
         let covered = !pane_shown || overlay_open || self.quick_look.is_some();
         let gone = !pane_shown || self.quick_look.is_some();
         self.preview.update(cx, |pv, _| {
@@ -7053,6 +7085,14 @@ impl Render for Workspace {
                     None => this.open_tab(Location::Downloads, window, cx),
                 }
             }))
+            .on_action(cx.listener(|this, _: &ShowServers, window, cx| {
+                // an open Servers page comes forward; otherwise it opens in a tab of its own
+                match (0..this.tabs.len()).find(|&i| this.tabs[i].left.read(cx).location() == &Location::Servers) {
+                    Some(i) => this.activate(i, window, cx),
+                    None => this.open_tab(Location::Servers, window, cx),
+                }
+            }))
+            .on_action(cx.listener(|_, _: &ConnectServer, window, cx| crate::connect_box::open("", window, cx)))
             .on_action(cx.listener(|this, _: &DownloadNzb, window, cx| {
                 let paths = this.active_tab().read(cx).selection_paths();
                 crate::usenet::download_selected(paths, window, cx);
@@ -7424,6 +7464,7 @@ impl Render for Workspace {
             .children(crate::fluent_menu::current(window, cx))
             // (under the questions: one that comes while the card is up goes first)
             .children(crate::news_popup::render(&p, window, cx))
+            .children(crate::connect_box::current(window, cx))
             .children(crate::prompt::current(window, cx))
             .children(crate::prop_chooser::overlay(window, cx))
             .children(crate::conflict_dialog::current(window, cx))

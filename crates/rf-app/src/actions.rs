@@ -138,6 +138,8 @@ gpui_kit::actions!(
         ShowCheckpoints,
         SyncJobs,
         ShowAgents,
+        ShowServers,
+        ConnectServer,
         SyncWith,
         ShareFolder,
         JoinSharedFolder,

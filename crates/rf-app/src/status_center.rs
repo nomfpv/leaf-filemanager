@@ -423,6 +423,16 @@ impl Ops {
         }
     }
 
+    /// The running jobs that go to or from a server: (title, part done).
+    pub(crate) fn server_transfers(&self) -> Vec<(String, Option<f32>)> {
+        let remote = |s: &str| s.contains("://") || s.starts_with(r"\\");
+        self.ops
+            .iter()
+            .filter(|o| o.phase == OpPhase::Running && o.note.as_ref().is_some_and(|n| remote(&n.from) || remote(&n.to)))
+            .map(|o| (o.title.clone(), (o.total > 0).then(|| (o.done as f32 / o.total as f32).clamp(0.0, 1.0))))
+            .collect()
+    }
+
     /// The operations as the strip and the cards see them, oldest first: the running ones, the
     /// ones that ended lately and the failures nobody has looked at.
     pub(crate) fn views(&self) -> Vec<OpView> {
