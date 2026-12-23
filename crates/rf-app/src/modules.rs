@@ -147,7 +147,7 @@ pub static MODULES: &[Spec] = &[
         needs: None,
         helpers: &[Helper::Rclone],
         restart_note: "",
-        tips: &["A host is a folder on another computer: add one under Settings > Hosts.", "Open it from the sidebar; copy and paste work as with any folder.", "Bookmark a server folder to get back to it in one click."],
+        tips: &["Press Ctrl+Shift+O and type the name or IP address of a computer, NAS or router: leaf finds out how to reach it.", "Open it from the sidebar; its folders work like the ones on this computer.", "Bookmark a server folder to get back to it in one click."],
     },
     Spec {
         module: Module::Sync,

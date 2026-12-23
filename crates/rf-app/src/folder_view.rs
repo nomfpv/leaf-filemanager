@@ -6219,8 +6219,36 @@ impl FolderView {
                 None => state.into_any_element(),
             }
         } else if count == 0 && self.loading && self.load_started.elapsed() >= SLOW_LOAD {
-            let text = self.search_stage.map_or_else(|| t!("Loading…").to_string(), |s| s.text().to_string());
-            empty_state(p, L::LoaderCircle, text, "").into_any_element()
+            match self.location() {
+                // (a server that does not answer takes its time to give up: say who is waited for, and let the user stop it)
+                Location::Remote(v) if !v.host().is_empty() => {
+                    let text = format!("{} {}\u{2026}", t!("Waiting for"), v.host());
+                    let cancel = self.cancel.clone();
+                    empty_state(p, L::LoaderCircle, text, "")
+                        .child(
+                            div()
+                                .id("server-load-cancel")
+                                .mt_2()
+                                .px_3()
+                                .py_1()
+                                .rounded(theme::RADIUS_SM)
+                                .border_1()
+                                .border_color(p.divider)
+                                .text_sm()
+                                .text_color(p.text_secondary)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.hover))
+                                .child(t!("Cancel"))
+                                // (the listing ends with "Connecting was cancelled" by itself)
+                                .on_click(move |_, _, _| cancel.store(true, Ordering::Relaxed)),
+                        )
+                        .into_any_element()
+                }
+                _ => {
+                    let text = self.search_stage.map_or_else(|| t!("Loading…").to_string(), |s| s.text().to_string());
+                    empty_state(p, L::LoaderCircle, text, "").into_any_element()
+                }
+            }
         } else if count == 0 && !self.loading {
             // (a search that found nothing is no empty folder)
             let msg = if self.filter.query.is_empty() && !matches!(self.location(), Location::Search { .. }) { t!("This folder is empty") } else { t!("No matching items") };
