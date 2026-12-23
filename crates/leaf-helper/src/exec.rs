@@ -213,6 +213,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// LIN-1: merging into a folder that exists leaves its rights alone; a folder the copy makes gets the source's (the user's
+    /// own destination). Another owner's folder cannot be made here without root.
+    #[cfg(unix)]
+    #[test]
+    fn admin_copy_merge_keeps_the_rights_of_folders_that_exist() {
+        use std::os::unix::fs::PermissionsExt;
+        let (job, tx) = job();
+        let d = temp("rights");
+        let (src, dst) = (d.join("src").join("cfg"), d.join("dst"));
+        std::fs::create_dir_all(src.join("new")).unwrap();
+        std::fs::create_dir_all(dst.join("cfg")).unwrap();
+        std::fs::write(src.join("a.conf"), b"a").unwrap();
+        let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(&src, 0o777);
+        mode(&src.join("new"), 0o750);
+        mode(&dst.join("cfg"), 0o700);
+        tx.send(Some(vec![Choice::Replace])).unwrap();
+        let r = run(&Request::Copy { sources: vec![src.clone()], dest: dst.clone() }, &job);
+        assert!(matches!(r, Reply::Done { ok: true, .. }), "{r:?}");
+        let of = |p: PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(of(dst.join("cfg")), 0o700, "the folder that was there");
+        assert_eq!(of(dst.join("cfg").join("new")), 0o750, "the folder the copy made");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn admin_delete_and_move_touch_exactly_the_named_item() {
         let (job, _tx) = job();

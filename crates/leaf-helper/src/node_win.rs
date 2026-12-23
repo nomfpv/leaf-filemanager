@@ -406,6 +406,17 @@ pub fn rename_in(dir: &Node, name: &OsStr, new_name: &OsStr) -> std::io::Result<
 #[derive(Clone, Copy)]
 pub struct Stamp(FILE_BASIC_INFO);
 
+/// Windows: a copy gets the destination's inherited owner and rights by itself (no owner is carried over).
+pub type Owner = ();
+
+pub fn owner_for(_folder: &Node) -> std::io::Result<Owner> {
+    Ok(())
+}
+
+pub fn given(s: Stamp, _owner: Owner, _old: Option<Stamp>) -> Stamp {
+    s
+}
+
 pub fn stamp(n: &Node) -> std::io::Result<Stamp> {
     basic(n.0.0).map(Stamp)
 }
