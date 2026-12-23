@@ -13,6 +13,7 @@
 
 pub mod checksum;
 mod conn;
+pub mod detect;
 pub mod docker;
 pub mod edit;
 mod gvfs;
