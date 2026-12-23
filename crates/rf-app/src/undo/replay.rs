@@ -56,6 +56,13 @@ pub fn recycled(pairs: Pairs) -> UndoOp {
     UndoOp::Recycled { pairs, marks }
 }
 
+/// The record Redo gets after a restore: the items as they came back, everything in them. Redo removes them, so what is put
+/// into one from here on keeps it.
+fn restored(pairs: Pairs) -> UndoOp {
+    let marks = marks_of(pairs.iter().map(|(orig, _)| orig), mark_whole);
+    UndoOp::Recycled { pairs, marks }
+}
+
 fn gone(p: &Path) -> bool {
     fileops::verbatim(p).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
@@ -208,7 +215,7 @@ pub(super) fn redelete(pairs: Pairs, marks: Marks, cx: &mut App) {
     let seen = marks.clone();
     let replay = crate::status_center::DeleteReplay {
         pick: Box::new(move |paths| {
-            let (go, again, said) = pick_unchanged(paths, &seen, mark_same, true);
+            let (go, again, said) = pick_unchanged(paths, &seen, mark_whole, true);
             *retry.lock().unwrap() = again;
             (go, said.text())
         }),
@@ -272,8 +279,7 @@ pub(super) fn unrecycle(pairs: Pairs, marks: Marks, cx: &mut App) {
             }
         }
         if !done.is_empty() {
-            let marks = marks_of(done.iter().map(|(orig, _)| orig), mark_same);
-            keep(false, UndoOp::Recycled { pairs: done, marks });
+            keep(false, restored(done));
         }
         if !stayed.is_empty() {
             keep(true, UndoOp::Recycled { pairs: stayed, marks });
@@ -564,7 +570,7 @@ pub(super) fn recopy(pairs: Pairs, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     // (not `use super::*`: the toolkit's glob brings an attribute named `test` that shadows the real one)
-    use super::{Marks, Now, PathBuf, Step, Transfer, UndoOp, land, mark_whole, now, pick_unchanged, rename_exact, swapped, transferred};
+    use super::{Marks, Now, PathBuf, Step, Transfer, UndoOp, land, mark_whole, now, pick_unchanged, rename_exact, restored, swapped, transferred};
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rf-undo-replay-{name}-{}", std::process::id()));
@@ -599,6 +605,22 @@ mod tests {
         assert!(go.is_empty() && retry.is_empty(), "{go:?}");
         assert_eq!(said.changed, ["a", "tree"]);
         assert_eq!(now(&deleted, &seen, mark_whole), Now::Gone);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redo_of_a_delete_leaves_a_folder_that_was_filled_since_it_came_back() {
+        let dir = temp("redo-delete");
+        let tree = dir.join("y").join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::write(tree.join("a"), b"a").unwrap();
+        let UndoOp::Recycled { marks, .. } = restored(vec![(tree.clone(), dir.join("x").join("in-the-bin"))]) else { panic!() };
+        let all = [tree.clone()];
+        assert_eq!(pick_unchanged(&all, &marks, mark_whole, true).0, all);
+        std::fs::write(tree.join("new"), b"n").unwrap();
+        let (go, _, said) = pick_unchanged(&all, &marks, mark_whole, true);
+        assert!(go.is_empty());
+        assert_eq!(said.changed, ["tree"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
