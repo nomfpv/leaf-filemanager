@@ -44,6 +44,9 @@ const HIDDEN_VERBS: &[&str] = &[
     "{9f156763-7844-4dc4-b2b1-901f640f5155}",
 ];
 
+/// How many of Windows' entries stand in the menu itself when they are not kept in a submenu.
+const INLINE_MAX: usize = 8;
+
 type Me = WeakEntity<FolderView>;
 
 /// A menu action that runs on the folder view.
@@ -82,12 +85,15 @@ fn generate(b: &Build) -> Vec<Item> {
         .into_iter()
         .map(|e| match e {
             Entry::Separator => Item::Separator,
-            Entry::Row(p) => {
-                let item = build_item(p, b);
-                if p.hint.is_empty() { item } else { item.hint(p.hint) }
-            }
+            Entry::Row(p) => row_item(p, b),
+            Entry::Group(g, rows) => Item::sub(crate::i18n::t(g.label), icon(g.icon), rows.into_iter().map(|p| row_item(p, b)).collect()),
         })
         .collect()
+}
+
+fn row_item(p: &MenuPlace, b: &Build) -> Item {
+    let item = build_item(p, b);
+    if p.hint.is_empty() { item } else { item.hint(p.hint) }
 }
 
 /// The entry of one row: its label and icon from the row, what it does from here.
@@ -325,7 +331,7 @@ fn build_item(p: &MenuPlace, b: &Build) -> Item {
             Item::action(label, ic, act(me, move |_, _, cx| cx.emit(FolderEvent::ToOtherPane(Transfer::Move, items.clone()))))
         }
         Slot::YourActions => b.own.clone().expect("a row for the user's actions is shown only when there are some"),
-        Slot::More => Item::Sub { label: label.into(), icon: ic, items: Sub::Pending { key: "more", fallback: None }, click: None },
+        Slot::More => fluent_menu::more_row(),
         // the rows of the Recycle Bin page and of the sidebar are made where those menus are (`recycle_view.rs`, `workspace.rs`)
         Slot::BinRestore | Slot::BinDelete | Slot::BinSettings | Slot::Properties | Slot::HidePlace | Slot::HideDrive => {
             unreachable!("no file list menu shows {:?}", p.slot)
@@ -363,14 +369,14 @@ impl FolderView {
             items.push(Item::action(t!("Copy"), icon(L::Copy), act(&me, move |v, _, cx| {
                 v.note_links_left_out(cx);
                 crate::remote::copy_to_clipboard(c.clone(), false, cx)
-            })).hint("Ctrl+C"));
+            })).keys_of("CopyItems"));
             let c = chosen.clone();
             items.push(Item::action(t!("Copy to..."), icon(L::FolderInput), act(&me, move |_, _, cx| cx.emit(FolderEvent::CopyRemoteTo(c.clone())))));
             if self.dual {
                 let c = chosen.clone();
-                items.push(Item::action(t!("Copy to other pane"), icon(L::CopyPlus), act(&me, move |_, _, cx| cx.emit(FolderEvent::DownloadToOtherPane(c.clone(), false)))).hint("Shift+F5"));
+                items.push(Item::action(t!("Copy to other pane"), icon(L::CopyPlus), act(&me, move |_, _, cx| cx.emit(FolderEvent::DownloadToOtherPane(c.clone(), false)))).keys_of("CopyToOtherPane"));
                 if self.remote_items_writable() && !chosen.iter().any(|(v, _)| leaf_remote::moves::whole_share(v)) {
-                    items.push(Item::action(t!("Move to other pane"), icon(L::MoveRight), act(&me, |v, _, cx| v.to_other_pane(Transfer::Move, cx))).hint("Shift+F6"));
+                    items.push(Item::action(t!("Move to other pane"), icon(L::MoveRight), act(&me, |v, _, cx| v.to_other_pane(Transfer::Move, cx))).keys_of("MoveToOtherPane"));
                 }
             }
             // one folder: beside this one, in a tab or the other pane, and kept in the sidebar
@@ -389,7 +395,7 @@ impl FolderView {
                 })));
             }
             if self.remote_items_writable() && !chosen.iter().any(|(v, _)| leaf_remote::moves::whole_share(v)) {
-                items.push(Item::action(t!("Duplicate"), icon(L::Files), act(&me, |v, _, cx| v.duplicate_selected(cx))).hint("Ctrl+D"));
+                items.push(Item::action(t!("Duplicate"), icon(L::Files), act(&me, |v, _, cx| v.duplicate_selected(cx))).keys_of("DuplicateItems"));
             }
             if chosen.len() == 1 && self.remote_look_target().is_some() {
                 items.push(Item::action(t!("Quick look"), icon(L::Eye), act(&me, |v, _, _| {
@@ -410,10 +416,10 @@ impl FolderView {
             // (a whole share is never moved, renamed or deleted: not offered)
             let share = all.iter().any(|(v, _)| leaf_remote::moves::whole_share(v));
             if !all.is_empty() && !share {
-                items.push(Item::action(t!("Cut"), icon(L::Scissors), act(&me, |v, window, cx| v.copy_to_clipboard(leaf_sys::fileops::Transfer::Move, window, cx))).hint("Ctrl+X"));
+                items.push(Item::action(t!("Cut"), icon(L::Scissors), act(&me, |v, window, cx| v.copy_to_clipboard(leaf_sys::fileops::Transfer::Move, window, cx))).keys_of("CutItems"));
             }
             if folder {
-                items.push(Item::action(t!("Paste"), icon(L::Clipboard), act(&me, |v, window, cx| v.paste(window, cx))).hint("Ctrl+V"));
+                items.push(Item::action(t!("Paste"), icon(L::Clipboard), act(&me, |v, window, cx| v.paste(window, cx))).keys_of("PasteItems"));
             }
             let one_file = (!background && self.selected.len() == 1).then(|| self.remote_look_target()).flatten();
             if let Some((v, size)) = one_file {
@@ -421,13 +427,13 @@ impl FolderView {
                 items.push(Item::action(t!("Edit"), icon(L::FilePen), act(&me, move |_, _, cx| crate::remote::edit_file(cx, v.clone(), size))));
             }
             if !background && self.selected.len() == 1 && !share {
-                items.push(Item::action(t!("Rename"), icon(L::PencilLine), act(&me, |v, window, cx| v.begin_rename(window, cx))).hint("F2"));
+                items.push(Item::action(t!("Rename"), icon(L::PencilLine), act(&me, |v, window, cx| v.begin_rename(window, cx))).keys_of("RenameItem"));
             }
             if !all.is_empty() && !share {
-                items.push(Item::action(t!("Delete"), icon(L::Trash), act(&me, |v, window, cx| v.delete_selected(false, window, cx))).hint("Del"));
+                items.push(Item::action(t!("Delete"), icon(L::Trash), act(&me, |v, window, cx| v.delete_selected(false, window, cx))).keys_of("DeleteItems"));
             }
             if folder {
-                items.push(Item::action(t!("New folder"), icon(L::FolderPlus), act(&me, |v, _, cx| v.create_new(true, cx))).hint("Ctrl+Shift+N"));
+                items.push(Item::action(t!("New folder"), icon(L::FolderPlus), act(&me, |v, _, cx| v.create_new(true, cx))).keys_of("NewFolder"));
                 items.push(Item::action(t!("New text document"), icon(L::FilePlus), act(&me, |v, _, cx| v.create_new(false, cx))));
             }
         } else {
@@ -438,10 +444,10 @@ impl FolderView {
         }
         items.push(Item::Separator);
         // the addresses of the chosen items, or of this folder
-        items.push(Item::action(t!("Copy path"), icon(L::ClipboardCopy), act(&me, |v, _, cx| v.copy_path(cx))).hint("Ctrl+Shift+C"));
+        items.push(Item::action(t!("Copy path"), icon(L::ClipboardCopy), act(&me, |v, _, cx| v.copy_path(cx))).keys_of("CopyPath"));
         items.push(Item::action(t!("Refresh"), icon(L::RefreshCw), act(&me, |v, _, cx| v.refresh(cx))));
         let properties = act(&me, move |v, _, cx| if background { v.folder_properties(cx) } else { v.properties(cx) });
-        items.push(Item::action(t!("Properties"), icon(L::Wrench), properties).hint("Alt+Enter"));
+        items.push(Item::action(t!("Properties"), icon(L::Wrench), properties).keys_of("Properties"));
         let at = self.menu_point(window);
         fluent_menu::show(Menu { quick: Vec::new(), items }, at, window, cx);
     }
@@ -450,7 +456,7 @@ impl FolderView {
     fn show_virtual_background_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let me = cx.entity().downgrade();
         let items = vec![
-            Item::action(t!("Refresh"), icon(L::RefreshCw), act(&me, |v, _, cx| v.refresh(cx))).hint("F5"),
+            Item::action(t!("Refresh"), icon(L::RefreshCw), act(&me, |v, _, cx| v.refresh(cx))).keys_of("Refresh"),
             Item::Separator,
             Item::sub(t!("View"), icon(L::LayoutGrid), layout_items(&me, self.view_mode, self.grid_style)),
             Item::sub(t!("Sort"), icon(L::ArrowUpDown), sort_items(&me, self.sort, self.sort_offers(cx))),
@@ -477,7 +483,7 @@ impl FolderView {
         let shift = leaf_sys::input::shift_down() && self.menu_at.is_none();
         if shift {
             // power users: the full classic Explorer menu (extended verbs)
-            self.show_native_menu(background, cx);
+            self.show_native_menu(background, window, cx);
             return;
         }
         let items = if background { Vec::new() } else { self.selection_paths() };
@@ -505,6 +511,15 @@ impl FolderView {
         if crate::ext::active() {
             let ctx = crate::ext::CmdCtx { dir: Some(dir.clone()), selection: items.clone() };
             crate::ext::extend_menu(&mut menu, crate::ext::target_of(background, &items), &ctx);
+        }
+        // "Show more options" is the last row, so what arrives later moves nothing. With the shell's items listed in the menu
+        // itself (Settings) there is no such row: they are added at the end when they are there.
+        let inline = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
+        if let Some(more) = fluent_menu::take_pending_row(&mut menu.items, "more")
+            && !inline
+        {
+            menu.items.push(Item::Separator);
+            menu.items.push(more);
         }
         let at = self.menu_point(window);
         let menu_view = fluent_menu::show(menu, at, window, cx);
@@ -547,6 +562,13 @@ impl FolderView {
         cx.spawn(async move |_, cx| {
             let (result, own, targets, packaged) = rx.await.unwrap_or_else(|_| (Err("cancelled".into()), Vec::new(), Vec::new(), Vec::new()));
             let _ = cx.update(|cx| {
+                let (packaged, result) = match result {
+                    Ok((session, shell)) => {
+                        let (packaged, shell) = merge_entries(packaged, shell);
+                        (packaged, Ok((session, shell)))
+                    }
+                    Err(e) => (merge_entries(packaged, Vec::new()).0, Err(e)),
+                };
                 let (more, open_with, new) = match result {
                     Ok((session, shell)) => split_shell_items(&me, session, shell, background, cx),
                     Err(e) => {
@@ -555,8 +577,10 @@ impl FolderView {
                     }
                 };
                 let open_with = with_own_programs(&me, own, open_with);
-                let more = with_packaged(packaged, more);
-                let inline = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
+                let more = match with_packaged(packaged, more) {
+                    Pending::Ready(all) if inline => Pending::Ready(Rc::new(fluent_menu::capped(&all, INLINE_MAX))),
+                    other => other,
+                };
                 if let Some(m) = menu_weak.upgrade() {
                     m.update(cx, |m, cx| {
                         m.set_pending("more", more, cx);
@@ -641,6 +665,7 @@ impl FolderView {
             image_mounted: !in_archive && crate::bluray_ui::is_image(items) && crate::bluray_ui::image_mounted(items),
             nearby: crate::nearby::running(cx),
             own_actions: own.is_some(),
+            tags_defined: !cx.global::<crate::tags::Tags>().0.defs.is_empty(),
             undo: None,
             redo: None,
             alias: if single_dir && crate::archive_view::split(&ctx_dir).is_none() { crate::aliases::name_of(&ctx_dir) } else { None },
@@ -779,16 +804,16 @@ pub(crate) fn redo_text(what: Option<&str>) -> String {
 
 fn layout_items(me: &Me, mode: ViewMode, style: crate::folder_view::GridStyle) -> Vec<Item> {
     use crate::folder_view::GridStyle;
-    let layout = |label: &str, l: L, m: ViewMode, st: GridStyle, hint: &str| {
+    let layout = |label: &str, l: L, m: ViewMode, st: GridStyle, command: &str| {
         let on = mode == m && (m != ViewMode::Grid || style == st);
-        Item::action(label.to_string(), icon(l), act(me, move |v, _, cx| v.set_layout(m, st, cx))).checked(on).hint(hint.to_string())
+        Item::action(label.to_string(), icon(l), act(me, move |v, _, cx| v.set_layout(m, st, cx))).checked(on).keys_of(command)
     };
     vec![
-        layout(t!("Details"), L::List, ViewMode::Details, GridStyle::Tiles, "Ctrl+Shift+1"),
-        layout(t!("List"), L::TextAlignJustify, ViewMode::Grid, GridStyle::List, "Ctrl+Shift+5"),
-        layout(t!("Cards"), L::LayoutList, ViewMode::Grid, GridStyle::Cards, "Ctrl+Shift+4"),
-        layout(t!("Grid"), L::LayoutGrid, ViewMode::Grid, GridStyle::Tiles, "Ctrl+Shift+2"),
-        layout(t!("Columns"), L::Columns3, ViewMode::Columns, GridStyle::Tiles, "Ctrl+Shift+3"),
+        layout(t!("Details"), L::List, ViewMode::Details, GridStyle::Tiles, "ViewDetails"),
+        layout(t!("List"), L::TextAlignJustify, ViewMode::Grid, GridStyle::List, "ViewList"),
+        layout(t!("Cards"), L::LayoutList, ViewMode::Grid, GridStyle::Cards, "ViewCards"),
+        layout(t!("Grid"), L::LayoutGrid, ViewMode::Grid, GridStyle::Tiles, "ViewGrid"),
+        layout(t!("Columns"), L::Columns3, ViewMode::Columns, GridStyle::Tiles, "ViewColumns"),
     ]
 }
 
@@ -919,14 +944,14 @@ impl FolderView {
                 let paste_ok = (self.location().path().is_some() && leaf_sys::clipboard::can_paste())
                     || (server_writable && (crate::remote::clipboard_items(cx).is_some() || leaf_sys::clipboard::can_paste()));
                 let mut more = vec![
-                    Item::action(t!("Paste"), icon(L::ClipboardPaste), act(&me, |v, w, cx| v.paste(w, cx))).hint("Ctrl+V").enabled(paste_ok),
-                    Item::action(t!("Cut"), icon(L::Scissors), act(&me, |v, w, cx| v.copy_to_clipboard(leaf_sys::fileops::Transfer::Move, w, cx))).hint("Ctrl+X").enabled(!none && (!remote || server_writable)),
+                    Item::action(t!("Paste"), icon(L::ClipboardPaste), act(&me, |v, w, cx| v.paste(w, cx))).keys_of("PasteItems").enabled(paste_ok),
+                    Item::action(t!("Cut"), icon(L::Scissors), act(&me, |v, w, cx| v.copy_to_clipboard(leaf_sys::fileops::Transfer::Move, w, cx))).keys_of("CutItems").enabled(!none && (!remote || server_writable)),
                     Item::action(t!("Share"), icon(L::Share2), act(&me, |v, w, cx| v.share(w, cx))).enabled(!none && !remote),
                     Item::Separator,
-                    Item::action(undo_text(undo.as_deref()), icon(L::Undo2), move |_, cx| crate::undo::undo(cx)).hint("Ctrl+Z").enabled(undo.is_some()),
-                    Item::action(redo_text(redo.as_deref()), icon(L::Redo2), move |_, cx| crate::undo::redo(cx)).hint("Ctrl+Y").enabled(redo.is_some()),
+                    Item::action(undo_text(undo.as_deref()), icon(L::Undo2), move |_, cx| crate::undo::undo(cx)).keys_of("Undo").enabled(undo.is_some()),
+                    Item::action(redo_text(redo.as_deref()), icon(L::Redo2), move |_, cx| crate::undo::redo(cx)).keys_of("Redo").enabled(redo.is_some()),
                     Item::Separator,
-                    Item::action(t!("Select all"), icon(L::SquareCheck), act(&me, |v, _, cx| v.select_all_items(cx))).hint("Ctrl+A"),
+                    Item::action(t!("Select all"), icon(L::SquareCheck), act(&me, |v, _, cx| v.select_all_items(cx))).keys_of("SelectAll"),
                     Item::action(t!("Select none"), icon(L::Square), act(&me, |v, _, cx| v.select_no_items(cx))).enabled(!none),
                     Item::action(t!("Invert selection"), icon(L::ArrowLeftRight), act(&me, |v, _, cx| v.invert_selected_items(cx))),
                     Item::Separator,
@@ -936,8 +961,8 @@ impl FolderView {
                         .enabled(self.location().path().is_some()),
                     Item::action(t!("Checkpoints"), icon(L::ArchiveRestore), |w, cx| w.dispatch_action(Box::new(crate::actions::ShowCheckpoints), cx))
                         .enabled(self.location().path().is_some()),
-                    Item::action(t!("Properties"), icon(L::Wrench), act(&me, |v, _, cx| v.folder_properties(cx))),
-                    Item::action(t!("Settings"), icon(L::Settings), |w, cx| w.dispatch_action(Box::new(crate::actions::GoSettings), cx)).hint("Ctrl+,"),
+                    Item::action(t!("Properties"), icon(L::Wrench), act(&me, |v, _, cx| v.properties(cx))),
+                    Item::action(t!("Settings"), icon(L::Settings), |w, cx| w.dispatch_action(Box::new(crate::actions::GoSettings), cx)).keys_of("GoSettings"),
                 ];
                 // the user's tool bar actions that had no room on the bar
                 more.extend(crate::custom_actions::toolbar_overflow(f32::from(window.viewport_size().width), self.selection_paths(), self.current_dir(), cx));
@@ -975,7 +1000,7 @@ impl FolderView {
                 v.push(
                     Item::action(t!("Show hidden items"), icon(L::Eye), act(&me, |v, _, cx| v.toggle_hidden(cx)))
                         .checked(self.filter.show_hidden)
-                        .hint("Ctrl+H"),
+                        .keys_of("ToggleHidden"),
                 );
                 v.push(
                     Item::action(t!("Hide git-ignored files"), icon(L::EyeOff), |w, cx| w.dispatch_action(Box::new(crate::actions::ToggleHideIgnored), cx))
@@ -984,7 +1009,7 @@ impl FolderView {
                 v.push(
                     Item::action(t!("Dual pane"), icon(L::Columns2), |w, cx| w.dispatch_action(Box::new(crate::actions::ToggleDualPane), cx))
                         .checked(dual)
-                        .hint("Ctrl+Shift+D"),
+                        .keys_of("ToggleDualPane"),
                 );
                 v.push(Item::action(t!("Shelf"), icon(L::Inbox), |w, cx| w.dispatch_action(Box::new(crate::actions::ToggleShelf), cx)).checked(shelf));
                 v
@@ -997,7 +1022,7 @@ impl FolderView {
 fn own_new_items(me: &Me) -> Vec<Item> {
     vec![
         Item::action(t!("Folder"), MenuIcon::Tinted(L::Folder, crate::theme::kind_color(crate::icons::Category::Folder, true)), act(me, |v, _, cx| v.create_new(true, cx)))
-            .hint("Ctrl+Shift+N"),
+            .keys_of("NewFolder"),
         Item::action(t!("Text document"), icon(L::FileText), act(me, |v, _, cx| v.create_new(false, cx))),
         Item::Separator,
         Item::action(t!("Download here…"), icon(L::Download), act(me, |v, w, cx| {
@@ -1274,6 +1299,8 @@ type OwnProgram = (String, Option<leaf_sys::thumbs::Bgra>);
 /// A packaged app's command for the menu, with its icon read on the worker.
 struct Packaged {
     id: usize,
+    /// The class of the command (`{...}`, lower case); empty for one under another.
+    class: String,
     title: String,
     icon: Option<leaf_sys::thumbs::Bgra>,
     enabled: bool,
@@ -1286,6 +1313,7 @@ fn packaged_commands(shown: Vec<leaf_sys::pkgverbs::Shown>) -> Vec<Packaged> {
         .into_iter()
         .map(|s| Packaged {
             id: s.id,
+            class: s.class,
             // (the menu marks no access keys: "&Open in Terminal" is "Open in Terminal")
             title: s.title.replace("&&", "\u{1}").replace('&', "").replace('\u{1}', "&"),
             icon: s.icon.and_then(|p| leaf_sys::thumbs::get_image(&p, 32, leaf_sys::thumbs::Kind::Icon).ok()),
@@ -1293,6 +1321,31 @@ fn packaged_commands(shown: Vec<leaf_sys::pkgverbs::Shown>) -> Vec<Packaged> {
             sub: packaged_commands(s.sub),
         })
         .collect()
+}
+
+/// What two entries are the same by: the title without case, "&", spaces and a trailing ellipsis.
+fn same_title(title: &str) -> String {
+    let t: String = title.chars().filter(|c| *c != '&' && !c.is_whitespace()).flat_map(char::to_lowercase).collect();
+    t.trim_end_matches(['…', '.']).to_string()
+}
+
+/// No entry twice: the packaged apps' commands and the classic menu's items, without what the other list (or the list itself)
+/// already has and without the commands leaf has its own of. Two with the same title and no submenu are one: the packaged one stays.
+fn merge_entries(mut packaged: Vec<Packaged>, mut classic: Vec<ShellItem>) -> (Vec<Packaged>, Vec<ShellItem>) {
+    use std::collections::HashSet;
+    let (mut shown, mut ours) = (HashSet::new(), HashSet::new());
+    packaged.retain(|p| {
+        if HIDDEN_VERBS.contains(&p.class.as_str()) {
+            ours.insert(same_title(&p.title));
+            return false;
+        }
+        !p.sub.is_empty() || shown.insert(same_title(&p.title))
+    });
+    classic.retain(|c| {
+        let title = same_title(&c.label);
+        c.separator || !c.children.is_empty() || !(shown.contains(&title) || ours.contains(&title))
+    });
+    (packaged, classic)
 }
 
 fn packaged_items(cmds: Vec<Packaged>) -> Vec<Item> {
@@ -1570,11 +1623,12 @@ impl FolderView {
         if !background {
             menu.quick.push(Quick::new(L::Copy, t!("Copy  (Ctrl+C)"), true, act(&me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))));
         }
-        menu.items.push(Item::Sub { label: t!("Show more options").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None });
         if background {
+            menu.items.push(Item::action(t!("Refresh"), icon(L::RotateCw), act(&me, |v, _, cx| v.refresh(cx))).keys_of("Refresh"));
             menu.items.push(Item::Separator);
-            menu.items.push(Item::action(t!("Refresh"), icon(L::RotateCw), act(&me, |v, _, cx| v.refresh(cx))).hint("Ctrl+R"));
         }
+        // (last: what arrives takes its place, and no row above it moves)
+        menu.items.push(fluent_menu::more_row());
         let at = self.menu_point(window);
         let menu_view = fluent_menu::show(menu, at, window, cx);
         let target = match items.as_slice() {
@@ -1646,4 +1700,59 @@ fn copy_path_items(me: &Me, items: &[PathBuf]) -> Vec<Item> {
     rows.into_iter()
         .map(|(label, kind)| Item::action(label, icon(L::ClipboardCopy), act(me, move |v, _, cx| v.copy_path_as(kind, cx))))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Packaged, merge_entries, same_title};
+    use leaf_sys::ctxmenu::ShellItem;
+
+    const TERMINAL: &str = "{9f156763-7844-4dc4-b2b1-901f640f5155}";
+
+    fn packaged(title: &str, class: &str, sub: Vec<Packaged>) -> Packaged {
+        Packaged { id: 0, class: class.into(), title: title.into(), icon: None, enabled: true, sub }
+    }
+
+    fn classic(label: &str, children: Vec<ShellItem>) -> ShellItem {
+        ShellItem { id: 1, label: label.into(), hint: None, verb: String::new(), icon: None, enabled: true, separator: false, children }
+    }
+
+    fn merged(p: Vec<Packaged>, c: Vec<ShellItem>) -> (Vec<String>, Vec<String>) {
+        let (p, c) = merge_entries(p, c);
+        (p.into_iter().map(|p| p.title).collect(), c.into_iter().map(|c| c.label).collect())
+    }
+
+    #[test]
+    fn a_title_is_the_same_whatever_its_case_marks_and_dots() {
+        for other in ["edit with notepad", "Edit with &Notepad…", "Edit  with Notepad...", "EDITWITHNOTEPAD"] {
+            assert_eq!(same_title(other), same_title("Edit with Notepad"), "{other}");
+        }
+        assert_ne!(same_title("Edit with Notepad"), same_title("Edit with Notepad++"));
+    }
+
+    #[test]
+    fn an_entry_of_both_menus_stays_once_as_the_packaged_one() {
+        let (p, c) = merged(
+            vec![packaged("ChatGPT", "{1}", Vec::new()), packaged("ChatGPT", "{2}", Vec::new())],
+            vec![classic("&ChatGPT…", Vec::new()), classic("7-Zip", Vec::new())],
+        );
+        assert_eq!(p, ["ChatGPT"]);
+        assert_eq!(c, ["7-Zip"]);
+    }
+
+    #[test]
+    fn entries_with_a_submenu_are_both_kept() {
+        let (p, c) = merged(
+            vec![packaged("NanaZip", "{1}", vec![packaged("Extract", "", Vec::new())])],
+            vec![classic("NanaZip", Vec::new()), classic("WinRAR", vec![classic("Add", Vec::new())])],
+        );
+        assert_eq!(p, ["NanaZip"]);
+        assert_eq!(c, ["NanaZip", "WinRAR"]);
+    }
+
+    #[test]
+    fn the_terminal_of_windows_is_in_neither_list() {
+        let (p, c) = merged(vec![packaged("In Terminal öffnen", TERMINAL, Vec::new())], vec![classic("In Terminal öffnen", Vec::new())]);
+        assert!(p.is_empty() && c.is_empty(), "{p:?} {c:?}");
+    }
 }

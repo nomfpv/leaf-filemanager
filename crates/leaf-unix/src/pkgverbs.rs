@@ -7,6 +7,7 @@ use std::path::PathBuf;
 #[derive(Clone, Debug)]
 pub struct Shown {
     pub id: usize,
+    pub class: String,
     pub title: String,
     pub icon: Option<PathBuf>,
     pub enabled: bool,

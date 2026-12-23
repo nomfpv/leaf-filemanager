@@ -1121,6 +1121,12 @@ pub fn transfer_ex(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf
     transfer_inner(cx, kind, sources, dest, record, None);
 }
 
+/// `sources` as (those the job is for, those a move would leave where they are: they are in `dest` already). A copy takes all of
+/// them: into their own folder it makes a second one.
+fn split_stayers(kind: Transfer, sources: Vec<std::path::PathBuf>, dest: &Path) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+    sources.into_iter().partition(|s| kind != Transfer::Move || !s.parent().is_some_and(|p| rf_core::pathkey::same_path(p, dest)))
+}
+
 #[allow(clippy::type_complexity)]
 fn transfer_inner(
     cx: &mut App,
@@ -1130,6 +1136,17 @@ fn transfer_inner(
     record: bool,
     after: Option<Box<dyn FnOnce(bool, Vec<std::path::PathBuf>, &mut App)>>,
 ) {
+    // moved into the folder they are in: the engines skip them, and the job then said "Completed" though nothing happened
+    let (sources, stayed) = split_stayers(kind, sources, &dest);
+    if sources.is_empty() && !stayed.is_empty() {
+        let text = if stayed.len() == 1 {
+            t!("It is already in this folder, so nothing was moved.")
+        } else {
+            t!("They are already in this folder, so nothing was moved.")
+        };
+        crate::hosts_ui::notice_anywhere(t!("Move"), text.to_string(), cx);
+        return;
+    }
     // to another drive: the selection's size against the target's free space first (asks before starting when it will not fit)
     if crate::space_check::needed(kind, &sources, &dest) {
         let measured = {
@@ -3111,4 +3128,20 @@ pub fn update_toast(p: &Palette, picker: bool) -> Option<AnyElement> {
             )
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    // (named imports: `super::*` would bring gpui's own `test` attribute along and shadow the standard one)
+    use super::{Transfer, split_stayers};
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_move_leaves_out_what_is_in_the_folder_already() {
+        let dest = PathBuf::from("base").join("here");
+        let (stays, comes) = (dest.join("a.txt"), PathBuf::from("base").join("there").join("b.txt"));
+        let both = vec![stays.clone(), comes.clone()];
+        assert_eq!(split_stayers(Transfer::Move, both.clone(), &dest), (vec![comes], vec![stays]));
+        assert_eq!(split_stayers(Transfer::Copy, both.clone(), &dest), (both, vec![]));
+    }
 }

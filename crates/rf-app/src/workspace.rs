@@ -3439,6 +3439,8 @@ impl Workspace {
             .into_iter()
             .map(|e| match e {
                 Entry::Separator => Item::Separator,
+                // (no row of this menu is in a group)
+                Entry::Group(..) => unreachable!("no group here"),
                 Entry::Row(p) => {
                     let (label, ic) = (p.label(&ctx), MenuIcon::Lucide(p.icon));
                     let item = match p.slot {

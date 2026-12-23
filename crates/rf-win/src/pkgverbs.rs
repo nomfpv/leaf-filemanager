@@ -197,6 +197,8 @@ fn read_packages() -> Vec<Declared> {
 pub struct Shown {
     /// The number [`invoke`] takes.
     pub id: usize,
+    /// The command's class (`{...}`, lower case); empty for a command under another.
+    pub class: String,
     pub title: String,
     /// The icon's place as the command gives it (`C:\...\app.exe,-101`), when it gives a file.
     pub icon: Option<PathBuf>,
@@ -284,7 +286,7 @@ fn shown(cmd: &IExplorerCommand, array: &IShellItemArray, keep: &mut Vec<IExplor
         }
     }
     keep.push(cmd.clone());
-    Some(Shown { id: keep.len() - 1, title, icon, enabled: state & ECS_DISABLED == 0, sub })
+    Some(Shown { id: keep.len() - 1, class: String::new(), title, icon, enabled: state & ECS_DISABLED == 0, sub })
 }
 
 /// The packaged apps' commands for `items` (the folder itself with `background`), as the menu shows them. On the shell STA.
@@ -296,7 +298,7 @@ pub fn for_items(items: &[PathBuf], background: bool) -> Vec<Shown> {
         for clsid in wanted {
             let made: windows::core::Result<IExplorerCommand> = unsafe { CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER) };
             match made {
-                Ok(cmd) => out.extend(shown(&cmd, &array, &mut keep, 0)),
+                Ok(cmd) => out.extend(shown(&cmd, &array, &mut keep, 0).map(|s| Shown { class: format!("{{{clsid:?}}}").to_ascii_lowercase(), ..s })),
                 Err(e) => log::debug!("packaged menu command {clsid:?}: {e}"),
             }
         }
