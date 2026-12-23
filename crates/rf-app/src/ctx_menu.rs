@@ -962,7 +962,7 @@ impl FolderView {
                 ];
                 v.extend(order_items(&me, self.sort));
                 let synced = cx.global::<crate::settings::Settings>().sync_layout;
-                if let Location::Path(folder) = self.location().clone()
+                if let Some(folder) = crate::folder_view::layout_key(self.location())
                     && !synced
                 {
                     v.push(Item::Separator);

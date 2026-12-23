@@ -2883,7 +2883,7 @@ impl FolderView {
     /// "Use the default view here": the folder forgets the layout it remembered, so the Settings defaults (and changes to them)
     /// reach it again.
     pub fn use_default_view(&mut self, cx: &mut Context<Self>) {
-        let Location::Path(p) = self.location().clone() else { return };
+        let Some(p) = layout_key(self.location()) else { return };
         crate::layouts::forget(&p, cx);
         self.newest_end();
         self.props_drop_sort();
@@ -2910,7 +2910,7 @@ impl FolderView {
             crate::layouts::set(std::path::Path::new(SHARED_LAYOUT), l, cx);
             return;
         }
-        if let Location::Path(p) = self.location().clone() {
+        if let Some(p) = layout_key(self.location()) {
             crate::layouts::set(&p, l, cx);
         }
     }
@@ -2975,12 +2975,14 @@ impl FolderView {
             }
             return;
         }
-        let Location::Path(p) = self.location().clone() else { return };
+        let Some(p) = layout_key(self.location()) else { return };
+        // (a tag's or a library's page has no folder to guess a type from)
+        let folder = matches!(self.location(), Location::Path(_));
         let (l, adaptive) = match crate::layouts::get(&p, cx) {
             Some(l) => (l, false),
             // Adaptive, like Explorer's folder types: Pictures and Videos as a grid, Downloads
             // newest first in date groups (the rest is decided once the folder is listed)
-            None if s.default_view == crate::settings::DefaultView::Adaptive && known_kind(&p).is_some() => {
+            None if s.default_view == crate::settings::DefaultView::Adaptive && folder && known_kind(&p).is_some() => {
                 let grid = known_kind(&p) != Some(KnownKind::Downloads);
                 (
                     crate::layouts::FolderLayout {
@@ -2996,7 +2998,7 @@ impl FolderView {
                     false,
                 )
             }
-            None => (default_layout(&s), s.default_view == crate::settings::DefaultView::Adaptive),
+            None => (default_layout(&s), folder && s.default_view == crate::settings::DefaultView::Adaptive),
         };
         self.apply_layout_values(l, adaptive, cx);
     }
@@ -3027,7 +3029,7 @@ impl FolderView {
     fn follow_sort_defaults_inner(&mut self, now: SortDefaults, cx: &mut Context<Self>) {
         let was = std::mem::replace(&mut self.sort_defaults, now.clone());
         let synced = cx.global::<crate::settings::Settings>().sync_layout;
-        if !synced && matches!(self.location(), Location::Path(p) if crate::layouts::get(p, cx).is_some()) {
+        if !synced && layout_key(self.location()).is_some_and(|p| crate::layouts::get(&p, cx).is_some()) {
             return;
         }
         if now.0 != was.0 {
@@ -7816,6 +7818,36 @@ fn cut_to_width(text: &str, avail: Pixels, width: &dyn Fn(&str) -> Pixels) -> St
 
 /// The key in the layouts file under which "the same layout in all folders" keeps its one layout (`<` cannot start a real path).
 const SHARED_LAYOUT: &str = "<all folders>";
+
+/// The key in the layouts file of what `at` shows: a folder's path, a library's file, a name of its own for a tag's page.
+/// `None`: the page remembers no layout.
+pub(crate) fn layout_key(at: &Location) -> Option<PathBuf> {
+    match at {
+        Location::Path(p) => Some(p.clone()),
+        Location::Library { file, .. } => Some(file.clone()),
+        // (`<` cannot start a real path; a tag's number is never given out again)
+        Location::Tag(id) => Some(format!("<tag {id}>").into()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod layout_key_tests {
+    use std::path::PathBuf;
+
+    use rf_core::Location;
+
+    use super::layout_key;
+
+    #[test]
+    fn tag_and_library_pages_have_a_layout_of_their_own() {
+        let file = PathBuf::from("Documents.library-ms");
+        assert_eq!(layout_key(&Location::Library { file: file.clone(), name: "Documents".into() }), Some(file));
+        assert_ne!(layout_key(&Location::Tag(1)), layout_key(&Location::Tag(2)));
+        assert!(layout_key(&Location::Tag(1)).is_some());
+        assert_eq!(layout_key(&Location::Home), None);
+    }
+}
 
 /// How long the pointer rests on an item before "Select on hover" selects it: the system's hover time (Control Panel › Mouse;
 /// 400 ms out of the box), as Explorer's "point to select" waits.
