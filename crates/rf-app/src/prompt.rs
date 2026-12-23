@@ -351,8 +351,17 @@ impl DialogView {
             *cell.borrow_mut() = i.read(cx).value().to_string();
         }
         let (run, value) = (b.run.clone(), self.value(cx));
+        let restore = cx.try_global::<Host>().and_then(|h| h.0.as_ref()).and_then(|h| h.2.clone());
         match run(value, window, cx) {
-            Ok(()) => close(window, cx),
+            Ok(()) => {
+                // a button may have opened the next dialog: only this one closes. The next one gives the keyboard back to
+                // where this one would have.
+                let me = cx.entity();
+                match cx.try_global::<Host>().and_then(|h| h.0.clone()) {
+                    Some((handle, next, _)) if next != me => cx.set_global(Host(Some((handle, next, restore)))),
+                    _ => close(window, cx),
+                }
+            }
             Err(e) => {
                 self.error = Some(e.into());
                 cx.notify();
