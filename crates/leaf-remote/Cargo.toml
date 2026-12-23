@@ -38,6 +38,8 @@ sha2.workspace = true
 # rustls with the FTPS certificate check, an XML reader for the server's answers, and leaf-download's Digest sign-in
 quick-xml = "0.42"
 leaf-download.workspace = true
+# SMB 2 and 3 in pure Rust (smbfs.rs): Linux needs no mount and no extra program
+smb2 = "0.45"
 # saved passwords and passphrases (W1b): the system's keyring behind leaf's own seam (`secrets.rs`)
 keyring-core = "1"
 

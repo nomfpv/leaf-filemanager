@@ -35,6 +35,8 @@ pub struct Login {
     vault: Vault,
     prompter: Arc<dyn Prompter>,
     saved_tried: bool,
+    /// A login to the whole server: a password saved for any of its shares counts (that share's first).
+    any_share: Option<String>,
     /// The last one handed out, and whether it came from the dialog (only those are saved).
     last: Option<(SecretId, Secret, bool)>,
 }
@@ -57,8 +59,22 @@ impl Login {
             vault,
             prompter,
             saved_tried: false,
+            any_share: None,
             last: None,
         }
+    }
+
+    /// The login of leaf's own client (`smbfs`): one session serves every share, so what worked is kept for the server
+    /// (`IPC$`). A password saved for one share only is still used, `share`'s before another's.
+    pub(crate) fn server(host: &str, share: &str, user_hint: Option<&str>, vault: Vault, prompter: Arc<dyn Prompter>) -> Login {
+        let mut login = Login::with(host, "IPC$", user_hint, vault, prompter);
+        login.any_share = Some(share.to_ascii_lowercase());
+        login
+    }
+
+    /// Whether a password is saved that [`Login::next`] would try first.
+    pub(crate) fn has_saved(&self) -> bool {
+        self.saved().is_some()
     }
 
     /// `\\host\share`, as the dialog names it.
@@ -127,6 +143,22 @@ impl Login {
     /// The saved password of this share: the named user's when a user is named (never another user's: a host saved for bob
     /// does not log in as alice), else any user's.
     fn saved(&self) -> Option<(SecretId, Secret)> {
+        if let Some(wanted) = &self.any_share {
+            let mut ids: Vec<SecretId> = self
+                .vault
+                .list()
+                .ok()?
+                .into_iter()
+                .filter(|id| matches!(id, SecretId::Share { user, host, .. } if *host == self.host && self.hint.as_ref().is_none_or(|h| h == user)))
+                .collect();
+            // (the server's own entry, then the share's, then any other)
+            ids.sort_by_key(|id| match id {
+                SecretId::Share { share, .. } if share == "ipc$" => 0,
+                SecretId::Share { share, .. } if share == wanted => 1,
+                _ => 2,
+            });
+            return ids.into_iter().find_map(|id| self.vault.get(&id).map(|s| (id, s)));
+        }
         if let Some(u) = &self.hint {
             let id = SecretId::share(u, &self.host, &self.share);
             return self.vault.get(&id).map(|s| (id, s));

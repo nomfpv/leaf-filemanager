@@ -2,6 +2,7 @@
 //! folder the server logs the user into, by a rename on the server (nothing is copied). Undo renames it back; "Empty
 //! server trash" removes what is in that folder, and nothing outside it.
 //!
+//!   On SMB the "login folder" is the top of the share: each share has its own trash.
 //! - `<path>` is the item's path below the login folder (`docs/a.txt`); an item outside it goes under `_root/<its full path>`.
 //! - Only a rename: when the server will not move it (another filesystem behind the folder, a server without rename across
 //!   folders, no write right in the login folder), the caller asks "Delete permanently?" ([`TrashError::CannotMove`]).
