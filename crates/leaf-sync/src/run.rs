@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use leaf_vfs::{Fs, FsError, Kind, LocalFs, MetaChange, VPath, WriteOpts, copy::part_name, names};
 
-use crate::plan::{Action, Info, Plan, Row, hash};
+use crate::plan::{Action, Info, Plan, Row, hash, is_part};
 use crate::state::Seen;
 use crate::{Error, TIME_SLACK_MS};
 
@@ -172,7 +172,8 @@ fn ensure_root(side: &Side) -> Result<(), String> {
     Ok(())
 }
 
-/// Everything in `dir` (all levels down) that is not a folder: files, links, part files.
+/// Everything in `dir` (all levels down) that is not a folder: files and links. Part files are left out, as the plan leaves them
+/// out: one left behind by a closed leaf must not stop the removal for good.
 fn count_files(fs: &dyn Fs, dir: &VPath, cancelled: &dyn Fn() -> bool) -> Result<u64, FsError> {
     let (mut n, mut stack) = (0u64, vec![dir.clone()]);
     while let Some(d) = stack.pop() {
@@ -181,7 +182,7 @@ fn count_files(fs: &dyn Fs, dir: &VPath, cancelled: &dyn Fn() -> bool) -> Result
             for e in batch {
                 if e.is_dir() && !e.link && !e.is_symlink() {
                     dirs.push(e.name.to_string());
-                } else {
+                } else if !is_part(&e.name) {
                     n += 1;
                 }
             }

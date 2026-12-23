@@ -459,3 +459,18 @@ fn run_anyway_removes_for_a_folder_that_was_deleted() {
     assert!(rep.failed.is_empty() && rep.removed == 1, "{rep:?}");
     assert!(read(&fs, "mem://t/r/a.txt").is_none());
 }
+
+#[test]
+fn a_left_over_part_file_does_not_stop_a_folder_removal() {
+    let state = temp("part");
+    let fs = MemFs::new();
+    fs.put_file(&v("mem://t/l/keep.txt"), b"k".to_vec(), T0);
+    fs.put_file(&v("mem://t/r/keep.txt"), b"k".to_vec(), T0);
+    fs.put_file(&v("mem://t/r/old/a.txt"), b"a".to_vec(), T0);
+    fs.put_file(&v("mem://t/r/old/.a.txt.1.leaf-part"), b"half".to_vec(), T0);
+    let job = Job::new("p", "mem://t/l", "mem://t/r");
+    let p = plan(&job, &fs, &fs, &state, &|| false).unwrap();
+    let rep = go(&p, &fs, &fs, &state, &no_trash);
+    assert!(rep.failed.is_empty() && rep.removed == 1, "{rep:?}");
+    assert!(read(&fs, "mem://t/r/old/a.txt").is_none());
+}

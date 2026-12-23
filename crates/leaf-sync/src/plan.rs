@@ -253,7 +253,7 @@ pub(crate) fn folds(l: &VPath, r: &VPath) -> bool {
     cfg!(any(windows, target_os = "macos")) && (l.scheme() == "file" || r.scheme() == "file")
 }
 
-fn is_part(name: &str) -> bool {
+pub(crate) fn is_part(name: &str) -> bool {
     name.starts_with('.') && name.ends_with(".leaf-part")
 }
 
