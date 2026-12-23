@@ -46,6 +46,7 @@ gpui_kit::actions!(
         PasteItems,
         PasteIntoSelected,
         PasteShortcut,
+        CreateShortcut,
         DeleteItems,
         DeletePermanently,
         DuplicateItems,

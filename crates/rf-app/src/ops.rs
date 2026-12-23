@@ -1495,26 +1495,55 @@ pub(crate) fn shortcuts_failed(failed: &[String], cx: &mut App) {
     crate::hosts_ui::notice_anywhere(t!("The shortcut could not be created"), format!("{first}{more}"), cx);
 }
 
-/// Where a shortcut to `target` goes in `dir`: "name - Shortcut.lnk", as Explorer names it, numbered when that is taken.
+/// Where a shortcut to `target` goes in `dir`: "name - Shortcut.lnk", as Explorer names it, and elsewhere "Link to name" (the
+/// ending stays last, so the link is shown as what it points at); numbered when that is taken.
 pub(crate) fn shortcut_path(dir: &std::path::Path, target: &std::path::Path) -> PathBuf {
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let base = format!("{name} - {}", t!("Shortcut"));
-    let ext = if cfg!(windows) { ".lnk" } else { "" };
-    let mut link = dir.join(format!("{base}{ext}"));
-    let mut n = 2;
+    let is_dir = target.is_dir();
+    let named = |n: u32| {
+        if cfg!(windows) {
+            let base = format!("{name} - {}", t!("Shortcut"));
+            if n == 1 { format!("{base}.lnk") } else { format!("{base} ({n}).lnk") }
+        } else {
+            link_to_name(&name, is_dir, n)
+        }
+    };
+    let mut n = 1;
+    let mut link = dir.join(named(n));
     while link.symlink_metadata().is_ok() {
-        link = dir.join(format!("{base} ({n}){ext}"));
         n += 1;
+        link = dir.join(named(n));
     }
     link
+}
+
+/// The `n`th name of a link to `name`: "Link to photo.jpg", "Link to photo (2).jpg"; a folder has no ending to keep apart.
+fn link_to_name(name: &str, is_dir: bool, n: u32) -> String {
+    let full = format!("{} {name}", t!("Link to"));
+    if n == 1 {
+        return full;
+    }
+    let p = std::path::Path::new(&full);
+    match (p.file_stem(), p.extension()) {
+        (Some(stem), Some(ext)) if !is_dir && !name.starts_with('.') => format!("{} ({n}).{}", stem.to_string_lossy(), ext.to_string_lossy()),
+        _ => format!("{full} ({n})"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     // not `super::*`: gpui's `test` macro would shadow the built-in one
-    use super::{Flattened, PathBuf, Transfer, by_parent, cut_is_spent, fileops, flatten, path_text, reflatten, unflatten};
+    use super::{Flattened, PathBuf, Transfer, by_parent, cut_is_spent, fileops, flatten, link_to_name, path_text, reflatten, unflatten};
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn a_link_keeps_the_ending_of_what_it_points_at() {
+        assert_eq!(link_to_name("photo.jpg", false, 1), "Link to photo.jpg");
+        assert_eq!(link_to_name("photo.jpg", false, 2), "Link to photo (2).jpg");
+        assert_eq!(link_to_name("v1.0", true, 2), "Link to v1.0 (2)");
+        assert_eq!(link_to_name(".bashrc", false, 2), "Link to .bashrc (2)");
+    }
 
     fn tree(root: &std::path::Path) {
         std::fs::create_dir_all(root.join("Gün1/derin")).unwrap();

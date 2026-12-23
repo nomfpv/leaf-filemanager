@@ -1239,7 +1239,20 @@ fn open_terminal(d: PathBuf, cx: &mut App) {
     crate::terminal::open(d, cx);
 }
 
-/// "<name> - Kısayol.lnk" next to each item (unique name), like Explorer's "Create shortcut".
+impl FolderView {
+    /// The palette's "Create shortcut": the menu's row for the selection, where a shortcut can be written.
+    pub(crate) fn create_shortcuts_of_selection(&mut self, cx: &mut Context<Self>) {
+        if self.shell_read_only(cx) || self.current_dir().is_some_and(|d| crate::remote::is_address_path(&d)) {
+            return;
+        }
+        let items = self.selection_paths();
+        if !items.is_empty() {
+            create_shortcuts(items, cx);
+        }
+    }
+}
+
+/// A shortcut next to each item (unique name, [`crate::ops::shortcut_path`]), like Explorer's "Create shortcut".
 fn create_shortcuts(items: Vec<PathBuf>, cx: &mut App) {
     let (tx, rx) = futures::channel::oneshot::channel();
     std::thread::spawn(move || {

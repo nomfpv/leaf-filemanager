@@ -430,6 +430,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     c!(PasteItems, Files, "Paste", "Puts the copied or cut items into this folder.", ClipboardPaste, [f("ctrl-v")]),
     c!(PasteIntoSelected, Files, "Paste into selected folder", "Puts the copied items into the selected folder.", ClipboardPaste, [f("ctrl-shift-v")]),
     c!(PasteShortcut, Files, "Paste as shortcut", "Makes shortcuts to the copied items here.", Link, [], keywords: &["link"], places: Places::LISTED_MENU, menu: &[place(K::PasteShortcut, "Paste shortcut", L::ClipboardPaste, T::BACKGROUND, S::Organize, 40).when(|c| !c.in_archive)]),
+    c!(CreateShortcut, Files, "Create shortcut", "Makes a shortcut to each selected item next to it.", Link, [], keywords: &["link", "symlink"], places: Places::LISTED, since: "0.10.0"),
     c!(DeleteItems, Files, "Move to Trash", "Moves the selected items to the Trash.", Trash, [f("delete"), f("ctrl-d")], keywords: &["delete", "remove"]),
     c!(DeletePermanently, Files, "Delete permanently", "Deletes the selected items without the Trash.", TrashOff, [f("shift-delete")], keywords: &["remove", "erase"]),
     c!(RenameItem, Files, "Rename", "Renames the selected item.", Pencil, [f("f2")]),

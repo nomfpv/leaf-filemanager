@@ -38,14 +38,16 @@ fn is_desktop(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("desktop"))
 }
 
-/// The name a link is made under: a Windows `.lnk` ending is dropped.
-fn link_name(p: &Path) -> PathBuf {
-    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) { p.with_extension("") } else { p.to_path_buf() }
+/// The name a link is made under: a Windows `.lnk` ending is dropped, unless it is the ending of the target itself.
+fn link_name(p: &Path, target: &Path) -> PathBuf {
+    let lnk = |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+    if lnk(p) && !lnk(target) { p.with_extension("") } else { p.to_path_buf() }
 }
 
 /// Makes a link to `target` at `link_path`: a `.desktop` link file, or else a symbolic link. Fails when the name is taken.
 pub fn create(link_path: &Path, target: &Path) -> anyhow::Result<()> {
-    if is_desktop(link_path) {
+    // (a link to a `.desktop` file keeps its ending and is a symbolic link like any other)
+    if is_desktop(link_path) && !is_desktop(target) {
         let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "link".into());
         let text = format!("[Desktop Entry]\nType=Link\nName={name}\nURL=file://{}\n", url_encode(&target.to_string_lossy()));
         // (create_new: never replaces)
@@ -53,7 +55,7 @@ pub fn create(link_path: &Path, target: &Path) -> anyhow::Result<()> {
         std::fs::OpenOptions::new().write(true).create_new(true).open(link_path)?.write_all(text.as_bytes())?;
         return Ok(());
     }
-    let link = link_name(link_path);
+    let link = link_name(link_path, target);
     std::os::unix::fs::symlink(target, &link).map_err(|e| anyhow::anyhow!("{}: {e}", link.display()))
 }
 

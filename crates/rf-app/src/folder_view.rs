@@ -7384,6 +7384,7 @@ impl Render for FolderView {
             .on_action(cx.listener(|this, _: &PasteItems, window, cx| this.paste(window, cx)))
             .on_action(cx.listener(|this, _: &PasteIntoSelected, window, cx| this.paste_into_selected(window, cx)))
             .on_action(cx.listener(|this, _: &PasteShortcut, window, cx| this.paste_shortcuts(window, cx)))
+            .on_action(cx.listener(|this, _: &CreateShortcut, _, cx| this.create_shortcuts_of_selection(cx)))
             .on_action(cx.listener(|this, _: &DuplicateItems, _, cx| {
                 // (in the rename box the chord is AltGr+D on some keyboards, a letter: the box has it)
                 if this.renaming.is_some() {

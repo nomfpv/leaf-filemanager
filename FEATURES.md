@@ -93,6 +93,7 @@ To write it again: `LEAF_WRITE_FEATURES=1 cargo test -p rf-app features_md`.
 | Paste | Puts the copied or cut items into this folder. | `Ctrl+V` |
 | Paste into selected folder | Puts the copied items into the selected folder. | `Ctrl+Shift+V` |
 | Paste as shortcut | Makes shortcuts to the copied items here. |  |
+| Create shortcut | Makes a shortcut to each selected item next to it. |  |
 | Move to Trash | Moves the selected items to the Trash. | `Del`, `Ctrl+D` |
 | Delete permanently | Deletes the selected items without the Trash. | `Shift+Del` |
 | Rename | Renames the selected item. | `F2` |
