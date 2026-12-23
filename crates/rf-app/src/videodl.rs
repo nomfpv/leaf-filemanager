@@ -433,7 +433,7 @@ pub fn start_media(cx: &mut App, m: MediaRequest, after: After) {
         Box::new(move |ok, cx| {
             let id = id_cell.get();
             LIVE.fetch_sub(1, Ordering::Relaxed);
-            let v = std::mem::take(&mut *arrived.lock().unwrap_or_else(|e| e.into_inner()));
+            let v = crate::downloads::arrived_now(&arrived);
             crate::downloads::remember_ended(&m.req, ok);
             if ok {
                 crate::download_schedule::note_finished();

@@ -470,7 +470,8 @@ fn run_job(job: SavedJob, cx: &mut App) {
         let job = job.clone();
         Box::new(move |ok, cx| {
             let id = id_cell.get();
-            let folder = done_folder.lock().unwrap_or_else(|e| e.into_inner()).take();
+            // (a copy: the Downloads page reads the same place for as long as it lists the job)
+            let folder = done_folder.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let was_failed = failed.load(Ordering::Relaxed);
             LIVE.lock().unwrap_or_else(|e| e.into_inner()).retain(|l| l.key != key);
             {

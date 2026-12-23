@@ -484,7 +484,7 @@ pub fn start_with(cx: &mut App, req: Request, after: Option<Box<dyn FnOnce(Vec<P
         let req = req.clone();
         Box::new(move |ok, cx| {
             let id = id_cell.get();
-            let v = std::mem::take(&mut *arrived.lock().unwrap_or_else(|e| e.into_inner()));
+            let v = arrived_now(&arrived);
             let was_failed = failed.load(Ordering::Relaxed);
             // the saved list: it is no longer waiting; the last 50 that ended are kept
             LIVE.lock().unwrap_or_else(|e| e.into_inner()).retain(|l| l.key != key);
@@ -554,6 +554,12 @@ pub fn start_with(cx: &mut App, req: Request, after: Option<Box<dyn FnOnce(Vec<P
 pub fn saved_of(arrived: &Arc<Mutex<Vec<PathBuf>>>) -> crate::xfer_history::Saved {
     let arrived = arrived.clone();
     Arc::new(move || arrived.lock().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
+/// What has arrived, for `on_done`. A copy: the list stays, since the Downloads page reads it ([`saved_of`]) for as long as it
+/// lists the job.
+pub fn arrived_now(arrived: &Mutex<Vec<PathBuf>>) -> Vec<PathBuf> {
+    arrived.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Keeps an ended download (a video too) for "Retry" on the Downloads page.
@@ -1015,4 +1021,22 @@ fn show_password(title: String, host: String, user: String, plain_basic: bool, k
         Ok(())
     });
     prompt::show_secret_with(title, Some(format!("{host}\n{user}\n\n{line}")), t!("Password").to_string(), checks, vec![go, cancel], window, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    // (not `super::*`: the toolkit's own `test` attribute would come with it)
+    use super::{arrived_now, saved_of};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_finished_job_still_knows_its_file() {
+        let file = PathBuf::from("report.pdf");
+        let arrived = Arc::new(Mutex::new(vec![file.clone()]));
+        let saved = saved_of(&arrived);
+        // what `on_done` takes for itself, then what the Downloads page asks afterwards
+        assert_eq!(arrived_now(&arrived), vec![file.clone()]);
+        assert_eq!(saved(), vec![file]);
+    }
 }
