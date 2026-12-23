@@ -347,17 +347,10 @@ impl RecycleView {
         #[cfg(not(windows))]
         {
             let me = cx.entity().downgrade();
-            crate::prompt::show(
-                t!("Empty Trash"),
-                Some(t!("Every item in the Trash will be deleted for good. This cannot be undone.").to_string()),
-                None,
-                vec![
-                    crate::prompt::Button::new(t!("Empty Trash"), crate::prompt::Kind::Danger, move |_, _, cx| {
-                        let _ = me.update(cx, |v, cx| v.run(cx, || emptied(leaf_sys::recycle::empty(false))));
-                        Ok(())
-                    }),
-                    crate::prompt::Button::cancel(),
-                ],
+            confirm_empty(
+                move |cx| {
+                    let _ = me.update(cx, |v, cx| v.run(cx, || emptied(leaf_sys::recycle::empty(false))));
+                },
                 window,
                 cx,
             );
@@ -486,6 +479,10 @@ impl RecycleView {
                             let _ = me.update(cx, |v, cx| v.delete_selected(window, cx));
                         })
                         .enabled(has_sel),
+                        Slot::Properties => Item::action(label, ic, move |window, cx| {
+                            let _ = me.update(cx, |v, cx| v.details(window, cx));
+                        })
+                        .enabled(has_sel),
                         _ => Item::action(label, ic, move |window, cx| {
                             let _ = me.update(cx, |v, cx| v.open_settings(window, cx));
                         }),
@@ -496,6 +493,61 @@ impl RecycleView {
             .collect();
         fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
     }
+}
+
+/// Our question before emptying, for a system that has no dialog of its own; `go` runs on a yes.
+#[cfg(not(windows))]
+fn confirm_empty(go: impl Fn(&mut App) + 'static, window: &mut Window, cx: &mut App) {
+    crate::prompt::show(
+        t!("Empty Trash"),
+        Some(t!("Every item in the Trash will be deleted for good. This cannot be undone.").to_string()),
+        None,
+        vec![
+            crate::prompt::Button::new(t!("Empty Trash"), crate::prompt::Kind::Danger, move |_, _, cx| {
+                go(cx);
+                Ok(())
+            }),
+            crate::prompt::Button::cancel(),
+        ],
+        window,
+        cx,
+    );
+}
+
+/// "Empty Trash" away from the page (the sidebar's menu): asks, then empties off the UI thread; a failure is said in `window`.
+pub(crate) fn empty_from_sidebar(window: &mut Window, cx: &mut App) {
+    let at = window.window_handle();
+    // (Windows asks the user itself)
+    #[cfg(windows)]
+    empty_in_background(true, at, cx);
+    #[cfg(not(windows))]
+    confirm_empty(move |cx| empty_in_background(false, at, cx), window, cx);
+}
+
+fn empty_in_background(confirm: bool, at: AnyWindowHandle, cx: &mut App) {
+    let work = cx.background_spawn(async move {
+        leaf_sys::shell::ensure_com();
+        emptied(leaf_sys::recycle::empty(confirm))
+    });
+    cx.spawn(async move |cx| {
+        let done = work.await;
+        cx.update(|cx| {
+            bin_changed();
+            cx.refresh_windows();
+            if let Err(e) = done {
+                log::warn!("recycle: {e:#}");
+                let _ = at.update(cx, |_, window, cx| crate::prompt::notice(t!("Empty Trash"), format!("{e:#}"), window, cx));
+            }
+        });
+    })
+    .detach();
+}
+
+/// The sidebar's "Trash settings…": the Trash page that draws next opens its dialog.
+static SETTINGS_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn want_settings() {
+    SETTINGS_WANTED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Which columns a page of this width has room for: the width of the location column (`None` = left out) and whether the
@@ -771,6 +823,10 @@ impl Render for RecycleView {
             // once, when the view first shows: the keys of this page are its own
             self.took_focus = true;
             window.focus(&self.focus, cx);
+        }
+        // (after the page took the keyboard: the dialog then has it)
+        if SETTINGS_WANTED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.open_settings(window, cx);
         }
         // deleted or restored somewhere else (Undo, the other pane): read again
         if !self.loading && !self.busy && self.seen != bin_epoch() {

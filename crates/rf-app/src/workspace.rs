@@ -3401,6 +3401,41 @@ impl Workspace {
         self.sidebar_menu_at(path, shift, window.mouse_position(), window, cx);
     }
 
+    /// Right-click on the sidebar's Trash.
+    fn bin_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::fluent_menu::{Item, Menu, MenuIcon};
+        let (open, tab) = (cx.entity().downgrade(), cx.entity().downgrade());
+        let mut items = vec![
+            Item::action(t!("Open").to_string(), MenuIcon::Lucide(L::SquareArrowOutUpRight), move |w, cx| {
+                let _ = open.update(cx, |ws, cx| ws.navigate(Location::RecycleBin, w, cx));
+            }),
+            Item::action(t!("Open in new tab").to_string(), MenuIcon::Lucide(L::SquarePlus), move |w, cx| {
+                let _ = tab.update(cx, |ws, cx| {
+                    let keep = ws.active;
+                    ws.open_tab(Location::RecycleBin, w, cx);
+                    if !cx.global::<crate::settings::Settings>().focus_new_tab {
+                        ws.activate(keep, w, cx);
+                    }
+                });
+            }),
+            Item::Separator,
+            // (grey when it is known to be empty)
+            Item::action(t!("Empty Trash").to_string(), MenuIcon::Lucide(L::Trash), crate::recycle_view::empty_from_sidebar).enabled(self.recycle_count != Some(0)),
+        ];
+        // only Windows' bin has settings of its own
+        if cfg!(windows) {
+            let me = cx.entity().downgrade();
+            items.push(Item::action(t!("Trash settings…").to_string(), MenuIcon::Lucide(L::Settings), move |w, cx| {
+                let _ = me.update(cx, |ws, cx| {
+                    crate::recycle_view::want_settings();
+                    ws.navigate(Location::RecycleBin, w, cx);
+                    cx.refresh_windows();
+                });
+            }));
+        }
+        crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
+    }
+
     /// The sidebar's folder menu at `at`; `classic`: Windows' own menu (extended verbs) instead of ours.
     fn sidebar_menu_at(&mut self, path: PathBuf, classic: bool, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         use crate::fluent_menu::{Item, Menu, MenuIcon, Sub};
@@ -4973,6 +5008,15 @@ impl Workspace {
                         } else {
                             this.sidebar_menu(path.clone(), window, cx);
                         }
+                    }),
+                )
+            })
+            .when(matches!(target3, Location::RecycleBin), |d| {
+                d.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.bin_menu(window, cx);
                     }),
                 )
             })
