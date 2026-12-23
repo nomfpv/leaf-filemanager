@@ -73,10 +73,10 @@ fn tree_size(p: &Path) -> u64 {
     sum
 }
 
-/// The question; `go` starts the transfer when the answer is yes.
-pub fn ask(cx: &mut App, need: u64, free: u64, go: impl FnOnce(&mut App) + 'static) {
+/// The question; `go` gets the answer (`true`: start the transfer).
+pub fn ask(cx: &mut App, need: u64, free: u64, go: impl FnOnce(bool, &mut App) + 'static) {
     let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) else {
-        return go(cx);
+        return go(true, cx);
     };
     let msg = format!(
         "{} {}, {} {}.\n\n{}",
@@ -92,12 +92,11 @@ pub fn ask(cx: &mut App, need: u64, free: u64, go: impl FnOnce(&mut App) + 'stat
     match (rx, go.take()) {
         (Some(rx), Some(go)) => cx
             .spawn(async move |cx| {
-                if rx.await.unwrap_or(false) {
-                    cx.update(go);
-                }
+                let yes = rx.await.unwrap_or(false);
+                cx.update(|cx| go(yes, cx));
             })
             .detach(),
-        (None, Some(go)) => go(cx),
+        (None, Some(go)) => go(true, cx),
         _ => {}
     }
 }

@@ -223,7 +223,7 @@ pub fn retry_transfer(cx: &mut App, kind: Transfer, sources: Vec<PathBuf>, dest:
             };
             let (ok, pairs, left) = done(call(req, &t, true, &mut Vec::new())?)?;
             if record && !pairs.is_empty() {
-                crate::undo::push(crate::undo::UndoOp::Transferred { kind, pairs: pairs.clone() });
+                crate::undo::push(crate::undo::transferred(kind, pairs.clone()));
             }
             *t.results.lock().unwrap() = pairs;
             // (an earlier try that got part of the way: what is no longer at its old place is said, the rest was done)

@@ -1,0 +1,642 @@
+//! What undo and redo do to files. Two rules: only an item that is still the one the job left there is touched, and the record
+//! for the step after says what really happened (what stayed is kept for another try, what changed since is said and let go).
+
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash as _, Hasher as _};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use gpui_kit::*;
+use leaf_sys::fileops::{self, Transfer};
+
+use super::{UndoOp, keep};
+use crate::t;
+
+/// What each item of a record was like when the record was made, keyed by the path the next step acts on.
+pub type Marks = HashMap<PathBuf, u64>;
+
+type Pairs = Vec<(PathBuf, PathBuf)>;
+
+/// For an item that would be removed: size and time, for a folder those of everything in it.
+fn mark_whole(p: &Path) -> Option<u64> {
+    super::more::stamp(&fileops::verbatim(p))
+}
+
+/// For an item that would only be moved: size and time, for a folder which folder it is (what was put into it moves along).
+fn mark_same(p: &Path) -> Option<u64> {
+    let m = fileops::verbatim(p).symlink_metadata().ok()?;
+    if !m.is_dir() {
+        return mark_whole(p);
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (m.dev(), m.ino()).hash(&mut h);
+    }
+    #[cfg(not(unix))]
+    m.created().ok().hash(&mut h);
+    Some(h.finish())
+}
+
+fn marks_of<'a>(paths: impl Iterator<Item = &'a PathBuf>, mark: fn(&Path) -> Option<u64>) -> Marks {
+    paths.filter_map(|p| mark(p).map(|m| (p.clone(), m))).collect()
+}
+
+/// The record of a finished copy or move. Reads the items: not on the UI thread.
+pub fn transferred(kind: Transfer, pairs: Pairs) -> UndoOp {
+    let mark = if kind == Transfer::Copy { mark_whole } else { mark_same };
+    let marks = marks_of(pairs.iter().map(|(_, made)| made), mark);
+    UndoOp::Transferred { kind, pairs, marks }
+}
+
+/// The record of a delete to the bin, (original, in the bin). Reads the items: not on the UI thread.
+pub fn recycled(pairs: Pairs) -> UndoOp {
+    let marks = marks_of(pairs.iter().map(|(_, bin)| bin), mark_same);
+    UndoOp::Recycled { pairs, marks }
+}
+
+fn gone(p: &Path) -> bool {
+    fileops::verbatim(p).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn there(p: &Path) -> bool {
+    fileops::verbatim(p).symlink_metadata().is_ok()
+}
+
+/// An item of a record, now.
+#[derive(Debug, PartialEq)]
+enum Now {
+    Same,
+    Gone,
+    /// Not the item the job left there.
+    Changed,
+    Unreachable(String),
+}
+
+fn now(p: &Path, marks: &Marks, mark: fn(&Path) -> Option<u64>) -> Now {
+    match fileops::verbatim(p).symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Now::Gone,
+        Err(e) => Now::Unreachable(e.to_string()),
+        Ok(_) => match mark(p) {
+            Some(m) if marks.get(p) == Some(&m) => Now::Same,
+            _ => Now::Changed,
+        },
+    }
+}
+
+/// What an undo or redo could not do, item by item: the job's error.
+#[derive(Default)]
+struct Said {
+    changed: Vec<String>,
+    gone: Vec<String>,
+    other: Vec<String>,
+}
+
+impl Said {
+    fn other(&mut self, p: &Path, why: impl std::fmt::Display) {
+        self.other.push(format!("{}: {why}", rf_core::history::display_name(p)));
+    }
+
+    fn text(&self) -> Option<String> {
+        let few = |list: &[String]| {
+            let more = if list.len() > 8 { ", …" } else { "" };
+            format!("{}{more}", list[..list.len().min(8)].join(", "))
+        };
+        let mut parts = Vec::new();
+        if !self.changed.is_empty() {
+            parts.push(format!("{} {}", t!("Changed since, so left where it is:"), few(&self.changed)));
+        }
+        if !self.gone.is_empty() {
+            parts.push(format!("{} {}", t!("No longer there:"), few(&self.gone)));
+        }
+        if !self.other.is_empty() {
+            parts.push(few(&self.other));
+        }
+        (!parts.is_empty()).then(|| parts.join(". "))
+    }
+
+    fn end(&self) -> anyhow::Result<bool> {
+        match self.text() {
+            Some(text) => Err(anyhow::anyhow!(text)),
+            None => Ok(true),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- taking things away (to the bin)
+
+/// The paths a step may remove, those to try again later, and what is said about the others.
+fn pick_unchanged(paths: &[PathBuf], marks: &Marks, mark: fn(&Path) -> Option<u64>, say_gone: bool) -> (Vec<PathBuf>, Vec<PathBuf>, Said) {
+    let (mut go, mut retry, mut said) = (Vec::new(), Vec::new(), Said::default());
+    for p in paths {
+        match now(p, marks, mark) {
+            Now::Same => go.push(p.clone()),
+            Now::Gone if say_gone => said.gone.push(rf_core::history::display_name(p)),
+            Now::Gone => {}
+            Now::Changed => said.changed.push(rf_core::history::display_name(p)),
+            Now::Unreachable(e) => {
+                said.other(p, e);
+                retry.push(p.clone());
+            }
+        }
+    }
+    (go, retry, said)
+}
+
+/// Undo of a copy: the copies that are still as they were made go to the bin.
+pub(super) fn uncopy(pairs: Pairs, marks: Marks, cx: &mut App) {
+    let paths = pairs.iter().map(|(_, made)| made.clone()).collect();
+    let retry = Arc::new(Mutex::new(Vec::new()));
+    let retry_done = retry.clone();
+    let seen = marks.clone();
+    let replay = crate::status_center::DeleteReplay {
+        pick: Box::new(move |paths| {
+            let (go, again, said) = pick_unchanged(paths, &seen, mark_whole, false);
+            *retry.lock().unwrap() = again;
+            (go, said.text())
+        }),
+        done: Box::new(move |went, _| {
+            let retry = retry_done.lock().unwrap().clone();
+            let (mut removed, mut stayed) = (Vec::new(), Vec::new());
+            for (src, made) in pairs {
+                if went.contains(&made) && gone(&made) {
+                    removed.push((src, made));
+                } else if went.contains(&made) || retry.contains(&made) {
+                    stayed.push((src, made));
+                }
+            }
+            if !stayed.is_empty() {
+                keep(true, UndoOp::Transferred { kind: Transfer::Copy, pairs: stayed, marks });
+            }
+            if !removed.is_empty() {
+                keep(false, UndoOp::Transferred { kind: Transfer::Copy, pairs: removed, marks: Marks::new() });
+            }
+        }),
+    };
+    crate::status_center::delete_replay(cx, paths, replay);
+}
+
+/// Undo of what has nothing to compare against (a new item, a restore from the bin): to the bin, and what could not go stays on
+/// the Ctrl+Z stack. `redo`: the record of what went, when it can be done again.
+pub(super) fn remove_again(
+    paths: Vec<PathBuf>,
+    stays: impl FnOnce(Vec<PathBuf>) -> UndoOp + Send + 'static,
+    redo: Option<fn(Vec<PathBuf>) -> UndoOp>,
+    cx: &mut App,
+) {
+    let replay = crate::status_center::DeleteReplay {
+        pick: Box::new(|paths| (paths.iter().filter(|p| !gone(p)).cloned().collect(), None)),
+        done: Box::new(move |went, _| {
+            let (removed, stayed): (Vec<PathBuf>, Vec<PathBuf>) = went.iter().cloned().partition(|p| gone(p));
+            if !stayed.is_empty() {
+                keep(true, stays(stayed));
+            }
+            if let Some(redo) = redo.filter(|_| !removed.is_empty()) {
+                keep(false, redo(removed));
+            }
+        }),
+    };
+    crate::status_center::delete_replay(cx, paths, replay);
+}
+
+/// Redo of a delete: the items the undo put back go again, and the record holds where the bin has them now (new names there).
+pub(super) fn redelete(pairs: Pairs, marks: Marks, cx: &mut App) {
+    let paths = pairs.iter().map(|(orig, _)| orig.clone()).collect();
+    let retry = Arc::new(Mutex::new(Vec::new()));
+    let retry_done = retry.clone();
+    let seen = marks.clone();
+    let replay = crate::status_center::DeleteReplay {
+        pick: Box::new(move |paths| {
+            let (go, again, said) = pick_unchanged(paths, &seen, mark_same, true);
+            *retry.lock().unwrap() = again;
+            (go, said.text())
+        }),
+        done: Box::new(move |went, results| {
+            let retry = retry_done.lock().unwrap().clone();
+            let binned: Pairs = results.iter().filter(|(orig, _)| went.contains(orig)).cloned().collect();
+            if !binned.is_empty() {
+                keep(true, recycled(binned));
+            } else if went.iter().any(|p| gone(p)) {
+                // (no trash on that drive and "permanently" chosen: nothing to bring back)
+                keep(true, UndoOp::Final { what: t!("Delete") });
+            }
+            let stayed: Pairs = pairs.into_iter().filter(|(o, _)| (went.contains(o) && !gone(o)) || retry.contains(o)).collect();
+            if !stayed.is_empty() {
+                keep(false, UndoOp::Recycled { pairs: stayed, marks });
+            }
+        }),
+    };
+    crate::status_center::delete_replay(cx, paths, replay);
+}
+
+/// Undo of a delete: the very items come back from the bin.
+pub(super) fn unrecycle(pairs: Pairs, marks: Marks, cx: &mut App) {
+    let title = format!("{} {}", t!("Restoring from Trash:"), crate::i18n::items(pairs.len()));
+    crate::status_center::start(cx, title, move |_| {
+        let listed = match leaf_sys::recycle::list() {
+            Ok(l) => l,
+            Err(e) => {
+                keep(true, UndoOp::Recycled { pairs, marks });
+                return Err(e);
+            }
+        };
+        let mut said = Said::default();
+        let (mut items, mut found) = (Vec::new(), Vec::new());
+        for (orig, bin) in pairs {
+            let key = bin.to_string_lossy().into_owned();
+            let Some(item) = listed.iter().find(|it| leaf_sys::recycle::same_key(&key, &it.parsing_path)) else {
+                said.other(&orig, t!("items were not found in the Trash"));
+                continue;
+            };
+            // (a trash that gives a name out again must not hand back another item)
+            if marks.get(&bin).is_some_and(|was| mark_same(&bin).is_some_and(|m| m != *was)) {
+                said.changed.push(rf_core::history::display_name(&orig));
+                continue;
+            }
+            items.push(item.clone());
+            found.push((orig, bin));
+        }
+        if items.is_empty() {
+            return said.end();
+        }
+        let (back, r) = leaf_sys::recycle::restore_reporting(&items);
+        // Redo deletes only what came back (never the item that held a restored one's name)
+        let (mut done, mut stayed) = (Vec::new(), Vec::new());
+        for ((orig, bin), item) in found.into_iter().zip(&items) {
+            if back.contains(&Path::new(&item.original_location).join(&item.name)) {
+                done.push((orig, bin));
+            } else {
+                said.other(&orig, t!("still in the Trash"));
+                stayed.push((orig, bin));
+            }
+        }
+        if !done.is_empty() {
+            let marks = marks_of(done.iter().map(|(orig, _)| orig), mark_same);
+            keep(false, UndoOp::Recycled { pairs: done, marks });
+        }
+        if !stayed.is_empty() {
+            keep(true, UndoOp::Recycled { pairs: stayed, marks });
+        }
+        r?;
+        said.end()
+    });
+}
+
+// ---------------------------------------------------------------- moving back and forth
+
+/// One undo or redo of a move while it runs. `from` is where an item is, `to` the exact path it gets back.
+#[derive(Default)]
+struct Step {
+    done: Pairs,
+    /// Of `to`, for the items of `done`.
+    marks: Marks,
+    stayed: Pairs,
+    /// Of `from`, for the items of `stayed`.
+    stay_marks: Marks,
+    /// For the engine: another drive, or a folder only the administrator may change.
+    across: Pairs,
+    /// Items renamed here: their tags follow (the engine's own moves carry theirs).
+    follow: Pairs,
+    said: Said,
+}
+
+impl Step {
+    fn finished(&mut self, from: PathBuf, to: PathBuf) {
+        if let Some(m) = mark_same(&to) {
+            self.marks.insert(to.clone(), m);
+        }
+        self.done.push((from, to));
+    }
+}
+
+/// Renames every item that can be straight to its exact old name, never over anything.
+fn rename_exact(items: Pairs, marks: &Marks) -> Step {
+    let mut s = Step { stay_marks: marks.clone(), ..Default::default() };
+    for (from, to) in items {
+        match now(&from, marks, mark_same) {
+            Now::Same => {}
+            Now::Gone => {
+                s.said.gone.push(rf_core::history::display_name(&from));
+                continue;
+            }
+            Now::Changed => {
+                s.said.changed.push(rf_core::history::display_name(&from));
+                continue;
+            }
+            Now::Unreachable(e) => {
+                s.said.other(&from, e);
+                s.stayed.push((from, to));
+                continue;
+            }
+        }
+        if there(&to) {
+            s.said.other(&to, t!("something else has this name now"));
+            s.stayed.push((from, to));
+            continue;
+        }
+        match fileops::rename_no_replace(&fileops::verbatim(&from), &fileops::verbatim(&to)) {
+            Ok(()) => {
+                s.follow.push((from.clone(), to.clone()));
+                s.finished(from, to);
+            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::CrossesDevices | std::io::ErrorKind::PermissionDenied) => {
+                // the engine moves it under the name it has now: that one must be free over there, or it would be a clash with
+                // a file that has nothing to do with this
+                let odd = from.file_name() != to.file_name();
+                let taken = to.parent().zip(from.file_name()).map(|(dir, name)| dir.join(name)).filter(|p| odd && there(p));
+                match taken {
+                    Some(p) => {
+                        s.said.other(&p, t!("something else has this name now"));
+                        s.stayed.push((from, to));
+                    }
+                    None => s.across.push((from, to)),
+                }
+            }
+            Err(e) => {
+                s.said.other(&from, e);
+                s.stayed.push((from, to));
+            }
+        }
+    }
+    s
+}
+
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let (mut out, mut stack) = (Vec::new(), vec![dir.to_path_buf()]);
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(fileops::verbatim(&d)).into_iter().flatten().flatten() {
+            let p = d.join(e.file_name());
+            if e.file_type().is_ok_and(|t| t.is_dir()) { stack.push(p) } else { out.push(p) }
+        }
+    }
+    out
+}
+
+/// After the engine moved `group`: each item gets its exact old name (only what the engine itself says it made is renamed).
+fn land(group: Pairs, results: &[(PathBuf, PathBuf)], s: &mut Step) {
+    for (from, to) in group {
+        if !gone(&from) {
+            s.said.other(&from, t!("not moved back"));
+            let left: Vec<PathBuf> = results.iter().filter(|(a, _)| a != &from && a.starts_with(&from)).map(|(a, _)| a.clone()).collect();
+            if left.is_empty() {
+                s.stayed.push((from, to));
+                continue;
+            }
+            // part of a folder went: those are done, the files still there are the ones to try again
+            for (a, b) in results.iter().filter(|(a, _)| left.contains(a)) {
+                s.finished(a.clone(), b.clone());
+            }
+            for f in files_under(&from) {
+                let Ok(rel) = f.strip_prefix(&from) else { continue };
+                if let Some(m) = mark_same(&f) {
+                    s.stay_marks.insert(f.clone(), m);
+                }
+                let back = to.join(rel);
+                s.stayed.push((f, back));
+            }
+            continue;
+        }
+        let exact = results.iter().find(|(a, _)| *a == from);
+        let key = rf_core::pathkey::path_key(&from);
+        let Some((_, landed)) = exact.or_else(|| results.iter().find(|(a, _)| rf_core::pathkey::path_key(a) == key)) else {
+            s.said.other(&from, t!("moved, but where to is not known"));
+            continue;
+        };
+        let mut at = landed.clone();
+        if at != to {
+            if !there(&to) && fileops::rename_no_replace(&fileops::verbatim(&at), &fileops::verbatim(&to)).is_ok() {
+                s.follow.push((at, to.clone()));
+                at = to;
+            } else {
+                s.said.other(&at, t!("came back under this name"));
+            }
+        }
+        s.finished(from, at);
+    }
+}
+
+fn swapped(pairs: Pairs) -> Pairs {
+    pairs.into_iter().map(|(a, b)| (b, a)).collect()
+}
+
+/// The records after a step: what went through onto the other stack, what stayed back onto this one.
+fn record(undo: bool, s: &mut Step) {
+    let (mut done, mut stayed) = (std::mem::take(&mut s.done), std::mem::take(&mut s.stayed));
+    if undo {
+        (done, stayed) = (swapped(done), swapped(stayed));
+    }
+    if !stayed.is_empty() {
+        keep(undo, UndoOp::Transferred { kind: Transfer::Move, pairs: stayed, marks: std::mem::take(&mut s.stay_marks) });
+    }
+    if !done.is_empty() {
+        keep(!undo, UndoOp::Transferred { kind: Transfer::Move, pairs: done, marks: std::mem::take(&mut s.marks) });
+    }
+}
+
+/// Undo (`undo`) or redo of a move: `pairs` are (source, result) as the record has them.
+pub(super) fn move_step(undo: bool, pairs: Pairs, marks: Marks, cx: &mut App) {
+    let items = if undo { swapped(pairs) } else { pairs };
+    let title = format!("{} {}", if undo { t!("Undoing move:") } else { t!("Redoing move:") }, crate::i18n::items(items.len()));
+    let state = Arc::new(Mutex::new(Step::default()));
+    let filled = state.clone();
+    crate::status_center::start_with(
+        cx,
+        title,
+        move |_| {
+            // folders the move emptied and removed are made again first
+            let dirs = items.iter().filter_map(|(_, to)| to.parent().map(Into::into)).collect();
+            if let Err(e) = super::recreate_dirs(&dirs) {
+                *filled.lock().unwrap() = Step { stayed: items, stay_marks: marks, ..Default::default() };
+                return Err(e);
+            }
+            let step = rename_exact(items, &marks);
+            let end = step.said.end();
+            *filled.lock().unwrap() = step;
+            end
+        },
+        Some(Box::new(move |_, cx| move_rest(undo, state, cx))),
+    );
+}
+
+/// The items the engine has to move, one job per folder they go to; then the records.
+fn move_rest(undo: bool, state: Arc<Mutex<Step>>, cx: &mut App) {
+    let across = std::mem::take(&mut state.lock().unwrap().across);
+    let mut groups: BTreeMap<PathBuf, Pairs> = Default::default();
+    for (from, to) in across {
+        if let Some(dir) = to.parent() {
+            groups.entry(dir.to_path_buf()).or_default().push((from, to));
+        }
+    }
+    let finish = move |state: &Mutex<Step>, cx: &mut App| {
+        let mut s = state.lock().unwrap();
+        record(undo, &mut s);
+        let follow = std::mem::take(&mut s.follow);
+        crate::tags::follow(cx, &follow);
+    };
+    if groups.is_empty() {
+        return finish(&state, cx);
+    }
+    let running = std::rc::Rc::new(std::cell::Cell::new(groups.len()));
+    for (dir, group) in groups {
+        let sources = group.iter().map(|(from, _)| from.clone()).collect();
+        let slot = Arc::new(Mutex::new(Some(group)));
+        let (in_job, filled, state, running) = (slot.clone(), state.clone(), state.clone(), running.clone());
+        crate::status_center::transfer_replay(
+            cx,
+            Transfer::Move,
+            sources,
+            dir,
+            move |results| {
+                let group = in_job.lock().unwrap().take()?;
+                let mut s = filled.lock().unwrap();
+                s.said = Said::default();
+                land(group, results, &mut s);
+                s.said.text()
+            },
+            move |_, cx| {
+                // (never run: refused for lack of room, or cancelled before it began)
+                if let Some(group) = slot.lock().unwrap().take() {
+                    state.lock().unwrap().stayed.extend(group);
+                }
+                running.set(running.get() - 1);
+                if running.get() == 0 {
+                    finish(&state, cx);
+                }
+            },
+        );
+    }
+}
+
+/// Redo of a copy: copied again, and the record holds what this run made (a clash may be answered differently).
+pub(super) fn recopy(pairs: Pairs, cx: &mut App) {
+    let mut groups: BTreeMap<PathBuf, Pairs> = Default::default();
+    for (src, dst) in pairs {
+        if let Some(dir) = dst.parent() {
+            groups.entry(dir.to_path_buf()).or_default().push((src, dst));
+        }
+    }
+    #[derive(Default)]
+    struct Copied {
+        made: Pairs,
+        marks: Marks,
+        stayed: Pairs,
+    }
+    let state = Arc::new(Mutex::new(Copied::default()));
+    let running = std::rc::Rc::new(std::cell::Cell::new(groups.len()));
+    for (dir, group) in groups {
+        let sources = group.iter().map(|(src, _)| src.clone()).collect();
+        let (filled, state, running) = (state.clone(), state.clone(), running.clone());
+        crate::status_center::transfer_replay(
+            cx,
+            Transfer::Copy,
+            sources,
+            dir,
+            move |results| {
+                let marks = marks_of(results.iter().map(|(_, made)| made), mark_whole);
+                let mut s = filled.lock().unwrap();
+                s.marks.extend(marks);
+                s.made.extend_from_slice(results);
+                None
+            },
+            move |ok, _| {
+                let mut s = state.lock().unwrap();
+                if !ok {
+                    let left: Pairs = group.into_iter().filter(|(src, _)| !s.made.iter().any(|(a, _)| a.starts_with(src))).collect();
+                    s.stayed.extend(left);
+                }
+                running.set(running.get() - 1);
+                if running.get() > 0 {
+                    return;
+                }
+                let Copied { made, marks, stayed } = std::mem::take(&mut *s);
+                if !stayed.is_empty() {
+                    keep(false, UndoOp::Transferred { kind: Transfer::Copy, pairs: stayed, marks: Marks::new() });
+                }
+                if !made.is_empty() {
+                    keep(true, UndoOp::Transferred { kind: Transfer::Copy, pairs: made, marks });
+                }
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // (not `use super::*`: the toolkit's glob brings an attribute named `test` that shadows the real one)
+    use super::{Marks, Now, PathBuf, Step, Transfer, UndoOp, land, mark_whole, now, pick_unchanged, rename_exact, swapped, transferred};
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rf-undo-replay-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("x")).unwrap();
+        std::fs::create_dir_all(dir.join("y")).unwrap();
+        dir
+    }
+
+    fn marks(op: UndoOp) -> Marks {
+        match op {
+            UndoOp::Transferred { marks, .. } => marks,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn undo_of_a_copy_leaves_what_is_not_the_copy_any_more() {
+        let dir = temp("copy");
+        let (file, tree, deleted) = (dir.join("y").join("a"), dir.join("y").join("tree"), dir.join("y").join("deleted"));
+        std::fs::write(&file, b"a").unwrap();
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::write(&deleted, b"d").unwrap();
+        let pairs = [&file, &tree, &deleted].map(|p| (dir.join("x"), p.clone())).to_vec();
+        let seen = marks(transferred(Transfer::Copy, pairs));
+        let all = [file.clone(), tree.clone(), deleted.clone()];
+        assert_eq!(pick_unchanged(&all, &seen, mark_whole, false).0, all);
+        std::fs::write(&file, b"saved again").unwrap();
+        std::fs::write(tree.join("mine"), b"m").unwrap();
+        std::fs::remove_file(&deleted).unwrap();
+        let (go, retry, said) = pick_unchanged(&all, &seen, mark_whole, false);
+        assert!(go.is_empty() && retry.is_empty(), "{go:?}");
+        assert_eq!(said.changed, ["a", "tree"]);
+        assert_eq!(now(&deleted, &seen, mark_whole), Now::Gone);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_move_kept_as_both_comes_back_under_its_own_name_and_goes_again() {
+        let dir = temp("both");
+        let (src, dst) = (dir.join("x").join("a.txt"), dir.join("y").join("a (2).txt"));
+        std::fs::write(&dst, b"mine").unwrap();
+        std::fs::write(dir.join("y").join("a.txt"), b"other").unwrap();
+        let record = marks(transferred(Transfer::Move, vec![(src.clone(), dst.clone())]));
+        let undone = rename_exact(swapped(vec![(src.clone(), dst.clone())]), &record);
+        assert!(undone.stayed.is_empty() && undone.done == [(dst.clone(), src.clone())]);
+        assert_eq!(std::fs::read(&src).unwrap(), b"mine");
+        let redone = rename_exact(vec![(src.clone(), dst.clone())], &undone.marks);
+        assert!(redone.stayed.is_empty() && dst.is_file() && !src.exists());
+        // the name taken meanwhile: nothing is replaced, and the item waits for another try
+        std::fs::write(&src, b"new").unwrap();
+        let blocked = rename_exact(swapped(vec![(src.clone(), dst.clone())]), &redone.marks);
+        assert!(blocked.done.is_empty() && blocked.stayed.len() == 1);
+        assert_eq!(std::fs::read(&src).unwrap(), b"new");
+        // another file under the moved one's name is not touched
+        std::fs::remove_file(&src).unwrap();
+        std::fs::write(&dst, b"somebody else's file").unwrap();
+        let other = rename_exact(swapped(vec![(src.clone(), dst.clone())]), &redone.marks);
+        assert!(other.done.is_empty() && other.stayed.is_empty() && dst.is_file() && !src.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_the_engine_moved_under_another_name_gets_the_exact_one() {
+        let dir = temp("land");
+        let (from, to) = (dir.join("y").join("a (2).txt"), dir.join("x").join("a.txt"));
+        let landed = dir.join("x").join("a (2).txt");
+        std::fs::write(&landed, b"a").unwrap();
+        let mut s = Step::default();
+        land(vec![(from.clone(), to.clone())], &[(from.clone(), landed.clone())], &mut s);
+        assert!(to.is_file() && !landed.exists());
+        assert_eq!(s.done, [(from, to)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

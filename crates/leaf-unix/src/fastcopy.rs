@@ -1048,7 +1048,12 @@ fn keep_both_name(dst: &Path) -> PathBuf {
 fn item(job: &mut Job, kind_of_job: Transfer, src: &Path, dst: &Path) -> io::Result<()> {
     job.check()?;
     // a resumed move: this one was renamed away before the cut, what is there now was never selected
-    if job.resume.as_ref().is_some_and(|r| r.renamed.contains(src)) {
+    if let Some(r) = job.resume.as_ref().filter(|r| r.renamed.contains(src)) {
+        // (part of what the job did: an undo takes it back too)
+        let made = r.kept.get(src).cloned().unwrap_or_else(|| dst.to_path_buf());
+        if std::fs::symlink_metadata(src).is_err() && std::fs::symlink_metadata(&made).is_ok() {
+            job.tracker.results.lock().unwrap().push((src.to_path_buf(), made));
+        }
         return Ok(());
     }
     let sm = std::fs::symlink_metadata(src)?;
@@ -1286,6 +1291,8 @@ fn run(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracke
                 };
                 let copy = kept.unwrap_or_else(|| dest_dir.join(name));
                 if kind == Transfer::Move && std::fs::symlink_metadata(&copy).is_ok() {
+                    // (part of what the job did: an undo takes it back too)
+                    tracker.results.lock().unwrap().push((s.clone(), copy));
                     continue;
                 }
                 missing.push((s.clone(), e));

@@ -1058,12 +1058,12 @@ pub fn transfer(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, 
 /// Like [`transfer`], then `after` on the UI thread with the items that arrived at the top of
 /// `dest` (new copies, merged folders), e.g. to select them.
 pub fn transfer_then(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, after: impl FnOnce(Vec<std::path::PathBuf>, &mut App) + 'static) {
-    transfer_inner(cx, kind, sources, dest, true, Some(Box::new(move |_, arrived, cx| after(arrived, cx))));
+    transfer_inner(cx, kind, sources, dest, Record::New, Some(Box::new(move |_, arrived, cx| after(arrived, cx))));
 }
 
 /// [`transfer_then`] that also hands `after` whether the job ended successfully.
 pub fn transfer_ended(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, after: impl FnOnce(bool, Vec<std::path::PathBuf>, &mut App) + 'static) {
-    transfer_inner(cx, kind, sources, dest, true, Some(Box::new(after)));
+    transfer_inner(cx, kind, sources, dest, Record::New, Some(Box::new(after)));
 }
 
 /// Pastes the clipboard's VIRTUAL files into `dest`: files that exist only in the program that copied them, which hands their bytes
@@ -1111,14 +1111,33 @@ pub fn paste_virtual(cx: &mut App, dest: std::path::PathBuf, after: impl FnOnce(
     );
 }
 
-/// An undo's move back: not recorded; `after` runs when it has ended, however it ended.
-pub fn transfer_replay(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, after: impl FnOnce(&mut App) + 'static) {
-    transfer_inner(cx, kind, sources, dest, false, Some(Box::new(|_, _, cx| after(cx))));
+/// What becomes of a transfer's (source, result) pairs.
+pub enum Record {
+    No,
+    /// A new step on the undo list.
+    New,
+    /// An undo or redo: handed over on the job's thread when the engine is done; what it returns is the job's error.
+    Replay(Landed),
 }
 
-/// `record = false` for undo/redo replays (they must not land on the undo stack again).
+pub type Landed = Box<dyn FnOnce(&[(std::path::PathBuf, std::path::PathBuf)]) -> Option<String> + Send>;
+
+/// An undo's or redo's copy or move. `after` runs on the UI thread however it ended, also when it was never started
+/// (`landed` has not run then).
+pub fn transfer_replay(
+    cx: &mut App,
+    kind: Transfer,
+    sources: Vec<std::path::PathBuf>,
+    dest: std::path::PathBuf,
+    landed: impl FnOnce(&[(std::path::PathBuf, std::path::PathBuf)]) -> Option<String> + Send + 'static,
+    after: impl FnOnce(bool, &mut App) + 'static,
+) {
+    transfer_inner(cx, kind, sources, dest, Record::Replay(Box::new(landed)), Some(Box::new(|ok, _, cx| after(ok, cx))));
+}
+
+/// `record = false` for what must not land on the undo stack.
 pub fn transfer_ex(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, record: bool) {
-    transfer_inner(cx, kind, sources, dest, record, None);
+    transfer_inner(cx, kind, sources, dest, if record { Record::New } else { Record::No }, None);
 }
 
 #[allow(clippy::type_complexity)]
@@ -1127,7 +1146,7 @@ fn transfer_inner(
     kind: Transfer,
     sources: Vec<std::path::PathBuf>,
     dest: std::path::PathBuf,
-    record: bool,
+    record: Record,
     after: Option<Box<dyn FnOnce(bool, Vec<std::path::PathBuf>, &mut App)>>,
 ) {
     // to another drive: the selection's size against the target's free space first (asks before starting when it will not fit)
@@ -1139,10 +1158,17 @@ fn transfer_inner(
         cx.spawn(async move |cx| {
             let short_by = measured.await;
             cx.update(|cx| {
-                let go = move |cx: &mut App| transfer_run(cx, kind, sources, dest, record, after);
+                let go = move |yes: bool, cx: &mut App| {
+                    if yes {
+                        transfer_run(cx, kind, sources, dest, record, after);
+                    } else if let (Record::Replay(_), Some(after)) = (record, after) {
+                        // (an undo that was not started is not used up: it has to hear of it)
+                        after(false, Vec::new(), cx);
+                    }
+                };
                 match short_by {
                     Some((need, free)) => crate::space_check::ask(cx, need, free, go),
-                    None => go(cx),
+                    None => go(true, cx),
                 }
             });
         })
@@ -1158,7 +1184,7 @@ fn transfer_run(
     kind: Transfer,
     sources: Vec<std::path::PathBuf>,
     dest: std::path::PathBuf,
-    record: bool,
+    record: Record,
     after: Option<Box<dyn FnOnce(bool, Vec<std::path::PathBuf>, &mut App)>>,
 ) {
     // into a folder inside an archive: add to the archive (copy semantics; RAR/ISO refuse)
@@ -1189,9 +1215,10 @@ fn transfer_run(
     let own_id = std::rc::Rc::new(std::cell::Cell::new(0u64));
     let own_id_done = own_id.clone();
     let (retry_sources, retry_dest) = (sources.clone(), dest.clone());
+    let recorded = matches!(record, Record::New);
     let on_done: Option<OnDone> = Some(Box::new(move |ok, cx: &mut App| {
         if denied_seen.load(Ordering::Relaxed) {
-            offer_admin(cx, own_id_done.get(), move |cx| crate::admin::retry_transfer(cx, kind, retry_sources.clone(), retry_dest.clone(), record));
+            offer_admin(cx, own_id_done.get(), move |cx| crate::admin::retry_transfer(cx, kind, retry_sources.clone(), retry_dest.clone(), recorded));
         }
         crate::tags::follow(cx, &std::mem::take(&mut *tag_moves.lock().unwrap()));
         if let Some(f) = after {
@@ -1253,14 +1280,22 @@ fn transfer_run(
             // only what really left its old place (a cancelled or half-failed move leaves the rest where it was)
             *tag_moves_out.lock().unwrap() = crate::tags::settled(pairs.clone());
         }
-        if record && !pairs.is_empty() {
-            *marker.lock().unwrap() = pairs.first().map(|(_, made)| made.clone());
-            crate::undo::push(crate::undo::UndoOp::Transferred { kind, pairs });
+        match record {
+            Record::New if !pairs.is_empty() => {
+                *marker.lock().unwrap() = pairs.first().map(|(_, made)| made.clone());
+                crate::undo::push(crate::undo::transferred(kind, pairs));
+            }
+            Record::Replay(landed) => {
+                if let Some(said) = landed(&pairs) {
+                    return r.and(Err(anyhow::anyhow!(said)));
+                }
+            }
+            _ => {}
         }
         r
     }, on_done);
     own_id.set(id);
-    set_extras(cx, id, Some(words), Some(open_dest), record.then_some(mark));
+    set_extras(cx, id, Some(words), Some(open_dest), recorded.then_some(mark));
     set_lock_paths(cx, id, lock_paths);
     if pausable {
         set_pausable(cx, id);
@@ -1485,10 +1520,24 @@ pub fn resume_job(cx: &mut App, job: leaf_sys::fastcopy::Interrupted) {
     };
     let title = format!("{verb}: {} → {}", crate::i18n::items(job.sources.len()), short(&job.dest));
     let limit = u64::from(cx.global::<crate::settings::Settings>().copy_speed_limit) << 20;
+    let kind = job.kind;
+    let moved = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let moved_out = moved.clone();
     let id = start_with_id(cx, title, move |t| {
         t.limit.store(limit, Ordering::Relaxed);
-        leaf_sys::fastcopy::resume(&job.journal, t)
-    }, None);
+        let r = leaf_sys::fastcopy::resume(&job.journal, t.clone());
+        // Ctrl+Z takes back what this job did, not something older
+        let pairs = t.results.lock().unwrap().clone();
+        if kind == Transfer::Move {
+            *moved_out.lock().unwrap() = crate::tags::settled(pairs.clone());
+        }
+        if !pairs.is_empty() {
+            crate::undo::push_resumed(crate::undo::transferred(kind, pairs));
+        } else if matches!(r, Ok(true)) {
+            crate::undo::more::push_final(if kind == Transfer::Copy { t!("Copy") } else { t!("Move") });
+        }
+        r
+    }, Some(Box::new(move |_, cx| crate::tags::follow(cx, &std::mem::take(&mut *moved.lock().unwrap())))));
     set_pausable(cx, id);
 }
 
@@ -1991,7 +2040,7 @@ pub fn revert_file(cx: &mut App, root: std::path::PathBuf, rel: String) {
         let put_away = |p: &std::path::Path| -> Result<(), String> {
             let pairs = trash_for_revert(p, &t)?;
             *marker.lock().unwrap() = pairs.first().map(|(_, bin)| bin.clone());
-            crate::undo::push(crate::undo::UndoOp::Recycled { pairs });
+            crate::undo::push(crate::undo::recycled(pairs));
             Ok(())
         };
         leaf_dev::gitread::revert_file(&root, &rel, &put_away).map_err(|e| anyhow::anyhow!("{}: {e}", t!("The file could not be reverted")))?;
@@ -2033,6 +2082,21 @@ pub fn revert_with_trash(
 }
 
 pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, record: bool) {
+    delete_inner(cx, paths, permanent, record, None);
+}
+
+/// An undo's or redo's delete to the bin: only what `pick` answers goes, its text is the job's error, and `done` hears what was
+/// asked to go and what the engine reported. Both run on the job's thread.
+pub struct DeleteReplay {
+    pub pick: Box<dyn FnOnce(&[std::path::PathBuf]) -> (Vec<std::path::PathBuf>, Option<String>) + Send>,
+    pub done: Box<dyn FnOnce(&[std::path::PathBuf], &[(std::path::PathBuf, std::path::PathBuf)]) + Send>,
+}
+
+pub fn delete_replay(cx: &mut App, paths: Vec<std::path::PathBuf>, replay: DeleteReplay) {
+    delete_inner(cx, paths, false, false, Some(replay));
+}
+
+fn delete_inner(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, record: bool, replay: Option<DeleteReplay>) {
     let title = if permanent {
         format!("{} {}", t!("Permanently deleting:"), crate::i18n::items(paths.len()))
     } else {
@@ -2049,7 +2113,9 @@ pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, 
     let denied_seen = denied.clone();
     let own_id = std::rc::Rc::new(std::cell::Cell::new(0u64));
     let own_id_done = own_id.clone();
-    let retry_paths = paths.clone();
+    // (what "as administrator" would delete: for an undo only what was picked, never the rest)
+    let retry_paths = Arc::new(std::sync::Mutex::new(paths.clone()));
+    let picked = retry_paths.clone();
     let asked = paths.clone();
     let done_paths = crate::ext::active().then(|| paths.clone());
     // (as administrator nothing goes to the Recycle Bin: a bin delete is offered again as a permanent one, asked first)
@@ -2075,14 +2141,25 @@ pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, 
             crate::ext::emit(cx, || crate::ext::Event::ItemsDeleted { names, sizes, permanent, total });
         }
         if offer_retry && denied_seen.load(Ordering::Relaxed) {
-            offer_admin(cx, own_id_done.get(), move |cx| crate::admin::retry_delete(cx, retry_paths.clone(), permanent, record));
+            let again = retry_paths.lock().unwrap().clone();
+            offer_admin(cx, own_id_done.get(), move |cx| crate::admin::retry_delete(cx, again.clone(), permanent, record));
         }
     }));
     crate::ext::kind_hint(crate::ext::OpKind::Delete);
     crate::ext::rows_leaving(crate::ext::LeaveCause::Delete { permanent }, paths.first().and_then(|p| p.parent()).map(|p| p.to_path_buf()), &paths, cx);
     let id = start_with_id(cx, title, move |t| {
+        let (paths, said, done) = match replay {
+            Some(replay) => {
+                let (go, said) = (replay.pick)(&paths);
+                *picked.lock().unwrap() = go.clone();
+                (go, said, Some(replay.done))
+            }
+            None => (paths, None, None),
+        };
         // permanent: our parallel delete (the shell takes what it can't); recycle bin: the shell
-        let r = if permanent && fast {
+        let r = if paths.is_empty() {
+            Ok(true)
+        } else if permanent && fast {
             leaf_sys::fastdelete::delete_permanent(&paths, t.clone(), leaf_sys::fastdelete::threads_for(&paths))
         } else {
             fileops::delete_tracked(&paths, permanent, t.clone())
@@ -2102,14 +2179,20 @@ pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, 
             crate::usage::bump(crate::usage::Counter::FilesDeleted, paths.len() as u64);
         }
         let pairs = t.results.lock().unwrap().clone();
+        if let Some(done) = done {
+            done(&paths, &pairs);
+        }
         if record && !permanent && !pairs.is_empty() {
             *marker.lock().unwrap() = pairs.first().map(|(_, bin)| bin.clone());
-            crate::undo::push(crate::undo::UndoOp::Recycled { pairs });
+            crate::undo::push(crate::undo::recycled(pairs));
         } else if record && pairs.is_empty() && crate::undo::more::gone_for_good(permanent && !matches!(r, Ok(true)), &paths) {
             // (permanent, or a drive without a trash: Ctrl+Z must say so, not undo something older)
             crate::undo::more::push_final(t!("Delete"));
         }
-        r
+        match said {
+            Some(said) => r.and(Err(anyhow::anyhow!(said))),
+            None => r,
+        }
     }, on_done);
     own_id.set(id);
     set_lock_paths(cx, id, lock_paths);

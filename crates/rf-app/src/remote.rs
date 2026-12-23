@@ -1862,12 +1862,34 @@ pub fn undo_trashed(home: VPath, items: Vec<leaf_remote::trash::Trashed>, cx: &m
     let title = format!("{} {}", t!("Restoring from the server's trash:"), crate::i18n::items(items.len()));
     let done = touch_when_done(&home);
     let work = move |_| {
-        let fs = leaf_vfs::fs_for(home.scheme()).map_err(anyhow_of)?;
-        let mut failed = Vec::new();
-        for t in items.iter().rev() {
-            if let Err(e) = leaf_remote::trash::restore(&*fs, &home, t) {
-                failed.push(format!("{}: {}", t.original.name(), crate::i18n::td(&e.to_string())));
+        use crate::undo::UndoOp::RemoteTrashed;
+        let fs = match leaf_vfs::fs_for(home.scheme()) {
+            Ok(fs) => fs,
+            Err(e) => {
+                crate::undo::keep_step(true, RemoteTrashed { home, items });
+                return Err(anyhow_of(e));
             }
+        };
+        let (mut failed, mut back, mut stayed) = (Vec::new(), Vec::new(), Vec::new());
+        for t in items.iter().rev() {
+            match leaf_remote::trash::restore(&*fs, &home, t) {
+                Ok(()) => back.push(t.clone()),
+                Err(e) => {
+                    failed.push(format!("{}: {}", t.original.name(), crate::i18n::td(&e.to_string())));
+                    if e != FsError::NotFound {
+                        stayed.push(t.clone());
+                    }
+                }
+            }
+        }
+        back.reverse();
+        stayed.reverse();
+        // Redo takes back only what came out; what did not is still undoable
+        if !back.is_empty() {
+            crate::undo::keep_step(false, RemoteTrashed { home: home.clone(), items: back });
+        }
+        if !stayed.is_empty() {
+            crate::undo::keep_step(true, RemoteTrashed { home, items: stayed });
         }
         anyhow::ensure!(failed.is_empty(), "{}", failed.join("; "));
         Ok(true)
@@ -1880,17 +1902,39 @@ pub fn redo_trashed(home: VPath, items: Vec<leaf_remote::trash::Trashed>, cx: &m
     let title = format!("{} {}", t!("Moving to the server's trash:"), crate::i18n::items(items.len()));
     let done = touch_when_done(&home);
     let work = move |_| {
-        let fs = leaf_vfs::fs_for(home.scheme()).map_err(anyhow_of)?;
+        use crate::undo::UndoOp::RemoteTrashed;
+        let fs = match leaf_vfs::fs_for(home.scheme()) {
+            Ok(fs) => fs,
+            Err(e) => {
+                crate::undo::keep_step(false, RemoteTrashed { home, items });
+                return Err(anyhow_of(e));
+            }
+        };
         let root = leaf_remote::trash::root(&home);
+        let mut moved = Vec::new();
+        let mut r = Ok(true);
         for t in &items {
             // the delete's folder in the trash: the first name below `.leaf-trash`
             let stamp = t.in_trash.path().strip_prefix(root.path()).and_then(|r| r.trim_start_matches('/').split('/').next()).unwrap_or_default().to_string();
-            leaf_remote::trash::move_to_trash(&*fs, &home, &t.original, &stamp).map_err(|e| match e {
-                leaf_remote::trash::TrashError::CannotMove(why) => anyhow::anyhow!("{}: {}", t.original.name(), crate::i18n::td(&why)),
-                leaf_remote::trash::TrashError::Fs(e) => anyhow::anyhow!("{}: {}", t.original.name(), crate::i18n::td(&e.to_string())),
-            })?;
+            match leaf_remote::trash::move_to_trash(&*fs, &home, &t.original, &stamp) {
+                Ok(in_trash) => moved.push(leaf_remote::trash::Trashed { original: t.original.clone(), in_trash }),
+                Err(e) => {
+                    r = Err(match e {
+                        leaf_remote::trash::TrashError::CannotMove(why) => anyhow::anyhow!("{}: {}", t.original.name(), crate::i18n::td(&why)),
+                        leaf_remote::trash::TrashError::Fs(e) => anyhow::anyhow!("{}: {}", t.original.name(), crate::i18n::td(&e.to_string())),
+                    });
+                    break;
+                }
+            }
         }
-        Ok(true)
+        let stayed: Vec<_> = items.into_iter().skip(moved.len()).collect();
+        if !stayed.is_empty() {
+            crate::undo::keep_step(false, RemoteTrashed { home: home.clone(), items: stayed });
+        }
+        if !moved.is_empty() {
+            crate::undo::keep_step(true, RemoteTrashed { home, items: moved });
+        }
+        r
     };
     crate::status_center::start_with(cx, title, work, done);
 }

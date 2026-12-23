@@ -1276,6 +1276,10 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
         let done = finished.contains(&i);
         // a finished rename is over: whatever is at the source now was never selected
         if done && j.op == Op::Rename {
+            // (part of what the job did: an undo takes it back too)
+            if lstat(&j.src).is_none() && there.is_some() {
+                tracker.results.lock().unwrap().push((j.src, j.dst));
+            }
             continue;
         }
         let tmp = part_name(&j.dst, &tag);
@@ -1289,6 +1293,7 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
                 None => j.op == Op::Rename,
             };
             if kind == Transfer::Move && there.as_ref().is_some_and(|d| done || matches(d)) {
+                tracker.results.lock().unwrap().push((j.src, j.dst));
                 continue;
             }
             // (its temporary file stays: the next resume may carry it on)
@@ -1333,6 +1338,7 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
         index.push(i);
         p.jobs.push(j);
     }
+    let new_dirs = p.new_dirs.clone();
     tracker.set_verify(l.info.verify);
     let threads = if l.rename { 4 } else { threads_for(&l.info.sources, &l.info.dest) };
     let out = run_jobs(p, &tracker, threads, Some((&jr, index)), already);
@@ -1340,6 +1346,9 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
         Some(m) if !tracker.cancel.load(Ordering::Relaxed) => Err(anyhow::anyhow!("{}: {}. Connect the drive and resume again", SOURCE_MISSING, m.display())),
         _ => Ok(ok),
     });
+    if matches!(r, Ok(true)) {
+        whole_folders(&mut tracker.results.lock().unwrap(), &new_dirs, kind);
+    }
     // the journal goes only when the job finished or the user cancelled it; anything else can be resumed again
     if tracker.cancel.load(Ordering::Relaxed) {
         drop(jr);
@@ -1362,6 +1371,42 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     }
     crate::shell::notify_updated(&l.info.dest);
     r
+}
+
+/// A resumed job reports file by file. A folder the job made that holds nothing but what it reports becomes one pair again, as
+/// in a run that was never cut: an undo then takes the folder itself, not only the files out of it.
+fn whole_folders(pairs: &mut Vec<(PathBuf, PathBuf)>, new_dirs: &[(PathBuf, PathBuf)], kind: Transfer) {
+    let made: HashSet<&PathBuf> = new_dirs.iter().map(|(_, d)| d).collect();
+    for (src, dst) in new_dirs {
+        if dst.parent().is_some_and(|p| made.iter().any(|d| d.as_path() == p)) {
+            continue;
+        }
+        // (a move whose source folder is still there has something left in it)
+        if kind == Transfer::Move && std::fs::symlink_metadata(verbatim(src)).is_ok() {
+            continue;
+        }
+        let files: HashSet<&PathBuf> = pairs.iter().map(|(_, d)| d).collect();
+        let mut stack = vec![dst.clone()];
+        let mut only_ours = true;
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(verbatim(&dir)) else {
+                only_ours = false;
+                break;
+            };
+            for e in rd.flatten() {
+                let p = dir.join(e.file_name());
+                if e.file_type().is_ok_and(|t| t.is_dir()) && made.contains(&p) {
+                    stack.push(p);
+                } else {
+                    only_ours &= files.contains(&p);
+                }
+            }
+        }
+        if only_ours {
+            pairs.retain(|(_, d)| !d.starts_with(dst));
+            pairs.push((src.clone(), dst.clone()));
+        }
+    }
 }
 
 /// Error text for copies that didn't verify (translated by the app).
@@ -1546,6 +1591,25 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_folder_the_job_made_is_one_pair_again_unless_it_holds_more() {
+        let dir = std::env::temp_dir().join(format!("rf-whole-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        std::fs::create_dir_all(dst.join("sub")).unwrap();
+        std::fs::write(dst.join("sub").join("a"), b"a").unwrap();
+        let new_dirs = [(src.clone(), dst.clone()), (src.join("sub"), dst.join("sub"))];
+        let one = (src.join("sub").join("a"), dst.join("sub").join("a"));
+        let mut pairs = vec![one.clone()];
+        whole_folders(&mut pairs, &new_dirs, Transfer::Copy);
+        assert_eq!(pairs, [(src.clone(), dst.clone())]);
+        std::fs::write(dst.join("not the job's"), b"x").unwrap();
+        let mut pairs = vec![one.clone()];
+        whole_folders(&mut pairs, &new_dirs, Transfer::Copy);
+        assert_eq!(pairs, [one]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn wsl_paths_and_their_download_mark_files() {
