@@ -800,7 +800,6 @@ mod tests {
 /// sidebar's count re-asks at once when it sees a new value, the 15-second timer stays for changes from outside.
 static BIN_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The end of an "Empty Trash": nothing brings it back, so Ctrl+Z must not reach past it to something older.
 /// The path a bin item was deleted from.
 fn original_path(it: &RecycleItem) -> std::path::PathBuf {
     let dir = std::path::Path::new(&it.original_location);
@@ -876,6 +875,7 @@ mod forget_tests {
     }
 }
 
+/// The end of an "Empty Trash": nothing brings it back, so Ctrl+Z must not reach past it to something older.
 fn emptied<T, E>(r: Result<T, E>) -> Result<T, E> {
     if r.is_ok() {
         crate::undo::more::push_final(t!("Empty Trash"));
