@@ -151,6 +151,15 @@ impl Attrs {
             f.commit();
         }
     }
+    /// What the disk says goes into every box the user has not touched; a tick not yet applied stays (the count of a big
+    /// selection ends long after the window opened).
+    fn fill(&mut self, found: [Option<bool>; 6]) {
+        for (flag, v) in self.all().into_iter().zip(found) {
+            if !flag.changed() {
+                *flag = Flag::load(v);
+            }
+        }
+    }
 }
 
 /// Folds one item's attribute bits into the selection's tri-states.
@@ -528,7 +537,7 @@ impl PropsView {
                         .update(cx, |v, cx| {
                             v.totals = Some(t);
                             if first || done {
-                                v.attrs = attrs_from(acc);
+                                v.attrs.fill(acc);
                             }
                             cx.notify();
                         })
@@ -2350,13 +2359,29 @@ impl Render for PropsView {
 
 #[cfg(test)]
 mod tests {
-    use super::{ARCHIVE, AtomicBool, NOT_INDEXED, Path, READONLY, attrs_from, is_pe, is_root, merge_attrs, signable, title_bar_content_width, walk};
+    use super::{ARCHIVE, Attrs, AtomicBool, NOT_INDEXED, Path, READONLY, attrs_from, is_pe, is_root, merge_attrs, signable, title_bar_content_width, walk};
 
     #[test]
     fn title_bar_content_leaves_room_for_window_controls() {
         assert_eq!(title_bar_content_width(500.0), 370.0);
         assert_eq!(title_bar_content_width(420.0), 290.0);
         assert_eq!(title_bar_content_width(150.0), 80.0);
+    }
+
+    #[test]
+    fn the_end_of_the_count_keeps_a_tick() {
+        // ticked while counting: read-only on, so far off
+        let mut a = attrs_from([Some(false); 6]);
+        a.readonly.toggle();
+        a.fill([None, Some(true), Some(false), Some(false), Some(false), Some(false)]);
+        assert!(a.readonly.changed() && a.readonly.now == Some(true));
+        assert!(!a.hidden.changed() && a.hidden.now == Some(true));
+        // and one ticked before the first item was read
+        let mut a = Attrs::default();
+        a.hidden.toggle();
+        a.fill([Some(true); 6]);
+        a.fill([None; 6]);
+        assert_eq!((a.hidden.now, a.hidden.changed(), a.readonly.now), (Some(true), true, None));
     }
 
     #[test]
