@@ -3489,6 +3489,17 @@ impl Workspace {
                 }
             })
             .collect();
+        // letting go of a drive (Linux: on Windows Explorer's own verb comes with the entries loaded below)
+        let mut items = items;
+        if let Some(how) = leaf_sys::drives::release_of(&path) {
+            let label = match how {
+                leaf_sys::drives::Release::Eject => t!("Eject"),
+                leaf_sys::drives::Release::Unmount => t!("Unmount"),
+            };
+            let root = path.clone();
+            items.push(Item::Separator);
+            items.push(Item::action(label, MenuIcon::Lucide(L::Eject), move |w, cx| crate::places::release_drive(root.clone(), how, w, cx)));
+        }
         // the row of quick buttons the file list's menu has (issue 53: "Can't do basic functions like copy, cut, delete, rename for
         // the folders at the left pane"). A drive's root can be pasted into, not cut, renamed or deleted.
         let quick = {
@@ -4994,6 +5005,33 @@ impl Workspace {
             })
     }
 
+    fn volume_row(&self, i: usize, v: leaf_sys::drives::Unmounted, p: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let rail = self.sidebar_rail;
+        let name = crate::places::volume_name(&v);
+        let icon = crate::places::volume_icon(&v);
+        h_flex()
+            .id(("sb-volume", i))
+            .flex_shrink_0()
+            .min_h(px(if rail { 36. } else { p.sidebar_row }))
+            .px_2()
+            .gap(px(10.))
+            .items_center()
+            .when(rail, |d| d.justify_center())
+            .rounded(px(p.control_radius))
+            .text_size(px(p.fs))
+            .text_color(p.text_tertiary)
+            .hover(|s| s.bg(p.hover).text_color(p.text_secondary))
+            .child(Icon::new(icon).size(px(if rail { 18. } else { 16. })).flex_shrink_0().text_color(p.text_tertiary))
+            .when(!rail, |d| d.child(div().flex_1().whitespace_nowrap().overflow_hidden().text_ellipsis().child(name)))
+            .on_click(cx.listener(move |_, _, window, cx| {
+                let me = cx.entity().downgrade();
+                let open = move |root: PathBuf, window: &mut Window, cx: &mut App| {
+                    let _ = me.update(cx, |ws, cx| ws.navigate(Location::Path(root), window, cx));
+                };
+                crate::places::mount_volume(v.clone(), open, window, cx);
+            }))
+    }
+
     fn render_sidebar(&mut self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let cur = self.active_tab().read(cx).location().clone();
         let places = self.places.read(cx);
@@ -5195,6 +5233,11 @@ impl Workspace {
                 p,
                 cx,
             ));
+        }
+        // volumes that are there but not mounted: greyed, and a click mounts and opens them
+        let volumes = if shown("drives") && !drives_folded { self.places.read(cx).volumes.clone() } else { Vec::new() };
+        for (i, v) in volumes.into_iter().enumerate() {
+            col = col.child(self.volume_row(i, v, p, cx));
         }
         // phones and cameras under This PC (issue 49: "The phone also doesn't show up as a location in sidebar"); they are no roots of
         // the folder tree, so they are listed with the tree on too

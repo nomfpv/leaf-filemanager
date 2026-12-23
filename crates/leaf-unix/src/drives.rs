@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-pub use leaf_common::drives::{Drive, DriveKind};
+pub use leaf_common::drives::{Drive, DriveKind, Release, ReleaseError, Unmounted};
 
 /// File systems that are not storage (kernel views, containers' overlays, ...): never listed.
 const PSEUDO: &[&str] = &[
@@ -365,6 +365,193 @@ fn watch_mounts() {
     }
 }
 
+// ---------------------------------------------------------------- letting go of a drive, and volumes that are not mounted
+
+/// Mount points of the running system: neither they nor anything else on their devices is offered.
+const SYSTEM_MOUNTS: &[&str] = &["/", "/boot", "/boot/efi", "/efi", "/home", "/usr", "/var", "/opt", "/srv", "/root", "/tmp", "/nix", "/nix/store"];
+
+/// The device behind a mount a person may let go of: a block device that the running system does not stand on.
+fn releasable(mountinfo: &str, root: &Path) -> Option<String> {
+    let mounts: Vec<_> = mountinfo.lines().filter_map(parse_mount_line).collect();
+    let system = |m: &str| SYSTEM_MOUNTS.contains(&m) || m.starts_with("/var/") || m.starts_with("/usr/");
+    let (mount, _, source) = mounts.iter().rev().find(|(m, _, _)| Path::new(m) == root)?;
+    if !source.starts_with("/dev/") || system(mount) || mounts.iter().any(|(m, _, s)| s == source && system(m)) {
+        return None;
+    }
+    Some(source.clone())
+}
+
+/// What the menu of the drive at `root` offers; `None` for the system's own mounts and what is no local device. Cheap.
+pub fn release_of(root: &Path) -> Option<Release> {
+    let dev = releasable(&std::fs::read_to_string("/proc/self/mountinfo").ok()?, root)?;
+    Some(if crate::removal::removable_disk(&dev).is_some() { Release::Eject } else { Release::Unmount })
+}
+
+fn busy_or_failed(text: String) -> ReleaseError {
+    // (the D-Bus name of the error, and umount's words)
+    if text.contains("DeviceBusy") || text.contains("target is busy") { ReleaseError::Busy } else { ReleaseError::Failed(text) }
+}
+
+/// Unmounts the drive at `root` through udisks, and powers off a USB disk or ejects a disc. Never forced. Blocking.
+pub fn release(root: &Path) -> Result<(), ReleaseError> {
+    let info = std::fs::read_to_string("/proc/self/mountinfo").map_err(|e| ReleaseError::Failed(e.to_string()))?;
+    let dev = releasable(&info, root).ok_or_else(|| ReleaseError::Failed(format!("{} cannot be unmounted here", root.display())))?;
+    let eject = crate::removal::removable_disk(&dev).is_some();
+    crate::removal::unmount(root, eject).map_err(busy_or_failed)?;
+    let name = dev.trim_start_matches("/dev/");
+    if eject && name.starts_with("sr") {
+        eject_disc(name).map_err(|e| ReleaseError::Failed(e.to_string()))?;
+    }
+    Ok(())
+}
+
+const UDISKS: &str = "org.freedesktop.UDisks2";
+
+fn eject_disc(name: &str) -> zbus::Result<()> {
+    use zbus::blocking::Proxy;
+    use zbus::zvariant::{OwnedObjectPath, Value};
+    let Some(bus) = crate::bus::system() else { return Ok(()) };
+    let block = Proxy::new(bus, UDISKS, format!("/org/freedesktop/UDisks2/block_devices/{name}"), "org.freedesktop.UDisks2.Block")?;
+    let drive: OwnedObjectPath = block.get_property("Drive")?;
+    let drive = Proxy::new(bus, UDISKS, drive, "org.freedesktop.UDisks2.Drive")?;
+    drive.call::<_, _, ()>("Eject", &(HashMap::<&str, Value<'_>>::new(),))
+}
+
+/// What udisks2 says about one block device.
+#[derive(Debug, Clone, Default)]
+struct Volume {
+    device: String,
+    /// "filesystem", "crypto", "raid", "other" (swap)
+    usage: String,
+    label: String,
+    uuid: String,
+    partition_type: String,
+    size: u64,
+    /// udisks' own `HintIgnore`: not to be shown to people.
+    ignore: bool,
+    /// Has the file system interface, so it can be mounted.
+    filesystem: bool,
+    mounted: bool,
+    removable: bool,
+}
+
+/// Partitions of a system and not of a person: EFI, BIOS boot, swap, Windows' reserved and recovery ones.
+const SYSTEM_PARTITIONS: &[&str] = &[
+    "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "21686148-6449-6e6f-744e-656564454649", "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f",
+    "e3c9e316-0b5c-4db8-817d-f92df00215ae", "de94bba4-06d1-4d40-a16a-bfd50179d6ac", "0xef", "0x82", "0x27",
+];
+
+/// The volumes to list as not mounted.
+fn mountable(all: &[Volume]) -> Vec<Unmounted> {
+    let mut out: Vec<Unmounted> = all
+        .iter()
+        .filter(|v| v.filesystem && !v.mounted && !v.ignore && v.usage == "filesystem" && v.size > 0)
+        .filter(|v| !v.device.starts_with("/dev/loop") && !v.device.starts_with("/dev/zram"))
+        .filter(|v| !SYSTEM_PARTITIONS.iter().any(|t| t.eq_ignore_ascii_case(&v.partition_type)))
+        // (the other members of a file system over several disks, btrfs: the mounted one stands for them)
+        .filter(|v| v.uuid.is_empty() || !all.iter().any(|o| o.mounted && o.uuid == v.uuid))
+        .map(|v| Unmounted { device: v.device.clone(), label: v.label.clone(), size: v.size, removable: v.removable })
+        .collect();
+    out.sort_by(|a, b| a.device.cmp(&b.device));
+    out
+}
+
+fn udisks_volumes(bus: &zbus::blocking::Connection) -> zbus::Result<Vec<Volume>> {
+    use zbus::zvariant::{Array, ObjectPath, OwnedObjectPath, OwnedValue};
+    type Props = HashMap<String, OwnedValue>;
+    let manager = zbus::blocking::Proxy::new(bus, UDISKS, "/org/freedesktop/UDisks2", "org.freedesktop.DBus.ObjectManager")?;
+    let objects: HashMap<OwnedObjectPath, HashMap<String, Props>> = manager.call("GetManagedObjects", &())?;
+    let text = |p: &Props, k: &str| p.get(k).and_then(|v| v.downcast_ref::<&str>().ok()).unwrap_or("").to_string();
+    let flag = |p: &Props, k: &str| p.get(k).and_then(|v| v.downcast_ref::<bool>().ok()).unwrap_or(false);
+    let mut out = Vec::new();
+    for interfaces in objects.values() {
+        let Some(block) = interfaces.get("org.freedesktop.UDisks2.Block") else { continue };
+        // (a path as bytes with a closing NUL)
+        let device: Vec<u8> = block
+            .get("PreferredDevice")
+            .and_then(|v| v.downcast_ref::<&Array>().ok())
+            .map(|a| a.inner().iter().filter_map(|b| b.downcast_ref::<u8>().ok()).take_while(|b| *b != 0).collect())
+            .unwrap_or_default();
+        let filesystem = interfaces.get("org.freedesktop.UDisks2.Filesystem");
+        let drive = block
+            .get("Drive")
+            .and_then(|v| v.downcast_ref::<&ObjectPath>().ok())
+            .and_then(|path| objects.iter().find(|(p, _)| p.as_str() == path.as_str()))
+            .and_then(|(_, i)| i.get("org.freedesktop.UDisks2.Drive"));
+        out.push(Volume {
+            device: String::from_utf8_lossy(&device).into_owned(),
+            usage: text(block, "IdUsage"),
+            label: text(block, "IdLabel"),
+            uuid: text(block, "IdUUID"),
+            partition_type: interfaces.get("org.freedesktop.UDisks2.Partition").map(|p| text(p, "Type")).unwrap_or_default(),
+            size: block.get("Size").and_then(|v| v.downcast_ref::<u64>().ok()).unwrap_or(0),
+            ignore: flag(block, "HintIgnore"),
+            filesystem: filesystem.is_some(),
+            mounted: filesystem.and_then(|f| f.get("MountPoints")).and_then(|v| v.downcast_ref::<&Array>().ok()).is_some_and(|a| !a.is_empty()),
+            removable: drive.is_some_and(|d| flag(d, "Removable") || flag(d, "MediaRemovable") || text(d, "ConnectionBus") == "usb"),
+        });
+    }
+    Ok(out)
+}
+
+static UNMOUNTED: Mutex<Vec<Unmounted>> = Mutex::new(Vec::new());
+
+/// The volumes that could be mounted. Never waits: a thread of its own keeps the list, from the first call on, and reads it again
+/// when udisks2 says something changed.
+pub fn unmounted() -> Vec<Unmounted> {
+    static WATCH: std::sync::Once = std::sync::Once::new();
+    WATCH.call_once(|| {
+        if let Err(e) = std::thread::Builder::new().name("leaf-udisks".into()).spawn(watch_volumes) {
+            log::warn!("drives: volumes are not watched: {e}");
+        }
+    });
+    UNMOUNTED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn watch_volumes() {
+    let listen = || -> zbus::Result<()> {
+        use zbus::blocking::{Connection, MessageIterator};
+        // (a connection for the signals alone: a full signal queue must not hold back the answers to the questions below)
+        let signals_bus = Connection::system()?;
+        let rule = zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).path_namespace("/org/freedesktop/UDisks2")?.build();
+        let mut signals = MessageIterator::for_match_rule(rule, &signals_bus, Some(64))?;
+        let Some(bus) = crate::bus::system() else { return Ok(()) };
+        loop {
+            let found = udisks_volumes(bus).map(|v| mountable(&v))?;
+            *UNMOUNTED.lock().unwrap_or_else(|e| e.into_inner()) = found;
+            if signals.next().is_none() {
+                return Ok(());
+            }
+        }
+    };
+    if let Err(e) = listen() {
+        log::info!("drives: no volumes from udisks: {e}");
+    }
+}
+
+/// Mounts a volume that is not mounted through udisks (which asks for a password itself where one is needed) and gives its folder.
+/// Blocking.
+pub fn mount_volume(device: &str) -> Result<PathBuf, String> {
+    let udisksctl = std::env::var_os("PATH")
+        .and_then(|path| std::env::split_paths(&path).map(|d| d.join("udisksctl")).find(|p| p.is_file()))
+        .ok_or("udisksctl is not installed")?;
+    let mut c = std::process::Command::new(udisksctl);
+    c.args(["mount", "-b", device]);
+    let out = leaf_proc::output_helper(&mut c, Some(Duration::from_secs(120))).map_err(|e| e.to_string())?;
+    // (where it is now, also when the desktop was quicker and udisks says "already mounted")
+    let real = std::fs::canonicalize(device).unwrap_or_else(|_| PathBuf::from(device));
+    let at = std::fs::read_to_string("/proc/self/mountinfo")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(parse_mount_line)
+        .find(|(_, _, source)| source.starts_with("/dev/") && std::fs::canonicalize(source).is_ok_and(|s| s == real))
+        .map(|(mount, _, _)| PathBuf::from(mount));
+    at.ok_or_else(|| {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if err.is_empty() { format!("udisksctl did not mount {device} ({})", out.status) } else { err }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,6 +602,33 @@ mod tests {
         let t = "26 1 8:2 / / rw - ext4 /dev/sda2 rw\n40 26 0:40 / /mnt/nas rw - nfs4 nas:/x rw\n";
         assert!(!slow_in(t, Path::new("/home/me/a.txt")));
         assert!(slow_in(t, Path::new("/mnt/nas/a.txt")));
+    }
+
+    #[test]
+    fn only_a_persons_volumes_are_offered() {
+        let v = Volume { device: "/dev/sdb1".into(), usage: "filesystem".into(), size: 1, filesystem: true, ..Volume::default() };
+        let other = |device: &str, change: fn(&mut Volume)| {
+            let mut x = Volume { device: device.into(), ..v.clone() };
+            change(&mut x);
+            x
+        };
+        let all = [
+            v.clone(),
+            other("/dev/sda1", |x| x.partition_type = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B".into()),
+            other("/dev/sda2", |x| (x.usage, x.filesystem) = ("other".into(), false)),
+            other("/dev/sda3", |x| x.ignore = true),
+            other("/dev/sda4", |x| (x.mounted, x.uuid) = (true, "u".into())),
+            other("/dev/sda5", |x| x.uuid = "u".into()),
+            other("/dev/loop0", |_| {}),
+        ];
+        assert_eq!(mountable(&all).iter().map(|u| u.device.as_str()).collect::<Vec<_>>(), ["/dev/sdb1"]);
+
+        let t = "26 1 8:2 / / rw - btrfs /dev/sda2 rw\n30 26 8:2 /@x /mnt/x rw - btrfs /dev/sda2 rw\n\
+                 40 26 8:17 / /run/media/me/S rw - vfat /dev/sdb1 rw\n41 26 0:40 / /mnt/nas rw - cifs //nas/s rw\n";
+        assert_eq!(releasable(t, Path::new("/run/media/me/S")).as_deref(), Some("/dev/sdb1"));
+        for root in ["/", "/mnt/x", "/mnt/nas", "/none"] {
+            assert_eq!(releasable(t, Path::new(root)), None, "{root}");
+        }
     }
 
     #[test]

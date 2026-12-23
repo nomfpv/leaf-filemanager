@@ -446,7 +446,7 @@ fn tiles_height(id: &str, width: f32, v: &FolderView, cx: &App) -> f32 {
     use crate::folder_view::tile_cols;
     let places = v.places.read(cx);
     let (count, min, max, tile_h) = match id {
-        "drives" => (places.drives.len(), 240., 340., 128.),
+        "drives" => (places.drives.len() + places.volumes.len(), 240., 340., 128.),
         "tags" => (cx.global::<crate::tags::Tags>().0.defs.len(), 140., 220., 76.),
         "devices" => (places.devices.len(), 240., 340., 58.),
         "network" => (places.network.len(), 240., 340., 68.),
