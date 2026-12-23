@@ -4418,7 +4418,8 @@ impl FolderView {
     /// Alt+F in a folder on a server: follows the file under the cursor (a log), or stops following. Returns false when there is
     /// no such file here.
     pub(crate) fn toggle_remote_follow(&mut self) -> bool {
-        if self.remote_tail.take().is_some() {
+        // (one that "Disconnect" ended is started anew)
+        if self.remote_tail.take().is_some_and(|t| !t.is_over()) {
             return true;
         }
         let Some((v, _)) = self.remote_look_target() else { return false };

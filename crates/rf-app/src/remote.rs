@@ -143,7 +143,13 @@ pub fn unc_login(path: &Path, err: &std::io::Error) -> Option<Result<(), String>
 pub fn disconnect(v: &VPath, cx: &mut App) {
     let uri = format!("{}://{}{}", v.scheme(), v.authority(), v.path());
     let v = v.clone();
+    // a file of this server being followed would sign in again two seconds later
+    let follows = cut_follows(&v);
     let work = cx.background_executor().spawn(async move {
+        // (a look at the file that is under way ends first: it could open the session again right after)
+        for f in &follows {
+            drop(f.step.lock().unwrap_or_else(|e| e.into_inner()));
+        }
         // (leaf's own connection alone: the system has nothing mounted for these)
         if matches!(v.scheme(), "sftp" | "ftp" | "ftps" | "dav" | "davs") {
             leaf_remote::disconnect(&v);
@@ -691,13 +697,54 @@ pub fn look(v: VPath, size: u64, cx: &mut App) -> bool {
 
 /// A file of a server being followed: its newest bytes are read again every [`TAIL_EVERY`] from the last offset (the same
 /// `open_read` with an offset a resumed download uses; nothing runs on the server) into a copy in the cache folder, which
-/// leaf-look shows. Dropping it (the tab closed, Alt+F again) ends the reading.
-pub struct Tail(Arc<std::sync::atomic::AtomicBool>);
+/// leaf-look shows. Dropping it (the tab closed, Alt+F again) ends the reading, as "Disconnect" on its server does.
+pub struct Tail(Arc<Followed>);
+
+#[derive(Default)]
+struct Followed {
+    /// The `Tail` was dropped.
+    stop: AtomicBool,
+    /// "Disconnect" ended it: the preview says so.
+    cut: AtomicBool,
+    /// Held while the server is read, so a disconnect can wait for that to end.
+    step: Mutex<()>,
+}
+
+/// The files being followed, for "Disconnect".
+static FOLLOWS: Mutex<Vec<(VPath, std::sync::Weak<Followed>)>> = Mutex::new(Vec::new());
+
+impl Tail {
+    /// Whether "Disconnect" ended it: following again starts anew.
+    pub fn is_over(&self) -> bool {
+        self.0.cut.load(Ordering::Relaxed)
+    }
+}
 
 impl Drop for Tail {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.0.stop.store(true, Ordering::Relaxed);
     }
+}
+
+/// Whether "Disconnect" of the server of `a` closes the session `b` is read over (as `leaf_remote::disconnect` picks them:
+/// host and port, any user; SMB by the host alone).
+fn same_session(a: &VPath, b: &VPath) -> bool {
+    fn family(v: &VPath) -> &str {
+        match v.scheme() {
+            "ftps" => "ftp",
+            s => s,
+        }
+    }
+    let port = |v: &VPath| if v.scheme() == "smb" { 0 } else { v.port().unwrap_or(default_port(v.scheme())) };
+    family(a) == family(b) && a.host().eq_ignore_ascii_case(b.host()) && port(a) == port(b)
+}
+
+/// Ends every follow read over the server of `v`; they are returned so that a read under way can be waited for.
+fn cut_follows(v: &VPath) -> Vec<Arc<Followed>> {
+    let all = FOLLOWS.lock().unwrap_or_else(|e| e.into_inner());
+    let cut: Vec<_> = all.iter().filter(|(p, _)| same_session(v, p)).filter_map(|(_, f)| f.upgrade()).collect();
+    cut.iter().for_each(|f| f.cut.store(true, Ordering::Relaxed));
+    cut
 }
 
 const TAIL_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
@@ -707,8 +754,13 @@ const TAIL_STEP: u64 = 8 << 20;
 
 /// Starts following `v` and shows its tail in leaf-look.
 pub fn follow(v: VPath) -> Tail {
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flag = stop.clone();
+    let this = Arc::new(Followed::default());
+    {
+        let mut all = FOLLOWS.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|(_, f)| f.strong_count() > 0);
+        all.push((v.clone(), Arc::downgrade(&this)));
+    }
+    let f = this.clone();
     std::thread::Builder::new()
         .name("rf-remote-tail".into())
         .spawn(move || {
@@ -716,8 +768,16 @@ pub fn follow(v: VPath) -> Tail {
             let mut shown = false;
             let mut seen = None;
             let local = tail_path(&v);
-            while !flag.load(Ordering::Relaxed) {
-                match leaf_vfs::fs_for(v.scheme()).and_then(|fs| tail_step(&*fs, &v, &local, &mut seen)) {
+            let over = || f.stop.load(Ordering::Relaxed) || f.cut.load(Ordering::Relaxed);
+            while !over() {
+                let looked = {
+                    let _reading = f.step.lock().unwrap_or_else(|e| e.into_inner());
+                    if over() {
+                        break;
+                    }
+                    leaf_vfs::fs_for(v.scheme()).and_then(|fs| tail_step(&*fs, &v, &local, &mut seen))
+                };
+                match looked {
                     Ok(step) => {
                         // the viewer is opened once; after that it is only told (closed by the user, it stays closed)
                         let say = match step {
@@ -734,14 +794,17 @@ pub fn follow(v: VPath) -> Tail {
                     Err(e) => log::warn!("remote: following {v}: {e}"),
                 }
                 let mut waited = std::time::Duration::ZERO;
-                while waited < TAIL_EVERY && !flag.load(Ordering::Relaxed) {
+                while waited < TAIL_EVERY && !over() {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                     waited += std::time::Duration::from_millis(100);
                 }
             }
+            if shown && f.cut.load(Ordering::Relaxed) && !f.stop.load(Ordering::Relaxed) {
+                send(Msg::Tail(local.clone(), Say::Ended), false);
+            }
         })
         .ok();
-    Tail(stop)
+    Tail(this)
 }
 
 /// The tail copy of a server's file (its own folder: the whole-file copy of `fetch` is not touched).
@@ -2481,7 +2544,21 @@ mod tests {
 
     use rf_core::Location;
 
-    use super::{TailStep, asks_first, not_copied, tail_step, tell_read_only, upgrade_address_path};
+    use super::{TailStep, asks_first, not_copied, same_session, tail_step, tell_read_only, upgrade_address_path};
+
+    /// "Disconnect" ends the follows read over the session it closes, and no others.
+    #[test]
+    fn disconnect_picks_the_follows_of_its_server() {
+        let p = |s: &str| super::VPath::parse(s).unwrap();
+        let same = |a: &str, b: &str| same_session(&p(a), &p(b));
+        assert!(same("sftp://Box/", "sftp://me@box:22/var/log/a.log"));
+        assert!(same("ftp://box/", "ftps://box/a.log"));
+        assert!(same("smb://nas/", "smb://me@NAS/share/a.log"));
+        assert!(!same("sftp://box/", "sftp://box:2022/a.log"));
+        assert!(!same("sftp://box/", "sftp://other/a.log"));
+        assert!(!same("sftp://box/", "ftp://box/a.log"));
+        assert!(!same("dav://box/", "davs://box/a.log"));
+    }
 
     #[test]
     fn what_a_job_left_behind_is_named_with_the_reason() {

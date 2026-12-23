@@ -49,6 +49,7 @@ impl Msg {
                     TailStep::Open => "open",
                     TailStep::Grew => "grew",
                     TailStep::Restarted => "restarted",
+                    TailStep::Ended => "ended",
                 };
                 format!("{PREFIX}tail|{step}|{}", p.display())
             }
@@ -86,6 +87,7 @@ impl Msg {
                     "open" => TailStep::Open,
                     "grew" => TailStep::Grew,
                     "restarted" => TailStep::Restarted,
+                    "ended" => TailStep::Ended,
                     _ => return None,
                 };
                 Msg::Tail(PathBuf::from(path), step)
@@ -106,6 +108,8 @@ pub enum TailStep {
     Grew,
     /// The copy was written anew.
     Restarted,
+    /// "Disconnect" on the file's server: the copy stays as it is.
+    Ended,
 }
 
 /// leaf-look'tan leaf'a giden ileti.
@@ -194,6 +198,7 @@ mod tests {
             Msg::Follow(p.clone()),
             Msg::Tail(p.clone(), TailStep::Open),
             Msg::Tail(p.clone(), TailStep::Restarted),
+            Msg::Tail(p.clone(), TailStep::Ended),
             Msg::Close,
             Msg::Reload,
             Msg::Quit,
