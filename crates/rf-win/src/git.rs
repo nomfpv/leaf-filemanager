@@ -876,9 +876,12 @@ fn refuse_open_conflicts(root: &Path) -> Result<()> {
             listed(&open)
         );
     }
-    let merging = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD"]
+    // (a rebase is known by its folder: REBASE_HEAD stays behind after it is over. `--git-path` finds it in a worktree too)
+    let rebasing = ["rebase-merge", "rebase-apply"]
         .iter()
-        .any(|h| run_git(root, &["rev-parse", "-q", "--verify", h]).is_ok_and(|o| o.status.success()));
+        .any(|d| git_text(root, &["rev-parse", "--git-path", d], "").is_ok_and(|p| root.join(p.trim_end_matches(['\r', '\n'])).is_dir()));
+    let merging = rebasing
+        || ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"].iter().any(|h| run_git(root, &["rev-parse", "-q", "--verify", h]).is_ok_and(|o| o.status.success()));
     if merging {
         // (files that were conflicted and are marked resolved: git remembers which)
         let mut left = index_paths(&git_text(root, &["ls-files", "--resolve-undo", "-z"], "Couldn't check for conflicts")?);
