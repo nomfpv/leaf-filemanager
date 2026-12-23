@@ -3684,7 +3684,7 @@ pub fn update_toast(p: &Palette, picker: bool) -> Option<AnyElement> {
 }
 
 #[cfg(test)]
-mod tests {
+mod stayers_tests {
     // (named imports: `super::*` would bring gpui's own `test` attribute along and shadow the standard one)
     use super::{Transfer, split_stayers};
     use std::path::PathBuf;
