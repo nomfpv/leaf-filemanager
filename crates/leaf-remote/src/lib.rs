@@ -2,6 +2,7 @@
 //! and write), editing a file on a server (`edit`, H10), Docker and rclone views.
 //!
 //! - `SftpFs` serves `sftp://user@host:port/path` over `russh` + `russh-sftp` (pure Rust).
+//! - `SmbFs` serves `smb://` on Linux over `smb2` (pure Rust, see `smbfs.rs`).
 //! - `FtpFs` serves `ftp://` and `ftps://` over `suppaftp` (blocking, on the caller's worker thread; see `ftp.rs`).
 //! - One connection per server, shared by every pane; it is opened again when it broke, and closed after a while unused.
 //! - The async runtime lives in this crate (one worker thread) and starts with the first connection, never at app start.
@@ -27,6 +28,9 @@ pub mod rclone;
 pub mod secrets;
 pub mod server_copy;
 mod sftp;
+mod smbfs;
+#[cfg(test)]
+mod smbfs_tests;
 pub mod shell;
 pub mod smb;
 pub mod trash;
@@ -45,6 +49,7 @@ pub use prompt::{CertQuestion, HostKeyAnswer, HostKeyQuestion, Keyring, NoPrompt
 pub use secrets::{SecretId, SecretStore, Vault};
 pub use sftp::SftpFs;
 pub use webdav::WebDavFs;
+pub use smbfs::SmbFs;
 
 fn setup() -> &'static Mutex<Option<(Config, Arc<dyn Prompter>)>> {
     static S: OnceLock<Mutex<Option<(Config, Arc<dyn Prompter>)>>> = OnceLock::new();
@@ -96,6 +101,33 @@ fn dav_backend() -> Arc<WebDavFs> {
     .clone()
 }
 
+fn the_smb() -> &'static Mutex<Option<Arc<SmbFs>>> {
+    static F: OnceLock<Mutex<Option<Arc<SmbFs>>>> = OnceLock::new();
+    F.get_or_init(|| Mutex::new(None))
+}
+
+/// The one `SmbFs` (Linux; Windows opens `smb://` as a `\\host\share` folder), made on first use. A server its client cannot
+/// serve goes to the desktop's own mount.
+#[cfg(unix)]
+fn smb_backend() -> Arc<SmbFs> {
+    let mut f = the_smb().lock().unwrap_or_else(|e| e.into_inner());
+    f.get_or_insert_with(|| {
+        let (cfg, p) = setup().lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| (Config::for_user(None), Arc::new(NoPrompter)));
+        Arc::new(SmbFs::new(cfg, p).with_fallback(Arc::new(gvfs::GvfsFs::default())))
+    })
+    .clone()
+}
+
+/// The backend only when something made it already (never makes it).
+fn smb_in_use() -> Option<Arc<SmbFs>> {
+    the_smb().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Closes leaf's own SMB sessions of the server of `v` and forgets its passwords of this run. `true`: one was open.
+pub fn disconnect_smb(v: &VPath) -> bool {
+    smb_in_use().is_some_and(|f| f.disconnect(v.host()))
+}
+
 /// Serves `sftp://`, `ftp://`, `ftps://`, `dav://` and `davs://` from now on. Nothing connects here; the backend is made on its
 /// first use.
 pub fn register(cfg: Config, prompter: Arc<dyn Prompter>) {
@@ -108,10 +140,10 @@ pub fn register(cfg: Config, prompter: Arc<dyn Prompter>) {
     leaf_vfs::register("davs", || dav_backend() as Arc<dyn leaf_vfs::Fs>);
     // `docker://local/` and `docker://user@host/`: the containers and their mounts, read-only (nothing runs until opened)
     leaf_vfs::register("docker", || Arc::new(docker::DockerFs) as Arc<dyn leaf_vfs::Fs>);
-    // `smb://host/share` and `nfs://host/export` on Linux: mounted through gio, read through the gvfs folder. On Windows `smb://` is a
-    // UNC path and only `nfs://` is served here: the export is mounted to a drive letter by the system's NFS client.
+    // `smb://host/share` on Linux: leaf's own client. On Windows `smb://` is a UNC path. `nfs://host/export`: mounted by the
+    // system (Linux: gio; Windows: its NFS client, to a drive letter) and read through that folder.
     #[cfg(unix)]
-    leaf_vfs::register("smb", || Arc::new(gvfs::GvfsFs::default()) as Arc<dyn leaf_vfs::Fs>);
+    leaf_vfs::register("smb", || smb_backend() as Arc<dyn leaf_vfs::Fs>);
     leaf_vfs::register("nfs", || Arc::new(gvfs::GvfsFs::default()) as Arc<dyn leaf_vfs::Fs>);
     // `rclone://remote/path`, only when the rclone program is installed (a PATH look-up; nothing runs here)
     if rclone::find_exe().is_some() {
@@ -143,8 +175,12 @@ pub fn forget_saved(id: &SecretId) -> Result<(), String> {
             _ => {}
         },
         SecretId::Passphrase { fingerprint, .. } => sftp_backend().forget_key(fingerprint),
-        // (Windows keeps an SMB session itself: the host's Disconnect ends it)
-        SecretId::Share { .. } => {}
+        // (Linux: leaf's own sessions; Windows keeps an SMB session itself: the host's Disconnect ends it)
+        SecretId::Share { host, .. } => {
+            if let Some(f) = smb_in_use() {
+                f.disconnect(host);
+            }
+        }
         SecretId::Web { .. } => {}
         SecretId::Vpn { .. } => {}
     }
@@ -163,6 +199,11 @@ pub fn home(v: &VPath) -> Result<VPath, FsError> {
         "ftp" | "ftps" => ftp_backend().home(v),
         // (WebDAV has no login folder: the share's root is the home, and only the root itself is guarded in the trash)
         "dav" | "davs" => Ok(v.root()),
+        // (SMB: the top of the share, where leaf's trash of that share lives; the server's share list has none)
+        "smb" => match v.segments().next() {
+            Some(share) => Ok(v.with_path(&format!("/{share}"))),
+            None => Err(FsError::Other("leaf's trash is kept in each share; open a share first, or add it to the host's address".into())),
+        },
         _ => Ok(v.root()),
     }
 }
@@ -173,6 +214,7 @@ pub fn is_connected(v: &VPath) -> bool {
         "sftp" => sftp_backend().target_connected(v),
         "ftp" | "ftps" => ftp_backend().target_connected(v),
         "dav" | "davs" => dav_backend().target_connected(v),
+        "smb" => smb_in_use().is_some_and(|f| f.is_connected(v)),
         _ => false,
     }
 }
