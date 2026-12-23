@@ -212,7 +212,7 @@ fn unmake(what: &'static str, items: Vec<(PathBuf, u64)>, turn: Held, cx: &mut A
                 let paths = items.iter().map(|(p, _)| p.clone()).collect();
                 // (what the bin did not take stays undoable)
                 let stays = move |left: Vec<PathBuf>| UndoOp::Made { what, items: items.into_iter().filter(|(p, _)| left.contains(p)).collect() };
-                super::replay::remove_again(paths, stays, None, turn, cx);
+                super::replay::remove_again(paths, |_| true, stays, None, turn, cx);
             }
         })),
     );

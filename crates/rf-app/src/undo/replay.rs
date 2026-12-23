@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use gpui_kit::*;
 use leaf_sys::fileops::{self, Transfer};
@@ -83,6 +84,94 @@ pub fn transferred(kind: Transfer, pairs: Pairs) -> UndoOp {
     UndoOp::Transferred { kind, pairs, marks, job: 0 }
 }
 
+// ---------------------------------------------------------------- what a rename or a new item was like when recorded
+
+/// Which item a path holds: the system's number for it where it gives one, and what else a rename leaves alone.
+#[derive(Clone, Debug)]
+struct Item {
+    id: Option<(u64, u64)>,
+    born: Option<SystemTime>,
+    dir: bool,
+    /// Of a file (0 and `None` for a folder: what is put into one is still that folder).
+    len: u64,
+    time: Option<SystemTime>,
+}
+
+impl Item {
+    fn at(p: &Path) -> Option<Item> {
+        let real = fileops::verbatim(p);
+        let m = real.symlink_metadata().ok()?;
+        let dir = m.is_dir();
+        Some(Item {
+            id: leaf_sys::fastcopy::file_id(&real),
+            born: m.created().ok(),
+            dir,
+            len: if dir { 0 } else { m.len() },
+            time: if dir { None } else { m.modified().ok() },
+        })
+    }
+
+    fn is(&self, now: &Item) -> bool {
+        let same_id = self.id.is_some() && self.id == now.id;
+        self.dir == now.dir
+            && if cfg!(windows) {
+                // (FAT and some shares give no number that survives a rename: size and time then, a folder's creation time)
+                same_id || if self.dir { self.born.is_some() && self.born == now.born } else { (self.len, self.time) == (now.len, now.time) }
+            } else {
+                // (a number is handed out again after a delete: the creation time tells the two apart, where there is one)
+                same_id && self.born == now.born
+            }
+    }
+}
+
+/// By the record's (old, new): the item that was renamed.
+static RENAMED: Mutex<BTreeMap<(PathBuf, PathBuf), Item>> = Mutex::new(BTreeMap::new());
+/// The new files, as they were made.
+static CREATED: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
+
+/// Called for every new record: keeps what its undo has to find. Reads the items.
+pub(super) fn note(op: &UndoOp) {
+    let renamed = |old: &PathBuf, new: &PathBuf| {
+        let key = (old.clone(), new.clone());
+        match Item::at(new) {
+            Some(item) => RENAMED.lock().unwrap().insert(key, item),
+            None => RENAMED.lock().unwrap().remove(&key),
+        };
+    };
+    match op {
+        UndoOp::ByAgent { op, .. } => note(op),
+        UndoOp::Renamed { from, to } => renamed(from, to),
+        UndoOp::BulkRenamed { pairs } => pairs.iter().for_each(|(old, new)| renamed(old, new)),
+        UndoOp::Created { path } => {
+            let file = fileops::verbatim(path).symlink_metadata().is_ok_and(|m| !m.is_dir());
+            match mark_whole(path).filter(|_| file) {
+                Some(mark) => CREATED.lock().unwrap().insert(path.clone(), mark),
+                None => CREATED.lock().unwrap().remove(path),
+            };
+        }
+        _ => {}
+    }
+}
+
+/// Whether `at` still holds the item the rename (`old`, `new`) was about.
+pub(super) fn still_renamed(old: &Path, new: &Path, at: &Path) -> bool {
+    let was = RENAMED.lock().unwrap().get(&(old.to_path_buf(), new.to_path_buf())).cloned();
+    was.zip(Item::at(at)).is_some_and(|(was, now)| was.is(&now))
+}
+
+/// Whether a new item is still as it was made: an empty folder, an unchanged (or empty) file.
+pub(super) fn still_new(p: &Path) -> bool {
+    let real = fileops::verbatim(p);
+    match real.symlink_metadata() {
+        Ok(m) if m.is_dir() => std::fs::read_dir(real).is_ok_and(|mut inside| inside.next().is_none()),
+        Ok(m) => match CREATED.lock().unwrap().get(p) {
+            Some(was) => mark_whole(p) == Some(*was),
+            None => m.len() == 0,
+        },
+        Err(_) => false,
+    }
+}
+
 /// The record of a delete to the bin, (original, in the bin). Reads the items: not on the UI thread.
 pub fn recycled(pairs: Pairs) -> UndoOp {
     let marks = marks_of(pairs.iter().map(|(_, bin)| bin), mark_same);
@@ -100,7 +189,7 @@ fn gone(p: &Path) -> bool {
     fileops::verbatim(p).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
-fn there(p: &Path) -> bool {
+pub(super) fn there(p: &Path) -> bool {
     fileops::verbatim(p).symlink_metadata().is_ok()
 }
 
@@ -218,17 +307,24 @@ pub(super) fn uncopy(pairs: Pairs, marks: Marks, turn: Held, cx: &mut App) {
     crate::status_center::delete_replay(cx, paths, replay);
 }
 
-/// Undo of what has nothing to compare against (a new item, a restore from the bin): to the bin, and what could not go stays on
-/// the Ctrl+Z stack. `redo`: the record of what went, when it can be done again.
+/// Undo of a new item or a restore from the bin: to the bin what `still` allows (the rest is left and said), and what could not
+/// go stays on the Ctrl+Z stack. `redo`: the record of what went, when it can be done again.
 pub(super) fn remove_again(
     paths: Vec<PathBuf>,
+    still: fn(&Path) -> bool,
     stays: impl FnOnce(Vec<PathBuf>) -> UndoOp + Send + 'static,
     redo: Option<fn(Vec<PathBuf>) -> UndoOp>,
     turn: Held,
     cx: &mut App,
 ) {
     let replay = crate::status_center::DeleteReplay {
-        pick: Box::new(|paths| (paths.iter().filter(|p| !gone(p)).cloned().collect(), None)),
+        pick: Box::new(move |paths| {
+            let (mut go, mut said) = (Vec::new(), Said::default());
+            for p in paths.iter().filter(|p| !gone(p)) {
+                if still(p) { go.push(p.clone()) } else { said.changed.push(rf_core::history::display_name(p)) }
+            }
+            (go, said.text())
+        }),
         done: Box::new(move |went, _| {
             let _turn = turn;
             let (removed, stayed): (Vec<PathBuf>, Vec<PathBuf>) = went.iter().cloned().partition(|p| gone(p));
@@ -700,7 +796,7 @@ pub(super) fn recopy(pairs: Pairs, turn: Held, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     // (not `use super::*`: the toolkit's glob brings an attribute named `test` that shadows the real one)
-    use super::{Marks, Now, PathBuf, Step, Transfer, UndoOp, aside_dir, drive_there, land, leave_aside, mark_whole, now, pick_unchanged, rename_exact, restored, swapped, transferred};
+    use super::{Item, Marks, Now, PathBuf, Step, Transfer, UndoOp, aside_dir, note, still_new, still_renamed, drive_there, land, leave_aside, mark_whole, now, pick_unchanged, rename_exact, restored, swapped, transferred};
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rf-undo-replay-{name}-{}", std::process::id()));
@@ -790,6 +886,39 @@ mod tests {
         assert_eq!(std::fs::read(&to).unwrap(), b"mine");
         assert_eq!(std::fs::read(dir.join("y").join("a.txt")).unwrap(), b"other");
         assert!(!own.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_item_is_taken_back_only_while_it_is_as_made() {
+        let dir = temp("new");
+        let (folder, file) = (dir.join("y").join("folder"), dir.join("y").join("file.txt"));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&file, b"").unwrap();
+        for p in [&folder, &file] {
+            note(&UndoOp::Created { path: p.clone() });
+            assert!(still_new(p));
+        }
+        std::fs::write(folder.join("in"), b"x").unwrap();
+        std::fs::write(&file, b"written").unwrap();
+        assert!(!still_new(&folder) && !still_new(&file));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_of_a_rename_knows_another_item_under_the_new_name() {
+        let dir = temp("renamed");
+        let (old, new) = (dir.join("y").join("old"), dir.join("y").join("new"));
+        std::fs::write(&new, b"mine").unwrap();
+        note(&UndoOp::Renamed { from: old.clone(), to: new.clone() });
+        assert!(still_renamed(&old, &new, &new));
+        // the item keeps being itself under another name
+        std::fs::rename(&new, &old).unwrap();
+        assert!(still_renamed(&old, &new, &old));
+        // another one takes the name (made while the first still exists, so it cannot get the same number)
+        std::fs::write(&new, b"somebody else's").unwrap();
+        assert!(!still_renamed(&old, &new, &new));
+        assert!(Item::at(&dir.join("y")).is_some_and(|d| d.len == 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

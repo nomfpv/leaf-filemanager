@@ -98,6 +98,7 @@ fn busy(cx: &mut App) {
 
 /// Records a new user operation (a new operation drops whatever could be redone).
 pub fn push(op: UndoOp) {
+    replay::note(&op);
     REDO.lock().clear();
     let mut s = STACK.lock();
     if let Some(newer) = RUNNING.lock().as_mut() {
@@ -462,13 +463,13 @@ fn undo_op(op: UndoOp, turn: Held, cx: &mut App) {
             let title = format!("{} {}", t!("Undoing bulk rename:"), crate::i18n::items(pairs.len()));
             run_bulk(cx, title, pairs, true, turn);
         }
-        UndoOp::Created { path } => replay::remove_again(vec![path.clone()], move |_| UndoOp::Created { path }, None, turn, cx),
+        UndoOp::Created { path } => replay::remove_again(vec![path.clone()], replay::still_new, move |_| UndoOp::Created { path }, None, turn, cx),
         UndoOp::Transferred { kind: Transfer::Copy, pairs, marks, .. } => replay::uncopy(pairs, marks, turn, cx),
         UndoOp::Transferred { kind: Transfer::Move, pairs, marks, .. } => replay::move_step(true, pairs, marks, turn, cx),
         UndoOp::Recycled { pairs, marks } => replay::unrecycle(pairs, marks, turn, cx),
         // (the delete job of the list: the same bin, the same question when a drive has none)
         UndoOp::Restored { paths } => {
-            replay::remove_again(paths, |paths| UndoOp::Restored { paths }, Some(|paths| UndoOp::Restored { paths }), turn, cx)
+            replay::remove_again(paths, |_| true, |paths| UndoOp::Restored { paths }, Some(|paths| UndoOp::Restored { paths }), turn, cx)
         }
         UndoOp::Flattened { dir, rec } => flatten_step(true, dir, rec, turn, cx),
         UndoOp::Organized { rec } => {
@@ -548,6 +549,10 @@ fn rename_step(undo: bool, from: PathBuf, to: PathBuf, turn: Held, cx: &mut App)
     let title = format!("{} {name}", if undo { t!("Undoing rename →") } else { t!("Redoing: rename →") });
     let held = at.clone();
     crate::status_center::start_with(cx, title, move |_| {
+        // (something else has the name by now: it is left alone, and this step is over)
+        if replay::there(&held) && !replay::still_renamed(&from, &to, &held) {
+            anyhow::bail!("{} {}", t!("Changed since, so left where it is:"), rf_core::history::display_name(&held));
+        }
         let r = leaf_sys::fileops::rename(&held, &name);
         if matches!(r, Ok(true)) {
             keep(!undo, UndoOp::Renamed { from, to });
@@ -652,6 +657,11 @@ fn run_bulk(cx: &mut App, title: String, record: Vec<(PathBuf, PathBuf)>, undo: 
     let done = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let done_out = done.clone();
     crate::status_center::start_with(cx, title, move |_| {
+        // (another item under one of these names by now is left alone)
+        let (record, changed): (Vec<_>, Vec<_>) = record.into_iter().partition(|(old, new)| {
+            let at = if undo { new } else { old };
+            !replay::there(at) || replay::still_renamed(old, new, at)
+        });
         let pairs = flip(record);
         let out = crate::rename_exec::run_pairs(&pairs, crate::rename_exec::journal_dir().as_deref(), &mut crate::rename_exec::native_rename);
         *done_out.lock().unwrap() = out.done.clone();
@@ -662,11 +672,15 @@ fn run_bulk(cx: &mut App, title: String, record: Vec<(PathBuf, PathBuf)>, undo: 
         if !stayed.is_empty() {
             keep(undo, UndoOp::BulkRenamed { pairs: flip(stayed) });
         }
-        if out.failed.is_empty() {
+        if out.failed.is_empty() && changed.is_empty() {
             Ok(true)
         } else {
-            let lines: Vec<String> = out.failed.iter().take(8).map(|f| f.line()).collect();
-            anyhow::bail!("{} {}: {}", crate::i18n::items(out.failed.len()), t!("could not be renamed"), lines.join("; "))
+            let mut lines: Vec<String> = out.failed.iter().take(8).map(|f| f.line()).collect();
+            if !changed.is_empty() {
+                let names: Vec<String> = changed.iter().take(8).map(|(old, new)| rf_core::history::display_name(if undo { new } else { old })).collect();
+                lines.push(format!("{} {}", t!("Changed since, so left where it is:"), names.join(", ")));
+            }
+            anyhow::bail!("{} {}: {}", crate::i18n::items(out.failed.len() + changed.len()), t!("could not be renamed"), lines.join("; "))
         }
     }, Some(Box::new(move |_, cx| {
         let _turn = turn;

@@ -175,6 +175,11 @@ fn identity(p: &Path) -> Option<Identity> {
     })
 }
 
+/// The volume's and the item's number, where the file system gives one: the same after a rename (not on FAT).
+pub fn file_id(p: &Path) -> Option<(u64, u64)> {
+    identity(p).filter(|i| i.index != 0).map(|i| (u64::from(i.serial), i.index))
+}
+
 /// Whether two paths are the same file or folder.
 fn same_file(a: &Path, b: &Path) -> bool {
     matches!((identity(a), identity(b)), (Some(x), Some(y)) if one_and_the_same(&x, &y))

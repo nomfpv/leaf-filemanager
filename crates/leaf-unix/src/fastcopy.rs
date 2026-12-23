@@ -376,6 +376,11 @@ impl Ident {
     }
 }
 
+/// The device's and the item's number (rf-win: the volume's): the same after a rename.
+pub fn file_id(p: &Path) -> Option<(u64, u64)> {
+    std::fs::symlink_metadata(p).ok().map(|m| (m.dev(), m.ino()))
+}
+
 /// Whether two items are one and the same (one inode seen through two paths: a hard link, a bind mount, a share mounted twice).
 fn same_item(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino()
