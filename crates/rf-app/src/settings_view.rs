@@ -2119,12 +2119,10 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         None,
         move || {
             // (key, id, label, off unless asked for)
-            const BUTTONS: [(&str, &str, &str, bool); 16] = [
+            const BUTTONS: [(&str, &str, &str, bool); 14] = [
                 ("new", "tb-new", "New", false),
-                ("newfolder", "tb-newfolder", "New folder", true),
                 ("cut", "tb-cut", "Cut", false),
                 ("copy", "tb-copy", "Copy", false),
-                ("paste", "tb-paste", "Paste", false),
                 ("rename", "tb-rename", "Rename", false),
                 ("share", "tb-share", "Share", false),
                 ("delete", "tb-delete", "Delete", false),

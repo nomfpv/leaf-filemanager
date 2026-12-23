@@ -573,10 +573,10 @@ pub struct Settings {
     /// The last searches run with Enter (newest first, ten at most): offered under the empty
     /// search box.
     pub search_history: Vec<String>,
-    /// Buttons of the command bar that are hidden ("new", "cut", "copy", "paste", "rename",
+    /// Buttons of the command bar that are hidden ("new", "cut", "copy", "rename",
     /// "share", "delete", "props", "filter", "sort", "view", "preview").
     pub toolbar_hidden: Vec<String>,
-    /// Buttons of the command bar that are off unless asked for ("newfolder", "terminal",
+    /// Buttons of the command bar that are off unless asked for ("terminal",
     /// "hidden", "refresh").
     pub toolbar_extra: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
