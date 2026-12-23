@@ -241,10 +241,6 @@ pub fn clone_dialog(view: View, dir: PathBuf, window: &mut Window, cx: &mut App)
 /// Branch list (local, then remote) with "New branch…"; picking one switches to it.
 pub fn branch_menu(view: View, root: PathBuf, pos: Point<Pixels>, window: &mut Window, cx: &mut App) {
     let handle = window.window_handle();
-    with_filters(root.clone(), cx, move |cx| checkout_allowed(view, root, branch, mode, handle, cx));
-}
-
-fn checkout_allowed(view: View, root: PathBuf, branch: String, mode: CheckoutMode, handle: AnyWindowHandle, cx: &mut App) {
     let task = cx.background_executor().spawn({
         let root = root.clone();
         async move { git::branches(&root) }
@@ -316,6 +312,11 @@ fn checkout_allowed(view: View, root: PathBuf, branch: String, mode: CheckoutMod
 
 fn checkout(view: View, root: PathBuf, branch: String, mode: CheckoutMode, window: &mut Window, cx: &mut App) {
     let handle = window.window_handle();
+    with_filters(root.clone(), cx, move |cx| checkout_allowed(view, root, branch, mode, handle, cx));
+}
+
+/// [`checkout`], once the repository's filters may run.
+fn checkout_allowed(view: View, root: PathBuf, branch: String, mode: CheckoutMode, handle: AnyWindowHandle, cx: &mut App) {
     let task = cx.background_executor().spawn({
         let (root, branch) = (root.clone(), branch.clone());
         async move { git::checkout(&root, &branch, mode).map_err(|e| format!("{e:#}")) }
