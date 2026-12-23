@@ -560,9 +560,12 @@ pub fn section(p: &Palette, cx: &mut App) -> Option<Div> {
                         .child(div().text_xs().text_color(if paused { p.warning } else { p.text_tertiary }).truncate().child(line))
                         // (the sharing PC switched "They can change files" off: said here, where the friend looks)
                         .when(!host && !s.friend_can_write, |d| {
-                            d.child(div().text_xs().text_color(p.warning).child(t!(
-                                "Read-only: what you change here is not sent. Files you changed or added are kept beside the received ones, with \"(not sent)\" in their name."
-                            )))
+                            // (an older leaf on the sharing PC replaces them: nothing is promised then)
+                            d.child(div().text_xs().text_color(p.warning).child(if s.keeps_own {
+                                t!("Read-only: what you change here is not sent. Files you changed or added are kept beside the received ones, with \"(not sent)\" in their name.")
+                            } else {
+                                t!("Read-only: what you change here is not sent, and it is replaced by what the other PC has.")
+                            }))
                         }),
                 )
                 .child(buttons),

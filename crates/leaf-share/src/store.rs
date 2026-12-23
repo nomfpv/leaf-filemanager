@@ -51,6 +51,9 @@ pub struct ShareRec {
     /// On the sharing PC: the friend's changes come back ("They can change files"). On the friend's PC: what the sharing PC said.
     #[serde(default = "yes")]
     pub friend_can_write: bool,
+    /// On the friend's PC: the sharing PC's leaf keeps the friend's own changes in a one-way share.
+    #[serde(default)]
+    pub keeps_own: bool,
     /// Why it is paused (`Some("")`: the user paused it).
     #[serde(default)]
     pub paused: Option<String>,

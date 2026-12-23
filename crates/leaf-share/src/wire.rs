@@ -30,8 +30,9 @@ pub enum Open {
 pub enum OpenReply {
     /// The devices are not paired yet: both show the code.
     Pair,
-    /// `folder`: the shared folder's name on the sharing PC. `can_write`: the friend's changes come back.
-    Welcome { name: String, folder: String, can_write: bool, #[serde(default)] ext: bool },
+    /// `folder`: the shared folder's name on the sharing PC. `can_write`: the friend's changes come back. `keeps_own`: in a one-way
+    /// share the sharing PC puts the friend's own changes aside instead of replacing them (an older leaf does not send the field).
+    Welcome { name: String, folder: String, can_write: bool, #[serde(default)] ext: bool, #[serde(default)] keeps_own: bool },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
