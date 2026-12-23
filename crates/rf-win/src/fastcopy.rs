@@ -957,7 +957,10 @@ fn finish_pairs(kind: Transfer, dest_dir: &Path, tracker: &Arc<Tracker>, out: Ou
     for (d, renamed, items) in by_dir {
         let (fs, names): (Vec<PathBuf>, Vec<String>) = items.into_iter().unzip();
         // (a tracker of its own: its progress is not the job's; what it did is undone like the rest)
-        let t = Arc::new(Tracker::new(Box::new(|_, _, _| {}), tracker.cancel.clone()));
+        let mut t = Tracker::new(Box::new(|_, _, _| {}), tracker.cancel.clone());
+        // ("Pause" holds these too)
+        t.paused = tracker.paused.clone();
+        let t = Arc::new(t);
         let r = if renamed { crate::fileops::transfer_named(kind, &fs, &names, &d, t.clone()) } else { crate::fileops::transfer_tracked(kind, &fs, &d, t.clone()) };
         let pairs = std::mem::take(&mut *t.results.lock().unwrap());
         // (inside a whole new folder the folder's own pair covers it)
