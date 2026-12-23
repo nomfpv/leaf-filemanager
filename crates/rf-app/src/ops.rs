@@ -792,10 +792,11 @@ impl FolderView {
                 crate::archive_view::mkdir_inside(cx, archive, inner, name);
             } else {
                 let name = crate::archive_view::unique_name(t!("New text document"), ".txt", &taken);
-                let tmp = std::env::temp_dir().join(format!("leaf-new-{}", std::process::id()));
-                let file = tmp.join(&name);
-                if std::fs::create_dir_all(&tmp).and_then(|_| std::fs::write(&file, b"")).is_ok() {
-                    crate::archive_view::add_into(cx, archive, std::path::PathBuf::from(inner), vec![file]);
+                if let Ok(scratch) = crate::archive_view::Scratch::new() {
+                    let file = scratch.0.join(&name);
+                    if std::fs::write(&file, b"").is_ok() {
+                        crate::archive_view::add_made(cx, archive, std::path::PathBuf::from(inner), file, scratch);
+                    }
                 }
             }
             return;
@@ -1341,10 +1342,7 @@ fn paste_as_file(what: Pasted, dir: PathBuf, view: WeakEntity<FolderView>, cx: &
         Some(v) if inside.is_some() => v.read(cx).entries.iter().map(|e| e.name.to_string()).collect(),
         _ => Vec::new(),
     };
-    let scratch = inside.is_some().then(|| {
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        std::env::temp_dir().join(format!("leaf-paste-{}-{stamp}", std::process::id()))
-    });
+    let in_archive = inside.is_some();
     let task = cx.background_spawn(async move {
         let (stem, ext, bytes) = match what {
             Pasted::Text(t) => (t!("Pasted text"), ".txt".to_string(), t.into_bytes()),
@@ -1365,20 +1363,18 @@ fn paste_as_file(what: Pasted, dir: PathBuf, view: WeakEntity<FolderView>, cx: &
                 (t!("Pasted picture"), format!(".{ext}"), bytes)
             }
         };
+        let scratch = if in_archive { Some(crate::archive_view::Scratch::new()?) } else { None };
         let path = match &scratch {
-            Some(folder) => {
-                std::fs::create_dir_all(folder)?;
-                folder.join(crate::archive_view::unique_name(stem, &ext, &taken))
-            }
+            Some(folder) => folder.0.join(crate::archive_view::unique_name(stem, &ext, &taken)),
             None => fileops::unique_name(&dir, stem, &ext),
         };
         std::fs::OpenOptions::new().write(true).create_new(true).open(&path).and_then(|mut f| std::io::Write::write_all(&mut f, &bytes))?;
-        anyhow::Ok(path)
+        anyhow::Ok((path, scratch))
     });
     cx.spawn(async move |cx| match task.await {
-        Ok(path) => match inside {
-            Some((archive, inner)) => {
-                let _ = cx.update(|cx| crate::archive_view::add_into(cx, archive, inner, vec![path]));
+        Ok((path, scratch)) => match inside.zip(scratch) {
+            Some(((archive, inner), scratch)) => {
+                let _ = cx.update(|cx| crate::archive_view::add_made(cx, archive, inner, path, scratch));
             }
             None => {
                 crate::undo::push(crate::undo::UndoOp::Created { path: path.clone() });

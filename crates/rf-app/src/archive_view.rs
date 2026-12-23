@@ -199,13 +199,47 @@ fn notice_later(cx: &mut gpui_kit::App, title: String, text: String) {
     });
 }
 
+/// A folder of one's own under [`temp_root`] (private to the user) for a file that is made only to be added to an archive;
+/// removed with all in it when dropped.
+pub(crate) struct Scratch(pub(crate) PathBuf);
+
+impl Scratch {
+    pub(crate) fn new() -> std::io::Result<Self> {
+        static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = temp_root().join(format!("made-{}-{stamp:x}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            log::warn!("scratch {:?}: {e}", self.0);
+        }
+    }
+}
+
 /// Paste / drop into an archive's folder view: adds `sources` under `inner`.
 pub fn add_into(cx: &mut gpui_kit::App, archive: PathBuf, inner: PathBuf, sources: Vec<PathBuf>) {
+    add_with(cx, archive, inner, sources, None);
+}
+
+/// [`add_into`] for a file made in `scratch`: the folder goes when the job is over, however it ended.
+pub(crate) fn add_made(cx: &mut gpui_kit::App, archive: PathBuf, inner: PathBuf, file: PathBuf, scratch: Scratch) {
+    add_with(cx, archive, inner, vec![file], Some(scratch));
+}
+
+fn add_with(cx: &mut gpui_kit::App, archive: PathBuf, inner: PathBuf, sources: Vec<PathBuf>, scratch: Option<Scratch>) {
     let title = format!("{} {} → {}", t!("Adding to archive:"), crate::i18n::items(sources.len()), rf_core::history::display_name(&archive));
     let inner_dir = inner.to_string_lossy().replace('\\', "/").trim_matches('/').to_string();
     let renamed = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let renamed_out = renamed.clone();
     edit_job(cx, title, archive.clone(), inner_dir.clone(), Vec::new(), renamed, move |t| {
+        // (held until the work ends, and dropped with it also when it never starts)
+        let _scratch = scratch;
         let cancel = t.cancel.clone();
         let opts = options(&archive);
         let mut prog = crate::status_center::archive_progress_pub(&t);
@@ -746,7 +780,16 @@ fn names(paths: &[PathBuf]) -> String {
 
 #[cfg(test)]
 mod nested_tests {
-    use super::is_a_file_inside;
+    use super::{Scratch, is_a_file_inside};
+
+    #[test]
+    fn a_scratch_folder_goes_with_what_is_in_it() {
+        let scratch = Scratch::new().unwrap();
+        let dir = scratch.0.clone();
+        std::fs::write(dir.join("Pasted text.txt"), b"x").unwrap();
+        drop(scratch);
+        assert!(!dir.exists());
+    }
 
     #[test]
     fn a_file_inside_an_archive_is_no_folder() {
