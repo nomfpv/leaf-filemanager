@@ -3439,25 +3439,11 @@ impl FolderView {
         cx.notify();
     }
 
-    /// One size step bigger (`delta` > 0) or smaller, as Explorer's Ctrl+wheel goes: from the details list up into the grid at its
-    /// smallest, through the grid's sizes, and from the smallest grid down into the details list again.
+    /// One size step bigger (`delta` > 0) or smaller (Ctrl+wheel, Ctrl+=, Ctrl+-). Only the size: the kind of view stays, and
+    /// layouts without sizes (Cards, List, Columns) stay as they are.
     pub fn zoom(&mut self, delta: i32, cx: &mut Context<Self>) {
-        if self.view_mode != ViewMode::Grid || self.grid_style != GridStyle::Tiles {
-            if delta > 0 {
-                self.grid_size = 0;
-                self.set_view_mode(ViewMode::Grid, cx);
-            }
-            return;
-        }
-        if delta < 0 && self.grid_size == 0 {
-            self.set_view_mode(ViewMode::Details, cx);
-            return;
-        }
-        let n = (self.grid_size as i32 + delta).clamp(0, GRID_SIZES.len() as i32 - 1) as u8;
-        if n != self.grid_size {
-            self.grid_size = n;
-            self.remember_layout(cx);
-            cx.notify();
+        if let Some(n) = zoomed(self.layout_size(), delta) {
+            self.set_layout_size(n, cx);
         }
     }
 
@@ -6967,6 +6953,29 @@ const GRID_PAD_X: f32 = 12.;
 /// Details row heights for the "Size" slider (30 = the classic one; 22 = as tight as File Explorer's compact rows, asked for on Threads).
 const ROW_SIZES: [f32; 5] = [22., 30., 36., 44., 52.];
 const DEFAULT_ROW_SIZE: u8 = 1;
+
+/// The size a zoom of `delta` steps gives from `size` (`None`: the layout has no sizes); `None` when nothing changes. Pure.
+fn zoomed(size: Option<u8>, delta: i32) -> Option<u8> {
+    let cur = size?;
+    // (the grid and the details list have the same number of steps)
+    let n = (i32::from(cur) + delta).clamp(0, GRID_SIZES.len() as i32 - 1) as u8;
+    (n != cur).then_some(n)
+}
+
+#[cfg(test)]
+mod zoom_tests {
+    use super::{GRID_SIZES, ROW_SIZES, zoomed};
+
+    #[test]
+    fn zooming_steps_the_size_and_stops_at_both_ends() {
+        assert_eq!(GRID_SIZES.len(), ROW_SIZES.len());
+        assert_eq!(zoomed(Some(1), 1), Some(2));
+        assert_eq!(zoomed(Some(1), -1), Some(0));
+        assert_eq!(zoomed(Some(0), -1), None, "the smallest stays: no other view");
+        assert_eq!(zoomed(Some(4), 1), None);
+        assert_eq!(zoomed(None, 1), None, "Cards, List and Columns have no sizes");
+    }
+}
 
 const SLOW_LOAD: std::time::Duration = std::time::Duration::from_millis(400);
 
