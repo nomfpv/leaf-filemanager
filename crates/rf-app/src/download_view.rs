@@ -46,7 +46,7 @@ pub enum St {
     Vpn,
     Done,
     Cancelled,
-    /// The reason, in leaf's words.
+    /// The reason, in leaf's words: the whole of it (the column shows the first line, the tooltip all).
     Failed(String),
 }
 
@@ -73,7 +73,15 @@ impl St {
             St::Done => t!("Done").to_string(),
             St::Cancelled => t!("Cancelled").to_string(),
             St::Failed(why) if why.is_empty() => t!("Failed").to_string(),
-            St::Failed(why) => format!("{} {why}", t!("Failed:")),
+            St::Failed(why) => format!("{} {}", t!("Failed:"), why.lines().next().unwrap_or_default().trim()),
+        }
+    }
+
+    /// [`Self::word`] with nothing cut off.
+    fn full(&self) -> String {
+        match self {
+            St::Failed(why) if !why.is_empty() => format!("{} {why}", t!("Failed:")),
+            _ => self.word(),
         }
     }
 }
@@ -128,7 +136,7 @@ fn state_of(phase: &OpPhase, paused: bool, current: Option<&str>) -> St {
     match phase {
         OpPhase::Done => St::Done,
         OpPhase::Cancelled => St::Cancelled,
-        OpPhase::Failed(e) => St::Failed(e.lines().next().unwrap_or_default().trim().to_string()),
+        OpPhase::Failed(e) => St::Failed(e.trim().to_string()),
         OpPhase::Running => match current {
             Some(c) if is_vpn_text(c) => St::Vpn,
             _ if paused => St::Paused,
@@ -171,7 +179,7 @@ fn row_of_record(r: &Record, via: Via) -> Row {
     let st = match r.result {
         Outcome::Done => St::Done,
         Outcome::Cancelled => St::Cancelled,
-        Outcome::Failed => St::Failed(r.reason.as_deref().and_then(|s| s.lines().next()).unwrap_or_default().trim().to_string()),
+        Outcome::Failed => St::Failed(r.reason.as_deref().unwrap_or_default().trim().to_string()),
     };
     Row {
         key: Key::Rec(r.at_ms, r.what.clone()),
@@ -1142,7 +1150,7 @@ impl Render for DownloadView {
                                         .text_color(state_color)
                                         .child(r.st.word())
                                         .when(matches!(r.st, St::Failed(_)), {
-                                            let word = r.st.word();
+                                            let word = r.st.full();
                                             move |d| d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(word.clone()).build(w, cx))
                                         })
                                         .into_any_element(),
