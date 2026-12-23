@@ -21,7 +21,7 @@
 //!   any build with `LEAF_VFS_DEMO=1`. Schemes without a backend stay paths as before.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt as _;
@@ -637,17 +637,37 @@ pub fn open_file(cx: &mut App, v: VPath, size: u64) {
     }
 }
 
-/// leaf-look for a file on a server: a copy (up to 64 MB) is fetched first, in the background.
-pub fn look(v: VPath, size: u64) {
+/// leaf-look for a file on a server: a copy (up to 64 MB) is fetched first, in the background. What keeps it from showing is
+/// told in the Status Center. False: nothing was started, so no viewer counts as open.
+pub fn look(v: VPath, size: u64, cx: &mut App) -> bool {
+    static LOOKS: AtomicU64 = AtomicU64::new(0);
+    let title = format!("{} {}", t!("Previewing from the server:"), v.name());
+    let fail = |cx: &mut App, title: String, why: String| crate::status_center::start(cx, title, move |_| Err(anyhow::anyhow!(why)));
     if size > LOOK_MAX {
-        log::info!("remote: {} is too big to fetch for leaf-look", v);
-        return;
+        fail(cx, title, t!("This file is too big to preview from the server (over 64 MB): copy it to this PC first.").to_string());
+        return false;
     }
+    let mine = LOOKS.fetch_add(1, Ordering::Relaxed) + 1;
+    let (tx, rx) = futures::channel::oneshot::channel();
     // (no cancel here: the fetch stops at LOOK_MAX bytes received, whatever size the server claimed)
-    std::thread::spawn(move || match fetch(&v, LOOK_MAX, &|| false, &mut |_, _| {}) {
-        Ok(local) => crate::look::ipc::send(crate::look::ipc::Msg::Toggle(local), true),
-        Err(e) => log::warn!("remote: could not fetch {v} for leaf-look: {e}"),
+    std::thread::spawn(move || {
+        let r = fetch(&v, LOOK_MAX, &|| false, &mut |_, _| {}).map(|local| crate::look::ipc::send(crate::look::ipc::Msg::Toggle(local), true));
+        let _ = tx.send(r);
     });
+    cx.spawn(async move |cx| {
+        let Ok(Err(e)) = rx.await else { return };
+        cx.update(|cx| {
+            // nothing came up: the next Space asks again (unless a later look is under way)
+            if LOOKS.load(Ordering::Relaxed) == mine {
+                crate::folder_view::QUICK_LOOK_OPEN.store(false, Ordering::Relaxed);
+            }
+            if !matches!(e, FsError::Cancelled) {
+                fail(cx, title, crate::i18n::td(&e.to_string()));
+            }
+        });
+    })
+    .detach();
+    true
 }
 
 // ------------------------------------------------------------------------------------------------ following a file (H7)

@@ -392,9 +392,9 @@ impl FolderView {
                 items.push(Item::action(t!("Duplicate"), icon(L::Files), act(&me, |v, _, cx| v.duplicate_selected(cx))).hint("Ctrl+D"));
             }
             if chosen.len() == 1 && self.remote_look_target().is_some() {
-                items.push(Item::action(t!("Quick look"), icon(L::Eye), act(&me, |v, _, _| {
+                items.push(Item::action(t!("Quick look"), icon(L::Eye), act(&me, |v, _, cx| {
                     if let Some((at, size)) = v.remote_look_target() {
-                        crate::remote::look(at, size);
+                        crate::remote::look(at, size, cx);
                     }
                 })).hint("Space"));
             }

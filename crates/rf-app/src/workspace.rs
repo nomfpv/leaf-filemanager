@@ -2030,8 +2030,9 @@ impl Workspace {
             && !crate::folder_view::QUICK_LOOK_OPEN.load(Ordering::Relaxed)
             && let Some((v, size)) = self.active_tab().read(cx).remote_look_target()
         {
-            crate::remote::look(v, size);
-            crate::folder_view::QUICK_LOOK_OPEN.store(true, Ordering::Relaxed);
+            if crate::remote::look(v, size, cx) {
+                crate::folder_view::QUICK_LOOK_OPEN.store(true, Ordering::Relaxed);
+            }
             cx.notify();
             return;
         }
