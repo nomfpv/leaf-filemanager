@@ -266,6 +266,20 @@ fn confirm_checked(plan: Plan, from_preview: bool, window: &mut Window, cx: &mut
 /// The jobs whose run is going (two runs of one job would write the same files and the same state file).
 static RUNNING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// The last plan a run was started with (job, when it was made). A preview of that plan closes; until then it stays, with the rows
+/// the user changed: "Run" may still be cancelled in the question it asks.
+static STARTED: Mutex<Option<(String, i64)>> = Mutex::new(None);
+
+fn note_started(plan: &Plan) {
+    if let Ok(mut g) = STARTED.lock() {
+        *g = Some((plan.job.id.clone(), plan.made_ms));
+    }
+}
+
+fn was_started(plan: &Plan) -> bool {
+    STARTED.lock().is_ok_and(|g| g.as_ref().is_some_and(|(job, made)| *job == plan.job.id && *made == plan.made_ms))
+}
+
 // ------------------------------------------------------------------------------------------------------------------------ schedule
 
 /// When each job was last started by the schedule in this session (a run that was stopped does not change `last_run_ms`, and must
@@ -370,6 +384,8 @@ fn start_run(plan: Plan, cx: &mut App) {
         _ => return refuse_running(cx),
     }
     let running = Running(job_id.clone());
+    note_started(&plan);
+    cx.refresh_windows();
     let plan = Arc::new(plan);
     let out: Arc<Mutex<Option<Result<Report, leaf_sync::Error>>>> = Arc::new(Mutex::new(None));
     let id_cell = Rc::new(std::cell::Cell::new(0u64));
@@ -948,6 +964,9 @@ impl Render for SyncView {
         if let Some(plan) = NEXT_PREVIEW.lock().ok().and_then(|mut g| g.take()) {
             self.preview = Some(Preview { job: plan.job.clone(), plan: Some(plan), error: None, cancel: Arc::new(AtomicBool::new(false)) });
         }
+        if self.preview.as_ref().and_then(|pv| pv.plan.as_ref()).is_some_and(was_started) {
+            self.preview = None;
+        }
         if self.preview.is_some() {
             return self.render_preview(&p, cx).into_any_element();
         }
@@ -1056,7 +1075,7 @@ impl SyncView {
             )
             .when(can_run, |d| {
                 d.child(small_button("sync-preview-run", t!("Run"), p).on_click(cx.listener(|v, _, window, cx| {
-                    if let Some(plan) = v.preview.take().and_then(|pv| pv.plan) {
+                    if let Some(plan) = v.preview.as_ref().and_then(|pv| pv.plan.clone()) {
                         confirm_and_run(plan, true, window, cx);
                     }
                     cx.notify();
@@ -1155,4 +1174,29 @@ pub fn sync_with(left: Option<String>, right: Option<String>, open_page: Rc<dyn 
         return;
     };
     edit(None, left, right.unwrap_or_default(), Some(open_page), window, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    // (named imports: the toolkit's glob brings a `test` of its own that would replace the standard `#[test]`)
+    use super::{Action, Job, LocalFs, leaf_sync_now, note_started, was_started};
+
+    #[test]
+    fn a_preview_keeps_its_changed_rows_until_its_run_starts() {
+        let d = std::env::temp_dir().join(format!("leaf-sync-ui-{}-{}", std::process::id(), leaf_sync_now()));
+        let (l, r) = (d.join("l"), d.join("r"));
+        std::fs::create_dir_all(&l).unwrap();
+        std::fs::create_dir_all(&r).unwrap();
+        std::fs::write(l.join("a.txt"), "one").unwrap();
+        let job = Job::new("p", &LocalFs::address(&l).to_string(), &LocalFs::address(&r).to_string());
+        let mut shown = leaf_sync::plan(&job, &LocalFs, &LocalFs, &d.join("state"), &|| false).unwrap();
+        assert!(shown.set_action(0, Action::Skip));
+        // what "Run" hands to the question is a copy: cancelling it leaves the preview as it was
+        let handed = shown.clone();
+        assert!(!was_started(&shown));
+        assert_eq!(shown.rows[0].action, Action::Skip);
+        note_started(&handed);
+        assert!(was_started(&shown));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

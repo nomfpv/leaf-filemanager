@@ -92,6 +92,7 @@ pub struct Counts {
     pub bytes: u64,
 }
 
+#[derive(Clone)]
 pub struct Plan {
     pub job: Job,
     pub left_root: VPath,
