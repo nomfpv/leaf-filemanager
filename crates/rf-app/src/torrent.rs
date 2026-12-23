@@ -322,6 +322,7 @@ fn ask_files(tr: &Tracker, name: &str, files: &[(String, u64)]) -> Option<Vec<us
 }
 
 fn run_job(job: SavedJob, cx: &mut App) {
+    crate::download_schedule::note_started();
     apply(cx.global::<Settings>());
     // (a torrent that may go only through the VPN does not sit waiting for someone to press Connect)
     if leaf_torrent::go_now() == leaf_torrent::Go::Wait {
@@ -346,6 +347,7 @@ fn run_job(job: SavedJob, cx: &mut App) {
             store().active.retain(|a| a.key != key);
             persist();
             if ok {
+                crate::download_schedule::note_finished();
                 forget_copy(&job);
                 let name = path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| job.title.clone());
                 crate::status_center::set_result(cx, id, Some(format!("{} {name}", t!("Downloaded"))), None);
