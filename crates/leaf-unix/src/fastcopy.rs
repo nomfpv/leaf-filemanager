@@ -1250,7 +1250,10 @@ pub fn remove_left(left: &Stayed) -> (Vec<(PathBuf, PathBuf)>, Option<Stayed>) {
     for (src, dst) in &left.files {
         let (Ok(a), Ok(b)) = (std::fs::symlink_metadata(src), std::fs::symlink_metadata(dst)) else { continue };
         let same = a.is_file() && b.is_file() && !same_item(&a, &b) && leaf_copy::resume::is_finished(meta_of(&a), meta_of(&b));
-        if same && same_bytes(src, dst).unwrap_or(false) && std::fs::remove_file(src).is_ok() {
+        let was = Ident::of(&a);
+        // (looked at again right before it goes: one written to while the two were read stays)
+        let still = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|now| Ident::of(&now) == was);
+        if same && same_bytes(src, dst).unwrap_or(false) && still(src) && std::fs::remove_file(src).is_ok() {
             removed.push((src.clone(), dst.clone()));
         }
     }

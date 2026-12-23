@@ -975,6 +975,9 @@ fn finish_pairs(kind: Transfer, dest_dir: &Path, tracker: &Arc<Tracker>, out: Ou
         (Verify::Off, Transfer::Move) => Verify::Quick,
         (m, _) => m,
     };
+    // (as each source was before it was compared: what is written to from here on keeps it)
+    let seen: std::collections::HashMap<&Path, (u64, i64)> =
+        if kind == Transfer::Move { out.copied.iter().filter_map(|(s, _)| Some((s.as_path(), stamp_at(s)?))).collect() } else { Default::default() };
     let bad = check(&out.copied, mode, tracker);
     wait_while_paused(tracker);
     if tracker.cancel.load(Ordering::Relaxed) {
@@ -990,7 +993,7 @@ fn finish_pairs(kind: Transfer, dest_dir: &Path, tracker: &Arc<Tracker>, out: Ou
         let mut dirs: Vec<PathBuf> = out.src_dirs.clone();
         dirs.sort_by_key(|d| d.components().count());
         dirs.dedup();
-        if !crate::fastdelete::remove_verified(&verified, &dirs) {
+        if !crate::fastdelete::remove_verified(&verified, &dirs, &|s| seen.get(s).is_some_and(|was| stamp_at(s) == Some(*was))) {
             left_behind = stayed(&pairs, &dirs);
         }
     }
@@ -1022,18 +1025,24 @@ fn stayed(files: &[(PathBuf, PathBuf)], dirs: &[PathBuf]) -> Option<Stayed> {
     (!files.is_empty() || empty).then_some(Stayed { files, dirs })
 }
 
+/// Size and time of the item itself, for "still the one that was compared".
+fn stamp_at(p: &Path) -> Option<(u64, i64)> {
+    std::fs::symlink_metadata(verbatim(p)).ok().map(|m| stamp_of(&m))
+}
+
 /// The second try for a move's originals: each is removed only while it is still, byte for byte, what its copy holds. Answers
 /// the pairs that are moved now and what still stays.
 pub fn remove_left(left: &Stayed) -> (Vec<(PathBuf, PathBuf)>, Option<Stayed>) {
-    let sure: Vec<PathBuf> = left
-        .files
-        .iter()
-        .filter(|(s, d)| !same_file(s, d) && same_meta(s, d) && same_bytes(&verbatim(s), &verbatim(d)).unwrap_or(false))
-        .map(|(s, _)| s.clone())
-        .collect();
-    crate::fastdelete::remove_verified(&sure, &left.dirs);
-    let gone = |p: &Path| std::fs::symlink_metadata(verbatim(p)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-    let removed = left.files.iter().filter(|(s, _)| sure.contains(s) && gone(s)).cloned().collect();
+    let mut removed = Vec::new();
+    // one at a time, compared and gone at once: comparing all of them first left time to edit one that then went anyway
+    for (src, dst) in &left.files {
+        let was = stamp_at(src);
+        let same = was.is_some() && !same_file(src, dst) && same_meta(src, dst) && same_bytes(&verbatim(src), &verbatim(dst)).unwrap_or(false);
+        if same && stamp_at(src) == was && crate::fastdelete::remove_file(src).is_ok() {
+            removed.push((src.clone(), dst.clone()));
+        }
+    }
+    crate::fastdelete::remove_verified(&[], &left.dirs, &|_| true);
     (removed, stayed(&left.files, &left.dirs))
 }
 
