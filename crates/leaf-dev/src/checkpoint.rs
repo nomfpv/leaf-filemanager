@@ -684,9 +684,8 @@ fn add_tracked_ignored(root: &Path, git_dir: &Path, empty_tree: &str) -> Result<
             #[cfg(not(unix))]
             let name = std::ffi::OsString::from(String::from_utf8_lossy(r).into_owned());
             // (one that is deleted is simply not in the checkpoint; git refuses a path behind a link)
-            let rel = name.to_string_lossy();
-            let file = std::fs::symlink_metadata(root.join(&name)).is_ok_and(|m| !m.is_dir());
-            (file && no_link_on_the_way(root, &rel, false).is_ok()).then_some(name)
+            let keep = std::fs::symlink_metadata(root.join(&name)).is_ok_and(|m| !m.is_dir()) && no_link_on_the_way(root, &name.to_string_lossy(), false).is_ok();
+            keep.then_some(name)
         })
         .collect();
     // (a command line has a limit)
