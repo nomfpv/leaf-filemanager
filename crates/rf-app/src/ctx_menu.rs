@@ -961,7 +961,7 @@ impl FolderView {
                         .enabled(self.location().path().is_some()),
                     Item::action(t!("Checkpoints"), icon(L::ArchiveRestore), |w, cx| w.dispatch_action(Box::new(crate::actions::ShowCheckpoints), cx))
                         .enabled(self.location().path().is_some()),
-                    Item::action(t!("Properties"), icon(L::Wrench), act(&me, |v, _, cx| v.folder_properties(cx))),
+                    Item::action(t!("Properties"), icon(L::Wrench), act(&me, |v, _, cx| v.properties(cx))),
                     Item::action(t!("Settings"), icon(L::Settings), |w, cx| w.dispatch_action(Box::new(crate::actions::GoSettings), cx)).keys_of("GoSettings"),
                 ];
                 // the user's tool bar actions that had no room on the bar
