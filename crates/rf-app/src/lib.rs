@@ -138,6 +138,7 @@ mod hotkey_field;
 mod recycle_settings_view;
 mod recycle_text;
 mod remote;
+mod remote_search;
 mod hosts_ui;
 mod settings_bundle;
 mod recycle_view;

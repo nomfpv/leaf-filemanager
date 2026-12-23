@@ -173,6 +173,12 @@ impl SftpFs {
         r
     }
 
+    /// The connection to the server of `v` (made when needed), for `crate::walk`.
+    pub(crate) fn connection(&self, v: &VPath, cancelled: &dyn Fn() -> bool) -> Result<Arc<Conn>, FsError> {
+        let t = self.target(v)?;
+        block_on(cancelled, self.shared.conn(&self.cfg, &self.prompter, &t))
+    }
+
     /// The folder the server logs the user into (its home), as an address on the same server.
     pub fn home(&self, v: &VPath) -> Result<VPath, FsError> {
         let p = self.with(v, &|| false, async |c| Ok(c.home.clone()))?;

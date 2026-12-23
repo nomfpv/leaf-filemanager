@@ -347,6 +347,15 @@ impl FolderView {
                     v.open_entry(ei, cx);
                 }
             })));
+            // a hit of a search: the folder it is in, with it selected
+            if let Some(at) = self.cursor_entry().filter(|_| self.is_search()).and_then(|ei| self.remote_of(ei))
+                && let Some(folder) = at.parent()
+            {
+                items.push(Item::action(t!("Open its folder"), icon(L::FolderOpen), act(&me, move |v, _, cx| {
+                    v.navigate(Location::Remote(folder.clone()), cx);
+                    v.set_reselect(at.name().to_string());
+                })));
+            }
             items.push(Item::Separator);
         }
         if !chosen.is_empty() {
@@ -362,12 +371,16 @@ impl FolderView {
                 items.push(Item::action(t!("Copy to other pane"), icon(L::CopyPlus), act(&me, move |_, _, cx| cx.emit(FolderEvent::DownloadToOtherPane(c.clone(), false)))).hint("Shift+F5"));
             }
         }
-        if self.remote_writable_dir().is_some() {
+        if self.remote_items_writable() {
+            // (a search there has no folder of its own: nothing is pasted or made in it)
+            let folder = self.remote_writable_dir().is_some();
             let all = if background { Vec::new() } else { self.selection_remote_all() };
             if !all.is_empty() {
                 items.push(Item::action(t!("Cut"), icon(L::Scissors), act(&me, |v, window, cx| v.copy_to_clipboard(leaf_sys::fileops::Transfer::Move, window, cx))).hint("Ctrl+X"));
             }
-            items.push(Item::action(t!("Paste"), icon(L::Clipboard), act(&me, |v, window, cx| v.paste(window, cx))).hint("Ctrl+V"));
+            if folder {
+                items.push(Item::action(t!("Paste"), icon(L::Clipboard), act(&me, |v, window, cx| v.paste(window, cx))).hint("Ctrl+V"));
+            }
             let one_file = (!background && self.selected.len() == 1).then(|| self.remote_look_target()).flatten();
             if let Some((v, size)) = one_file {
                 // fetched, opened in the local editor, every save uploaded (refused when the server's copy changed)
@@ -381,8 +394,10 @@ impl FolderView {
             if !all.is_empty() {
                 items.push(Item::action(t!("Delete"), icon(L::Trash), act(&me, |v, window, cx| v.delete_selected(false, window, cx))).hint("Del"));
             }
-            items.push(Item::action(t!("New folder"), icon(L::FolderPlus), act(&me, |v, _, cx| v.create_new(true, cx))).hint("Ctrl+Shift+N"));
-            items.push(Item::action(t!("New text document"), icon(L::FilePlus), act(&me, |v, _, cx| v.create_new(false, cx))));
+            if folder {
+                items.push(Item::action(t!("New folder"), icon(L::FolderPlus), act(&me, |v, _, cx| v.create_new(true, cx))).hint("Ctrl+Shift+N"));
+                items.push(Item::action(t!("New text document"), icon(L::FilePlus), act(&me, |v, _, cx| v.create_new(false, cx))));
+            }
         } else {
             for (label, l) in [(t!("Cut"), L::Scissors), (t!("Paste"), L::Clipboard), (t!("Rename"), L::PencilLine), (t!("Delete"), L::Trash)] {
                 items.push(Item::action(label, icon(l), |_, _| {}).enabled(false));
@@ -422,7 +437,7 @@ impl FolderView {
             }
             return;
         }
-        if matches!(self.location(), rf_core::history::Location::Remote(_)) {
+        if self.on_server() {
             self.show_remote_menu(background, window, cx);
             return;
         }
@@ -702,7 +717,7 @@ impl FolderView {
 
     /// Properties of the current folder (background menu).
     pub(crate) fn folder_properties(&self, cx: &mut App) {
-        if let rf_core::history::Location::Remote(dir) = self.location() {
+        if let rf_core::history::Location::Remote(dir) | rf_core::history::Location::RemoteSearch { root: dir, .. } = self.location() {
             crate::properties_view::open_remote(dir.clone(), cx);
             return;
         }

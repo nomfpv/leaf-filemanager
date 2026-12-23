@@ -384,6 +384,8 @@ enum Msg {
     Batch(Vec<Entry>),
     /// Final sorted view computed on the listing thread (keeps big sorts off the UI thread).
     View(View),
+    /// Hits of a search on a server: entries plus the folder on the server of each.
+    RemoteHits(Vec<Entry>, Vec<rf_core::vpath::VPath>),
     /// Search hits: entries plus their parent folders.
     Hits(Vec<Entry>, Vec<Arc<std::path::Path>>),
     /// Search in file contents: the first matching line of each hit (path, line number, text).
@@ -413,6 +415,8 @@ pub(crate) enum SearchStage {
     Walk,
     /// Files are read for the text (search in file contents).
     Contents,
+    /// A search below a folder on a server.
+    Server,
 }
 
 impl SearchStage {
@@ -423,6 +427,7 @@ impl SearchStage {
             SearchStage::WindowsSilent => crate::t!("Windows Search did not answer, scanning the disk…"),
             SearchStage::Walk => crate::t!("Scanning the disk…"),
             SearchStage::Contents => crate::t!("Reading files…"),
+            SearchStage::Server => crate::t!("Searching on the server…"),
         }
     }
 }
@@ -502,6 +507,11 @@ pub struct FolderView {
     pub(crate) entries: Arc<Vec<Entry>>,
     /// Search mode only: parent folder of each entry (aligned with `entries`).
     parents: Vec<Arc<std::path::Path>>,
+    /// A search on a server only: the folder of each entry (aligned with `entries`; `parents` stays empty, so no entry has a
+    /// path of this PC).
+    pub(crate) remote_parents: Vec<rf_core::vpath::VPath>,
+    /// Items on a server leaf just changed, and where each is now (`None`: gone): the rows of a search there follow.
+    pub(crate) remote_touched: Vec<(rf_core::vpath::VPath, Option<rf_core::vpath::VPath>)>,
     /// Search in file contents: the matching line shown for each hit, by full path.
     hit_lines: std::collections::HashMap<PathBuf, (usize, String)>,
     /// Shell folders only: what the shell knows about each entry (aligned with `entries`).
@@ -832,6 +842,8 @@ impl FolderView {
             compare: None,
             cloud_cache: Default::default(),
             parents: Vec::new(),
+            remote_parents: Vec::new(),
+            remote_touched: Vec::new(),
             hit_lines: Default::default(),
             shell_items: Vec::new(),
             shell_title: None,
@@ -1017,7 +1029,7 @@ impl FolderView {
             Location::Home => L::House,
             Location::Settings => L::Settings,
             Location::RecycleBin => L::Trash,
-            Location::Search { .. } => L::Search,
+            Location::Search { .. } | Location::RemoteSearch { .. } => L::Search,
             Location::Tag(_) => L::Tag,
             Location::Library { .. } => L::Library,
             Location::Shell { .. } => L::Usb,
@@ -1054,7 +1066,7 @@ impl FolderView {
         }
         self.home_edit = false;
         match &to {
-            Location::Search { .. } => crate::usage::bump(crate::usage::Counter::Searches, 1),
+            Location::Search { .. } | Location::RemoteSearch { .. } => crate::usage::bump(crate::usage::Counter::Searches, 1),
             l if l.path().is_some() => crate::usage::bump(crate::usage::Counter::FoldersOpened, 1),
             _ => {}
         }
@@ -1340,7 +1352,8 @@ impl FolderView {
         let measured: Vec<PathBuf> = self.folder_sizes.keys().cloned().collect();
         // a folder that is listed is read again behind the list, which keeps the selection and the scroll; anything else (a
         // server, a search, a folder that would not open) is loaded from the start
-        if self.location().path().is_some() && !self.is_search() && !self.loading && self.error.is_none() {
+        // (a folder on a server too: only the changed rows change)
+        if (self.location().path().is_some() || matches!(self.location(), Location::Remote(_))) && !self.is_search() && !self.loading && self.error.is_none() {
             self.git = None;
             self.refresh_git(false, cx);
             self.child_counts.clear();
@@ -1737,7 +1750,7 @@ impl FolderView {
     /// Re-lists the current folder in the background and swaps the result in, keeping
     /// selection and scroll position (used by the folder watcher and after file operations).
     pub fn soft_reload(&mut self, cx: &mut Context<Self>) {
-        if self.location().path().is_none() || self.is_search() {
+        if (self.location().path().is_none() && !matches!(self.location(), Location::Remote(_))) || self.is_search() {
             return;
         }
         // (asked for while the first listing runs: once more when it is in)
@@ -1862,6 +1875,8 @@ impl FolderView {
             self.entries_gen += 1;
             self.jobs.new_listing();
             self.parents.clear();
+            self.remote_parents.clear();
+            self.remote_touched.clear();
             self.hit_lines.clear();
             self.shell_items.clear();
             self.shell_title = None;
@@ -2042,8 +2057,10 @@ impl FolderView {
         }
         if let Location::Remote(dir) = self.location().clone() {
             // not a local folder: listed through the virtual filesystem on a worker (local folders never come here)
-            self.loading = true;
-            self.load_started = Instant::now();
+            if !soft {
+                self.loading = true;
+                self.load_started = Instant::now();
+            }
             let generation = self.generation;
             let cancel = self.cancel.clone();
             let (tx, mut rx) = mpsc::unbounded::<Msg>();
@@ -2052,6 +2069,43 @@ impl FolderView {
                 .spawn(move || {
                     let r = crate::remote::list(&dir, &|| cancel.load(Ordering::Relaxed), &mut |b| {
                         let _ = tx.unbounded_send(Msg::Batch(b));
+                    });
+                    let _ = tx.unbounded_send(Msg::Done(r));
+                })
+                .ok();
+            self._load_task = Some(cx.spawn(async move |this, cx| {
+                while let Some(first) = rx.next().await {
+                    let mut msgs = vec![first];
+                    while let Ok(m) = rx.try_recv() {
+                        msgs.push(m);
+                    }
+                    if this.update(cx, |v, cx| v.apply(generation, msgs, cx)).is_err() {
+                        break;
+                    }
+                }
+            }));
+            cx.notify();
+            return;
+        }
+        if let Location::RemoteSearch { root, query } = self.location().clone() {
+            self.loading = true;
+            self.load_started = Instant::now();
+            self.search_stage = Some(SearchStage::Server);
+            let generation = self.generation;
+            let cancel = self.cancel.clone();
+            let include_hidden = self.filter.show_hidden;
+            let (tx, mut rx) = mpsc::unbounded::<Msg>();
+            std::thread::Builder::new()
+                .name("rf-remote-search".into())
+                .spawn(move || {
+                    let r = crate::remote_search::run(&root, &query, include_hidden, &cancel, &mut |es, dirs| {
+                        let _ = tx.unbounded_send(Msg::RemoteHits(es, dirs));
+                    });
+                    let r = r.map(|(n, cut)| {
+                        if cut {
+                            let _ = tx.unbounded_send(Msg::Cut(n));
+                        }
+                        n
                     });
                     let _ = tx.unbounded_send(Msg::Done(r));
                 })
@@ -2448,6 +2502,11 @@ impl FolderView {
                     self.entries_gen += 1;
                     self.parents.extend(ps);
                 }
+                Msg::RemoteHits(es, dirs) => {
+                    Arc::make_mut(&mut self.entries).extend(es);
+                    self.entries_gen += 1;
+                    self.remote_parents.extend(dirs);
+                }
                 Msg::Lines(ls) => {
                     for (p, n, text) in ls {
                         self.hit_lines.insert(p, (n, text));
@@ -2473,7 +2532,7 @@ impl FolderView {
                         kind: match self.location() {
                             Location::Path(_) => crate::ext::PlaceKind::Folder,
                             Location::Remote(_) => crate::ext::PlaceKind::Remote,
-                            Location::Search { .. } | Location::Tag(_) | Location::Library { .. } | Location::Shell { .. } => crate::ext::PlaceKind::List,
+                            Location::Search { .. } | Location::RemoteSearch { .. } | Location::Tag(_) | Location::Library { .. } | Location::Shell { .. } => crate::ext::PlaceKind::List,
                             _ => crate::ext::PlaceKind::Page,
                         },
                         items: self.entries.len(),
@@ -2606,7 +2665,7 @@ impl FolderView {
                         p.extend(b)
                     }
                 }
-                Msg::Hits(..) | Msg::Lines(_) | Msg::Shell(..) | Msg::ShellName(_) | Msg::Stage(_) | Msg::Cut(_) => {}
+                Msg::Hits(..) | Msg::RemoteHits(..) | Msg::Lines(_) | Msg::Shell(..) | Msg::ShellName(_) | Msg::Stage(_) | Msg::Cut(_) => {}
                 // (not "Network path not found": a share that hiccups is not a folder that is gone)
                 Msg::Done(Err(e)) if e == leaf_sys::ListError::NotFound.to_string() => {
                     // The folder we are showing was deleted/renamed away: step up.
@@ -4250,22 +4309,53 @@ impl FolderView {
 
     /// The selection in a folder on a server: each address with whether it is a folder (links are left out: not followed).
     pub(crate) fn selection_remote(&self) -> Vec<(rf_core::vpath::VPath, bool)> {
-        let Location::Remote(dir) = self.location() else { return Vec::new() };
         let mut v: Vec<u32> = self.selected.iter().copied().collect();
         v.sort_unstable();
         v.into_iter()
-            .filter_map(|i| self.entries.get(i as usize))
-            .filter(|e| !e.link)
-            .map(|e| (dir.join(&e.name), e.is_dir()))
+            .filter_map(|i| Some((self.remote_of(i)?, self.entries.get(i as usize)?)))
+            .filter(|(_, e)| !e.link)
+            .map(|(v, e)| (v, e.is_dir()))
             .collect()
     }
 
     /// The selection in a folder on a server with links too (they are moved, renamed or unlinked, never followed).
     pub(crate) fn selection_remote_all(&self) -> Vec<(rf_core::vpath::VPath, bool)> {
-        let Location::Remote(dir) = self.location() else { return Vec::new() };
         let mut v: Vec<u32> = self.selected.iter().copied().collect();
         v.sort_unstable();
-        v.into_iter().filter_map(|i| self.entries.get(i as usize)).map(|e| (dir.join(&e.name), !e.link && e.is_dir())).collect()
+        v.into_iter().filter_map(|i| Some((self.remote_of(i)?, self.entries.get(i as usize)?))).map(|(v, e)| (v, !e.link && e.is_dir())).collect()
+    }
+
+    /// The address of entry `ei` when this view shows items on a server: of a folder there, or of a search below one.
+    pub(crate) fn remote_of(&self, ei: u32) -> Option<rf_core::vpath::VPath> {
+        let e = self.entries.get(ei as usize)?;
+        match self.location() {
+            Location::Remote(dir) => Some(dir.join(&e.name)),
+            Location::RemoteSearch { .. } => Some(self.remote_parents.get(ei as usize)?.join(&e.name)),
+            _ => None,
+        }
+    }
+
+    /// Whether this view shows items on a server.
+    pub(crate) fn on_server(&self) -> bool {
+        matches!(self.location(), Location::Remote(_) | Location::RemoteSearch { .. })
+    }
+
+    /// Whether the items shown are on a server that can be written to (rename, delete, move), in a search there too.
+    pub(crate) fn remote_items_writable(&self) -> bool {
+        match self.location() {
+            Location::Remote(v) | Location::RemoteSearch { root: v, .. } => crate::remote::writable(v),
+            _ => false,
+        }
+    }
+
+    /// leaf changed items on a server that a search here may list: `to` is where each is now (`None`: deleted or moved away).
+    pub(crate) fn remote_changed(&mut self, changes: Vec<(rf_core::vpath::VPath, Option<rf_core::vpath::VPath>)>, cx: &mut Context<Self>) {
+        if !matches!(self.location(), Location::RemoteSearch { .. }) || changes.is_empty() {
+            return;
+        }
+        let (entries, dirs, remap) = crate::remote_search::patch_rows(&self.entries, &self.remote_parents, &changes);
+        self.remote_parents = dirs;
+        self.install_rows(virtual_rows::Rows { entries, parents: Vec::new(), remap }, cx);
     }
 
     /// The folder on a server this view shows, when it can be written to.
@@ -4286,9 +4376,9 @@ impl FolderView {
 
     /// The file under the cursor in a folder on a server (for leaf-look: fetched first), with its size.
     pub(crate) fn remote_look_target(&self) -> Option<(rf_core::vpath::VPath, u64)> {
-        let Location::Remote(dir) = self.location() else { return None };
-        let e = self.entries.get(self.cursor_entry()? as usize).filter(|e| !e.is_dir() && !e.link)?;
-        Some((dir.join(&e.name), e.size))
+        let ei = self.cursor_entry()?;
+        let e = self.entries.get(ei as usize).filter(|e| !e.is_dir() && !e.link)?;
+        Some((self.remote_of(ei)?, e.size))
     }
 
     /// Alt+F in a folder on a server: follows the file under the cursor (a log), or stops following. Returns false when there is
@@ -4332,7 +4422,9 @@ impl FolderView {
     }
 
     fn remote_drag_value(&self, ei: u32, cx: &App) -> Option<crate::remote::RemoteDrag> {
-        let Location::Remote(dir) = self.location() else { return None };
+        if !self.on_server() {
+            return None;
+        }
         match self.carried(ei, cx) {
             Carried::Selection => {
                 let items = self.selection_remote();
@@ -4342,7 +4434,7 @@ impl FolderView {
             Carried::One => {}
         }
         let e = self.entries.get(ei as usize).filter(|e| !e.link)?;
-        Some(crate::remote::RemoteDrag(vec![(dir.join(&e.name), e.is_dir())]))
+        Some(crate::remote::RemoteDrag(vec![(self.remote_of(ei)?, e.is_dir())]))
     }
 
     pub fn selection_paths(&self) -> Vec<PathBuf> {
@@ -4664,7 +4756,7 @@ impl FolderView {
 
     /// Results from many folders (search, tag): entries carry their own parent folder.
     pub fn is_search(&self) -> bool {
-        matches!(self.location(), Location::Search { .. } | Location::Tag(_) | Location::Library { .. })
+        matches!(self.location(), Location::Search { .. } | Location::RemoteSearch { .. } | Location::Tag(_) | Location::Library { .. })
     }
 
     /// Folder containing entry `ei` (differs per entry in search results).
@@ -5013,7 +5105,7 @@ impl FolderView {
 
     /// Copying leaves the links of a server out of the selection: said, not done in silence.
     pub(crate) fn note_links_left_out(&self, cx: &mut Context<Self>) {
-        if matches!(self.location(), Location::Remote(_)) && self.selected.iter().any(|&i| self.entries.get(i as usize).is_some_and(|e| e.link)) {
+        if self.on_server() && self.selected.iter().any(|&i| self.entries.get(i as usize).is_some_and(|e| e.link)) {
             say(cx, t!("Copy").to_string(), t!("Links are left out: a link on a server can't be copied. Open it and copy what it points to.").to_string());
         }
     }
@@ -5028,22 +5120,22 @@ impl FolderView {
         if matches!(self.location(), Location::Shell { .. }) && self.open_shell_entry(ei, in_tab, cx) {
             return;
         }
-        if let Location::Remote(dir) = self.location() {
+        if self.on_server() {
             // a remote folder opens here (or in a new tab); a file is fetched to a cache copy and that is opened; a link is
             // asked where it leads first
             let e = &self.entries[ei as usize];
+            let Some(at) = self.remote_of(ei) else { return };
             if e.is_dir() && !e.link {
-                let loc = Location::Remote(dir.join(&e.name));
+                let loc = Location::Remote(at);
                 if in_tab || cx.global::<crate::settings::Settings>().open_folders_in_new_tab {
                     cx.emit(FolderEvent::OpenInNewTab(loc));
                 } else {
                     self.navigate(loc, cx);
                 }
             } else if !e.link {
-                crate::remote::open_file(cx, dir.join(&e.name), e.size);
+                crate::remote::open_file(cx, at, e.size);
             } else {
-                let link = dir.join(&e.name);
-                self.open_remote_link(link, in_tab, cx);
+                self.open_remote_link(at, in_tab, cx);
             }
             return;
         }
@@ -6102,9 +6194,12 @@ impl FolderView {
                         .overflow_hidden()
                         .text_ellipsis()
                         .child(if search_mode {
-                            match self.path_of(ei).and_then(|p| self.hit_lines.get(&p)) {
-                                Some((n, text)) => format!("{n}: {text}"),
-                                None => self.parent_of(ei).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
+                            match (self.location(), self.remote_parents.get(ei as usize)) {
+                                (Location::RemoteSearch { root, .. }, Some(dir)) => crate::remote_search::shown_folder(root, dir),
+                                _ => match self.path_of(ei).and_then(|p| self.hit_lines.get(&p)) {
+                                    Some((n, text)) => format!("{n}: {text}"),
+                                    None => self.parent_of(ei).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
+                                },
                             }
                         } else {
                             icons::type_label(e)
@@ -6188,7 +6283,7 @@ impl FolderView {
             empty_state(p, L::LoaderCircle, text, "").into_any_element()
         } else if count == 0 && !self.loading {
             // (a search that found nothing is no empty folder)
-            let msg = if self.filter.query.is_empty() && !matches!(self.location(), Location::Search { .. }) { t!("This folder is empty") } else { t!("No matching items") };
+            let msg = if self.filter.query.is_empty() && !matches!(self.location(), Location::Search { .. } | Location::RemoteSearch { .. }) { t!("This folder is empty") } else { t!("No matching items") };
             empty_state(p, L::FolderOpen, msg.to_string(), "").into_any_element()
         } else if self.view_mode == ViewMode::Columns {
             self.render_columns(p, cx)

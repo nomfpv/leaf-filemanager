@@ -525,7 +525,7 @@ fn session_text(loc: &Location) -> String {
         Location::Agents => "leaf:agents".into(),
         Location::Shell { parsing, name } => format!("{SHELL_PREFIX}{parsing}\t{name}"),
         // (an address never holds a password: VPath refuses one)
-        Location::Remote(v) if crate::remote::usable(v.scheme()) => v.to_string(),
+        Location::Remote(v) | Location::RemoteSearch { root: v, .. } if crate::remote::usable(v.scheme()) => v.to_string(),
         _ => String::new(),
     }
 }
@@ -2484,10 +2484,14 @@ impl Workspace {
 
     /// Searches the active tab's folder and its subfolders for `q`, and remembers the search.
     fn run_search(&mut self, q: String, window: &mut Window, cx: &mut Context<Self>) {
-        let root = search_root(self.active_tab().read(cx).location());
-        let (false, Some(root)) = (q.is_empty(), root) else { return };
+        let loc = self.active_tab().read(cx).location();
+        let to = match loc {
+            Location::Remote(root) | Location::RemoteSearch { root, .. } => Some(Location::RemoteSearch { root: root.clone(), query: q.clone() }),
+            l => search_root(l).map(|root| Location::Search { root, query: q.clone() }),
+        };
+        let (false, Some(to)) = (q.is_empty(), to) else { return };
         crate::settings::update(cx, |s| remember_search(&mut s.search_history, &q));
-        self.active_tab().clone().update(cx, |v, cx| v.navigate(Location::Search { root, query: q }, cx));
+        self.active_tab().clone().update(cx, |v, cx| v.navigate(to, cx));
         self.focus_active(window, cx);
     }
 
@@ -2498,8 +2502,8 @@ impl Workspace {
         }
         // where Enter cannot search, the box says so instead of offering chips and earlier searches that do nothing
         let loc = self.active_tab().read(cx).location();
-        if search_root(loc).is_none() {
-            let filters = matches!(loc, Location::Remote(_) | Location::Library { .. } | Location::Tag(_) | Location::Shell { .. });
+        if search_root(loc).is_none() && !matches!(loc, Location::Remote(_) | Location::RemoteSearch { .. }) {
+            let filters = matches!(loc, Location::Library { .. } | Location::Tag(_) | Location::Shell { .. });
             let text = if filters { t!("Subfolders cannot be searched here. Typing filters this list.") } else { t!("This page cannot be searched.") };
             let note = v_flex().absolute().top(px(38.)).left_0().right_0().py_1().rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(p.border).shadow_lg();
             let note = note.child(div().px_3().py_1().text_sm().text_color(p.text_secondary).child(text)).when(!filters, |d| {
@@ -2686,6 +2690,7 @@ impl Workspace {
         let text = match self.active_tab().read(cx).location() {
             Location::Path(p) => p.to_string_lossy().into_owned(),
             Location::Search { root, .. } => root.to_string_lossy().into_owned(),
+            Location::RemoteSearch { root, .. } => root.to_string(),
             _ => String::new(),
         };
         self.editing_address = true;
@@ -3700,7 +3705,7 @@ impl Workspace {
         let searching = self.search_mode;
         let live_query = self.search.read(cx).value().to_string();
         let active_query: Option<String> = match &loc {
-            Location::Search { query, .. } => Some(query.clone()),
+            Location::Search { query, .. } | Location::RemoteSearch { query, .. } => Some(query.clone()),
             _ => (!live_query.is_empty()).then_some(live_query),
         };
 
@@ -3976,8 +3981,10 @@ impl Workspace {
             tab.update(cx, |v, cx| {
                 v.set_query(String::new(), cx);
                 // leave a recursive search result back to its folder
-                if let Location::Search { root, .. } = v.location().clone() {
-                    v.navigate(Location::Path(root), cx);
+                match v.location().clone() {
+                    Location::Search { root, .. } => v.navigate(Location::Path(root), cx),
+                    Location::RemoteSearch { root, .. } => v.navigate(Location::Remote(root), cx),
+                    _ => {}
                 }
             });
         }
@@ -3993,7 +4000,7 @@ impl Workspace {
         let tab = self.active_tab().read(cx);
         let local = tab.location().path().is_some();
         // a folder on a server: what its right-click menu and its keys do there, the bar offers too
-        let remote = matches!(tab.location(), Location::Remote(_));
+        let remote = matches!(tab.location(), Location::Remote(_) | Location::RemoteSearch { .. });
         let server_writable = tab.remote_writable_dir().is_some();
         let server_shell = matches!(tab.location(), Location::Remote(v) if v.scheme() == "sftp");
         let in_folder = local || remote;
@@ -4113,7 +4120,7 @@ impl Workspace {
         let searching = self.search_mode;
         let live_query = self.search.read(cx).value().to_string();
         let active_query: Option<String> = match self.active_tab().read(cx).location() {
-            Location::Search { query, .. } => Some(query.clone()),
+            Location::Search { query, .. } | Location::RemoteSearch { query, .. } => Some(query.clone()),
             _ => (!live_query.is_empty()).then_some(live_query),
         };
         let history = if searching { self.render_search_history(p, cx) } else { None };
@@ -4519,7 +4526,7 @@ impl Workspace {
             Location::Changes(path) => vec![(crate::changes_view::title(path), loc.clone())],
             Location::Brain(path) => vec![(crate::brain_view::title(path), loc.clone())],
             // `server`, then one crumb per folder on it
-            Location::Remote(v) => {
+            Location::Remote(v) | Location::RemoteSearch { root: v, .. } => {
                 let root = v.root();
                 let top = if root.authority().is_empty() { root.scheme().to_string() } else { root.authority().to_string() };
                 let mut out = vec![(top, Location::Remote(root.clone()))];
@@ -6015,7 +6022,7 @@ fn pane_header(view: &Entity<FolderView>, marked: bool, dual: bool, p: &Palette,
         Location::Path(path) if header_shows_archive(path) => t!("Archive"),
         Location::Path(path) if leaf_sys::network::server_root(path).is_some() => t!("Network"),
         Location::Path(_) => t!("Local"),
-        Location::Search { .. } => t!("Search"),
+        Location::Search { .. } | Location::RemoteSearch { .. } => t!("Search"),
         Location::Library { .. } => t!("Library"),
         Location::Tag(_) => t!("Tag"),
         Location::Shell { .. } => t!("Device"),

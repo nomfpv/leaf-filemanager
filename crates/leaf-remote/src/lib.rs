@@ -30,6 +30,7 @@ mod sftp;
 pub mod shell;
 pub mod smb;
 pub mod trash;
+pub mod walk;
 mod webdav;
 #[cfg(test)]
 mod webdav_tests;

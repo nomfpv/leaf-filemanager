@@ -1066,6 +1066,15 @@ pub fn refresh_when_done(view: WeakEntity<crate::folder_view::FolderView>) -> cr
     })
 }
 
+/// After items on a server were renamed or removed: a search there patches their rows (it is not run again), a folder is read
+/// again behind the list.
+pub(crate) fn settled(view: &WeakEntity<crate::folder_view::FolderView>, changes: Vec<(VPath, Option<VPath>)>, cx: &mut App) {
+    let _ = view.update(cx, |v, cx| match v.location() {
+        Location::RemoteSearch { .. } => v.remote_changed(changes, cx),
+        _ => v.refresh(cx),
+    });
+}
+
 /// Local files and folders into the folder `dest` on a server (paste, a drop, Copy to other pane): a Status Center job.
 pub fn upload(cx: &mut App, paths: Vec<PathBuf>, dest: VPath, after: Option<crate::status_center::OnDone>) {
     // a name that is not valid text (or, on Linux, has a `\` in it) has no address: said, not "not found"
@@ -1413,6 +1422,8 @@ pub fn rename(cx: &mut App, from: VPath, name: String, view: WeakEntity<crate::f
         return;
     };
     let title = format!("{} {} → {name}", t!("Renaming"), from.name());
+    let change = vec![(from.clone(), Some(to.clone()))];
+    let done: crate::status_center::OnDone = Box::new(move |ok, cx| settled(&view, if ok { change } else { Vec::new() }, cx));
     crate::status_center::start_with(
         cx,
         title,
@@ -1427,7 +1438,7 @@ pub fn rename(cx: &mut App, from: VPath, name: String, view: WeakEntity<crate::f
                 Err(e) => Err(anyhow_of(e)),
             }
         },
-        Some(refresh_when_done(view)),
+        Some(done),
     );
 }
 
@@ -1548,6 +1559,12 @@ fn delete_now(items: Vec<(VPath, bool)>, view: WeakEntity<crate::folder_view::Fo
         _ => crate::i18n::items(items.len()),
     };
     let title = format!("{} {what} ({})", t!("Deleting"), items[0].0.host());
+    let gone: Arc<Mutex<Vec<(VPath, Option<VPath>)>>> = Arc::default();
+    let went = gone.clone();
+    let done: crate::status_center::OnDone = Box::new(move |_, cx| {
+        let changes = std::mem::take(&mut *gone.lock().unwrap_or_else(|e| e.into_inner()));
+        settled(&view, changes, cx);
+    });
     crate::status_center::start_with(
         cx,
         title,
@@ -1563,7 +1580,7 @@ fn delete_now(items: Vec<(VPath, bool)>, view: WeakEntity<crate::folder_view::Fo
                     (tr.on_progress)(items.len() as u32, i as u32, Some(v.name().to_string()));
                     began = true;
                     match leaf_remote::trash::delete_for_good(&*fs, v) {
-                        Ok(()) => {}
+                        Ok(()) => went.lock().unwrap_or_else(|e| e.into_inner()).push((v.clone(), None)),
                         Err(e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
                     }
                 }
@@ -1576,7 +1593,7 @@ fn delete_now(items: Vec<(VPath, bool)>, view: WeakEntity<crate::folder_view::Fo
             }
             r
         },
-        Some(refresh_when_done(view)),
+        Some(done),
     );
 }
 
@@ -1604,12 +1621,13 @@ fn trash_now(items: Vec<(VPath, bool)>, view: WeakEntity<crate::folder_view::Fol
     let work_out = out.clone();
     let done: crate::status_center::OnDone = Box::new(move |_, cx| {
         let (home, moved, left, why) = std::mem::take(&mut *out.lock().unwrap_or_else(|e| e.into_inner()));
+        let gone: Vec<(VPath, Option<VPath>)> = moved.iter().map(|t| (t.original.clone(), None)).collect();
         if let Some(home) = home
             && !moved.is_empty()
         {
             crate::undo::push(crate::undo::UndoOp::RemoteTrashed { home, items: moved });
         }
-        let _ = view.update(cx, |v, cx| v.refresh(cx));
+        settled(&view, gone, cx);
         if !left.is_empty() {
             in_some_window(cx, |window, cx| ask_permanent(left, why, view, window, cx));
         }
