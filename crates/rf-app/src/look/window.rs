@@ -84,9 +84,11 @@ pub struct LookWindow {
 }
 
 /// The size the window takes for new content, and the share of the work area it may fill. `user`: the size the user gave it for
-/// content of this sort, which wins over the content's own; `None`: it has that size already and stays exactly as it is.
-fn next_size(current: (f32, f32), preferred: (f32, f32), ratio: f32, user: Option<(f32, f32)>) -> Option<((f32, f32), f32)> {
+/// content of this sort, which wins over the content's own; `None`: the window stays exactly as it is, because it has that size
+/// already or is maximized.
+fn next_size(current: (f32, f32), preferred: (f32, f32), ratio: f32, user: Option<(f32, f32)>, maximized: bool) -> Option<((f32, f32), f32)> {
     match user {
+        _ if maximized => None,
         Some(u) if (u.0 - current.0).abs() <= 2.0 && (u.1 - current.1).abs() <= 2.0 => None,
         Some(u) => Some((u, 1.0)),
         None => Some((preferred, ratio)),
@@ -312,7 +314,7 @@ impl LookWindow {
         self.resizable = prepared.resizable;
         let user = if prepared.resizable { self.user_size } else { self.user_card_size };
         let shown = window.bounds().size;
-        let keep_user_size = match next_size((f32::from(shown.width), f32::from(shown.height)), prepared.preferred, prepared.fit_ratio, user) {
+        let keep_user_size = match next_size((f32::from(shown.width), f32::from(shown.height)), prepared.preferred, prepared.fit_ratio, user, window.is_maximized()) {
             Some((size, ratio)) => {
                 (prepared.preferred, prepared.fit_ratio) = (size, ratio);
                 false
@@ -913,10 +915,13 @@ mod tests {
     fn the_users_size_comes_back_after_a_folder_card() {
         let user = Some((900.0, 700.0));
         // on a folder card's size, a picture follows: back to the user's size, not the picture's
-        assert_eq!(next_size((520.0, 210.0), (400.0, 300.0), 0.8, user), Some(((900.0, 700.0), 1.0)));
+        assert_eq!(next_size((520.0, 210.0), (400.0, 300.0), 0.8, user, false), Some(((900.0, 700.0), 1.0)));
+        // maximized: left alone, with and without a size of the user's
+        assert_eq!(next_size((1920.0, 1040.0), (400.0, 300.0), 0.8, user, true), None);
+        assert_eq!(next_size((1920.0, 1040.0), (400.0, 300.0), 0.8, None, true), None);
         // at the user's size already: left as it is
-        assert_eq!(next_size((900.0, 701.0), (400.0, 300.0), 0.8, user), None);
-        assert_eq!(next_size((520.0, 210.0), (400.0, 300.0), 0.8, None), Some(((400.0, 300.0), 0.8)));
+        assert_eq!(next_size((900.0, 701.0), (400.0, 300.0), 0.8, user, false), None);
+        assert_eq!(next_size((520.0, 210.0), (400.0, 300.0), 0.8, None, false), Some(((400.0, 300.0), 0.8)));
     }
 
     #[test]
