@@ -3595,9 +3595,10 @@ impl Workspace {
             vec![
                 crate::prompt::Button::new(t!("Rename"), crate::prompt::Kind::Primary, move |text, window, cx| {
                     let name = text.unwrap_or_default().trim().to_string();
-                    const INVALID: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
-                    if name.is_empty() || name.contains(INVALID) || name.ends_with('.') {
-                        return Err(t!("A file name can't contain any of these characters: \\ / : * ? \" < > | and can't end with a period.").to_string());
+                    // (an empty name gets the same words as before)
+                    let checked = if name.is_empty() { "." } else { name.as_str() };
+                    if let Some(why) = crate::ops::name_refused(checked, None, cfg!(windows)) {
+                        return Err(why.to_string());
                     }
                     if name == old {
                         return Ok(());

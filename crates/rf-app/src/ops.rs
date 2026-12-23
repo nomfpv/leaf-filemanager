@@ -951,11 +951,11 @@ impl FolderView {
         if crate::mockup_demo::on() {
             return;
         }
-        // Explorer's rule, said up front instead of a shell error after the fact
-        const INVALID: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
-        if new_name.contains(INVALID) || new_name.ends_with('.') {
+        // said up front instead of an error after the fact
+        let server = self.remote_of(ei);
+        if let Some(why) = name_refused(&new_name, server.as_ref().map(|v| v.scheme()), cfg!(windows)) {
             let title = crate::t!("Rename").to_string();
-            let msg = format!("{}\n\n{}", new_name, crate::t!("A file name can't contain any of these characters: \\ / : * ? \" < > | and can't end with a period."));
+            let msg = format!("{}\n\n{}", new_name, why);
             crate::prompt::notice(title, msg, window, cx);
             cx.notify();
             return;
@@ -1482,6 +1482,41 @@ pub(crate) fn shortcut_path(dir: &std::path::Path, target: &std::path::Path) -> 
         n += 1;
     }
     link
+}
+
+/// Why a typed name cannot be given, `None` when it can. Windows has Explorer's rule; Linux refuses only what no file name may be.
+/// `server` is the scheme of an item on a server: only what that server cannot take (SMB servers have Windows' rule).
+pub(crate) fn name_refused(name: &str, server: Option<&str>, windows: bool) -> Option<&'static str> {
+    let strict = match server {
+        Some(scheme) => scheme == "smb",
+        None => windows,
+    };
+    if strict {
+        const INVALID: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
+        (name.contains(INVALID) || name.ends_with('.'))
+            .then(|| crate::t!("A file name can't contain any of these characters: \\ / : * ? \" < > | and can't end with a period."))
+    } else {
+        (name == "." || name == ".." || name.contains(['/', '\0'])).then(|| crate::t!("A file name can't contain a / and can't be . or .."))
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::name_refused;
+
+    #[test]
+    fn each_system_and_server_refuses_only_what_it_cannot_take() {
+        for name in ["a:b", "what?", "x.", "a\\b", "<*|\">", "..."] {
+            assert_eq!(name_refused(name, None, false), None, "{name}");
+            assert!(name_refused(name, None, true).is_some(), "{name}");
+        }
+        for name in [".", "..", "a/b", "a\0b"] {
+            assert!(name_refused(name, None, false).is_some(), "{name:?}");
+        }
+        assert_eq!(name_refused("12:00.log", Some("sftp"), true), None);
+        assert!(name_refused("12:00.log", Some("smb"), false).is_some());
+        assert_eq!(name_refused("plain.txt", None, true), None);
+    }
 }
 
 #[cfg(test)]
