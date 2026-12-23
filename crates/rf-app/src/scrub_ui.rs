@@ -290,6 +290,19 @@ impl ScrubView {
     }
 }
 
+/// The line above the file cards. Every chosen file is in one of its counts: a cancelled run never reached some of them.
+fn summary_line(ok: usize, bad: usize, streams_only: usize, chosen: usize) -> String {
+    let mut line = format!("{ok} {} · {bad} {}", t!("cleaned"), t!("not cleaned"));
+    if streams_only > 0 {
+        line.push_str(&format!(" · {streams_only} {}", t!("only the download marker removed")));
+    }
+    let untouched = chosen.saturating_sub(ok + bad + streams_only);
+    if untouched > 0 {
+        line.push_str(&format!(" · {untouched} {}", t!("not touched (cancelled)")));
+    }
+    line
+}
+
 /// The job: every file in turn; what happened to each goes into `out`. `Ok(false)` when it was cancelled.
 fn work(files: &[PathBuf], o: &RunOpts, t: &Arc<leaf_sys::fileops::Tracker>, out: &Arc<Mutex<Vec<FileResult>>>) -> anyhow::Result<bool> {
     let cancelled = || t.cancel.load(Ordering::Relaxed);
@@ -551,10 +564,7 @@ impl Render for ScrubView {
                     // had only its streams removed and is counted apart
                     let ok = self.results.iter().filter(|r| r.error.is_none() && r.contents_read).count();
                     let streams_only = self.results.iter().filter(|r| r.error.is_none() && !r.contents_read).count();
-                    let mut line = format!("{ok} {} · {bad} {}", t!("cleaned"), t!("not cleaned"));
-                    if streams_only > 0 {
-                        line.push_str(&format!(" · {streams_only} {}", t!("only the download marker removed")));
-                    }
+                    let line = summary_line(ok, bad, streams_only, self.files.len());
                     body.push(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(line).into_any_element());
                 }
                 for r in &self.results {
@@ -651,5 +661,16 @@ impl ListenerToggle for Context<'_, ScrubView> {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::summary_line;
+
+    #[test]
+    fn a_cancelled_run_counts_the_files_it_never_reached() {
+        assert_eq!(summary_line(3, 1, 0, 10), "3 cleaned · 1 not cleaned · 6 not touched (cancelled)");
+        assert_eq!(summary_line(3, 0, 1, 4), "3 cleaned · 0 not cleaned · 1 only the download marker removed");
     }
 }
