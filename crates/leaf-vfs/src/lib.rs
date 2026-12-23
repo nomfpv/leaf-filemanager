@@ -69,7 +69,8 @@ impl From<std::io::Error> for FsError {
             K::PermissionDenied => FsError::Denied,
             K::AlreadyExists => FsError::Exists,
             K::DirectoryNotEmpty => FsError::NotEmpty,
-            K::Unsupported => FsError::Unsupported,
+            // (`CrossesDevices`: a rename across two file systems, which the caller does by copying)
+            K::Unsupported | K::CrossesDevices => FsError::Unsupported,
             K::Interrupted => FsError::Cancelled,
             _ => match e.raw_os_error() {
                 // ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS, ERROR_DIR_NOT_EMPTY, ERROR_PATH_NOT_FOUND (Windows)
