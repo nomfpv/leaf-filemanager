@@ -5418,7 +5418,7 @@ impl FolderView {
                         if ev.click_count >= 2 {
                             // a double click on the edge fits the column to its content (as Explorer does)
                             if ix == NAME_COL {
-                                this.fit_name_col(window, cx);
+                                this.name_edge_double_click(window, cx);
                             } else {
                                 this.reset_col_width(ix, cx);
                             }
@@ -5554,8 +5554,22 @@ impl FolderView {
         }
     }
 
-    /// A double click on the Name column's right edge: as wide as the longest name shown (its icon and padding included), within the
-    /// room there is; the other columns keep their widths.
+    /// A double click on the Name column's right edge: a column that was given a width goes back to the automatic one (what the other
+    /// columns leave it), as the others do; an automatic one is fitted to its names.
+    fn name_edge_double_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // (the settings, not `name_fixed`: the first press of the double click already holds the column still in `name_live`)
+        if cx.global::<crate::settings::Settings>().columns.name_width == 0 {
+            self.fit_name_col(window, cx);
+            return;
+        }
+        self.col_drag = None;
+        self.name_live = None;
+        crate::settings::update(cx, |s| s.columns.name_width = 0);
+        cx.notify();
+    }
+
+    /// As wide as the longest name shown (its icon and padding included), within the room there is; the other columns keep their
+    /// widths.
     fn fit_name_col(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.col_drag = None;
         let style = window.text_style();
