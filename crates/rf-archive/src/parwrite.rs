@@ -33,6 +33,7 @@ struct Job {
     wanted: PathBuf,
     data: Vec<u8>,
     mtime: Option<SystemTime>,
+    mode: Option<u32>,
 }
 
 #[derive(Default)]
@@ -61,7 +62,7 @@ pub(crate) struct ParWriter {
 
 /// Creates `wanted` (or a free variant of its name: never overwrites) with `data`.
 /// Returns whether the name had to change.
-pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, made: &Mutex<HashSet<PathBuf>>) -> Result<bool> {
+pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, mode: Option<u32>, made: &Mutex<HashSet<PathBuf>>) -> Result<bool> {
     // each folder once (asking the file system again per file costs two calls through the
     // antivirus filter)
     if let Some(parent) = wanted.parent() {
@@ -73,7 +74,7 @@ pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, m
     // the plain name first; only a clash looks for a free one
     let mut target = wanted.to_path_buf();
     let mut file = loop {
-        match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+        match super::create_file(&target, mode) {
             Ok(f) => break f,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 let next = unique_path(wanted, true);
@@ -115,7 +116,7 @@ impl ParWriter {
     }
 
     /// Queues a file; waits while the queue holds more than the byte budget.
-    pub(crate) fn submit(&self, wanted: PathBuf, data: Vec<u8>, mtime: Option<SystemTime>) -> Result<()> {
+    pub(crate) fn submit(&self, wanted: PathBuf, data: Vec<u8>, mtime: Option<SystemTime>, mode: Option<u32>) -> Result<()> {
         self.check()?;
         let n = data.len() as u64;
         {
@@ -127,7 +128,7 @@ impl ParWriter {
         }
         self.check()?;
         if let Some(tx) = &self.tx {
-            tx.send(Job { wanted, data, mtime }).map_err(|_| anyhow::anyhow!("the writer stopped"))?;
+            tx.send(Job { wanted, data, mtime, mode }).map_err(|_| anyhow::anyhow!("the writer stopped"))?;
         }
         Ok(())
     }
@@ -181,7 +182,7 @@ fn worker(rx: &Mutex<Receiver<Job>>, sh: &Shared) {
         let n = job.data.len() as u64;
         if !sh.stop.load(Ordering::Relaxed) && !sh.failed.load(Ordering::Relaxed) {
             // (a panic must not leave `queued` unreduced: `submit` would wait for ever)
-            let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write_new(&job.wanted, &job.data, job.mtime, &sh.made)))
+            let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write_new(&job.wanted, &job.data, job.mtime, job.mode, &sh.made)))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Couldn't write: {}", job.wanted.display())));
             match written {
                 Ok(renamed) => {
@@ -225,11 +226,11 @@ mod tests {
         let d = tmp("ok");
         let pw = ParWriter::new(8);
         for i in 0..500u32 {
-            pw.submit(d.join(format!("a/b{}/f{i}.txt", i % 7)), format!("içerik {i}").into_bytes(), None).unwrap();
+            pw.submit(d.join(format!("a/b{}/f{i}.txt", i % 7)), format!("içerik {i}").into_bytes(), None, None).unwrap();
         }
         // the same name three times: never overwritten, the later ones get "(2)", "(3)"
         for k in 0..3u8 {
-            pw.submit(d.join("aynı.txt"), vec![k; 10], None).unwrap();
+            pw.submit(d.join("aynı.txt"), vec![k; 10], None, None).unwrap();
         }
         let (files, bytes, renamed, _) = pw.finish().unwrap();
         assert_eq!((files, renamed), (503, 2));
@@ -247,9 +248,9 @@ mod tests {
         fs::write(d.join("dosya"), b"x").unwrap();
         let pw = ParWriter::new(4);
         // a folder can't be made where a file is
-        pw.submit(d.join("dosya/içinde.txt"), b"y".to_vec(), None).unwrap();
-        pw.submit(d.join("x".repeat(300)), b"y".to_vec(), None).unwrap();
-        pw.submit(d.join("good"), b"z".to_vec(), None).unwrap();
+        pw.submit(d.join("dosya/içinde.txt"), b"y".to_vec(), None, None).unwrap();
+        pw.submit(d.join("x".repeat(300)), b"y".to_vec(), None, None).unwrap();
+        pw.submit(d.join("good"), b"z".to_vec(), None, None).unwrap();
         let (files, _, _, mut rejected) = pw.finish().unwrap();
         rejected.sort();
         assert_eq!((files, rejected.len()), (1, 2), "{rejected:?}");
@@ -261,7 +262,7 @@ mod tests {
         let d = tmp("drop");
         let pw = ParWriter::new(2);
         for i in 0..200u32 {
-            pw.submit(d.join(format!("f{i}")), vec![0; 1000], None).unwrap();
+            pw.submit(d.join(format!("f{i}")), vec![0; 1000], None, None).unwrap();
         }
         pw.abandon();
         drop(pw); // joins the writers

@@ -79,6 +79,7 @@ pub(crate) fn mtime(e: &rarchive::Entry) -> Option<std::time::SystemTime> {
 struct Shared<'a> {
     dest: &'a Path,
     only: &'a crate::Only,
+    zip: bool,
     done: AtomicU64,
     cancel: AtomicBool,
     stats: Mutex<ExtractStats>,
@@ -174,6 +175,13 @@ impl Drop for IoPriority {
     }
 }
 
+/// The rights a ZIP member made on Unix stores (the upper half of its attributes, with the kind of file in it; a ZIP made on
+/// Windows leaves that half empty).
+fn unix_mode(e: &rarchive::Entry, zip: bool) -> Option<u32> {
+    let mode = (e.attributes >> 16) as u32;
+    (zip && matches!(mode & 0o170000, 0o100000 | 0o040000)).then_some(mode)
+}
+
 impl rarchive::Sink for DiskSink<'_> {
     fn begin(&mut self, e: &rarchive::Entry) -> io::Result<bool> {
         self.check_cancel()?;
@@ -215,7 +223,7 @@ impl rarchive::Sink for DiskSink<'_> {
         // threads may be creating files in the same folder).
         let mut target = super::unique_path(&wanted, true);
         let file = loop {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+            match crate::create_file(&target, unix_mode(e, self.sh.zip)) {
                 Ok(f) => break f,
                 Err(x) if x.kind() == io::ErrorKind::AlreadyExists => target = super::unique_path(&wanted, true),
                 Err(x) if crate::name_problem(&x) => return leave_out(),
@@ -283,21 +291,32 @@ pub(crate) fn extract(
     a: rarchive::Archive,
     dest: &Path,
     only: &crate::Only,
+    // a ZIP: its members may carry the rights of the Unix it was made on
+    zip: bool,
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
     let mut total = 0u64;
+    // the folders that are not there yet, with their stored rights: given once everything is in them
+    let mut dir_modes = Vec::new();
     for e in a.entries() {
         // (a name left out is noted when its turn comes)
         let rel = only.rel(&display_name(e), &mut Vec::new());
         if !e.is_dir && rel.as_deref().is_some_and(|r| only.wants(r)) {
             total += e.size;
         }
+        if let (true, Some(mode), Some(r)) = (e.is_dir, unix_mode(e, zip), rel.as_deref().filter(|r| only.wants(r))) {
+            let target = dest.join(r);
+            if std::fs::symlink_metadata(&target).is_err() {
+                dir_modes.push((target, mode));
+            }
+        }
     }
     std::fs::create_dir_all(dest).with_context(|| format!("Couldn't create the folder: {}", dest.display()))?;
     let sh = Shared {
         dest,
         only,
+        zip,
         done: AtomicU64::new(0),
         // a cancel that is already pending stops the first member
         cancel: AtomicBool::new(cancelled()),
@@ -337,6 +356,7 @@ pub(crate) fn extract(
         }
         return Err(map_err(e));
     }
+    crate::set_dir_modes(&dir_modes);
     *sh.current.lock().unwrap() = String::new();
     report(progress, &sh);
     Ok(sh.stats.into_inner().unwrap())

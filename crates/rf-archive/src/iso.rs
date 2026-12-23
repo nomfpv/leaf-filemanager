@@ -165,14 +165,14 @@ fn extract_fs<F: FileSystem>(
     for n in &nodes {
         let Some(rel) = only.rel(&n.path, &mut ex.stats.rejected) else { continue };
         if n.is_dir {
-            ex.dir(&rel, &n.path)?;
+            ex.dir(&rel, &n.path, None)?;
             continue;
         }
         if !only.wants(&rel) {
             continue;
         }
         fs.open(n.id, OpenMode::Read).map_err(|e| anyhow!("Couldn't open the ISO file: {e}"))?;
-        let res = ex.file(&rel, &n.path, &mut NodeReader { fs: &mut *fs, node: n.id, off: 0, size: n.size }, n.mtime);
+        let res = ex.file(&rel, &n.path, &mut NodeReader { fs: &mut *fs, node: n.id, off: 0, size: n.size }, n.mtime, None);
         let _ = fs.close(n.id);
         res?;
     }

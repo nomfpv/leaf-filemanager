@@ -873,6 +873,8 @@ struct Extractor<'a> {
     /// Set when reading from the archive (not writing to disk) failed.
     read_failed: bool,
     only: Only,
+    /// Folders this run made, with the mode the archive stores: given last ([`set_dir_modes`]).
+    dir_modes: Vec<(PathBuf, u32)>,
 }
 
 impl<'a> Extractor<'a> {
@@ -895,6 +897,7 @@ impl<'a> Extractor<'a> {
             last_emit: 0,
             read_failed: false,
             only: Only::default(),
+            dir_modes: Vec::new(),
         }
     }
 
@@ -915,12 +918,14 @@ impl<'a> Extractor<'a> {
         if (self.cancelled)() { Err(Cancelled.into()) } else { Ok(()) }
     }
 
-    fn dir(&mut self, rel: &Path, display: &str) -> Result<()> {
+    fn dir(&mut self, rel: &Path, display: &str, mode: Option<u32>) -> Result<()> {
         self.check_cancel()?;
         if !self.only.wants(rel) {
             return Ok(());
         }
         let target = self.dest.join(rel);
+        // (a folder that is there already keeps its rights)
+        let new = mode.filter(|_| fs::symlink_metadata(&target).is_err());
         if let Err(e) = fs::create_dir_all(&target) {
             if name_problem(&e) || target.is_file() {
                 self.stats.rejected.push(display.to_string());
@@ -929,11 +934,12 @@ impl<'a> Extractor<'a> {
             return Err(e).with_context(|| format!("Couldn't create the folder: {}", target.display()));
         }
         self.stats.dirs += 1;
+        self.dir_modes.extend(new.map(|m| (target, m)));
         self.emit(display, false);
         Ok(())
     }
 
-    fn file(&mut self, rel: &Path, display: &str, r: &mut dyn Read, mtime: Option<SystemTime>) -> Result<()> {
+    fn file(&mut self, rel: &Path, display: &str, r: &mut dyn Read, mtime: Option<SystemTime>, mode: Option<u32>) -> Result<()> {
         self.check_cancel()?;
         if !self.only.wants(rel) {
             // read past it: some readers (solid 7z) expect each member to be consumed
@@ -958,7 +964,7 @@ impl<'a> Extractor<'a> {
         // Never overwrite: pick a free name; create_new closes the race window.
         let mut target = unique_path(&wanted, true);
         let mut file = loop {
-            match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+            match create_file(&target, mode) {
                 Ok(f) => break f,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => target = unique_path(&wanted, true),
                 Err(e) if name_problem(&e) => return leave_out(&mut self.stats, r),
@@ -1012,6 +1018,42 @@ impl<'a> Extractor<'a> {
             Err(e) => Err(e),
         }
     }
+}
+
+/// A new file to extract into (never one that is there). Off Windows it gets the rwx bits the archive stores, less the umask (the
+/// system takes that away), and never setuid, setgid or sticky; its owner can always read it.
+pub(crate) fn create_file(path: &Path, mode: Option<u32>) -> io::Result<File> {
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(m) = mode.map(|m| m & 0o777).filter(|m| *m != 0) {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, m | 0o400);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    o.open(path)
+}
+
+/// Off Windows: the stored rights of the folders an extraction made, once everything is in them, the deepest first. Only rwx
+/// bits, never more than the folder was made with (the umask), and its owner keeps all three.
+pub(crate) fn set_dir_modes(dirs: &[(PathBuf, u32)]) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut dirs: Vec<&(PathBuf, u32)> = dirs.iter().filter(|(_, m)| m & 0o777 != 0).collect();
+        dirs.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
+        for (p, m) in dirs {
+            let Ok(now) = fs::symlink_metadata(p) else { continue };
+            if now.is_dir() {
+                let now = now.permissions().mode();
+                let new = now & 0o7000 | (m & 0o777 | 0o700) & now & 0o777;
+                // (on a failure the files are out all the same; the folder keeps the usual rights)
+                let _ = fs::set_permissions(p, fs::Permissions::from_mode(new));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dirs;
 }
 
 /// Removes the file it names when dropped (a failed or panicked extraction of it).
@@ -1072,7 +1114,7 @@ fn extract_zip(
         if a.needs_password() {
             a.verify_password().map_err(own::map_err)?;
         }
-        return own::extract(a, dest, &Only::new(opts), progress, cancelled);
+        return own::extract(a, dest, &Only::new(opts), true, progress, cancelled);
     }
     let mut za = zip::ZipArchive::new(BufReader::new(open_source(archive)?)).context("Couldn't read the zip file")?;
     let mut total = 0u64;
@@ -1097,20 +1139,23 @@ fn extract_zip(
         let name = slashes(&names::entry_name(f.name_raw(), f.name().context("Couldn't decode a zip entry name")?));
         let Some(rel) = only.rel(&name, &mut ex.stats.rejected) else { continue };
         let encrypted = f.encrypted();
+        // (only a ZIP made on Unix stores rights: the zip crate makes some up for the others)
+        let mode = f.unix_mode().filter(|_| matches!(f.system(), zip::System::Unix));
         let r = if f.is_symlink() {
             ex.stats.skipped += u64::from(only.wants(&rel));
             Ok(())
         } else if f.is_dir() {
-            ex.dir(&rel, &name)
+            ex.dir(&rel, &name, mode)
         } else {
             let mt = zip_mtime(f.last_modified());
-            ex.file(&rel, &name, &mut f, mt)
+            ex.file(&rel, &name, &mut f, mt, mode)
         };
         if let Err(e) = r {
             // ZipCrypto's check byte lets 1 in 256 wrong passwords through: the CRC then fails.
             return Err(if encrypted && ex.read_failed { PasswordError::Wrong.into() } else { e });
         }
     }
+    set_dir_modes(&ex.dir_modes);
     ex.emit("", true);
     Ok(ex.stats)
 }
@@ -1176,7 +1221,7 @@ fn extract_7z(
         if a.needs_password() {
             a.verify_password().map_err(own::map_err)?;
         }
-        return own::extract(a, dest, &Only::new(opts), progress, cancelled);
+        return own::extract(a, dest, &Only::new(opts), false, progress, cancelled);
     }
     let ar = open_7z_archive(archive, opts)?;
     let encrypted = sz_is_encrypted(&ar);
@@ -1211,9 +1256,9 @@ fn extract_7z(
             if e.has_windows_attributes && e.windows_attributes & REPARSE_POINT != 0 {
                 ex.stats.skipped += u64::from(only.wants(&rel));
             } else if e.is_directory {
-                ex.dir(&rel, &name)?;
+                ex.dir(&rel, &name, None)?;
             } else {
-                ex.file(&rel, &name, r, nt_mtime(e))?;
+                ex.file(&rel, &name, r, nt_mtime(e), None)?;
             }
             Ok(())
         };
@@ -1255,9 +1300,10 @@ fn extract_tar(
             let name = String::from_utf8_lossy(&e.path_bytes()).into_owned();
             let t = e.header().entry_type();
             let mt = e.header().mtime().ok().and_then(tar_mtime);
+            let mode = e.header().mode().ok();
             if t.is_dir() {
                 if let Some(rel) = only.rel(&name, &mut ex.stats.rejected) {
-                    ex.dir(&rel, &name)?;
+                    ex.dir(&rel, &name, mode)?;
                 }
             } else if t.is_file() || t.is_contiguous() || t.is_gnu_sparse() {
                 let Some(rel) = only.rel(&name, &mut ex.stats.rejected) else { continue };
@@ -1275,9 +1321,9 @@ fn extract_tar(
                         return Err(anyhow::Error::new(err).context(format!("Couldn't read the archive entry: {name}")));
                     }
                     ex.emit(&name, false);
-                    pw.submit(dest.join(&rel), data, mt)?;
+                    pw.submit(dest.join(&rel), data, mt, mode)?;
                 } else {
-                    ex.file(&rel, &name, &mut e, mt)?;
+                    ex.file(&rel, &name, &mut e, mt, mode)?;
                 }
             } else if !t.is_pax_global_extensions() {
                 // links, pipes, devices
@@ -1297,6 +1343,7 @@ fn extract_tar(
     ex.stats.files += files;
     ex.stats.bytes += bytes;
     ex.stats.renamed += renamed;
+    set_dir_modes(&ex.dir_modes);
     ex.emit("", true);
     Ok(ex.stats)
 }
@@ -1314,7 +1361,7 @@ fn extract_single(
     let mut s = open_stream(kind, archive, counter)?;
     let name = single_name(archive);
     let rel = sanitize(&name)?.context("Invalid file name")?;
-    ex.file(&rel, &name, &mut s, meta.modified().ok())?;
+    ex.file(&rel, &name, &mut s, meta.modified().ok(), None)?;
     ex.emit("", true);
     Ok(ex.stats)
 }
@@ -1990,6 +2037,45 @@ mod tests {
                 assert_eq!(fs::read(e.path()).unwrap(), fs::read(&other).unwrap(), "{}", other.display());
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extracted_files_keep_their_rights_but_never_setuid() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("rf-modes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let tar_path = root.join("a.tar");
+        let mut b = tar::Builder::new(File::create(&tar_path).unwrap());
+        for (name, mode, dir) in [("d", 0o500, true), ("d/private", 0o600, false), ("run", 0o6755, false)] {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(if dir { tar::EntryType::Directory } else { tar::EntryType::Regular });
+            h.set_mode(mode);
+            h.set_size(if dir { 0 } else { 1 });
+            h.set_mtime(1_700_000_000);
+            b.append_data(&mut h, name, if dir { &b""[..] } else { &b"x"[..] }).unwrap();
+        }
+        b.into_inner().unwrap();
+        let zip_path = root.join("a.zip");
+        let mut z = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+        for (name, mode) in [("private", 0o600), ("run", 0o755)] {
+            let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).unix_permissions(mode);
+            z.start_file(name, o).unwrap();
+            io::Write::write_all(&mut z, b"x").unwrap();
+        }
+        z.finish().unwrap();
+        let mode = |p: PathBuf| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        for (arch, private) in [(&tar_path, "d/private"), (&zip_path, "private")] {
+            let out = arch.with_extension(format!("{}-out", arch.extension().unwrap().to_string_lossy()));
+            extract(arch, &out, &mut |_| {}, &|| false).unwrap();
+            assert_eq!(mode(out.join(private)), 0o600, "{arch:?}");
+            assert_eq!(mode(out.join("run")) & 0o7100, 0o100, "{arch:?}");
+            if arch == &tar_path {
+                assert_eq!(mode(out.join("d")) & 0o777, 0o700);
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
