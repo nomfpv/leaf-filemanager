@@ -3575,7 +3575,7 @@ impl FolderView {
                     let side = f32::from(visual_px) * if style == GridStyle::Tiles { 0.45 } else { 0.6 };
                     crate::logos::picture(self.parent_of(ei).map(|d| d.to_path_buf()).as_deref(), e, side.round(), p.text, &self.images, cx)
                 });
-                let is_cut = any_cut && self.path_of(ei).is_some_and(|p| crate::cut_marks::contains(&p));
+                let is_cut = any_cut && self.is_cut(ei);
                 let tiles = style == GridStyle::Tiles;
                 // a photo or a video fills its card's picture (the mockups'); a document's page and an icon sit inside it
                 let fills = tiles && is_thumb && matches!(cat, icons::Category::Image | icons::Category::Video);
@@ -4825,6 +4825,16 @@ impl FolderView {
         Some(div().size(px(7.)).flex_shrink_0().rounded_full().bg(crate::agents::state_color(state, p)))
     }
 
+    /// Cut and waiting for a paste (asked only while something is, `cut_marks::any`).
+    fn is_cut(&self, ei: u32) -> bool {
+        if self.on_server() {
+            // (an item there has no path: its address is what was marked)
+            self.remote_of(ei).is_some_and(|v| crate::cut_marks::contains_server(&v))
+        } else {
+            self.path_of(ei).is_some_and(|p| crate::cut_marks::contains(&p))
+        }
+    }
+
     pub(crate) fn path_of(&self, ei: u32) -> Option<PathBuf> {
         if matches!(self.location(), Location::Shell { .. }) {
             // only items that are real files have a path; a phone's items have none
@@ -5816,7 +5826,7 @@ impl FolderView {
                 None
             };
             // cut and waiting for a paste: greyed, with a small "cut" mark after the name
-            let is_cut = any_cut && self.path_of(ei).is_some_and(|p| crate::cut_marks::contains(&p));
+            let is_cut = any_cut && self.is_cut(ei);
             let overlay = self.overlay_of(ei, px(16.), cx);
             let e = &self.entries[ei as usize];
             let git_state = self.git.as_ref().and_then(|g| leaf_sys::git::state_for_child(g, self.parent_of(ei)?, &e.name));

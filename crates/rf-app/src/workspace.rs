@@ -3495,8 +3495,11 @@ impl Workspace {
             use crate::fluent_menu::Quick;
             let clip = |kind: leaf_sys::fileops::Transfer| {
                 let p = path.clone();
-                move |_: &mut Window, _: &mut App| {
+                move |_: &mut Window, cx: &mut App| {
                     let p = p.clone();
+                    // (a new cut or copy: what was greyed for an earlier one is not cut any more)
+                    crate::cut_marks::clear();
+                    cx.refresh_windows();
                     leaf_sys::sta::run(move |owner| {
                         if let Err(e) = leaf_sys::clipboard::set_files(owner, &[p], kind) {
                             log::warn!("clipboard: {e:#}");

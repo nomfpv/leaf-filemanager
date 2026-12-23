@@ -754,7 +754,10 @@ pub fn copy_to_clipboard(items: Vec<(VPath, bool)>, cut: bool, cx: &mut App) {
     }
     let text = clip_text(&items);
     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+    // the lists grey what is cut here too; a copy ends a cut, a server's or this PC's
+    crate::cut_marks::set_server(items.iter().filter(|_| cut).map(|(v, _)| v));
     *CLIP.lock().unwrap_or_else(|e| e.into_inner()) = Some((text, items, cut));
+    cx.refresh_windows();
 }
 
 /// The server items the clipboard holds (Copy in a remote folder, and nothing copied since).
@@ -771,8 +774,11 @@ pub fn clipboard_items_cut(cx: &App) -> Option<(Vec<(VPath, bool)>, bool)> {
 }
 
 /// Forgets what was cut (it was moved: a second Paste must not try again).
-pub fn clear_clipboard() {
+pub fn clear_clipboard(cx: &mut App) {
     *CLIP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    // (as with this PC's: greyed no longer once on its way, whatever comes of the move)
+    crate::cut_marks::clear();
+    cx.refresh_windows();
 }
 
 /// What a drag of items on a server carries (dropped on a local pane: downloaded there).
