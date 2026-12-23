@@ -425,6 +425,7 @@ fn start_run(plan: Plan, cx: &mut App) {
             let res = match &r {
                 // (a run that left something out is not a finished one: the card says so)
                 Ok(rep) if !rep.cancelled && !rep.refused.is_empty() => Err(anyhow::anyhow!(t!("Not complete: some folders or names could not be read or used. The report lists them."))),
+                Ok(rep) if !rep.cancelled && !rep.failed.is_empty() => Err(anyhow::anyhow!(t!("Not everything was copied or removed. The report lists what failed."))),
                 Ok(rep) => Ok(!rep.cancelled),
                 Err(e) => Err(anyhow::anyhow!(error_text(e))),
             };
