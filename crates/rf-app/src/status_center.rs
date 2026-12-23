@@ -71,6 +71,8 @@ pub struct OpState {
     /// Its engine waits while `paused` is set (set by the code that starts it, see [`set_pausable`]). A job that does not look at
     /// the flag cannot be held by "Pause all": it is listed as "cannot pause, finishing".
     pausable: bool,
+    /// A cut-off copy or move that waits to be resumed: "Clear" and the history limit leave its row.
+    resumable: bool,
     /// What the download page (`dlist`) knows about this job when it is one of the download manager's; kept after the job ends.
     dl: Option<DlMeta>,
 }
@@ -190,6 +192,7 @@ impl OpState {
             lock_paths: Vec::new(),
             note: None,
             pausable: false,
+            resumable: false,
             dl: None,
         }
     }
@@ -283,7 +286,7 @@ impl Ops {
     }
 
     fn clear_finished(&mut self, cx: &mut Context<Self>) {
-        self.ops.retain(|o| o.phase == OpPhase::Running);
+        self.ops.retain(|o| o.phase == OpPhase::Running || o.resumable);
         self.unseen_failure = false;
         cx.notify();
     }
@@ -928,7 +931,7 @@ pub fn start_with_id(
                     }
                     // keep a bounded history of finished operations (oldest finished go first)
                     while ops.ops.len() > HISTORY {
-                        let Some(ix) = ops.ops.iter().position(|o| o.phase != OpPhase::Running) else { break };
+                        let Some(ix) = ops.ops.iter().position(|o| o.phase != OpPhase::Running && !o.resumable) else { break };
                         ops.ops.remove(ix);
                     }
                 }
@@ -1584,11 +1587,52 @@ fn ask_resume(job: leaf_sys::fastcopy::Interrupted, window: &mut gpui_kit::Windo
                 offer_resume(cx);
                 Ok(())
             }),
-            Button::new(t!("Later"), Kind::Normal, |_, _, _| Ok(())),
+            Button::new(t!("Later"), Kind::Normal, |_, _, cx| {
+                list_for_later(cx);
+                Ok(())
+            }),
         ],
         window,
         cx,
     );
+}
+
+/// "Later": every cut-off job gets a row in the Status Center, to be resumed from there without a restart.
+fn list_for_later(cx: &mut App) {
+    let found = cx.background_spawn(async { leaf_sys::fastcopy::interrupted() });
+    cx.spawn(async move |cx| {
+        let list = found.await;
+        cx.update(|cx| {
+            for job in list {
+                let what = match job.kind {
+                    Transfer::Copy => t!("A copy was cut off"),
+                    Transfer::Move => t!("A move was cut off"),
+                };
+                let title = format!("{what}: {} → {}", crate::i18n::items(job.sources.len()), short(&job.dest));
+                let own_id = std::rc::Rc::new(std::cell::Cell::new(0u64));
+                let own_id_done = own_id.clone();
+                let waiting = t!("Not finished. Resume it here when you are ready.");
+                let id = start_with_id(cx, title, move |_| Err(anyhow::anyhow!(waiting)), Some(Box::new(move |_, cx| offer_again(cx, own_id_done.get(), job))));
+                own_id.set(id);
+            }
+        });
+    })
+    .detach();
+}
+
+/// The row of a cut-off job gets "Resume", and stays until that is used.
+fn offer_again(cx: &mut App, id: u64, job: leaf_sys::fastcopy::Interrupted) {
+    let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
+    let again: std::rc::Rc<dyn Fn(&mut App)> = std::rc::Rc::new(move |cx: &mut App| {
+        remove(cx, id);
+        resume_job(cx, job.clone());
+    });
+    entity.update(cx, |ops, _| {
+        if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id) {
+            op.resumable = true;
+        }
+    });
+    set_result(cx, id, None, Some((t!("Resume").to_string(), again)));
 }
 
 /// Carries a cut-off job on in the Status Center, with its original plan.
@@ -1604,6 +1648,7 @@ pub fn resume_job(cx: &mut App, job: leaf_sys::fastcopy::Interrupted) {
     let moved_out = moved.clone();
     let stayed = Arc::new(std::sync::Mutex::new(None));
     let (stayed_seen, dest) = (stayed.clone(), job.dest.clone());
+    let unfinished = job.clone();
     let own_id = std::rc::Rc::new(std::cell::Cell::new(0u64));
     let own_id_done = own_id.clone();
     let id = start_with_id(cx, title, move |t| {
@@ -1621,9 +1666,12 @@ pub fn resume_job(cx: &mut App, job: leaf_sys::fastcopy::Interrupted) {
         }
         *stayed.lock().unwrap() = stayed_in(&r);
         r
-    }, Some(Box::new(move |_, cx| {
+    }, Some(Box::new(move |ok, cx| {
         if let Some(left) = stayed_seen.lock().unwrap().take() {
             offer_removal(cx, own_id_done.get(), left, dest, true);
+        } else if !ok && unfinished.journal.exists() {
+            // (the engine kept the journal: it can be carried on)
+            offer_again(cx, own_id_done.get(), unfinished);
         }
         crate::tags::follow(cx, &std::mem::take(&mut *moved.lock().unwrap()));
     })));
