@@ -300,5 +300,7 @@ fn a_long_name_keeps_the_mark_that_leaves_the_copy_alone() {
     let long = format!("{}.jpeg", "x".repeat(200));
     let n = crate::sync::own_name(&long, "2026-12-23", 2, false);
     assert!(n.ends_with(" (not sent 2026-12-23 2).jpeg") && n.encode_utf16().count() <= 120, "{n}");
+    let n = crate::sync::own_name(&"\u{6f22}".repeat(100), "2026-12-23", 1, false);
+    assert!(n.ends_with(" (not sent 2026-12-23)") && n.len() <= 255, "{n}");
     assert_eq!(crate::sync::own_name("v1.2", "2026-12-23", 1, true), "v1.2 (not sent 2026-12-23)");
 }

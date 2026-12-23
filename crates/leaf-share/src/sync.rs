@@ -173,13 +173,16 @@ pub fn own_name(name: &str, date: &str, n: u32, folder: bool) -> String {
     };
     let tail = if n > 1 { format!(" {n}") } else { String::new() };
     let mark = format!(" (not sent {date}{tail}){ext}");
-    // (`safe_local_name` cuts over 120 UTF-16 units, and may put a `_` in front)
+    // (`safe_local_name` cuts over 120 UTF-16 units, Linux takes 255 bytes; one of each is left for a `_` it may put in front)
     let mut room = 119usize.saturating_sub(mark.encode_utf16().count());
+    let mut bytes = 254usize.saturating_sub(mark.len());
     let stem: String = stem
         .chars()
         .take_while(|c| {
-            let fits = c.len_utf16() <= room;
-            room = room.saturating_sub(c.len_utf16());
+            let fits = c.len_utf16() <= room && c.len_utf8() <= bytes;
+            // (nothing shorter slips in after the first that did not fit)
+            room = if fits { room - c.len_utf16() } else { 0 };
+            bytes = bytes.saturating_sub(c.len_utf8());
             fits
         })
         .collect();
