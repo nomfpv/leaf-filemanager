@@ -575,18 +575,53 @@ pub fn pending_changes(root: &Path) -> Result<Pending> {
     Ok(p)
 }
 
-/// Stashes everything, new files included. Whether a stash was made: git makes none when there is nothing it can take (changes
-/// inside a submodule alone), and popping then would bring back an older one.
-fn stash_all(root: &Path, message: &str, what: &str) -> Result<bool> {
-    let top = || run_git(root, &["rev-parse", "-q", "--verify", "refs/stash"]).map(|o| o.stdout);
-    let before = top()?;
-    let r = git_text(root, &["stash", "push", "--include-untracked", "-m", message], what);
-    let made = top()? != before;
-    match r {
-        Ok(_) => Ok(made),
-        Err(e) if made => bail!("{e}\nThe changes are in a stash all the same (git stash list)."),
-        Err(e) => Err(e),
+/// A stash leaf made: its commit, and the message it is listed under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kept {
+    pub sha: String,
+    pub name: String,
+}
+
+impl Kept {
+    fn how_back(&self) -> String {
+        format!("The changes are in the git stash \"{}\". To get them back: git stash apply --index {}", self.name, self.sha)
     }
+}
+
+/// The stash list, newest first, as (commit, message). It is one list for all worktrees of a repository, and other programs add to
+/// it at any time: ours is found by what it is, never taken for "the newest".
+fn stashes(root: &Path) -> Result<Vec<(String, String)>> {
+    let list = git_text(root, &["stash", "list", "--format=%H %gs"], "Couldn't read the stash list (the changes may be in it: git stash list)")?;
+    Ok(list.lines().filter_map(|l| l.split_once(' ')).map(|(h, s)| (h.to_string(), s.to_string())).collect())
+}
+
+/// Stashes everything, new files included, under a message nobody else uses. `None` when git made no stash: there was nothing it
+/// can take (changes inside a submodule alone).
+fn stash_all(root: &Path, message: &str, what: &str) -> Result<Option<Kept>> {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let name = format!("{message} [{}-{stamp}]", std::process::id());
+    let r = git_text(root, &["stash", "push", "--include-untracked", "-m", &name], what);
+    let kept = stashes(root)?.into_iter().find(|(_, s)| s.ends_with(&name)).map(|(sha, _)| Kept { sha, name });
+    match (r, kept) {
+        (Ok(_), kept) => Ok(kept),
+        (Err(e), Some(k)) => bail!("{e}\n{}", k.how_back()),
+        (Err(e), None) => Err(e),
+    }
+}
+
+/// Puts our stash back and, only when that worked, takes it off the list.
+fn stash_back(root: &Path, kept: &Kept) -> Result<()> {
+    if let Err(e) = git_text(root, &["stash", "apply", "--index", &kept.sha], "git stash apply failed") {
+        // (what was staged may not fit another branch: without it then, when the first try touched nothing)
+        if has_changes(root) {
+            return Err(e);
+        }
+        git_text(root, &["stash", "apply", &kept.sha], "git stash apply failed")?;
+    }
+    if let Some(n) = stashes(root)?.iter().position(|(sha, _)| *sha == kept.sha) {
+        let _ = run_git(root, &["stash", "drop", "-q", &format!("stash@{{{n}}}")]);
+    }
+    Ok(())
 }
 
 /// Switches to `branch`. A remote-tracking name (`origin/foo`) creates and tracks local `foo`
@@ -598,27 +633,27 @@ pub fn checkout(root: &Path, branch: &str, mode: CheckoutMode) -> Result<()> {
         CheckoutMode::Discard => {
             let message = format!("leaf: set aside when switching to {branch}");
             let kept = stash_all(root, &message, "Couldn't keep the changes, so nothing was discarded")?;
-            switch_or_put_back(root, &target, kept)
+            switch_or_put_back(root, &target, kept.as_ref())
         }
         CheckoutMode::Stash => {
-            let dirty = stash_all(root, "leaf checkout", "Couldn't stash the changes")?;
-            switch_or_put_back(root, &target, dirty)?;
-            if dirty {
-                git_text(
-                    root,
-                    &["stash", "pop"],
-                    "The branch was switched but the stashed changes couldn't be applied again (they are still in git stash list)",
-                )?;
+            let kept = stash_all(root, "leaf checkout", "Couldn't stash the changes")?;
+            switch_or_put_back(root, &target, kept.as_ref())?;
+            if let Some(k) = &kept
+                && let Err(e) = stash_back(root, k)
+            {
+                bail!("The branch was switched but the stashed changes couldn't be applied again. {}\n{e}", k.how_back());
             }
             Ok(())
         }
     }
 }
 
-fn switch_or_put_back(root: &Path, target: &Target, stashed: bool) -> Result<()> {
+fn switch_or_put_back(root: &Path, target: &Target, kept: Option<&Kept>) -> Result<()> {
     let r = switch_to(root, target);
-    if r.is_err() && stashed {
-        let _ = run_git(root, &["stash", "pop", "--index"]);
+    if let (Err(e), Some(k)) = (&r, kept)
+        && let Err(back) = stash_back(root, k)
+    {
+        bail!("{e}\nThe changes could not be put back. {}\n{back}", k.how_back());
     }
     r
 }
@@ -1433,6 +1468,22 @@ u UU N... 100644 100644 100644 100644 a b c conflict.txt\0\
         assert!(git(repo, &["switch", "-q", "main"]));
         assert!(git(repo, &["stash", "pop"]));
         assert_eq!((read("a.txt"), read("c.txt"), read("n.txt")), ("dirty\n".into(), "my only copy\n".into(), "added\n".into()));
+    }
+
+    #[test]
+    fn a_stash_of_someone_else_is_never_applied_or_dropped() {
+        let Some(fx) = fixture("co-foreign") else { return };
+        let repo = &fx.repo;
+        std::fs::write(repo.join("a.txt"), "mine\n").unwrap();
+        let ours = stash_all(repo, "leaf checkout", "stash").unwrap().unwrap();
+        // another worktree or program stashes on top
+        std::fs::write(repo.join("b.txt"), "theirs\n").unwrap();
+        assert!(git(repo, &["stash", "push", "-m", "not leaf's"]));
+        stash_back(repo, &ours).unwrap();
+        let read = |f: &str| std::fs::read_to_string(repo.join(f)).unwrap_or_default();
+        assert_eq!((read("a.txt"), read("b.txt")), ("mine\n".into(), "b\n".into()));
+        let left = git_out(repo, &["stash", "list"]);
+        assert!(left.contains("not leaf's") && !left.contains("leaf checkout"), "{left}");
     }
 
     #[test]
