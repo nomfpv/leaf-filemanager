@@ -191,7 +191,7 @@ impl FolderView {
         let date_w = widest_num(&dates, sm);
         // sizes: four digits, three with a unit, a decimal point; and the "calculate" link of a folder, which is drawn smaller
         let sizes: Vec<String> = [1023, 1023 << 10, 104_752_742, 10_726_932_152, 1023 << 30].iter().map(|b| format::size(*b)).collect();
-        let size_w = widest_num(&sizes, sm).max(if key.calc_link { width(t!("Calculate size"), xs) } else { 0. });
+        let size_w = widest_num(&sizes, sm).max(if key.calc_link { width(t!("Measure"), xs) } else { 0. });
         // types: what this listing has
         let k = kinds(self.entries.iter().take(SCAN).map(|e| (e.is_dir(), &e.ext)));
         let mut types: Vec<String> = k.exts.iter().chain(k.longest_more.iter()).map(|ext| icons::type_label_of(false, ext)).collect();

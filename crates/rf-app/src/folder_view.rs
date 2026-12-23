@@ -5730,7 +5730,7 @@ impl FolderView {
             let server_dir = (show_size && self.on_server() && self.entries[ei as usize].is_dir() && !self.entries[ei as usize].is_symlink()).then(|| self.remote_of(ei)).flatten();
             let server_size = server_dir.map(|d| {
                 let s = self.remote_sizes.get(&d);
-                let text = s.map_or_else(|| t!("Calculate size").to_string(), |s| s.text());
+                let text = s.map_or_else(|| t!("Measure").to_string(), |s| s.text());
                 let tip: Option<String> = match s.map(|s| &s.state) {
                     Some(crate::remote_sizes::State::Running(_)) => Some(t!("Stop measuring").to_string()),
                     Some(crate::remote_sizes::State::Failed(e)) => Some(e.clone()),
@@ -6051,7 +6051,7 @@ impl FolderView {
                             .child(match child_count {
                                 Some(Some(n)) => crate::i18n::items(n as usize),
                                 Some(None) => String::new(),
-                                None => t!("Calculate size").to_string(),
+                                None => t!("Measure").to_string(),
                             })
                             .on_mouse_down(
                                 MouseButton::Left,
