@@ -75,14 +75,18 @@ pub fn rename(path: &Path, new_name: &str) -> anyhow::Result<bool> {
 pub(crate) fn require_text_names<P: AsRef<Path>>(paths: &[P]) -> anyhow::Result<()> {
     for p in paths {
         let p = p.as_ref();
-        // (a path that carries the name's own bytes is not UTF-8 itself and passes)
-        let (Some(dir), Some(name)) = (p.parent(), p.file_name().and_then(|n| n.to_str())) else { continue };
-        if !name.contains(char::REPLACEMENT_CHARACTER) {
-            continue;
+        // every part: a folder above can be the one that is listed under such a name
+        for part in p.ancestors() {
+            // (a part that carries the name's own bytes is not UTF-8 itself and passes)
+            let (Some(dir), Some(name)) = (part.parent(), part.file_name().and_then(|n| n.to_str())) else { continue };
+            // (only now is a folder read)
+            if !name.contains(char::REPLACEMENT_CHARACTER) {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(if dir.as_os_str().is_empty() { Path::new(".") } else { dir }) else { continue };
+            let stands_in = entries.filter_map(Result::ok).map(|e| e.file_name()).any(|n| n.to_str().is_none() && n.to_string_lossy() == name);
+            anyhow::ensure!(!stands_in, "{}: a name here is not valid text (UTF-8), and leaf cannot handle it. Nothing was done; rename it in a terminal first.", p.display());
         }
-        let Ok(entries) = std::fs::read_dir(dir) else { continue };
-        let stands_in = entries.filter_map(Result::ok).map(|e| e.file_name()).any(|n| n.to_str().is_none() && n.to_string_lossy() == name);
-        anyhow::ensure!(!stands_in, "{}: this name is not valid text (UTF-8), and leaf cannot handle it. Nothing was done; rename it in a terminal first.", p.display());
     }
     Ok(())
 }
@@ -332,6 +336,14 @@ mod tests {
         std::fs::write(root.join("to/c\u{FFFD}"), b"c").unwrap();
         assert!(require_text_names(&[root.join("to/c\u{FFFD}")]).is_ok());
         assert!(require_text_names(&[raw]).is_ok());
+        // a folder above: the delete must not take "nothing there" for done
+        let folder = root.join(std::ffi::OsStr::from_bytes(b"d\xff"));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("in"), b"i").unwrap();
+        let under = root.join("d\u{FFFD}/in");
+        assert!(delete_tracked(std::slice::from_ref(&under), false, t()).is_err());
+        assert!(delete_tracked(std::slice::from_ref(&under), true, t()).is_err());
+        assert_eq!(std::fs::read(folder.join("in")).unwrap(), b"i");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

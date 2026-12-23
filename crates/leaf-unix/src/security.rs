@@ -93,6 +93,7 @@ fn chmod_one(path: &Path, mode: Mode) -> Result<bool> {
 
 /// Sets the mode of one item (a link is left alone: chmod would follow it). Only the owner (or root) may; the error text says so.
 pub fn chmod(path: &Path, mode: Mode) -> Result<()> {
+    crate::fileops::require_text_names(&[path])?;
     chmod_one(path, mode).map(|_| ())
 }
 
@@ -127,7 +128,7 @@ pub struct TreeChmod {
 pub fn chmod_tree(dir: &Path, mode: Mode, cancel: &dyn Fn() -> bool) -> TreeChmod {
     let now = std::fs::symlink_metadata(dir).map(|m| m.mode() & 0o7777).unwrap_or(mode.0);
     let mut done = TreeChmod { changed: 0, top: Mode::new(now), cancelled: false, error: None };
-    if let Err(e) = walk_chmod(dir, mode, cancel, &mut done) {
+    if let Err(e) = crate::fileops::require_text_names(&[dir]).and_then(|()| walk_chmod(dir, mode, cancel, &mut done)) {
         done.error = Some(format!("{e:#}"));
     }
     done

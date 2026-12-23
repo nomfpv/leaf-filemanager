@@ -1258,6 +1258,8 @@ pub fn own_engine(_sources: &[PathBuf], _dest_dir: &Path) -> bool {
 /// what failed or was skipped (the rest is done).
 pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     crate::fileops::require_text_names(sources)?;
+    // (a destination built from such a name would be made anew, beside the folder meant)
+    crate::fileops::require_text_names(&[dest_dir])?;
     run(kind, sources, dest_dir, tracker, false, Start::New(JOURNAL_DIR.get().cloned()))
 }
 

@@ -46,6 +46,8 @@ fn link_name(p: &Path, target: &Path) -> PathBuf {
 
 /// Makes a link to `target` at `link_path`: a `.desktop` link file, or else a symbolic link. Fails when the name is taken.
 pub fn create(link_path: &Path, target: &Path) -> anyhow::Result<()> {
+    // (a link to a path that names nothing would be made without complaint)
+    crate::fileops::require_text_names(&[target, link_path])?;
     // (a link to a `.desktop` file keeps its ending and is a symbolic link like any other)
     if is_desktop(link_path) && !is_desktop(target) {
         let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "link".into());
