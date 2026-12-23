@@ -526,8 +526,11 @@ fn random_hex(bytes: usize) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Where an upload is written while it arrives. Not the name the other engine uses: a leaf sending the same name into the same
+/// folder at the same time would write into the same file.
 fn part_of(target: &Path) -> PathBuf {
     let mut s = target.as_os_str().to_owned();
+    s.push(".ls");
     s.push(crate::transfer::PART);
     PathBuf::from(s)
 }
@@ -1481,6 +1484,15 @@ mod tests {
             assert!(t.starts_with(dest), "{t:?}");
             assert!(t.components().all(|c| !matches!(c, std::path::Component::ParentDir)), "{t:?}");
         }
+    }
+
+    #[test]
+    fn an_upload_has_a_part_file_no_leaf_transfer_uses() {
+        let target = Path::new("in").join("a.jpg");
+        let part = part_of(&target);
+        assert_ne!(part, Path::new("in").join(format!("a.jpg{}", crate::transfer::PART)));
+        // (still a name that shared folders leave out)
+        assert!(part.to_string_lossy().ends_with(crate::transfer::PART));
     }
 
     #[test]

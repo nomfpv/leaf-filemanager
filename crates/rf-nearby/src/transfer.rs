@@ -561,7 +561,7 @@ impl<'a> Reserved<'a> {
                     let name = top.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     let mut new = top.clone();
                     let mut n = 2;
-                    while !set.insert(staging(dest, &new)) {
+                    while !set.insert(place(&staging(dest, &new))) {
                         new = dest.join(numbered(&name, n));
                         while new.exists() {
                             n += 1;
@@ -569,7 +569,7 @@ impl<'a> Reserved<'a> {
                         }
                         n += 1;
                     }
-                    mine.push(staging(dest, &new));
+                    mine.push(place(&staging(dest, &new)));
                     tops.push((top.clone(), new.clone()));
                     new
                 }
@@ -593,6 +593,11 @@ impl Drop for Reserved<'_> {
             set.remove(p);
         }
     }
+}
+
+/// A staging path as the file system tells it apart: `a.jpg` and `A.JPG` are one file on Windows and macOS.
+fn place(stage: &Path) -> PathBuf {
+    if cfg!(any(windows, target_os = "macos")) { PathBuf::from(stage.to_string_lossy().to_lowercase()) } else { stage.to_path_buf() }
 }
 
 fn numbered(name: &str, n: u32) -> String {
@@ -981,5 +986,10 @@ mod tests {
         let mut c = a.clone();
         let _third = Reserved::new(&all, d, &mut c);
         assert_eq!(c, a, "free again: a broken transfer's parts are found at the same place");
+        // another case of a name being received is the same file where the system folds case
+        let mut e = vec![d.join("X.JPG")];
+        let _fourth = Reserved::new(&all, d, &mut e);
+        let want = if cfg!(any(windows, target_os = "macos")) { "X (2).JPG" } else { "X.JPG" };
+        assert_eq!(e, [d.join(want)]);
     }
 }
