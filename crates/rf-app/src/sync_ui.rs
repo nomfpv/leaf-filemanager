@@ -344,6 +344,8 @@ fn scheduled_run(job: Job, cx: &mut App) {
         let got = work.await;
         let _ = cx.update(|cx| match got {
             Ok(plan) if is_running(&plan.job.id) => {}
+            // edited, deleted or run by hand while it was compared: the plan is for a job that is not there any more
+            Ok(plan) if !still_as_stored(&jobs(cx), &plan.job) => log::info!("sync: a scheduled plan was dropped, its job changed meanwhile"),
             Ok(plan) => start_run(plan, cx),
             Err(e) => {
                 let text = error_text(&e);
@@ -352,6 +354,11 @@ fn scheduled_run(job: Job, cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// The job a plan was made for is still saved exactly so (a run in between changes its last run).
+fn still_as_stored(stored: &[Job], planned: &Job) -> bool {
+    stored.iter().any(|j| j == planned)
 }
 
 fn is_running(job_id: &str) -> bool {
@@ -1179,7 +1186,7 @@ pub fn sync_with(left: Option<String>, right: Option<String>, open_page: Rc<dyn 
 #[cfg(test)]
 mod tests {
     // (named imports: the toolkit's glob brings a `test` of its own that would replace the standard `#[test]`)
-    use super::{Action, Job, LocalFs, leaf_sync_now, note_started, was_started};
+    use super::{Action, Job, LocalFs, leaf_sync_now, note_started, still_as_stored, was_started};
 
     #[test]
     fn a_preview_keeps_its_changed_rows_until_its_run_starts() {
@@ -1198,5 +1205,18 @@ mod tests {
         note_started(&handed);
         assert!(was_started(&shown));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_scheduled_plan_is_dropped_when_its_job_changed_or_went() {
+        let planned = Job::new("s", "mem://t/l", "mem://t/r");
+        assert!(still_as_stored(std::slice::from_ref(&planned), &planned));
+        assert!(!still_as_stored(&[], &planned), "deleted");
+        let mut moved = planned.clone();
+        moved.right = "mem://t/elsewhere".into();
+        assert!(!still_as_stored(&[moved], &planned));
+        let mut ran = planned.clone();
+        ran.last_run_ms = 1;
+        assert!(!still_as_stored(&[ran], &planned), "run by hand meanwhile");
     }
 }
