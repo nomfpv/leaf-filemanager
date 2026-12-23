@@ -7254,8 +7254,10 @@ impl Render for Workspace {
                 }
             }
         }
-        self.viewport_w = f32::from(window.viewport_size().width);
-        self.viewport_h = f32::from(window.viewport_size().height);
+        // (less the shadow border the surface has on Linux: this is the room inside the window)
+        let (vp, pad) = (window.viewport_size(), gpui_kit::component::window_paddings(window));
+        self.viewport_w = f32::from(vp.width - pad.left - pad.right);
+        self.viewport_h = f32::from(vp.height - pad.top - pad.bottom);
         // (the tab strip's selected tab and "+" button are lenses over glass; they claim them while the strip is built)
         let glass_on = self.glass_shown && self.glass_hwnd != 0;
         self.tab_lens = glass_on;
@@ -7307,7 +7309,7 @@ impl Render for Workspace {
         let preview_bottom = self.preview_at_bottom(cx);
         let side_used = if show_sidebar { side_w } else { 0. };
         // (the height and the split's shape matter only to the bottom position: the right one reads nothing else)
-        let (viewport_h, preview_stacked) = if preview_bottom { (f32::from(window.viewport_size().height), self.preview_stacked(cx)) } else { (0., false) };
+        let (viewport_h, preview_stacked) = if preview_bottom { (self.viewport_h, self.preview_stacked(cx)) } else { (0., false) };
         let room_for_preview = self.preview_room(preview_bottom, preview_stacked, side_used, viewport_h);
         // Lenses (the selection pills of the sidebar and of the settings list) exist only while this window shows glass. The sidebar's
         // selected row claims its lens while it is built; a frame without a claim (no selected row, hidden sidebar, the rail) takes it
