@@ -356,7 +356,7 @@ fn update_jump_list(places: &crate::places::Places) {
         if TURN.load(Relaxed) != turn {
             return;
         }
-        let tasks = [(labels[0], leaf_sys::jumplist::NEW_WINDOW_ARG), (labels[1], "")];
+        let tasks = [(labels[0], leaf_sys::jumplist::NEW_WINDOW_ARG), (labels[1], crate::cli::NEW_TAB_ARG)];
         let cats = [(labels[2].to_string(), pins), (labels[3].to_string(), recent)];
         if let Err(e) = leaf_sys::jumplist::set(&exe, &tasks, &cats) {
             // (not written: the next look at the places writes it, even when nothing has changed by then)
@@ -921,7 +921,26 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
     }
     *START_SELECT.lock().unwrap() = select;
     let start = launch_window_start(&msg, has_browser_window(cx), loc);
-    crate::open_main_window_made(start, None, None, cx)
+    // (a new tab was asked for and the window comes up as at a start: the tab is added to it)
+    let add_tab = force_tab && start.is_none();
+    let made = crate::open_main_window_made(start, None, None, cx);
+    if made && add_tab {
+        add_start_tab(cx);
+    }
+    made
+}
+
+/// The new Home tab asked for together with the window itself (`--new-tab` without a folder); a window that came up with
+/// nothing but Home has it already.
+pub(crate) fn add_start_tab(cx: &mut App) {
+    let Some((handle, ws)) = first_main_window(cx) else { return };
+    let _ = handle.update(cx, |_, window, cx| {
+        ws.update(cx, |w, cx| {
+            if w.tabs.len() != 1 || *w.active_tab().read(cx).location() != Location::Home {
+                w.open_tab(Location::Home, window, cx);
+            }
+        });
+    });
 }
 
 /// Whether the tab dragged from `from` and dropped on tab `to` ends up behind it: `move_tab` takes it out first, so one coming

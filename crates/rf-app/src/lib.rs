@@ -783,7 +783,8 @@ pub fn run_with(ext: ext::Extensions) {
         _ => String::new(),
     };
     // `--new-tab`: a tab of the running window, whatever the setting for folders from other programs says
-    let message = if cli.new_tab && !message.is_empty() && !new_window && !quick_search && !open_look_settings { format!("{}{message}", cli::NEW_TAB_PREFIX) } else { message };
+    // (without a folder it is the prefix alone: a new Home tab, the jump list's "New tab")
+    let message = if cli.new_tab && !new_window && !quick_search && !open_look_settings { format!("{}{message}", cli::NEW_TAB_PREFIX) } else { message };
     // LEAF_MULTI_INSTANCE=1 skips forwarding (automated tests run several copies).
     let multi = std::env::var_os("LEAF_MULTI_INSTANCE").is_some();
     leaf_sys::handover::trace(&format!("main: launch, request of {} bytes, multi {multi}", message.len()));
@@ -806,6 +807,8 @@ pub fn run_with(ext: ext::Extensions) {
         }
     };
     let primary_instance = _instance.is_some() && !quick_search;
+    // `--new-tab` without a folder as the first start: the window opens as at any start, then gets its new tab
+    let new_home_tab = cli.new_tab && start.is_none() && !new_window && !open_look_settings;
     let (ipc_tx, ipc_rx) = futures::channel::mpsc::unbounded::<String>();
     // second launches: each comes with the acknowledgement it waits for (the other senders of ipc_tx need none)
     let (launch_tx, launch_rx) = futures::channel::mpsc::unbounded::<(String, leaf_sys::handover::Ack)>();
@@ -908,6 +911,9 @@ pub fn run_with(ext: ext::Extensions) {
             start_mark("opening the window");
             open_main_window(if open_look_settings { Some(Location::Settings) } else { start }, None, None, cx);
             start_mark("window opened");
+            if new_home_tab {
+                workspace::add_start_tab(cx);
+            }
             // the setup guide, until it was finished or skipped once: a window of its own over the main one (not in a test copy,
             // and not when the settings could not be read)
             if cx.global::<settings::Settings>().setup_seen < setup::VERSION && std::env::var_os("LEAF_MULTI_INSTANCE").is_none() && !settings::saves_held() {
