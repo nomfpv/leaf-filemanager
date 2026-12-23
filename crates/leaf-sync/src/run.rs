@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use leaf_vfs::{Fs, FsError, Kind, LocalFs, MetaChange, VPath, WriteOpts, copy::part_name, names};
 
-use crate::plan::{Action, Info, Plan, Row, hash};
+use crate::plan::{Action, Info, Plan, Row, hash, is_part};
 use crate::state::Seen;
 use crate::{Error, TIME_SLACK_MS};
 
@@ -49,6 +49,8 @@ pub struct Report {
     pub verified: u64,
     pub conflicts: Vec<String>,
     pub skipped: u64,
+    /// What the plan left out ([`Plan::refused`]): the run is not complete when this is not empty.
+    pub refused: Vec<String>,
     /// Folders not removed because something in them stays.
     pub kept: Vec<String>,
     /// What failed: the path, and why in leaf's words (what the system said in brackets).
@@ -70,6 +72,9 @@ impl Report {
         }
         if !self.failed.is_empty() {
             parts.push(format!("{} failed", self.failed.len()));
+        }
+        if !self.refused.is_empty() {
+            parts.push(format!("{} left out (could not be read or used)", self.refused.len()));
         }
         if self.cancelled {
             parts.push("cancelled".into());
@@ -167,7 +172,8 @@ fn ensure_root(side: &Side) -> Result<(), String> {
     Ok(())
 }
 
-/// Everything in `dir` (all levels down) that is not a folder: files, links, part files.
+/// Everything in `dir` (all levels down) that is not a folder: files and links. Part files are left out, as the plan leaves them
+/// out: one left behind by a closed leaf must not stop the removal for good.
 fn count_files(fs: &dyn Fs, dir: &VPath, cancelled: &dyn Fn() -> bool) -> Result<u64, FsError> {
     let (mut n, mut stack) = (0u64, vec![dir.clone()]);
     while let Some(d) = stack.pop() {
@@ -176,7 +182,7 @@ fn count_files(fs: &dyn Fs, dir: &VPath, cancelled: &dyn Fn() -> bool) -> Result
             for e in batch {
                 if e.is_dir() && !e.link && !e.is_symlink() {
                     dirs.push(e.name.to_string());
-                } else {
+                } else if !is_part(&e.name) {
                     n += 1;
                 }
             }
@@ -190,6 +196,12 @@ fn count_files(fs: &dyn Fs, dir: &VPath, cancelled: &dyn Fn() -> bool) -> Result
 
 fn root_ok(side: &Side) -> bool {
     side.fs.stat(side.root).is_ok_and(|m| m.kind == Kind::Dir)
+}
+
+/// Before removals: both folders are as the plan saw them. Only a "Run anyway" plan knows a side that is not there, and only
+/// while it still is not.
+fn still_as_planned(plan: &Plan, side: &Side, was_missing: bool) -> bool {
+    root_ok(side) || plan.anyway && was_missing && matches!(side.fs.stat(side.root), Err(FsError::NotFound))
 }
 
 struct Runner<'a, 'c> {
@@ -295,6 +307,16 @@ impl Runner<'_, '_> {
             if to.fs.caps().set_times && src_info.mtime_ms > 0 {
                 to.fs.set_meta(&part, &MetaChange { modified_ms: Some(src_info.mtime_ms), mode: None }).map_err(|e| err_text("the time could not be set", &e))?;
             }
+            // checked while it still has its temporary name: a bad copy never takes the real one (the next run would call it the same)
+            if verify {
+                let no = || false;
+                let (from, to) = self.sides(to_right);
+                match (hash(from.fs, &src, &no), hash(to.fs, &part, &no)) {
+                    (Ok(a), Ok(b)) if a == b => self.report.verified += 1,
+                    (Ok(_), Ok(_)) => return Err("the copy does not match the original (checked by hash)".into()),
+                    (Err(e), _) | (_, Err(e)) => return Err(err_text("the copy could not be checked", &e)),
+                }
+            }
             if exists && keep_old {
                 kept = Some(self.trash(!to_right, &target, to_rel).map_err(|e| format!("the old file could not be kept: {e}"))?);
             }
@@ -305,18 +327,10 @@ impl Runner<'_, '_> {
             Some(w) => format!("{e}; the old file is in {w}"),
             None => e,
         };
-        let (from, to) = self.sides(to_right);
+        let (_, to) = self.sides(to_right);
         if let Err(e) = r {
             let _ = to.fs.remove(&part, false);
             return Err(where_old(e));
-        }
-        if verify {
-            let no = || false;
-            match (hash(from.fs, &src, &no), hash(to.fs, &target, &no)) {
-                (Ok(a), Ok(b)) if a == b => self.report.verified += 1,
-                (Ok(_), Ok(_)) => return Err(where_old("the copy does not match the original (checked by hash)".into())),
-                (Err(e), _) | (_, Err(e)) => return Err(where_old(err_text("the copy could not be checked", &e))),
-            }
         }
         let (from, to) = self.sides(to_right);
         let (a, b) = (from.fs.stat(&src).ok(), to.fs.stat(&target).ok());
@@ -477,6 +491,7 @@ pub fn run(plan: &Plan, left_fs: &dyn Fs, right_fs: &dyn Fs, state_dir: &Path, c
         seen: Vec::new(),
     };
     rn.report.trash_stamp = rn.stamp.clone();
+    rn.report.refused = plan.refused.clone();
     let rows = &plan.rows;
     let is_copy = |r: &Row| matches!(r.action, Action::ToRight | Action::ToLeft);
     let is_del = |r: &Row| matches!(r.action, Action::DeleteRight | Action::DeleteLeft);
@@ -495,7 +510,7 @@ pub fn run(plan: &Plan, left_fs: &dyn Fs, right_fs: &dyn Fs, state_dir: &Path, c
     }
     if !rn.report.cancelled && !(deletes.is_empty() && empty_dirs.is_empty()) {
         // a side that went away during the copies removes nothing on the other
-        if !root_ok(&rn.left) || !root_ok(&rn.right) {
+        if !still_as_planned(plan, &rn.left, plan.left_missing) || !still_as_planned(plan, &rn.right, plan.right_missing) {
             for r in deletes.iter().chain(&empty_dirs) {
                 rn.report.failed.push((r.rel.clone(), "not removed: one of the two folders is not there any more".into()));
             }
@@ -511,6 +526,12 @@ pub fn run(plan: &Plan, left_fs: &dyn Fs, right_fs: &dyn Fs, state_dir: &Path, c
     let report = std::mem::take(&mut rn.report);
     save_state(plan, &rn.seen, &report, state_dir);
     Ok(report)
+}
+
+/// Saves what both sides look like for a plan that has nothing to run: without it a removal or a change made later has no
+/// earlier run to be told from (a removed file comes back, an edit reads as a conflict, an answered question comes again).
+pub fn record(plan: &Plan, state_dir: &Path) {
+    save_state(plan, &[], &Report::default(), state_dir);
 }
 
 fn save_state(plan: &Plan, seen: &[(String, Action, Option<Seen>)], report: &Report, state_dir: &Path) {

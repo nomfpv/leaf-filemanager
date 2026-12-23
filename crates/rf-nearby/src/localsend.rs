@@ -116,6 +116,8 @@ pub trait LsListener: Send + Sync {
     /// At most about ten times a second per transfer, and once more at the end.
     fn progress(&self, transfer: u64, done: u64, total: u64);
     fn finished(&self, transfer: u64, result: LsResult);
+    /// One received file is at its final path (said for each, so that a batch that is cancelled or fails halfway has them all).
+    fn received(&self, _transfer: u64, _path: &str) {}
     /// A request ended without the app answering it (the sender gave up, or the two minutes ran out): its question can go away.
     fn request_ended(&self, _id: u64) {}
     /// The device `alias` asks for a PIN before it takes files; `wrong` when the last one was refused. Blocks until the user has
@@ -524,8 +526,11 @@ fn random_hex(bytes: usize) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Where an upload is written while it arrives. Not the name the other engine uses: a leaf sending the same name into the same
+/// folder at the same time would write into the same file.
 fn part_of(target: &Path) -> PathBuf {
     let mut s = target.as_os_str().to_owned();
+    s.push(".ls");
     s.push(crate::transfer::PART);
     PathBuf::from(s)
 }
@@ -888,7 +893,12 @@ async fn serve(inner: Arc<Inner>, tcp: TcpStream, ip: IpAddr) -> anyhow::Result<
                         Err(_) => (400, message("Invalid body"), true),
                     }
                 } else {
-                    let (status, body) = prepare(&inner, &q, &json).await;
+                    // the answer may be minutes away: a sender that hangs up meanwhile takes the question with it
+                    let (status, body) = tokio::select! {
+                        biased;
+                        answer = prepare(&inner, &q, &json) => answer,
+                        () = hung_up(&mut s) => return Ok(()),
+                    };
                     (status, body, true)
                 }
             }
@@ -909,6 +919,14 @@ async fn serve(inner: Arc<Inner>, tcp: TcpStream, ip: IpAddr) -> anyhow::Result<
         }
     }
     Ok(())
+}
+
+/// Resolves when the other side closed the connection. A sender waiting for its answer sends nothing else; one that does is
+/// left to its answer.
+async fn hung_up<R: AsyncBufRead + Unpin>(s: &mut R) {
+    if s.fill_buf().await.is_ok_and(|more| !more.is_empty()) {
+        std::future::pending::<()>().await;
+    }
 }
 
 #[derive(Deserialize)]
@@ -972,14 +990,25 @@ async fn prepare(inner: &Arc<Inner>, q: &HashMap<String, String>, json: &[u8]) -
         }
         pending.insert(rid, tx);
     }
-    // (however this ends: answered, timed out or the sender gone, the app is told so it can close the question)
-    struct Ended<'a>(&'a Inner, u64);
+    // (however this ends: answered, timed out or the sender gone, nothing stays open and the app is told so it can close the
+    // question)
+    struct Ended<'a> {
+        inner: &'a Inner,
+        rid: u64,
+        tid: u64,
+        settled: bool,
+    }
     impl Drop for Ended<'_> {
         fn drop(&mut self) {
-            self.0.listener.request_ended(self.1);
+            let unanswered = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.rid).is_some();
+            self.inner.listener.request_ended(self.rid);
+            // (answered in the very moment the sender hung up: the app has made its card when it accepted)
+            if !unanswered && !self.settled {
+                self.inner.listener.finished(self.tid, LsResult { error: Some("The sender stopped".into()), ..Default::default() });
+            }
         }
     }
-    let _ended = Ended(inner, rid);
+    let mut ended = Ended { inner, rid, tid, settled: false };
     let total: u64 = entries.iter().map(|(_, f)| f.size).sum();
     inner.listener.request(LsRequest {
         id: rid,
@@ -990,10 +1019,13 @@ async fn prepare(inner: &Arc<Inner>, q: &HashMap<String, String>, json: &[u8]) -
         total_bytes: total,
     });
     let answer = tokio::time::timeout(DECISION, rx).await;
+    ended.settled = true;
     inner.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&rid);
     let Ok(Ok(Some(dest))) = answer else { return (403, message("File request declined by recipient")) };
     if let Err(e) = std::fs::create_dir_all(&dest) {
         log::warn!("localsend: cannot make {}: {e}", dest.display());
+        // (the app has made its card when it accepted: it is told, or the card would run for ever)
+        inner.listener.finished(tid, LsResult { error: Some(format!("The folder cannot be made ({e})")), ..Default::default() });
         return (500, message("The folder cannot be made"));
     }
     let names: Vec<String> = entries.iter().map(|(_, f)| f.file_name.clone()).collect();
@@ -1009,6 +1041,21 @@ async fn prepare(inner: &Arc<Inner>, q: &HashMap<String, String>, json: &[u8]) -
     let sid = random_hex(16);
     let session = Session { id: sid.clone(), transfer: tid, dest, files, total, received: Arc::new(AtomicU64::new(0)), dead: Arc::new(AtomicBool::new(false)), touched: Instant::now() };
     *inner.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
+    // a sender that vanishes says nothing: the session and its card end by themselves
+    let (watch, watched) = (inner.clone(), sid.clone());
+    inner.handle.spawn(async move {
+        loop {
+            tokio::time::sleep(STALE / 4).await;
+            let idle = match watch.session.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                Some(s) if s.id == watched => s.touched.elapsed() > STALE,
+                _ => return,
+            };
+            if idle {
+                watch.end_session(false, Some("the sender stopped"));
+                return;
+            }
+        }
+    });
     (200, serde_json::to_vec(&serde_json::json!({ "sessionId": sid, "files": tokens })).unwrap_or_default())
 }
 
@@ -1049,12 +1096,20 @@ async fn upload<R: AsyncBufRead + Unpin>(inner: &Arc<Inner>, s: &mut R, q: &Hash
             if last.elapsed() >= Duration::from_millis(100) {
                 last = Instant::now();
                 inner.listener.progress(transfer, done, total);
+                // (a session whose bytes still arrive is not stale, however long one file takes)
+                if let Some(sess) = inner.session.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|x| &x.id == sid) {
+                    sess.touched = Instant::now();
+                }
             }
             Ok(())
         })
         .await?;
         io::Write::flush(&mut file)?;
         drop(file);
+        // (ended meanwhile: the part at this place may be a newer session's by now)
+        if dead.load(Ordering::SeqCst) {
+            return Err(io::Error::other("cancelled"));
+        }
         // (never over a file that is there now: another one with the name arrived meanwhile)
         let mut final_path = target.clone();
         if final_path.exists() {
@@ -1077,6 +1132,7 @@ async fn upload<R: AsyncBufRead + Unpin>(inner: &Arc<Inner>, s: &mut R, q: &Hash
     .await;
     match written {
         Ok((_, final_path)) => {
+            inner.listener.received(transfer, &final_path.to_string_lossy());
             let finished = {
                 let mut g = inner.session.lock().unwrap_or_else(|e| e.into_inner());
                 match g.as_mut().filter(|x| &x.id == sid) {
@@ -1108,9 +1164,22 @@ async fn upload<R: AsyncBufRead + Unpin>(inner: &Arc<Inner>, s: &mut R, q: &Hash
             (200, Vec::new(), true)
         }
         Err(e) => {
-            let _ = std::fs::remove_file(&part);
-            if let Some(f) = inner.session.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|s| s.files.get_mut(fid)) {
-                f.busy = false;
+            {
+                // a newer session may be writing the same file by now: its part and its marks are left alone. Held while the part
+                // goes, so that none starts in between.
+                let mut g = inner.session.lock().unwrap_or_else(|e| e.into_inner());
+                match g.as_mut() {
+                    Some(sess) if &sess.id == sid => {
+                        if let Some(f) = sess.files.get_mut(fid) {
+                            f.busy = false;
+                        }
+                        let _ = std::fs::remove_file(&part);
+                    }
+                    Some(_) => {}
+                    None => {
+                        let _ = std::fs::remove_file(&part);
+                    }
+                }
             }
             log::info!("localsend: an upload failed: {e}");
             (500, message("The file could not be written"), false)
@@ -1169,23 +1238,35 @@ async fn send_task(inner: &Arc<Inner>, tid: u64, dev: &LsDevice, paths: Vec<Path
     let body = serde_json::to_vec(&serde_json::json!({ "info": inner.info(None), "files": dto }))?;
     let path = format!("{API}/prepare-upload");
     let fp = Some(dev.fingerprint.as_str());
-    // a device with a PIN answers 401 until it is given (three tries)
-    let mut pin: Option<String> = None;
-    let mut tries = 0;
-    let r = loop {
-        let p = match &pin {
-            Some(pin) => format!("{path}?pin={}", pct(pin)),
-            None => path.clone(),
-        };
-        let r = call(inner, dev.ip, dev.port, fp, "POST", &p, Some(body.clone()), DECISION + Duration::from_secs(20)).await.map_err(|e| anyhow!("{e:#}"))?;
-        if r.status != 401 {
-            break r;
+    let asking = async {
+        // a device with a PIN answers 401 until it is given (three tries)
+        let mut pin: Option<String> = None;
+        let mut tries = 0;
+        loop {
+            let p = match &pin {
+                Some(pin) => format!("{path}?pin={}", pct(pin)),
+                None => path.clone(),
+            };
+            let r = call(inner, dev.ip, dev.port, fp, "POST", &p, Some(body.clone()), DECISION + Duration::from_secs(20)).await.map_err(|e| anyhow!("{e:#}"))?;
+            if r.status != 401 {
+                break anyhow::Ok(r);
+            }
+            ensure!(tries < 3, "the PIN was not right");
+            let (l, alias, wrong) = (inner.listener.clone(), dev.alias.clone(), tries > 0);
+            pin = tokio::task::spawn_blocking(move || l.pin(&alias, wrong)).await?;
+            ensure!(pin.is_some(), "the other device asks for a PIN");
+            tries += 1;
         }
-        ensure!(tries < 3, "the PIN was not right");
-        let (l, alias, wrong) = (inner.listener.clone(), dev.alias.clone(), tries > 0);
-        pin = tokio::task::spawn_blocking(move || l.pin(&alias, wrong)).await?;
-        ensure!(pin.is_some(), "the other device asks for a PIN");
-        tries += 1;
+    };
+    let cancelled = async {
+        while !inner.cancelled.lock().unwrap_or_else(|e| e.into_inner()).contains(&tid) {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    };
+    // Cancel while the other person has not answered ends it at once (the request's connection closes with it)
+    let r = tokio::select! {
+        r = asking => r?,
+        _ = cancelled => bail!("cancelled"),
     };
     match r.status {
         200 => {}
@@ -1445,5 +1526,105 @@ mod tests {
             assert!(t.starts_with(dest), "{t:?}");
             assert!(t.components().all(|c| !matches!(c, std::path::Component::ParentDir)), "{t:?}");
         }
+    }
+
+    #[test]
+    fn an_upload_has_a_part_file_no_leaf_transfer_uses() {
+        let target = Path::new("in").join("a.jpg");
+        let part = part_of(&target);
+        assert_ne!(part, Path::new("in").join(format!("a.jpg{}", crate::transfer::PART)));
+        // (still a name that shared folders leave out)
+        assert!(part.to_string_lossy().ends_with(crate::transfer::PART));
+    }
+
+    #[test]
+    fn a_long_upload_stays_fresh_while_its_bytes_arrive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (b, _rx) = peer(tmp.path(), "b");
+        let inner = b.inner.clone();
+        let files = HashMap::from([("f".to_string(), SFile { target: tmp.path().join("big.bin"), token: "t".into(), busy: false, done: None })]);
+        *inner.session.lock().unwrap() = Some(Session { id: "s".into(), transfer: 1, dest: tmp.path().to_path_buf(), files, total: 10, received: Arc::new(AtomicU64::new(0)), dead: Arc::new(AtomicBool::new(false)), touched: Instant::now() });
+        let q: HashMap<String, String> = [("sessionId", "s"), ("fileId", "f"), ("token", "t")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (mut tx, rx) = tokio::io::duplex(64);
+            let mut body = tokio::io::BufReader::new(rx);
+            let driver = async {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                // as if the file had been arriving for longer than a stale session is kept
+                let Some(long_ago) = Instant::now().checked_sub(STALE * 2) else { return tx.write_all(b"0123456789").await.unwrap() };
+                inner.session.lock().unwrap().as_mut().unwrap().touched = long_ago;
+                tx.write_all(b"01234").await.unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(inner.session.lock().unwrap().as_ref().unwrap().touched.elapsed() < STALE);
+                tx.write_all(b"56789").await.unwrap();
+            };
+            let (answer, ()) = tokio::join!(upload(&inner, &mut body, &q, Some(10), false), driver);
+            assert_eq!(answer.0, 200);
+        });
+        assert_eq!(std::fs::read(tmp.path().join("big.bin")).unwrap(), b"0123456789");
+    }
+
+    #[test]
+    fn an_old_upload_that_fails_leaves_a_newer_session_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (b, _rx) = peer(tmp.path(), "b");
+        let inner = b.inner.clone();
+        let target = tmp.path().join("big.bin");
+        let session = |id: &str, busy: bool| {
+            let files = HashMap::from([("f".to_string(), SFile { target: target.clone(), token: "t".into(), busy, done: None })]);
+            Session { id: id.into(), transfer: 1, dest: tmp.path().to_path_buf(), files, total: 10, received: Arc::new(AtomicU64::new(0)), dead: Arc::new(AtomicBool::new(false)), touched: Instant::now() }
+        };
+        *inner.session.lock().unwrap() = Some(session("old", false));
+        let q: HashMap<String, String> = [("sessionId", "old"), ("fileId", "f"), ("token", "t")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (mut tx, rx) = tokio::io::duplex(64);
+            let mut body = tokio::io::BufReader::new(rx);
+            let driver = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                // the next session is on the same file when the old upload breaks off
+                *inner.session.lock().unwrap() = Some(session("new", true));
+                tx.write_all(b"01234").await.unwrap();
+                drop(tx);
+            };
+            let (answer, ()) = tokio::join!(upload(&inner, &mut body, &q, Some(10), false), driver);
+            assert_eq!(answer.0, 500);
+        });
+        assert!(part_of(&target).exists());
+        assert!(inner.session.lock().unwrap().as_ref().unwrap().files["f"].busy);
+    }
+
+    #[test]
+    fn cancel_ends_a_send_nobody_has_answered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, arx) = peer(tmp.path(), "a");
+        let (b, brx) = peer(tmp.path(), "b");
+        let port = b.set_receiving(true).unwrap();
+        a.add_device(SocketAddr::from(([127, 0, 0, 1], port)));
+        let dev = loop {
+            if let Ev::Devices(d) = next(&arx)
+                && let Some(d) = d.into_iter().next()
+            {
+                break d;
+            }
+        };
+        std::fs::write(tmp.path().join("f.txt"), "x").unwrap();
+        let tid = a.send(&dev.fingerprint, vec![tmp.path().join("f.txt")]).unwrap();
+        while !matches!(next(&brx), Ev::Request(_)) {}
+        a.cancel(tid);
+        let ended = loop {
+            if let Ev::Done(r) = next(&arx) {
+                break r;
+            }
+        };
+        assert!(ended.cancelled && !ended.ok);
+        // and the receiving PC is free for the next one at once
+        let start = Instant::now();
+        while !b.inner.pending.lock().unwrap().is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(10), "the question stayed open");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        b.stop();
     }
 }

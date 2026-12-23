@@ -1,8 +1,9 @@
 //! Sending, receiving and pairing over one QUIC connection each (see `proto`).
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -109,6 +110,11 @@ async fn send_inner(inner: &Arc<Inner>, tid: u64, addrs: &[SocketAddr], peer_id:
         bail!("another device answered at that address");
     }
     inner.track(tid, conn.clone());
+    // cancelled while the files were listed or the device was dialed: there was no connection to close then
+    if inner.was_cancelled(tid) {
+        conn.close(3u32.into(), b"cancelled");
+        bail!("cancelled");
+    }
     let (mut ctl_send, mut ctl_recv) = conn.open_bi().await?;
     let hello = Hello { proto: proto::PROTOCOL, id: inner.me.id.clone(), name: inner.cfg.name.clone(), os: inner.cfg.os.clone(), purpose: Purpose::Send { items: items.clone() } };
     proto::write_frame(&mut ctl_send, &hello).await?;
@@ -353,7 +359,8 @@ async fn receive(
         return Err(Declined.into());
     };
     tokio::fs::create_dir_all(&dest).await.with_context(|| format!("cannot make {}", dest.display()))?;
-    let targets = targets(&dest, &items);
+    let mut targets = targets(&dest, &items);
+    let _reserved = Reserved::new(&inner.staging, &dest, &mut targets);
     // everything is written at its staging path and takes its real name only once the whole transfer checks out
     let stages: Vec<PathBuf> = targets.iter().map(|t| staging(&dest, t)).collect();
     // (before anything is looked at or written; none is made before the end)
@@ -536,6 +543,67 @@ pub fn targets(dest: &Path, items: &[Item]) -> Vec<PathBuf> {
             p
         })
         .collect()
+}
+
+/// The staging places of one incoming transfer, its own until it is dropped. A top-level name that another running transfer is
+/// writing (two devices sending "IMG_0001.jpg", a Send clicked twice) is numbered here: two writers in one part file would mix
+/// their bytes, and one transfer would report a success that kept nothing.
+struct Reserved<'a> {
+    all: &'a Mutex<HashSet<PathBuf>>,
+    mine: Vec<PathBuf>,
+}
+
+impl<'a> Reserved<'a> {
+    fn new(all: &'a Mutex<HashSet<PathBuf>>, dest: &Path, targets: &mut [PathBuf]) -> Self {
+        let mut set = all.lock().unwrap_or_else(|e| e.into_inner());
+        let mut mine = Vec::new();
+        // the tops of this transfer: as planned, and as reserved
+        let mut tops: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for target in targets.iter_mut() {
+            let top = top_of(dest, target);
+            let new = match tops.iter().find(|(old, _)| *old == top) {
+                Some((_, new)) => new.clone(),
+                None => {
+                    let name = top.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let mut new = top.clone();
+                    let mut n = 2;
+                    while !set.insert(place(&staging(dest, &new))) {
+                        new = dest.join(numbered(&name, n));
+                        while new.exists() {
+                            n += 1;
+                            new = dest.join(numbered(&name, n));
+                        }
+                        n += 1;
+                    }
+                    mine.push(place(&staging(dest, &new)));
+                    tops.push((top.clone(), new.clone()));
+                    new
+                }
+            };
+            if new != top {
+                *target = match target.strip_prefix(&top) {
+                    Ok(rest) if !rest.as_os_str().is_empty() => new.join(rest),
+                    _ => new,
+                };
+            }
+        }
+        drop(set);
+        Reserved { all, mine }
+    }
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        let mut set = self.all.lock().unwrap_or_else(|e| e.into_inner());
+        for p in &self.mine {
+            set.remove(p);
+        }
+    }
+}
+
+/// A staging path as the file system tells it apart: `a.jpg` and `A.JPG` are one file on Windows and macOS.
+fn place(stage: &Path) -> PathBuf {
+    if cfg!(any(windows, target_os = "macos")) { PathBuf::from(stage.to_string_lossy().to_lowercase()) } else { stage.to_path_buf() }
 }
 
 fn numbered(name: &str, n: u32) -> String {
@@ -1056,5 +1124,27 @@ mod tests {
         assert!(std::fs::symlink_metadata(stage.join("in")).is_err());
         assert_eq!(std::fs::read(outside.join("f")).unwrap(), b"x");
         assert_eq!(std::fs::read(stage.join("sub").join("file")).unwrap(), b"y");
+    }
+
+    #[test]
+    fn two_running_transfers_of_one_name_never_share_a_part_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let all = Mutex::new(HashSet::new());
+        let mut a = vec![d.join("x.jpg"), d.join("trip").join("y.jpg")];
+        let mut b = a.clone();
+        let first = Reserved::new(&all, d, &mut a);
+        let second = Reserved::new(&all, d, &mut b);
+        assert_eq!(a, [d.join("x.jpg"), d.join("trip").join("y.jpg")]);
+        assert_eq!(b, [d.join("x (2).jpg"), d.join("trip (2)").join("y.jpg")]);
+        drop((first, second));
+        let mut c = a.clone();
+        let _third = Reserved::new(&all, d, &mut c);
+        assert_eq!(c, a, "free again: a broken transfer's parts are found at the same place");
+        // another case of a name being received is the same file where the system folds case
+        let mut e = vec![d.join("X.JPG")];
+        let _fourth = Reserved::new(&all, d, &mut e);
+        let want = if cfg!(any(windows, target_os = "macos")) { "X (2).JPG" } else { "X.JPG" };
+        assert_eq!(e, [d.join(want)]);
     }
 }

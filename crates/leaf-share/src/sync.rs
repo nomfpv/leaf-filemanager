@@ -14,6 +14,7 @@ use crate::remote::{RemoteFs, SCHEME};
 use crate::service::Inner;
 use crate::store::ShareRec;
 use crate::transport::Link;
+use crate::wire::HostState;
 
 fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -26,6 +27,7 @@ fn excludes(rec: &ShareRec) -> Vec<String> {
         v.extend(text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string));
     }
     v.push(format!("*{}", rf_nearby::PART));
+    v.push(crate::folder::MARK.to_string());
     // the friend's own work put aside in a one-way share ([`own_name`]): it stays on their PC, never removed and never sent
     v.push("* (not sent ????-??-??*)*".to_string());
     v
@@ -46,6 +48,17 @@ fn is_refusal(e: &leaf_sync::Error) -> bool {
     e.side_gone || e.message.starts_with("The scheduled run was not started")
 }
 
+/// Why a sync is held back, for the row and the notice.
+fn held_reason(h: &leaf_sync::Held) -> String {
+    let files = if h.files == 1 { "1 file".to_string() } else { format!("{} files", h.files) };
+    let empty = match (h.left_empty, h.right_empty) {
+        (true, _) => "The shared folder is empty now",
+        (_, true) => "The friend's folder is empty now",
+        _ => return format!("{files} would be removed, more than usual; nothing was changed"),
+    };
+    if h.files == 0 { format!("{empty}; nothing was changed") } else { format!("{empty}; nothing was changed. Going on removes {files}") }
+}
+
 fn set_syncing(inner: &Inner, id: &str, n: Option<u64>) {
     if let Some(l) = lock(&inner.live).get_mut(id) {
         l.syncing = n;
@@ -53,6 +66,14 @@ fn set_syncing(inner: &Inner, id: &str, n: Option<u64>) {
     inner.listener.changed();
 }
 
+/// Tells the friend's PC how the sync stands (only the sharing PC knows). Blocks: the sync's own thread.
+fn tell(inner: &Inner, id: &str, state: HostState) {
+    if let Some(s) = inner.session(id) {
+        inner.rt.block_on(s.tell(state));
+    }
+}
+
+/// `ok`: everything got across, and both folders are the same now.
 fn finish(inner: &Inner, id: &str, ok: bool, result: String) {
     {
         let mut store = lock(&inner.store);
@@ -60,11 +81,16 @@ fn finish(inner: &Inner, id: &str, ok: bool, result: String) {
             if ok {
                 s.last_sync_ms = crate::now_ms();
             }
+            s.last_failed = !ok;
             s.last_result = result;
             store.save();
         }
     }
     set_syncing(inner, id, None);
+    if ok && let Some(folder) = lock(&inner.store).get(id).map(|s| s.folder.clone()) {
+        crate::folder::mark_if_unmarked(&folder, id);
+    }
+    tell(inner, id, if ok { HostState::Synced } else { HostState::Failed });
 }
 
 pub(crate) fn sync_share(inner: &Arc<Inner>, id: &str, link: Arc<dyn Link>) {
@@ -72,25 +98,51 @@ pub(crate) fn sync_share(inner: &Arc<Inner>, id: &str, link: Arc<dyn Link>) {
     let Some(stop) = lock(&inner.live).get(id).map(|l| l.stop.clone()) else { return };
     let remote = RemoteFs { link: link.clone(), share: id.to_string(), rt: inner.rt.clone() };
     let state_dir = inner.cfg.state_dir.join("state");
+    // one of the folders is at a new place: what the last sync saw says nothing about it, so nothing is removed on its account
+    if rec.relocated {
+        leaf_sync::forget_state(&state_dir, id);
+        let mut store = lock(&inner.store);
+        if let Some(s) = store.get_mut(id) {
+            s.relocated = false;
+            store.save();
+        }
+    }
     let job = job_of(&rec);
     let cancelled = || stop.load(Ordering::Relaxed) || link.is_closed();
     set_syncing(inner, id, Some(0));
+    tell(inner, id, HostState::Syncing);
+    let allowed = rec.allowed.clone();
     let mut summary = String::new();
-    for _round in 0..3 {
+    // whether the last round left both folders the same
+    let mut ok = false;
+    let mut left_out = Vec::new();
+    for round in 0..3 {
         // one way ("They can change files" is off): what the friend changed or made there is put aside before anything else
-        let planned = if rec.friend_can_write {
-            leaf_sync::plan_scheduled(&job, &LocalFs, &remote, &state_dir, &cancelled).map(|p| (p, Vec::new()))
-        } else {
-            leaf_sync::plan_scheduled_keeping(&job, &LocalFs, &remote, &state_dir, &cancelled)
-        };
+        let planned = leaf_sync::plan_share(&job, &LocalFs, &remote, &state_dir, &cancelled, !rec.friend_can_write, allowed.as_ref());
         let plan = match planned {
-            Ok((mut p, own)) => {
-                put_aside(&mut p, &own, &remote, &state_dir);
+            Ok((_, _, Some(held))) => {
+                let reason = held_reason(&held);
+                finish(inner, id, false, reason.clone());
+                inner.hold(id, &reason, held);
+                tell(inner, id, HostState::Paused);
+                return;
+            }
+            Ok((mut p, own, None)) => {
+                // the confirmation is used up by the first plan it lets through
+                if allowed.is_some() {
+                    let mut store = lock(&inner.store);
+                    if let Some(s) = store.get_mut(id) {
+                        s.allowed = None;
+                        store.save();
+                    }
+                }
+                ok = put_aside(&mut p, &own, &remote, &state_dir) == 0;
                 p
             }
             Err(e) if is_refusal(&e) => {
                 finish(inner, id, false, e.message.clone());
                 inner.pause(id, &e.message);
+                tell(inner, id, HostState::Paused);
                 return;
             }
             Err(e) => {
@@ -98,6 +150,8 @@ pub(crate) fn sync_share(inner: &Arc<Inner>, id: &str, link: Arc<dyn Link>) {
                 return;
             }
         };
+        left_out.clone_from(&plan.refused);
+        ok &= left_out.is_empty();
         let c = plan.counts();
         set_syncing(inner, id, Some(c.to_right + c.to_left + c.delete_left + c.delete_right));
         if !plan.is_empty() {
@@ -122,6 +176,7 @@ pub(crate) fn sync_share(inner: &Arc<Inner>, id: &str, link: Arc<dyn Link>) {
                     } else {
                         report.summary()
                     };
+                    ok &= report.failed.is_empty();
                     if report.cancelled {
                         finish(inner, id, false, summary);
                         return;
@@ -130,6 +185,7 @@ pub(crate) fn sync_share(inner: &Arc<Inner>, id: &str, link: Arc<dyn Link>) {
                 Err(e) if is_refusal(&e) => {
                     finish(inner, id, false, e.message.clone());
                     inner.pause(id, &e.message);
+                    tell(inner, id, HostState::Paused);
                     return;
                 }
                 Err(e) => {
@@ -138,11 +194,34 @@ pub(crate) fn sync_share(inner: &Arc<Inner>, id: &str, link: Arc<dyn Link>) {
                 }
             }
         }
-        if resolve_conflicts(inner, &rec, &plan, &remote) == 0 {
+        // nothing to run is still a sync: the next one has to know what both sides had
+        if plan.is_empty() {
+            leaf_sync::record(&plan, &state_dir);
+        }
+        let conflicts = plan.rows.iter().filter(|r| r.action == Action::Conflict && !r.is_dir()).count() as u64;
+        let (handled, kept) = resolve_conflicts(inner, &rec, &plan, &remote);
+        // said at once: what follows may fail or be cut off, the file is renamed already
+        if !kept.is_empty() {
+            inner.kept_apart(id, &kept);
+            if let Some(s) = inner.session(id) {
+                inner.rt.block_on(s.tell_kept(kept.into_iter().take(10).collect()));
+            }
+        }
+        ok &= handled == conflicts;
+        if handled == 0 {
             break;
         }
+        // (no round is left to copy them across)
+        ok &= round < 2;
     }
-    finish(inner, id, true, if summary.is_empty() { "In sync".into() } else { summary });
+    if summary.is_empty() {
+        summary = if ok { "nothing to copy" } else { "not everything could be synced" }.into();
+    }
+    // (an empty plan has no report that says it)
+    if let Some(first) = left_out.first() {
+        summary = format!("{summary}; not synced, could not be read or used: {} ({first})", left_out.len());
+    }
+    finish(inner, id, ok, summary);
 }
 
 fn hash_local(p: &Path) -> std::io::Result<Vec<u8>> {
@@ -190,9 +269,10 @@ pub fn own_name(name: &str, date: &str, n: u32, folder: bool) -> String {
 }
 
 /// Gives the friend's own files of a one-way share a name of their own, beside what is received. What cannot be renamed is not
-/// replaced or removed either.
-fn put_aside(plan: &mut Plan, own: &[usize], remote: &RemoteFs, state_dir: &Path) {
+/// replaced or removed either: returns how many that is.
+fn put_aside(plan: &mut Plan, own: &[usize], remote: &RemoteFs, state_dir: &Path) -> usize {
     let date = today();
+    let mut stuck = 0;
     for &i in own {
         let row = &plan.rows[i];
         let (replaced, folder) = (row.action == Action::ToRight, row.is_dir());
@@ -221,9 +301,13 @@ fn put_aside(plan: &mut Plan, own: &[usize], remote: &RemoteFs, state_dir: &Path
             // the received file now takes a free name
             Some(()) if replaced => row.right = None,
             Some(()) => {}
-            None => row.action = Action::Skip,
+            None => {
+                row.action = Action::Skip;
+                stuck += 1;
+            }
         }
     }
+    stuck
 }
 
 /// `report.docx` -> `report (conflict from Neo's PC 2026-11-21).docx` (a number after the date when that is taken).
@@ -243,12 +327,13 @@ fn today() -> String {
 }
 
 /// Files changed on both sides: the same bytes (only the times differ) are taken as one; otherwise the older one gets the conflict
-/// name on its side. Returns how many were handled (another round copies them across).
-fn resolve_conflicts(inner: &Inner, rec: &ShareRec, plan: &Plan, remote: &RemoteFs) -> u64 {
+/// name on its side. Returns how many were handled (another round copies them across), and a line for each file renamed.
+fn resolve_conflicts(inner: &Inner, rec: &ShareRec, plan: &Plan, remote: &RemoteFs) -> (u64, Vec<String>) {
     let me = inner.cfg.name.clone();
     let peer = rec.peer.as_ref().map_or_else(|| "the other PC".to_string(), |p| p.name.clone());
     let date = today();
     let mut handled = 0;
+    let mut kept = Vec::new();
     for row in plan.rows.iter().filter(|r| r.action == Action::Conflict && !r.is_dir()) {
         let (Some(l), Some(r)) = (row.left, row.right) else { continue };
         if l.link || r.link {
@@ -277,15 +362,16 @@ fn resolve_conflicts(inner: &Inner, rec: &ShareRec, plan: &Plan, remote: &Remote
         let right_loses = r.mtime_ms <= l.mtime_ms;
         let name = row.rel.rsplit('/').next().unwrap_or(&row.rel).to_string();
         for n in 1..100 {
+            let new_name = conflict_name(&name, if right_loses { &peer } else { &me }, &date, n);
             let r = if right_loses {
                 let Some(parent) = rp.parent() else { break };
-                match names::vchild(&parent, &conflict_name(&name, &peer, &date, n)) {
+                match names::vchild(&parent, &new_name) {
                     Ok(to) => remote.rename(&rp, &to, false),
                     Err(_) => break,
                 }
             } else {
                 let Some(parent) = lp.parent() else { break };
-                match names::local_child(parent, &conflict_name(&name, &me, &date, n)) {
+                match names::local_child(parent, &new_name) {
                     Ok(to) => LocalFs.rename(&LocalFs::address(&lp), &LocalFs::address(&to), false),
                     Err(_) => break,
                 }
@@ -293,6 +379,7 @@ fn resolve_conflicts(inner: &Inner, rec: &ShareRec, plan: &Plan, remote: &Remote
             match r {
                 Ok(()) => {
                     handled += 1;
+                    kept.push(format!("{}: the older version is kept as {new_name}", row.rel));
                     break;
                 }
                 Err(FsError::Exists) => continue,
@@ -303,5 +390,5 @@ fn resolve_conflicts(inner: &Inner, rec: &ShareRec, plan: &Plan, remote: &Remote
             }
         }
     }
-    handled
+    (handled, kept)
 }

@@ -401,7 +401,7 @@ fn a_copy_that_fails_after_the_friends_file_was_put_aside_never_reads_as_a_remov
     let p = plan(&job, &LocalFs, &LocalFs, &state, &no).unwrap();
     go(&p, &LocalFs, &LocalFs, &state, &no_trash);
     std::fs::write(r.join("a.txt"), "the friend's edit").unwrap();
-    let (mut p, own) = crate::plan_scheduled_keeping(&job, &LocalFs, &LocalFs, &state, &no).unwrap();
+    let (mut p, own, _) = crate::plan_share(&job, &LocalFs, &LocalFs, &state, &no, true, None).unwrap();
     assert_eq!(own.len(), 1);
     std::fs::rename(r.join("a.txt"), r.join("a (not sent 2026-12-23).txt")).unwrap();
     p.moved_aside(own[0], &state);
@@ -410,10 +410,150 @@ fn a_copy_that_fails_after_the_friends_file_was_put_aside_never_reads_as_a_remov
     std::fs::write(l.join("a.txt"), "changed meanwhile").unwrap();
     assert_eq!(go(&p, &LocalFs, &LocalFs, &state, &no_trash).failed.len(), 1);
     // still one way: the right side is not taken for emptied
-    crate::plan_scheduled_keeping(&job, &LocalFs, &LocalFs, &state, &no).unwrap();
+    assert_eq!(crate::plan_share(&job, &LocalFs, &LocalFs, &state, &no, true, None).unwrap().2, None);
     // and with changes going both ways, the left file is copied, never removed
     job.mode = Mode::TwoWay;
     let p = plan(&job, &LocalFs, &LocalFs, &state, &no).unwrap();
     assert_eq!(p.counts().delete_left, 0);
     assert!(p.rows.iter().any(|x| x.rel == "a.txt" && x.action == Action::ToRight));
+}
+
+#[test]
+fn a_run_names_what_the_plan_could_not_read() {
+    let state = temp("refused");
+    let fs = MemFs::new();
+    fs.put_file(&v("mem://t/l/a.txt"), b"a".to_vec(), T0);
+    let job = Job::new("r", "mem://t/l", "mem://t/r");
+    let mut p = plan(&job, &fs, &fs, &state, &|| false).unwrap();
+    p.refused.push("left: private: could not be read (access denied)".into());
+    let rep = go(&p, &fs, &fs, &state, &no_trash);
+    assert_eq!(rep.refused, p.refused);
+    assert!(rep.summary().contains("1 left out"), "{}", rep.summary());
+}
+
+#[test]
+fn the_first_click_on_a_row_skips_it() {
+    let state = temp("choices");
+    let d = temp("choices-files");
+    let (l, r) = (d.join("l"), d.join("r"));
+    std::fs::create_dir_all(&l).unwrap();
+    std::fs::create_dir_all(&r).unwrap();
+    std::fs::write(l.join("a.txt"), "the newer one").unwrap();
+    std::fs::write(r.join("a.txt"), "old").unwrap();
+    let job = Job::new("c", &LocalFs::address(&l).to_string(), &LocalFs::address(&r).to_string());
+    let p = plan(&job, &LocalFs, &LocalFs, &state, &|| false).unwrap();
+    assert_eq!(p.choices(0), [Action::ToRight, Action::Skip, Action::ToLeft]);
+}
+
+#[test]
+fn run_anyway_removes_for_a_folder_that_was_deleted() {
+    let state = temp("anyway-gone");
+    let fs = MemFs::new();
+    fs.put_file(&v("mem://t/l/a.txt"), b"a".to_vec(), T0);
+    let job = Job::new("g", "mem://t/l", "mem://t/r");
+    let no = || false;
+    go(&plan(&job, &fs, &fs, &state, &no).unwrap(), &fs, &fs, &state, &no_trash);
+    fs.remove(&v("mem://t/l"), true).unwrap();
+    let p = crate::plan_anyway(&job, &fs, &fs, &state, &no).unwrap();
+    let rep = go(&p, &fs, &fs, &state, &no_trash);
+    assert!(rep.failed.is_empty() && rep.removed == 1, "{rep:?}");
+    assert!(read(&fs, "mem://t/r/a.txt").is_none());
+}
+
+#[test]
+fn a_left_over_part_file_does_not_stop_a_folder_removal() {
+    let state = temp("part");
+    let fs = MemFs::new();
+    fs.put_file(&v("mem://t/l/keep.txt"), b"k".to_vec(), T0);
+    fs.put_file(&v("mem://t/r/keep.txt"), b"k".to_vec(), T0);
+    fs.put_file(&v("mem://t/r/old/a.txt"), b"a".to_vec(), T0);
+    fs.put_file(&v("mem://t/r/old/.a.txt.1.leaf-part"), b"half".to_vec(), T0);
+    let job = Job::new("p", "mem://t/l", "mem://t/r");
+    let p = plan(&job, &fs, &fs, &state, &|| false).unwrap();
+    let rep = go(&p, &fs, &fs, &state, &no_trash);
+    assert!(rep.failed.is_empty() && rep.removed == 1, "{rep:?}");
+    assert!(read(&fs, "mem://t/r/old/a.txt").is_none());
+}
+
+/// A place where a temporary file reads back other than it was written.
+struct BadReadBack<'a>(&'a MemFs);
+
+impl Fs for BadReadBack<'_> {
+    fn caps(&self) -> leaf_vfs::Caps {
+        self.0.caps()
+    }
+    fn list(&self, dir: &VPath, batch: usize, cancelled: &dyn Fn() -> bool, on_batch: &mut dyn FnMut(Vec<leaf_vfs::Entry>)) -> Result<usize, leaf_vfs::FsError> {
+        self.0.list(dir, batch, cancelled, on_batch)
+    }
+    fn stat(&self, p: &VPath) -> Result<leaf_vfs::Meta, leaf_vfs::FsError> {
+        self.0.stat(p)
+    }
+    fn open_read(&self, p: &VPath, offset: u64) -> Result<Box<dyn Read + Send>, leaf_vfs::FsError> {
+        let r = self.0.open_read(p, offset)?;
+        Ok(if p.name().ends_with(".leaf-part") { Box::new(r.take(3)) } else { r })
+    }
+    fn open_write(&self, p: &VPath, o: leaf_vfs::WriteOpts) -> Result<Box<dyn leaf_vfs::WriteSink>, leaf_vfs::FsError> {
+        self.0.open_write(p, o)
+    }
+    fn mkdir(&self, p: &VPath) -> Result<(), leaf_vfs::FsError> {
+        self.0.mkdir(p)
+    }
+    fn rename(&self, from: &VPath, to: &VPath, replace: bool) -> Result<(), leaf_vfs::FsError> {
+        self.0.rename(from, to, replace)
+    }
+    fn remove(&self, p: &VPath, recursive: bool) -> Result<(), leaf_vfs::FsError> {
+        self.0.remove(p, recursive)
+    }
+    fn set_meta(&self, p: &VPath, m: &leaf_vfs::MetaChange) -> Result<(), leaf_vfs::FsError> {
+        self.0.set_meta(p, m)
+    }
+}
+
+#[test]
+fn a_copy_that_fails_the_hash_check_never_takes_the_name() {
+    let state = temp("verify");
+    let fs = MemFs::new();
+    fs.put_file(&v("mem://t/l/doc.txt"), b"the new text".to_vec(), T0 + 10_000);
+    fs.put_file(&v("mem://t/r/doc.txt"), b"old".to_vec(), T0);
+    let mut job = Job::new("v", "mem://t/l", "mem://t/r");
+    job.verify = true;
+    let p = plan(&job, &fs, &fs, &state, &|| false).unwrap();
+    let rep = go(&p, &fs, &BadReadBack(&fs), &state, &no_trash);
+    assert_eq!((rep.copied, rep.failed.len()), (0, 1), "{rep:?}");
+    assert_eq!(read(&fs, "mem://t/r/doc.txt").as_deref(), Some(&b"old"[..]));
+}
+
+#[test]
+fn what_one_sides_gitignore_ignores_is_not_removed_on_the_other() {
+    let state = temp("ignored");
+    let fs = MemFs::new();
+    fs.put_file(&v("mem://t/l/.gitignore"), b"node_modules\n".to_vec(), T0);
+    fs.put_file(&v("mem://t/r/node_modules/x.js"), b"x".to_vec(), T0);
+    fs.put_file(&v("mem://t/r/gone.txt"), b"g".to_vec(), T0);
+    let mut job = Job::new("i", "mem://t/l", "mem://t/r");
+    job.gitignore = true;
+    let p = plan(&job, &fs, &fs, &state, &|| false).unwrap();
+    assert_eq!(p.counts().delete_right, 1, "{:?}", p.rows);
+    assert!(p.rows.iter().all(|r| !r.rel.starts_with("node_modules")), "{:?}", p.rows);
+}
+
+#[test]
+fn an_old_gitignore_in_a_backup_keeps_no_source_file_out() {
+    for mode in [Mode::Backup, Mode::Mirror] {
+        let state = temp("oldrule");
+        let fs = MemFs::new();
+        fs.put_file(&v("mem://t/l/new.log"), b"n".to_vec(), T0);
+        fs.put_file(&v("mem://t/l/build/out.txt"), b"o".to_vec(), T0);
+        fs.put_file(&v("mem://t/r/.gitignore"), b"*.log\nbuild/\n".to_vec(), T0);
+        fs.put_file(&v("mem://t/r/old.log"), b"old".to_vec(), T0);
+        fs.put_file(&v("mem://t/r/build/cache.bin"), b"c".to_vec(), T0);
+        let mut job = Job::new("o", "mem://t/l", "mem://t/r");
+        job.gitignore = true;
+        job.mode = mode;
+        let p = plan(&job, &fs, &fs, &state, &|| false).unwrap();
+        let copied: Vec<&str> = p.rows.iter().filter(|r| r.action == Action::ToRight).map(|r| r.rel.as_str()).collect();
+        assert!(copied.contains(&"new.log") && copied.contains(&"build/out.txt"), "{:?}", p.rows);
+        // what only the backup has and its rules ignore stays, whatever the job
+        assert!(p.rows.iter().all(|r| r.rel != "old.log" && r.rel != "build/cache.bin"), "{:?}", p.rows);
+    }
 }

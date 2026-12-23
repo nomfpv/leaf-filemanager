@@ -233,6 +233,9 @@ fn confirm_checked(plan: Plan, from_preview: bool, window: &mut Window, cx: &mut
     let risky = plan.needs_second_ask();
     let share = (plan.delete_share() * 100.0).round() as u32;
     let mut message = format!("{}\n{}", plan.job.name, counts_text(&c));
+    if !plan.refused.is_empty() {
+        message.push_str(&format!("\n\n{} {}", plan.refused.len(), t!("folders or names could not be read or used and are left out. The run will not be complete.")));
+    }
     if risky {
         message.push_str(&format!(
             "\n\n{} {share}% {}",
@@ -263,6 +266,20 @@ fn confirm_checked(plan: Plan, from_preview: bool, window: &mut Window, cx: &mut
 
 /// The jobs whose run is going (two runs of one job would write the same files and the same state file).
 static RUNNING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The last plan a run was started with (job, when it was made). A preview of that plan closes; until then it stays, with the rows
+/// the user changed: "Run" may still be cancelled in the question it asks.
+static STARTED: Mutex<Option<(String, i64)>> = Mutex::new(None);
+
+fn note_started(plan: &Plan) {
+    if let Ok(mut g) = STARTED.lock() {
+        *g = Some((plan.job.id.clone(), plan.made_ms));
+    }
+}
+
+fn was_started(plan: &Plan) -> bool {
+    STARTED.lock().is_ok_and(|g| g.as_ref().is_some_and(|(job, made)| *job == plan.job.id && *made == plan.made_ms))
+}
 
 // ------------------------------------------------------------------------------------------------------------------------ schedule
 
@@ -319,6 +336,7 @@ fn tick(at_start: bool, cx: &mut App) {
 /// need the second confirmation ends as a failed card in the Status Center, and nothing is changed.
 fn scheduled_run(job: Job, cx: &mut App) {
     let name = job.name.clone();
+    let id = job.id.clone();
     let work = cx.background_executor().spawn(async move {
         let (l, r) = job.sides()?;
         let (lf, rf) = (side_fs(&l)?, side_fs(&r)?);
@@ -328,14 +346,28 @@ fn scheduled_run(job: Job, cx: &mut App) {
         let got = work.await;
         let _ = cx.update(|cx| match got {
             Ok(plan) if is_running(&plan.job.id) => {}
+            // edited, deleted or run by hand while it was compared: the plan is for a job that is not there any more
+            Ok(plan) if !still_as_stored(&jobs(cx), &plan.job) => log::info!("sync: a scheduled plan was dropped, its job changed meanwhile"),
             Ok(plan) => start_run(plan, cx),
             Err(e) => {
                 let text = error_text(&e);
+                // on the job too: the card is gone after a restart, and the row must not show the last good run as the latest news
+                let line = format!("{} {}: {}", t!("A scheduled run did not start"), format::datetime(leaf_sync_now()), e.message);
+                let _ = change(cx, |all| {
+                    if let Some(j) = all.jobs.iter_mut().find(|j| j.id == id) {
+                        j.last_result = line;
+                    }
+                });
                 crate::status_center::start_with_id(cx, format!("{} {name}", t!("Scheduled sync stopped:")), move |_| Err(anyhow::anyhow!(text)), None);
             }
         });
     })
     .detach();
+}
+
+/// The job a plan was made for is still saved exactly so (a run in between changes its last run).
+fn still_as_stored(stored: &[Job], planned: &Job) -> bool {
+    stored.iter().any(|j| j == planned)
 }
 
 fn is_running(job_id: &str) -> bool {
@@ -368,6 +400,8 @@ fn start_run(plan: Plan, cx: &mut App) {
         _ => return refuse_running(cx),
     }
     let running = Running(job_id.clone());
+    note_started(&plan);
+    cx.refresh_windows();
     let plan = Arc::new(plan);
     let out: Arc<Mutex<Option<Result<Report, leaf_sync::Error>>>> = Arc::new(Mutex::new(None));
     let id_cell = Rc::new(std::cell::Cell::new(0u64));
@@ -398,6 +432,9 @@ fn start_run(plan: Plan, cx: &mut App) {
                 leaf_sync::run(&p2, &*lf, &*rf, &state_dir(), &mut ctl)
             })();
             let res = match &r {
+                // (a run that left something out is not a finished one: the card says so)
+                Ok(rep) if !rep.cancelled && !rep.refused.is_empty() => Err(anyhow::anyhow!(t!("Not complete: some folders or names could not be read or used. The report lists them."))),
+                Ok(rep) if !rep.cancelled && !rep.failed.is_empty() => Err(anyhow::anyhow!(t!("Not everything was copied or removed. The report lists what failed."))),
                 Ok(rep) => Ok(!rep.cancelled),
                 Err(e) => Err(anyhow::anyhow!(error_text(e))),
             };
@@ -471,6 +508,9 @@ fn report_line(rep: &Report) -> String {
     if !rep.failed.is_empty() {
         v.push(format!("{} {}", rep.failed.len(), t!("failed")));
     }
+    if !rep.refused.is_empty() {
+        v.push(format!("{} {}", rep.refused.len(), t!("left out (could not be read or used)")));
+    }
     if rep.cancelled {
         v.push(t!("cancelled").to_string());
     }
@@ -504,6 +544,7 @@ fn report_text(rep: &Report) -> String {
         }
     };
     list(&mut s, t!("Conflicts (both files stay as they are)"), rep.conflicts.clone());
+    list(&mut s, t!("Left out: not copied, could not be read or used"), rep.refused.clone());
     list(&mut s, t!("Failed"), rep.failed.iter().map(|(p, e)| format!("{p}: {e}")).collect());
     list(&mut s, t!("Folders kept (something in them stays)"), rep.kept.clone());
     if rep.cancelled {
@@ -873,9 +914,22 @@ impl SyncView {
 
     fn purge_job(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
         use crate::prompt::{Button, Kind};
+        if is_running(&job.id) {
+            return refuse_running(cx);
+        }
         let go = Button::new(t!("Purge"), Kind::Danger, move |_, window, cx| {
             let job = job.clone();
+            // a run sets files aside in the very folder Purge deletes: neither starts while the other goes
+            match RUNNING.lock() {
+                Ok(mut g) if !g.contains(&job.id) => g.push(job.id.clone()),
+                _ => {
+                    refuse_running(cx);
+                    return Ok(());
+                }
+            }
+            let running = Running(job.id.clone());
             let work = cx.background_spawn(async move {
+                let _running = running;
                 let (l, r) = job.sides()?;
                 let mut n = 0;
                 for v in [l, r] {
@@ -940,6 +994,9 @@ impl Render for SyncView {
         if let Some(plan) = NEXT_PREVIEW.lock().ok().and_then(|mut g| g.take()) {
             self.preview = Some(Preview { job: plan.job.clone(), plan: Some(plan), error: None, cancel: Arc::new(AtomicBool::new(false)) });
         }
+        if self.preview.as_ref().and_then(|pv| pv.plan.as_ref()).is_some_and(was_started) {
+            self.preview = None;
+        }
         if self.preview.is_some() {
             return self.render_preview(&p, cx).into_any_element();
         }
@@ -976,8 +1033,10 @@ impl SyncView {
             let busy = self.busy.as_deref() == Some(job.id.as_str());
             let last = if job.last_run_ms > 0 {
                 format!("{} {} \u{2014} {}", t!("Last run"), format::datetime(job.last_run_ms), job.last_result)
-            } else {
+            } else if job.last_result.is_empty() {
                 t!("Never run").to_string()
+            } else {
+                format!("{} \u{2014} {}", t!("Never run"), job.last_result)
             };
             let (j1, j2, j3, j4, j5) = (job.clone(), job.clone(), job.clone(), job.clone(), job.clone());
             rows = rows.child(
@@ -1048,7 +1107,7 @@ impl SyncView {
             )
             .when(can_run, |d| {
                 d.child(small_button("sync-preview-run", t!("Run"), p).on_click(cx.listener(|v, _, window, cx| {
-                    if let Some(plan) = v.preview.take().and_then(|pv| pv.plan) {
+                    if let Some(plan) = v.preview.as_ref().and_then(|pv| pv.plan.clone()) {
                         confirm_and_run(plan, true, window, cx);
                     }
                     cx.notify();
@@ -1147,4 +1206,42 @@ pub fn sync_with(left: Option<String>, right: Option<String>, open_page: Rc<dyn 
         return;
     };
     edit(None, left, right.unwrap_or_default(), Some(open_page), window, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    // (named imports: the toolkit's glob brings a `test` of its own that would replace the standard `#[test]`)
+    use super::{Action, Job, LocalFs, leaf_sync_now, note_started, still_as_stored, was_started};
+
+    #[test]
+    fn a_preview_keeps_its_changed_rows_until_its_run_starts() {
+        let d = std::env::temp_dir().join(format!("leaf-sync-ui-{}-{}", std::process::id(), leaf_sync_now()));
+        let (l, r) = (d.join("l"), d.join("r"));
+        std::fs::create_dir_all(&l).unwrap();
+        std::fs::create_dir_all(&r).unwrap();
+        std::fs::write(l.join("a.txt"), "one").unwrap();
+        let job = Job::new("p", &LocalFs::address(&l).to_string(), &LocalFs::address(&r).to_string());
+        let mut shown = leaf_sync::plan(&job, &LocalFs, &LocalFs, &d.join("state"), &|| false).unwrap();
+        assert!(shown.set_action(0, Action::Skip));
+        // what "Run" hands to the question is a copy: cancelling it leaves the preview as it was
+        let handed = shown.clone();
+        assert!(!was_started(&shown));
+        assert_eq!(shown.rows[0].action, Action::Skip);
+        note_started(&handed);
+        assert!(was_started(&shown));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_scheduled_plan_is_dropped_when_its_job_changed_or_went() {
+        let planned = Job::new("s", "mem://t/l", "mem://t/r");
+        assert!(still_as_stored(std::slice::from_ref(&planned), &planned));
+        assert!(!still_as_stored(&[], &planned), "deleted");
+        let mut moved = planned.clone();
+        moved.right = "mem://t/elsewhere".into();
+        assert!(!still_as_stored(&[moved], &planned));
+        let mut ran = planned.clone();
+        ran.last_run_ms = 1;
+        assert!(!still_as_stored(&[ran], &planned), "run by hand meanwhile");
+    }
 }

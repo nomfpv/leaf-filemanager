@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use rf_nearby::kit::Identity;
 
-use crate::folder::{Folder, TRASH};
+use crate::folder::{Folder, MARK, TRASH};
 use crate::store::Invite;
 use crate::transport::{Quic, Transport as _};
 use crate::wire::{self, Open, OpenReply, PROTO};
@@ -50,7 +50,7 @@ fn read(p: PathBuf) -> String {
 }
 
 fn names_in(dir: &Path) -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n != TRASH).collect();
+    let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n != TRASH && n != MARK).collect();
     v.sort();
     v
 }
@@ -206,6 +206,8 @@ fn a_file_changed_on_both_sides_keeps_both() {
         let copy = names.iter().find(|n| n.starts_with("a (conflict from Host ") && n.ends_with(").txt")).unwrap_or_else(|| panic!("{names:?}"));
         assert_eq!(read(dir.join(copy)), "changed here");
     }
+    // and both PCs name it
+    wait("the note on both PCs", 20, || [&p.host, &p.guest].iter().all(|s| s.list().iter().any(|s| s.kept_apart.iter().any(|f| f.starts_with("a.txt: ")))));
     let _ = (&p.guest, &p.invite, &p.root);
 }
 
@@ -215,15 +217,15 @@ fn a_peer_not_stored_for_the_share_gets_nothing() {
     let port = p.host.port();
     // a device that never joined
     let stranger = p.root.join("stranger");
-    assert_eq!(raw_open(&stranger, port, Open::Resume { proto: PROTO, share: p.id.clone(), name: "x".into(), ext: false }), None);
+    assert_eq!(raw_open(&stranger, port, Open::Resume { proto: PROTO, share: p.id.clone(), name: "x".into(), ext: false, status: false, moved: false }), None);
     // the friend itself, for a share it is not stored for
     let other = p.root.join("other");
     std::fs::create_dir_all(&other).unwrap();
     let other_id = p.host.create(&other).unwrap();
     let friend = p.root.join("g").join("id");
-    assert_eq!(raw_open(&friend, port, Open::Resume { proto: PROTO, share: other_id, name: "x".into(), ext: false }), None);
+    assert_eq!(raw_open(&friend, port, Open::Resume { proto: PROTO, share: other_id, name: "x".into(), ext: false, status: false, moved: false }), None);
     // while the friend, for its share, is answered
-    assert!(matches!(raw_open(&friend, port, Open::Resume { proto: PROTO, share: p.id.clone(), name: "x".into(), ext: false }), Some(OpenReply::Welcome { .. })));
+    assert!(matches!(raw_open(&friend, port, Open::Resume { proto: PROTO, share: p.id.clone(), name: "x".into(), ext: false, status: false, moved: false }), Some(OpenReply::Welcome { .. })));
 }
 
 #[test]
@@ -233,17 +235,17 @@ fn an_expired_or_reused_invite_is_refused() {
     let stranger = p.root.join("stranger");
     // used once already (by the friend)
     let used = Invite::parse(&p.invite).unwrap();
-    assert_eq!(raw_open(&stranger, port, Open::Join { proto: PROTO, share: used.share, secret: used.secret, name: "x".into(), ext: false }), None);
+    assert_eq!(raw_open(&stranger, port, Open::Join { proto: PROTO, share: used.share, secret: used.secret, name: "x".into(), ext: false, status: false }), None);
     // ran out
     let other = p.root.join("other");
     std::fs::create_dir_all(&other).unwrap();
     let other_id = p.host.create(&other).unwrap();
     let old = Invite::parse(&p.host.invite_until(&other_id, "127.0.0.1", crate::now_ms() - 1000).unwrap()).unwrap();
     assert!(p.guest.join(&old.to_text(), &p.root.join("j2")).is_err(), "the joining side refuses it too");
-    assert_eq!(raw_open(&stranger, port, Open::Join { proto: PROTO, share: old.share.clone(), secret: old.secret.clone(), name: "x".into(), ext: false }), None);
+    assert_eq!(raw_open(&stranger, port, Open::Join { proto: PROTO, share: old.share.clone(), secret: old.secret.clone(), name: "x".into(), ext: false, status: false }), None);
     // a good one for the same share is answered (the code is asked: the stranger never met this PC)
     let good = Invite::parse(&p.host.invite(&other_id, "127.0.0.1").unwrap()).unwrap();
-    assert_eq!(raw_open(&stranger, port, Open::Join { proto: PROTO, share: good.share, secret: good.secret, name: "x".into(), ext: false }), Some(OpenReply::Pair));
+    assert_eq!(raw_open(&stranger, port, Open::Join { proto: PROTO, share: good.share, secret: good.secret, name: "x".into(), ext: false, status: false }), Some(OpenReply::Pair));
 }
 
 #[test]
@@ -303,4 +305,179 @@ fn a_long_name_keeps_the_mark_that_leaves_the_copy_alone() {
     let n = crate::sync::own_name(&"\u{6f22}".repeat(100), "2026-12-23", 1, false);
     assert!(n.ends_with(" (not sent 2026-12-23)") && n.len() <= 255, "{n}");
     assert_eq!(crate::sync::own_name("v1.2", "2026-12-23", 1, true), "v1.2 (not sent 2026-12-23)");
+}
+
+#[test]
+fn an_ordinary_deletion_goes_through_and_a_mass_deletion_asks_first() {
+    let p = joined_pair();
+    std::fs::write(p.hf.join("b.txt"), "two").unwrap();
+    p.host.sync_now(&p.id);
+    wait("the second file", 20, || read(p.gf.join("b.txt")) == "two");
+    wait("the sync to end", 20, || p.host.list().iter().any(|s| s.state == State::InSync));
+    // half of the files, but only one: no question
+    std::fs::remove_file(p.hf.join("b.txt")).unwrap();
+    wait("the removal", 30, || !p.gf.join("b.txt").exists());
+    assert!(p.host.list().iter().all(|s| !matches!(s.state, State::Paused { .. })));
+    for i in 0..20 {
+        std::fs::write(p.hf.join(format!("{i}.txt")), "x").unwrap();
+    }
+    wait("twenty files", 30, || names_in(&p.gf).len() == 21);
+    wait("the sync to end", 20, || p.host.list().iter().any(|s| s.state == State::InSync));
+    for i in 0..15 {
+        std::fs::remove_file(p.hf.join(format!("{i}.txt"))).unwrap();
+    }
+    wait("the question", 30, || p.host.list().iter().any(|s| matches!(s.state, State::Paused { .. }) && s.held.is_some()));
+    assert_eq!(names_in(&p.gf).len(), 21, "nothing is removed before the answer");
+    // Resume is no answer
+    p.host.set_paused(&p.id, false);
+    wait("the question again", 30, || p.host.list().iter().any(|s| s.held.is_some()));
+    assert_eq!(names_in(&p.gf).len(), 21);
+    p.host.allow_held(&p.id);
+    wait("the confirmed removal", 30, || names_in(&p.gf).len() == 6);
+}
+
+#[test]
+fn the_friends_pc_says_in_sync_only_when_the_sharing_pc_does() {
+    let p = joined_pair();
+    wait("the friend hears of it", 20, || p.guest.list().iter().any(|s| s.state == State::InSync && s.last_sync_ms > 0));
+    // the folder is emptied: the share pauses, and the friend's PC no longer reads "in sync"
+    std::fs::remove_file(p.hf.join("a.txt")).unwrap();
+    wait("the pause on both PCs", 30, || {
+        p.host.list().iter().any(|s| matches!(s.state, State::Paused { .. })) && p.guest.list().iter().any(|s| s.state == State::PeerPaused)
+    });
+    assert_eq!(read(p.gf.join("a.txt")), "one");
+}
+
+#[test]
+fn a_moved_shared_folder_is_pointed_at_its_new_place_and_no_other_is_taken() {
+    let p = joined_pair();
+    wait("the friend's mark", 20, || p.gf.join(MARK).is_file());
+    let other = p.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("mine.txt"), "private").unwrap();
+    assert!(p.guest.relocate(&p.id, &other).is_err(), "a folder without the mark");
+    let moved = p.root.join("moved");
+    // (the watch lets go of a folder a moment after it was told)
+    wait("the rename", 10, || std::fs::rename(&p.gf, &moved).is_ok());
+    p.guest.relocate(&p.id, &moved).unwrap();
+    std::fs::write(p.hf.join("b.txt"), "two").unwrap();
+    // (a sync that ran between the rename and the new place has paused the share)
+    p.host.set_paused(&p.id, false);
+    wait("the file at the new place", 60, || read(moved.join("b.txt")) == "two");
+    assert_eq!(names_in(&p.hf), ["a.txt", "b.txt"]);
+    assert_eq!(read(other.join("mine.txt")), "private");
+
+    let host_moved = p.root.join("host-moved");
+    wait("the sync to end", 30, || p.host.list().iter().any(|s| s.state == State::InSync));
+    wait("the second rename", 10, || std::fs::rename(&p.hf, &host_moved).is_ok());
+    wait("the new place taken", 20, || p.host.relocate(&p.id, &host_moved).is_ok());
+    std::fs::write(host_moved.join("c.txt"), "three").unwrap();
+    wait("the file from the new place", 60, || read(moved.join("c.txt")) == "three");
+    assert_eq!(names_in(&moved), ["a.txt", "b.txt", "c.txt"]);
+}
+
+#[test]
+fn a_share_with_nothing_to_copy_still_records_what_both_sides_have() {
+    let p = joined_pair();
+    std::fs::write(p.hf.join("b.txt"), "two").unwrap();
+    p.host.sync_now(&p.id);
+    wait("the second file", 20, || read(p.gf.join("b.txt")) == "two");
+    wait("the sync to end", 20, || p.host.list().iter().any(|s| s.state == State::InSync));
+    // the folder is pointed at a new place with nothing changed: the record starts again
+    let before = p.host.list()[0].last_sync_ms;
+    let moved = p.root.join("host-moved");
+    wait("the rename", 10, || std::fs::rename(&p.hf, &moved).is_ok());
+    wait("the new place taken", 20, || p.host.relocate(&p.id, &moved).is_ok());
+    wait("a sync from the new place", 60, || p.host.list().iter().any(|s| s.state == State::InSync && s.last_sync_ms > before));
+    // and a removal after it is a removal, not a file that only the friend has
+    std::fs::remove_file(moved.join("b.txt")).unwrap();
+    wait("the removal on the friend's PC", 40, || !p.gf.join("b.txt").exists());
+    assert_eq!(names_in(&moved), ["a.txt"]);
+}
+
+#[test]
+fn an_emptied_share_is_asked_about_once() {
+    let p = joined_pair();
+    p.host.set_paused(&p.id, true);
+    std::fs::remove_file(p.hf.join("a.txt")).unwrap();
+    std::fs::remove_file(p.gf.join("a.txt")).unwrap();
+    p.host.set_paused(&p.id, false);
+    wait("the question", 40, || p.host.list().iter().any(|s| s.held.is_some()));
+    let before = p.host.list()[0].last_sync_ms;
+    p.host.allow_held(&p.id);
+    wait("the confirmed sync", 40, || p.host.list().iter().any(|s| s.state == State::InSync && s.last_sync_ms > before));
+    let after = p.host.list()[0].last_sync_ms;
+    p.host.sync_now(&p.id);
+    wait("the next sync", 40, || p.host.list().iter().any(|s| s.last_sync_ms > after || s.held.is_some()));
+    assert!(p.host.list().iter().all(|s| s.held.is_none() && !matches!(s.state, State::Paused { .. })));
+}
+
+#[test]
+fn a_moved_folder_does_not_sync_with_a_sharing_pc_that_cannot_be_told() {
+    let p = joined_pair();
+    wait("the friend's mark", 20, || p.gf.join(MARK).is_file());
+    p.host.stop();
+    // in its place a leaf from before: its welcome says nothing about taking `moved`
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let me = Identity::load_or_create(&p.root.join("h").join("id")).unwrap();
+    let q = {
+        let _g = rt.enter();
+        Quic::bind(&me, 0, true).unwrap()
+    };
+    let port = q.local_port();
+    rt.spawn(async move {
+        while let Some(Ok(link)) = q.accept().await {
+            let Ok((mut s, mut r)) = link.accept().await else { continue };
+            if wire::read_frame::<_, Open>(&mut r).await.is_err() {
+                continue;
+            }
+            let old = serde_json::json!({ "t": "welcome", "name": "Host", "folder": "shared", "can_write": true });
+            let _ = wire::write_frame(&mut s, &old).await;
+            link.closed().await;
+        }
+    });
+    let moved = p.root.join("moved");
+    wait("the rename", 10, || std::fs::rename(&p.gf, &moved).is_ok());
+    p.guest.relocate(&p.id, &moved).unwrap();
+    p.guest.set_address(&p.id, &format!("127.0.0.1:{port}"));
+    wait("the reason on the row", 60, || p.guest.list().iter().any(|s| matches!(&s.state, State::Paused { reason } if reason.contains("newer leaf"))));
+}
+
+#[test]
+fn a_share_the_friend_left_takes_a_new_friend_and_loses_no_file_to_it() {
+    let p = joined_pair();
+    std::fs::write(p.hf.join("b.txt"), "two").unwrap();
+    p.host.sync_now(&p.id);
+    wait("the second file", 20, || read(p.gf.join("b.txt")) == "two");
+    wait("the sync to end", 20, || p.host.list().iter().any(|s| s.state == State::InSync));
+    p.guest.leave(&p.id);
+    wait("the friend is gone", 20, || p.host.list().iter().any(|s| s.peer_name.is_empty() && matches!(s.state, State::Paused { .. })));
+    let friend = p.root.join("g").join("id");
+    assert_eq!(raw_open(&friend, p.host.port(), Open::Resume { proto: PROTO, share: p.id.clone(), name: "x".into(), ext: false, status: false, moved: false }), None);
+    let invite = p.host.invite(&p.id, "127.0.0.1").unwrap();
+    let (next, nl) = service(&p.root.join("n"), "Next");
+    let nf = p.root.join("next");
+    next.join(&invite, &nf).unwrap();
+    wait("the code", 20, || !nl.codes.lock().unwrap().is_empty());
+    next.confirm_pairing(&p.id, true);
+    wait("the join", 30, || {
+        p.host.confirm_pairing(&p.id, true);
+        nl.joined.lock().unwrap().iter().any(|(_, r)| r.is_ok())
+    });
+    wait("the files at the new friend's", 40, || read(nf.join("a.txt")) == "one" && read(nf.join("b.txt")) == "two");
+    assert_eq!(names_in(&p.hf), ["a.txt", "b.txt"]);
+    assert!(p.host.list().iter().all(|s| !matches!(s.state, State::Paused { .. })));
+}
+
+#[test]
+fn the_mark_is_hidden_and_can_be_written_again() {
+    let dir = tempfile::tempdir().unwrap();
+    crate::folder::write_mark(dir.path(), "first");
+    crate::folder::write_mark(dir.path(), "second");
+    assert_eq!(read(dir.path().join(MARK)), "second");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        assert_ne!(std::fs::metadata(dir.path().join(MARK)).unwrap().file_attributes() & 0x2, 0);
+    }
 }

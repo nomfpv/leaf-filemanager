@@ -57,10 +57,26 @@ pub struct ShareRec {
     /// Why it is paused (`Some("")`: the user paused it).
     #[serde(default)]
     pub paused: Option<String>,
+    /// What the last sync held back (an emptied folder, many removals) and paused for, until the user decides.
+    #[serde(default)]
+    pub held: Option<leaf_sync::Held>,
+    /// What the user confirmed: the next sync may do that and no more, once.
+    #[serde(default)]
+    pub allowed: Option<leaf_sync::Held>,
     #[serde(default)]
     pub last_sync_ms: i64,
     #[serde(default)]
     pub last_result: String,
+    /// The last sync did not get everything across.
+    #[serde(default)]
+    pub last_failed: bool,
+    /// The files changed on both PCs and kept apart, until the user has seen them.
+    #[serde(default)]
+    pub kept_apart: Vec<String>,
+    /// A folder of this share was pointed at a new place. On the sharing PC: the next sync starts without its record. On the
+    /// friend's PC: the sharing PC still has to be told.
+    #[serde(default)]
+    pub relocated: bool,
     /// Globs left out on both sides, besides what `.leafignore` in the folder says.
     #[serde(default)]
     pub exclude: Vec<String>,

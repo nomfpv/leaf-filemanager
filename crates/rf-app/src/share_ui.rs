@@ -26,6 +26,7 @@ enum Ev {
     Code { share: String, peer: String, code: String },
     Joined { result: Result<(), String> },
     Paused { name: String, reason: String },
+    Kept { name: String, files: Vec<String> },
     Ext { friend: String, name: String, kind: u16, payload: Vec<u8> },
     Link { friend: String, name: String, up: bool },
 }
@@ -44,6 +45,9 @@ impl ShareListener for Listener {
     }
     fn paused(&self, _share: &str, name: &str, reason: &str) {
         let _ = self.0.unbounded_send(Ev::Paused { name: name.into(), reason: reason.into() });
+    }
+    fn kept_apart(&self, _share: &str, name: &str, files: &[String]) {
+        let _ = self.0.unbounded_send(Ev::Kept { name: name.into(), files: files.to_vec() });
     }
     fn ext_message(&self, friend_id: &str, friend_name: &str, kind: u16, payload: Vec<u8>) {
         let _ = self.0.unbounded_send(Ev::Ext { friend: friend_id.into(), name: friend_name.into(), kind, payload });
@@ -229,6 +233,12 @@ fn on_event(ev: Ev, cx: &mut App) {
         }
         Ev::Ext { friend, name, kind, payload } => crate::ext::emit(cx, || crate::ext::Event::PeerMessage { friend, friend_name: name, kind, payload }),
         Ev::Link { friend, name, up } => crate::ext::emit(cx, || crate::ext::Event::FriendLink { friend, friend_name: name, online: up }),
+        Ev::Kept { name, files } => {
+            refresh(cx);
+            let text = files.join("\n");
+            // (a card that stays until it is read: a file of the user's has a new name now)
+            crate::status_center::start_with_id(cx, format!("{} {name}", t!("Changed on both PCs:")), move |_| Err(anyhow::anyhow!(text)), None);
+        }
         Ev::Paused { name, reason } => {
             refresh(cx);
             crate::status_center::start_with_id(cx, format!("{} {name}", t!("Shared folder paused:")), move |_| Err(anyhow::anyhow!(reason)), None);
@@ -391,6 +401,10 @@ fn ask_existing(invite: String, parent: PathBuf, name: String, window: &mut Wind
 fn state_text(s: &ShareInfo) -> String {
     match &s.state {
         State::InSync => t!("In sync").to_string(),
+        State::Connected => t!("Connected").to_string(),
+        State::Failed => t!("Not in sync").to_string(),
+        State::PeerSyncing => t!("Syncing").to_string(),
+        State::PeerPaused => t!("Paused on the other PC").to_string(),
         State::Syncing { files } if *files > 0 => format!("{} {files} {}", t!("Syncing"), if *files == 1 { t!("file") } else { t!("files") }),
         State::Syncing { .. } => t!("Comparing\u{2026}").to_string(),
         State::Waiting { address } if address.is_empty() || s.role == Role::Host => t!("Waiting for the other PC").to_string(),
@@ -411,14 +425,66 @@ fn leave(s: &ShareInfo, window: &mut Window, cx: &mut App) {
         refresh(cx);
         Ok(())
     });
+    // (the goodbye only goes over a connection that is up; it is not kept for later)
+    let told = if s.connected {
+        t!("The other PC is told.")
+    } else {
+        t!("The other PC is not connected and will not be told: stop sharing on it too.")
+    };
     crate::prompt::show(
         t!("Stop sharing this folder?"),
-        Some(format!("{}\n\n{}", s.folder.display(), t!("The files stay on both PCs; they are just not kept the same any more. The other PC is told."))),
+        Some(format!("{}\n\n{} {told}", s.folder.display(), t!("The files stay on both PCs; they are just not kept the same any more."))),
         None,
         vec![go, Button::cancel()],
         window,
         cx,
     );
+}
+
+/// What a paused share held back, shown before it may happen. Cancel is what Enter presses.
+fn review(id: String, reason: &str, held: &leaf_sync::Held, window: &mut Window, cx: &mut App) {
+    let mut message = reason.to_string();
+    if !held.names.is_empty() {
+        message.push_str("\n\n");
+        message.push_str(&held.names.join("\n"));
+        if held.removals.len() > held.names.len() {
+            message.push_str("\n\u{2026}");
+        }
+    }
+    message.push_str("\n\n");
+    message.push_str(t!("Removed files go into .leaf-sync-trash in the folder they are removed from, or to the Trash."));
+    let label = if held.files > 0 { format!("{} {}", t!("Remove files:"), held.files) } else { t!("Sync anyway").to_string() };
+    let go = Button::new(label, Kind::Danger, move |_, _, cx| {
+        if let Some(svc) = service(cx) {
+            svc.allow_held(&id);
+        }
+        refresh(cx);
+        Ok(())
+    });
+    let cancel = Button::new(t!("Cancel"), Kind::Primary, |_, _, _| Ok(()));
+    crate::prompt::show(t!("Is this meant?"), Some(message), None, vec![cancel, go], window, cx);
+}
+
+/// "Folder moved…": the shared folder was moved or renamed on this PC, and the user points at where it is now.
+fn relocate(id: String, cx: &mut App) {
+    let (tx, rx) = futures::channel::oneshot::channel::<Option<PathBuf>>();
+    let title = t!("Choose where the shared folder is now");
+    leaf_sys::sta::run(move |owner| {
+        let _ = tx.send(leaf_sys::dialogs::pick(owner, title, leaf_sys::dialogs::Pick::Folder));
+    });
+    cx.spawn(async move |cx| {
+        let Ok(Some(folder)) = rx.await else { return };
+        let _ = cx.update(|cx| {
+            let Some(svc) = service(cx) else { return };
+            let r = svc.relocate(&id, &folder);
+            refresh(cx);
+            cx.refresh_windows();
+            if let Err(e) = r {
+                in_window(cx, move |window, cx| crate::prompt::notice(t!("The folder cannot be used"), e, window, cx));
+            }
+        });
+    })
+    .detach();
 }
 
 fn set_address(s: &ShareInfo, window: &mut Window, cx: &mut App) {
@@ -487,10 +553,14 @@ pub fn section(p: &Palette, cx: &mut App) -> Option<Div> {
     for (i, s) in shares.into_iter().enumerate() {
         let who = if s.peer_name.is_empty() { t!("nobody yet").to_string() } else { s.peer_name.clone() };
         let mut line = state_text(&s);
-        if s.last_sync_ms > 0 {
-            line = format!("{line} \u{b7} {} {} \u{2014} {}", t!("Last sync"), format::datetime(s.last_sync_ms), s.last_result);
-        }
         let paused = matches!(s.state, State::Paused { .. });
+        if s.last_sync_ms > 0 {
+            line = format!("{line} \u{b7} {} {}", t!("Last sync"), format::datetime(s.last_sync_ms));
+        }
+        // (a first sync that failed has no last sync, and is the one to tell about; a pause has its reason in the state)
+        if !paused && !s.last_result.is_empty() {
+            line = format!("{line} \u{2014} {}", s.last_result);
+        }
         let host = s.role == Role::Host;
         let (s1, s2, s3, s4, s5) = (s.clone(), s.clone(), s.clone(), s.clone(), s.clone());
         let mut buttons = h_flex().gap_2().items_center().flex_shrink_0();
@@ -521,6 +591,10 @@ pub fn section(p: &Palette, cx: &mut App) -> Option<Div> {
         if host && s.peer_name.is_empty() {
             buttons = buttons.child(crate::sync_ui::small_button(("share-invite", i), t!("Invite\u{2026}"), p).on_click(move |_, window, cx| invite_dialog(s2.id.clone(), window, cx)));
         }
+        if host && paused && let Some(held) = s.held.clone() {
+            let (id, reason) = (s.id.clone(), s.last_result.clone());
+            buttons = buttons.child(crate::sync_ui::small_button(("share-review", i), t!("Review\u{2026}"), p).on_click(move |_, window, cx| review(id.clone(), &reason, &held, window, cx)));
+        }
         if host && !paused {
             buttons = buttons.child(crate::sync_ui::small_button(("share-now", i), t!("Sync now"), p).on_click(move |_, _, cx| {
                 if let Some(svc) = service(cx) {
@@ -531,6 +605,8 @@ pub fn section(p: &Palette, cx: &mut App) -> Option<Div> {
         if !host {
             buttons = buttons.child(crate::sync_ui::small_button(("share-addr", i), t!("Address\u{2026}"), p).on_click(move |_, window, cx| set_address(&s4, window, cx)));
         }
+        let mid = s.id.clone();
+        buttons = buttons.child(crate::sync_ui::small_button(("share-move", i), t!("Folder moved\u{2026}"), p).on_click(move |_, _, cx| relocate(mid.clone(), cx)));
         let pid = s.id.clone();
         buttons = buttons
             .child(crate::sync_ui::small_button(("share-pause", i), if paused { t!("Resume") } else { t!("Pause") }, p).on_click(move |_, _, cx| {
@@ -540,6 +616,15 @@ pub fn section(p: &Palette, cx: &mut App) -> Option<Div> {
                 refresh(cx);
             }))
             .child(crate::sync_ui::small_button(("share-leave", i), t!("Leave"), p).on_click(move |_, window, cx| leave(&s5, window, cx)));
+        if !s.kept_apart.is_empty() {
+            let id = s.id.clone();
+            buttons = buttons.child(crate::sync_ui::small_button(("share-kept", i), t!("Dismiss note"), p).on_click(move |_, _, cx| {
+                if let Some(svc) = service(cx) {
+                    svc.dismiss_kept(&id);
+                }
+                refresh(cx);
+            }));
+        }
         rows = rows.child(
             h_flex()
                 .id(("share-row", i))
@@ -558,6 +643,7 @@ pub fn section(p: &Palette, cx: &mut App) -> Option<Div> {
                         .child(div().text_sm().text_color(p.text).truncate().child(format!("{} \u{b7} {} {who}", s.name, t!("with"))))
                         .child(div().text_xs().text_color(p.text_secondary).truncate().child(s.folder.display().to_string()))
                         .child(div().text_xs().text_color(if paused { p.warning } else { p.text_tertiary }).truncate().child(line))
+                        .children(s.kept_apart.iter().rev().take(3).map(|f| div().text_xs().text_color(p.warning).truncate().child(format!("{} {f}", t!("Changed on both PCs:")))))
                         // (the sharing PC switched "They can change files" off: said here, where the friend looks)
                         .when(!host && !s.friend_can_write, |d| {
                             // (an older leaf on the sharing PC replaces them: nothing is promised then)
