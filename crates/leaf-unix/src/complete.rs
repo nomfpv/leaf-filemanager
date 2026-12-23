@@ -7,21 +7,6 @@
 
 use std::path::PathBuf;
 
-/// `~` / `~/x` with the home folder in place; other text as it is.
-fn expand_tilde(input: &str) -> String {
-    let home = || dirs::home_dir().map(|h| h.to_string_lossy().trim_end_matches('/').to_string());
-    if input == "~" {
-        if let Some(h) = home() {
-            return format!("{h}/");
-        }
-    } else if let Some(rest) = input.strip_prefix("~/")
-        && let Some(h) = home()
-    {
-        return format!("{h}/{rest}");
-    }
-    input.to_string()
-}
-
 /// Splits `/home/user/Do` into (`/home/user/`, `Do`). `None` when there is no directory part.
 fn split(input: &str) -> Option<(PathBuf, String)> {
     let cut = input.rfind('/')?;
@@ -32,8 +17,12 @@ fn split(input: &str) -> Option<(PathBuf, String)> {
 /// Folder completions for `input` (case-insensitive prefix), sorted naturally, hidden folders only when the typed part starts with a
 /// dot or `include_hidden`. Returns full paths.
 pub fn complete_dirs(input: &str, limit: usize, include_hidden: bool) -> Vec<PathBuf> {
-    let input = input.trim().trim_matches('"');
-    let input = expand_tilde(input);
+    let typed = input.trim().trim_matches('"');
+    let mut input = rf_core::tilde::expand(typed).into_owned();
+    // ("~" alone offers what is in the home folder, not the home folder itself)
+    if typed == "~" {
+        input.push('/');
+    }
     let Some((dir, prefix)) = split(&input) else { return Vec::new() };
     if !dir.is_absolute() {
         return Vec::new();
@@ -73,7 +62,7 @@ pub fn complete_dirs(input: &str, limit: usize, include_hidden: bool) -> Vec<Pat
 /// True if `p` looks like something the completion can work on (absolute, or the home folder's `~`).
 pub fn completable(p: &str) -> bool {
     let p = p.trim().trim_matches('"');
-    p.starts_with('/') || p == "~" || p.starts_with("~/")
+    p.starts_with('/') || rf_core::tilde::is_home(p)
 }
 
 #[cfg(test)]

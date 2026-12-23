@@ -161,7 +161,8 @@ pub fn init_repo(view: View, dir: PathBuf, cx: &mut App) {
 /// "Clone repository…": asks for the address, clones into a new folder inside `dir`.
 pub fn clone_dialog(view: View, dir: PathBuf, window: &mut Window, cx: &mut App) {
     let go = Button::new(t!("Clone"), Kind::Primary, move |url, _, cx| {
-        let url = url.unwrap_or_default().trim().to_string();
+        // (a repository on this PC may be typed as `~/x`)
+        let url = rf_core::tilde::expand(url.unwrap_or_default().trim()).into_owned();
         if url.is_empty() {
             return Err(t!("Enter the repository address").into());
         }

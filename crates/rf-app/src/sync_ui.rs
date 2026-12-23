@@ -72,7 +72,8 @@ fn address_of(text: &str) -> Result<String, String> {
         VPath::parse(&a).map_err(|e| format!("{} ({e})", t!("This is not a valid address")))?;
         return Ok(a);
     }
-    let p = Path::new(text);
+    let text = rf_core::tilde::expand(text);
+    let p = Path::new(&*text);
     if !p.is_absolute() {
         return Err(t!("Enter the full path of the folder (C:\\…) or a server address (sftp://…).").to_string());
     }

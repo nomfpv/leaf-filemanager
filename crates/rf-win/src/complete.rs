@@ -14,7 +14,13 @@ fn split(input: &str) -> Option<(PathBuf, String)> {
 /// Folder completions for `input` (case-insensitive prefix), sorted naturally, hidden/system
 /// folders excluded unless `include_hidden`. Returns full paths.
 pub fn complete_dirs(input: &str, limit: usize, include_hidden: bool) -> Vec<PathBuf> {
-    let input = input.trim().trim_matches('"');
+    let typed = input.trim().trim_matches('"');
+    let mut home = rf_core::tilde::expand(typed).into_owned();
+    // ("~" alone offers what is in the home folder, not the home folder itself)
+    if typed == "~" {
+        home.push('\\');
+    }
+    let input = home.as_str();
     // "C:" alone → treat as the drive root
     let owned;
     let input = if input.len() == 2 && input.ends_with(':') {
@@ -51,10 +57,10 @@ pub fn complete_dirs(input: &str, limit: usize, include_hidden: bool) -> Vec<Pat
     out
 }
 
-/// True if `p` looks like something the completion can work on (absolute or UNC).
+/// True if `p` looks like something the completion can work on (absolute, UNC, or the home folder's `~`).
 pub fn completable(p: &str) -> bool {
-    let p = p.trim();
-    Path::new(p).is_absolute() || p.starts_with(r"\\") || (p.len() == 2 && p.ends_with(':'))
+    let p = p.trim().trim_matches('"');
+    Path::new(p).is_absolute() || p.starts_with(r"\\") || (p.len() == 2 && p.ends_with(':')) || rf_core::tilde::is_home(p)
 }
 
 #[cfg(test)]
@@ -76,5 +82,6 @@ mod tests {
         let r = complete_dirs("C:", 50, false);
         assert!(r.iter().any(|p| p.ends_with("Windows")), "{r:?}");
         assert!(complete_dirs("relative\\x", 5, false).is_empty());
+        assert!(completable("~") && completable(r"~\x") && completable("~/x") && !completable("~x"));
     }
 }

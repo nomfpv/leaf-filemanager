@@ -243,7 +243,8 @@ pub fn folder_for(pattern: &str, repo: &Path, name: &str) -> PathBuf {
     let repo_s = repo.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
     let text = pattern.replace("<repo>", &repo_s).replace("<name>", &folder_name(name));
     let text = if cfg!(windows) { text.replace('/', "\\") } else { text };
-    let p = PathBuf::from(text);
+    // (a pattern typed as `~/wt/<name>`)
+    let p = PathBuf::from(rf_core::tilde::expand(&text).into_owned());
     if p.is_absolute() { p } else { repo.parent().unwrap_or(repo).join(p) }
 }
 

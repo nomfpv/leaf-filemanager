@@ -288,7 +288,7 @@ fn folder_dialog(root: PathBuf, main: PathBuf, branch: String, existing: bool, m
     use crate::prompt::{Button, Kind};
     let start = default_folder(&main, &branch);
     let go = Button::new(t!("Create"), Kind::Primary, move |text, window, cx| {
-        let folder = PathBuf::from(text.unwrap_or_default().trim().trim_matches('"'));
+        let folder = PathBuf::from(rf_core::tilde::expand(text.unwrap_or_default().trim().trim_matches('"')).into_owned());
         if folder.as_os_str().is_empty() || folder.is_relative() {
             return Err(t!("Enter the full path of the new folder").to_string());
         }

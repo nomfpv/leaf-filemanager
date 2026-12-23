@@ -6303,7 +6303,8 @@ fn parse_location(text: &str) -> Option<Location> {
     }
     leaf_remote::smb::mark_opened_here(Path::new(t));
     // Environment variables like %USERPROFILE%
-    let expanded = expand_env(t);
+    // (`~` is this PC's home folder, also while a server's folder is open: server addresses were taken above)
+    let expanded = rf_core::tilde::expand(&expand_env(t)).into_owned();
     let mut p = PathBuf::from(&expanded);
     if expanded.starts_with(crate::aliases::PREFIX) {
         // "@name\sub": a folder alias; unknown names fall through as a plain path

@@ -780,9 +780,10 @@ impl PropsView {
     fn link_now(&self, cx: &App) -> Option<leaf_sys::shortcut::Details> {
         let mut d = self.link.clone()?;
         if let Some(i) = &self.link_inputs {
-            d.target = i.target.read(cx).value().trim().to_string();
+            // (Windows would keep a `~` in the shortcut as it stands)
+            d.target = rf_core::tilde::expand(i.target.read(cx).value().trim()).into_owned();
             d.args = i.args.read(cx).value().to_string();
-            d.working_dir = i.dir.read(cx).value().trim().to_string();
+            d.working_dir = rf_core::tilde::expand(i.dir.read(cx).value().trim()).into_owned();
             d.comment = i.comment.read(cx).value().to_string();
         }
         Some(d)

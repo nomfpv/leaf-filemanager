@@ -10,7 +10,12 @@ pub const PREFIX: char = '@';
 static ALIASES: RwLock<Vec<(String, PathBuf)>> = RwLock::new(Vec::new());
 
 pub fn set(list: impl IntoIterator<Item = (String, PathBuf)>) {
-    let mut v: Vec<(String, PathBuf)> = list.into_iter().collect();
+    // (a folder written as `~/x` into the settings file by hand)
+    let home = |p: PathBuf| {
+        let expanded = p.to_str().filter(|s| rf_core::tilde::is_home(s)).map(|s| rf_core::tilde::expand(s).into_owned());
+        expanded.map_or(p, PathBuf::from)
+    };
+    let mut v: Vec<(String, PathBuf)> = list.into_iter().map(|(n, p)| (n, home(p))).collect();
     v.sort_by_key(|(n, _)| n.to_lowercase());
     if let Ok(mut a) = ALIASES.write() {
         *a = v;

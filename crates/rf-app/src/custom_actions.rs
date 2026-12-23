@@ -303,6 +303,7 @@ pub fn run(a: CustomAction, files: Vec<PathBuf>, dir: Option<PathBuf>, window: &
             actions::ExpandError::Empty => "The command is empty.",
         }).to_string(), window, cx),
     };
+    let argv = home_words(&a.command, argv);
     let env = actions::environment(&ctx);
     let question = a.confirm.then(|| format!("{}
 
@@ -321,6 +322,18 @@ pub fn run(a: CustomAction, files: Vec<PathBuf>, dir: Option<PathBuf>, window: &
     } else {
         go(window, cx);
     }
+}
+
+/// `~` in the words of the command as the user wrote it. Only those: a selected file that is merely NAMED `~` (put in by
+/// `{name}`) must never turn into the home folder.
+fn home_words(command: &str, argv: Vec<OsString>) -> Vec<OsString> {
+    let typed = actions::split_words(command).unwrap_or_default();
+    argv.into_iter()
+        .map(|w| match w.to_str() {
+            Some(s) if rf_core::tilde::is_home(s) && typed.iter().any(|t| t == s) => rf_core::tilde::expand(s).into_owned().into(),
+            _ => w,
+        })
+        .collect()
 }
 
 fn failed(name: &str, message: String, window: &mut Window, cx: &mut App) {

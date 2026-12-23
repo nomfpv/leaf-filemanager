@@ -764,7 +764,7 @@ impl DownloadView {
             n += 1;
         }
         for line in text.lines().map(|l| l.trim().trim_matches('"')).filter(|l| !l.is_empty()) {
-            let p = PathBuf::from(line);
+            let p = PathBuf::from(rf_core::tilde::expand(line).into_owned());
             if crate::usenet::is_nzb(&p) {
                 crate::usenet::start(p, dest.clone(), true, cx);
                 n += 1;

@@ -360,7 +360,7 @@ fn name_of(s: &Settings) -> String {
 fn inbox_of(s: &Settings) -> PathBuf {
     let custom = s.nearby_inbox.trim();
     if !custom.is_empty() {
-        return PathBuf::from(custom);
+        return PathBuf::from(rf_core::tilde::expand(custom).into_owned());
     }
     dirs::download_dir().or_else(|| dirs::home_dir().map(|h| h.join("Downloads"))).unwrap_or_default()
 }

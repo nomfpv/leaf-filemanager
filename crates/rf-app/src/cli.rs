@@ -22,7 +22,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Cli {
     let mut it = args.into_iter();
     let mut out: Vec<String> = it.next().into_iter().collect();
     // `leaf download <address> [folder]` (only with a web address after it: a folder that is called "download" still opens)
-    let rest: Vec<String> = it.collect();
+    // (PowerShell and cmd pass `~` on as typed, as does a quoted argument elsewhere)
+    let rest: Vec<String> = it.map(home).collect();
     if let [verb, url, more @ ..] = rest.as_slice()
         && verb.eq_ignore_ascii_case("download")
         && (leaf_download::is_http_url(url.trim()) || url.trim().to_ascii_lowercase().ends_with(".nzb"))
@@ -57,6 +58,12 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Cli {
         out.push(if is_plain_relative(&a) { absolute(&a) } else { a });
     }
     Cli { args: out, new_tab, download: None }
+}
+
+/// An argument that starts with `~`, with the home folder in place; any other as it came.
+fn home(a: String) -> String {
+    let t = a.trim().trim_matches('"');
+    if rf_core::tilde::is_home(t) { rf_core::tilde::expand(t).into_owned() } else { a }
 }
 
 /// A relative file name that is there (not a switch, a shell name or a URL).

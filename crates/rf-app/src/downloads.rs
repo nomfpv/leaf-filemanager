@@ -29,7 +29,7 @@ const SEP: char = char::from_u32(1).unwrap();
 pub fn default_folder(s: &Settings) -> PathBuf {
     let custom = s.download_folder.trim();
     if !custom.is_empty() {
-        return PathBuf::from(custom);
+        return PathBuf::from(rf_core::tilde::expand(custom).into_owned());
     }
     dirs::download_dir().or_else(|| dirs::home_dir().map(|h| h.join("Downloads"))).unwrap_or_default()
 }

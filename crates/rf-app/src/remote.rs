@@ -1037,7 +1037,7 @@ pub fn copy_to_dialog(items: Vec<(VPath, bool)>, initial: Option<PathBuf>, windo
                     transfer(cx, items.clone(), v, false, None);
                     return Ok(());
                 }
-                let dir = PathBuf::from(text.trim().trim_matches('"'));
+                let dir = PathBuf::from(rf_core::tilde::expand(text.trim().trim_matches('"')).into_owned());
                 if !dir.is_absolute() || !dir.is_dir() {
                     return Err(t!("That is not a folder on this PC").to_string());
                 }
