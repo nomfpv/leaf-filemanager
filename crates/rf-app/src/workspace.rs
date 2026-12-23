@@ -5424,7 +5424,7 @@ impl Workspace {
             let loc = Location::Tag(d.id);
             let active = cur == loc;
             // how many items wear the tag, at the right (none: no number)
-            let n = cx.global::<crate::tags::Tags>().0.count_with(d.id);
+            let n = crate::tags::shown_count(cx, d.id);
             let item = self.sidebar_item(
                 ("sb-tag", d.id as usize).into(),
                 L::Tag,

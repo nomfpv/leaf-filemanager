@@ -179,13 +179,22 @@ impl RecycleView {
     }
 
     fn run(&mut self, cx: &mut Context<Self>, f: impl FnOnce() -> anyhow::Result<()> + Send + 'static) {
+        self.run_forgetting(Vec::new(), cx, f)
+    }
+
+    /// [`Self::run`] for what may delete `items` for good: those that are gone afterwards lose their tags (items in the Trash keep
+    /// theirs for the restore).
+    fn run_forgetting(&mut self, items: Vec<RecycleItem>, cx: &mut Context<Self>, f: impl FnOnce() -> anyhow::Result<()> + Send + 'static) {
         self.busy = true;
+        let tagged = tagged_among(items, cx);
         let work = cx.background_spawn(async move {
             leaf_sys::shell::ensure_com();
-            f()
+            let done = f();
+            (done, gone_now(&tagged))
         });
         cx.spawn(async move |this, cx| {
-            let done = work.await;
+            let (done, gone) = work.await;
+            let _ = cx.update(|cx| crate::tags::forget(cx, &gone));
             let _ = this.update(cx, |v, cx| {
                 // (a restore or an emptying that failed looks like nothing happened unless it is said)
                 if let Err(e) = done {
@@ -267,7 +276,7 @@ impl RecycleView {
         #[cfg(windows)]
         {
             let _ = window;
-            self.run(cx, || emptied(leaf_sys::recycle::empty(true)));
+            self.run_forgetting(self.items.clone(), cx, || emptied(leaf_sys::recycle::empty(true)));
         }
         // Linux has no system dialog: our own, then the call that does not ask
         #[cfg(not(windows))]
@@ -279,7 +288,7 @@ impl RecycleView {
                 None,
                 vec![
                     crate::prompt::Button::new(t!("Empty Trash"), crate::prompt::Kind::Danger, move |_, _, cx| {
-                        let _ = me.update(cx, |v, cx| v.run(cx, || emptied(leaf_sys::recycle::empty(false))));
+                        let _ = me.update(cx, |v, cx| v.run_forgetting(v.items.clone(), cx, || emptied(leaf_sys::recycle::empty(false))));
                         Ok(())
                     }),
                     crate::prompt::Button::cancel(),
@@ -335,9 +344,16 @@ impl RecycleView {
     fn delete_now(&mut self, keys: Vec<String>, cx: &mut Context<Self>) {
         self.busy = true;
         self.status = None;
-        let work = cx.background_spawn(async move { rf_core::recycle_bin::delete_through(&leaf_sys::recycle::ShellBin, &keys) });
+        let asked: Vec<RecycleItem> = self.items.iter().filter(|it| keys.contains(&rf_core::recycle_bin::key_of(&it.parsing_path))).cloned().collect();
+        let tagged = tagged_among(asked, cx);
+        let work = cx.background_spawn(async move {
+            let report = rf_core::recycle_bin::delete_through(&leaf_sys::recycle::ShellBin, &keys);
+            let gone = gone_now(&tagged);
+            (report, gone)
+        });
         cx.spawn(async move |this, cx| {
-            let report = work.await;
+            let (report, gone) = work.await;
+            let _ = cx.update(|cx| crate::tags::forget(cx, &gone));
             // (nothing brings it back: Ctrl+Z must not reach past this to something older)
             if report.deleted > 0 {
                 crate::undo::more::push_final(t!("Delete"));
@@ -785,6 +801,81 @@ mod tests {
 static BIN_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The end of an "Empty Trash": nothing brings it back, so Ctrl+Z must not reach past it to something older.
+/// The path a bin item was deleted from.
+fn original_path(it: &RecycleItem) -> std::path::PathBuf {
+    let dir = std::path::Path::new(&it.original_location);
+    // Windows names the item as Explorer shows it, without the extension where those are hidden; the file in the bin keeps it
+    #[cfg(windows)]
+    if let Some(ext) = std::path::Path::new(&it.parsing_path).extension().and_then(|e| e.to_str())
+        && !it.name.to_lowercase().ends_with(&format!(".{}", ext.to_lowercase()))
+    {
+        return dir.join(format!("{}.{ext}", it.name));
+    }
+    dir.join(&it.name)
+}
+
+/// Those of `items` whose original path (or something below it) has a tag.
+fn tagged_among(items: Vec<RecycleItem>, cx: &App) -> Vec<RecycleItem> {
+    let store = &cx.global::<crate::tags::Tags>().0;
+    items.into_iter().filter(|it| store.follows(&[(original_path(it), std::path::PathBuf::new())])).collect()
+}
+
+/// The original paths of `asked` that are gone for good now. Reads the bin and the disk: for a worker thread.
+fn gone_now(asked: &[RecycleItem]) -> Vec<std::path::PathBuf> {
+    if asked.is_empty() {
+        return Vec::new();
+    }
+    match leaf_sys::recycle::list() {
+        // (only "there is nothing" counts: a path that cannot be looked at keeps its tags)
+        Ok(left) => gone_for_good(asked, &left, |p| !matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)),
+        Err(e) => {
+            log::warn!("recycle list: {e:#}");
+            Vec::new()
+        }
+    }
+}
+
+/// Of the items asked to be deleted, the original paths that nothing can bring back: the item has left the bin, the bin holds no
+/// other one from that path, and nothing exists there now. Pure.
+fn gone_for_good(asked: &[RecycleItem], left: &[RecycleItem], exists: impl Fn(&std::path::Path) -> bool) -> Vec<std::path::PathBuf> {
+    let key = |p: &std::path::Path| rf_core::pathkey::path_key(p);
+    let kept: HashSet<String> = left.iter().map(|it| key(&original_path(it))).collect();
+    asked
+        .iter()
+        .filter(|a| !left.iter().any(|l| leaf_sys::recycle::same_key(&l.parsing_path, &a.parsing_path)))
+        .map(original_path)
+        .filter(|p| !kept.contains(&key(p)) && !exists(p))
+        .collect()
+}
+
+#[cfg(test)]
+mod forget_tests {
+    use std::path::Path;
+
+    use super::{RecycleItem, gone_for_good, original_path};
+
+    fn item(name: &str, bin: &str) -> RecycleItem {
+        RecycleItem { name: name.into(), original_location: "home".into(), deleted_ms: 0, size: 0, parsing_path: bin.into(), is_dir: false }
+    }
+
+    #[test]
+    fn only_what_nothing_can_bring_back_loses_its_tags() {
+        let asked = [item("gone.txt", "1.txt"), item("still-there.txt", "2.txt"), item("twice.txt", "3.txt"), item("failed.txt", "4.txt")];
+        // another "twice.txt" from the same folder stays in the bin, and one deletion failed
+        let left = [item("twice.txt", "5.txt"), item("failed.txt", "4.txt")];
+        let exists = |p: &Path| p.ends_with("still-there.txt");
+        assert_eq!(gone_for_good(&asked, &left, exists), [Path::new("home").join("gone.txt")]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_name_shown_without_its_extension_gets_it_back() {
+        assert_eq!(original_path(&item("report", "$R1.docx")), Path::new("home").join("report.docx"));
+        assert_eq!(original_path(&item("Report.DOCX", "$R1.docx")), Path::new("home").join("Report.DOCX"));
+        assert_eq!(original_path(&item("folder", "$R2")), Path::new("home").join("folder"));
+    }
+}
+
 fn emptied<T, E>(r: Result<T, E>) -> Result<T, E> {
     if r.is_ok() {
         crate::undo::more::push_final(t!("Empty Trash"));

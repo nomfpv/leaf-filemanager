@@ -481,10 +481,8 @@ pub fn network(v: &mut FolderView, w: &WidgetCx, cx: &mut Context<FolderView>) -
 
 /// Every tag with how many items carry it.
 pub fn tags(_: &mut FolderView, w: &WidgetCx, cx: &mut Context<FolderView>) -> Option<AnyElement> {
-    let tags: Vec<(u32, String, u32, usize)> = {
-        let store = &cx.global::<crate::tags::Tags>().0;
-        store.defs.iter().map(|d| (d.id, d.name.clone(), d.color, store.paths_with(d.id).len())).collect()
-    };
+    let defs = cx.global::<crate::tags::Tags>().0.defs.clone();
+    let tags: Vec<(u32, String, u32, usize)> = defs.into_iter().map(|d| (d.id, d.name, d.color, crate::tags::shown_count(cx, d.id))).collect();
     if tags.is_empty() {
         return None;
     }

@@ -1,10 +1,14 @@
 //! Tags as a GPUI global, persisted to %APPDATA%\leaf\tags.json.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 use rf_core::tags::TagStore;
+use rf_core::entry::Filter;
+use rf_core::{Entry, EntryKind};
 
 pub struct Tags(pub TagStore);
 impl Global for Tags {}
@@ -28,7 +32,6 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut TagStore)) {
     cx.update_global::<Tags, _>(|t, _| f(&mut t.0));
     let snapshot = cx.global::<Tags>().0.clone();
     // (two changes in a row: whichever thread comes last, the newest state is what stays in the file)
-    static MADE: AtomicU64 = AtomicU64::new(0);
     static SAVED: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
     let nth = MADE.fetch_add(1, Ordering::Relaxed) + 1;
     std::thread::spawn(move || {
@@ -44,6 +47,103 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut TagStore)) {
         }
     });
     cx.refresh_windows();
+}
+
+/// Changes made to the tags so far.
+static MADE: AtomicU64 = AtomicU64::new(0);
+
+/// How long what was found at the tagged paths is taken for true.
+const LOOK_EVERY: Duration = Duration::from_secs(20);
+
+/// Attributes and "is a folder" of what is at a path; `None`: nothing there.
+type Found = Option<(u32, bool)>;
+
+/// What is at the tagged paths, looked up on worker threads: the number beside a tag is counted from this, so a sleeping or
+/// network drive never holds up the window.
+#[derive(Default)]
+struct Seen {
+    of: HashMap<PathBuf, Found>,
+    /// For the local drives and for the network ones (those may take long, and do not hold up the others): being looked at,
+    /// and the last look (when, and after how many changes of the tags).
+    busy: [bool; 2],
+    last: [Option<(Instant, u64)>; 2],
+}
+impl Global for Seen {}
+
+/// The number beside a tag: what its page shows (there, and not hidden from view). A path not looked at yet counts.
+pub fn shown_count(cx: &mut App, id: u32) -> usize {
+    // (the demo's items are not on any disk)
+    if crate::mockup_demo::on() {
+        return cx.global::<Tags>().0.count_with(id);
+    }
+    look(cx, false);
+    look(cx, true);
+    let s = cx.global::<crate::settings::Settings>();
+    let filter = Filter { show_hidden: s.show_hidden, show_system: s.show_system_files, dot_hidden: !s.show_dot_files, ..Default::default() };
+    let paths = cx.global::<Tags>().0.paths_with(id);
+    count_shown(&paths, &cx.default_global::<Seen>().of, &filter)
+}
+
+/// Looks at the tagged paths of the local or of the network drives again, when the tags changed or the last look is old.
+fn look(cx: &mut App, network: bool) {
+    let i = network as usize;
+    let made = MADE.load(Ordering::Relaxed);
+    let seen = cx.default_global::<Seen>();
+    if seen.busy[i] || seen.last[i].is_some_and(|(at, then)| then == made && at.elapsed() < LOOK_EVERY) {
+        return;
+    }
+    seen.busy[i] = true;
+    let paths: Vec<PathBuf> = cx.global::<Tags>().0.items.values().map(|v| v.path.clone()).filter(|p| leaf_sys::localized::is_network(p) == network).collect();
+    cx.spawn(async move |cx| {
+        let found = cx
+            .background_spawn(async move {
+                use leaf_sys::fileattr::MetadataExt;
+                paths
+                    .into_iter()
+                    .map(|p| {
+                        let at = std::fs::symlink_metadata(&p).ok().map(|m| (m.file_attributes(), m.is_dir()));
+                        (p, at)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await;
+        let _ = cx.update(|cx| {
+            let seen = cx.default_global::<Seen>();
+            let changed = found.iter().any(|(p, at)| seen.of.get(p) != Some(at));
+            seen.of.extend(found);
+            seen.busy[i] = false;
+            seen.last[i] = Some((Instant::now(), made));
+            if changed {
+                cx.refresh_windows();
+            }
+        });
+    })
+    .detach();
+}
+
+/// How many of `paths` a tag's page lists: the same test as its rows. Pure.
+fn count_shown(paths: &[PathBuf], seen: &HashMap<PathBuf, Found>, filter: &Filter) -> usize {
+    let listed = |p: &Path, (attrs, dir): (u32, bool)| {
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        filter.accepts(&Entry::new(&name, if dir { EntryKind::Dir } else { EntryKind::File }, 0, 0, 0, attrs))
+    };
+    paths.iter().filter(|p| seen.get(*p).is_none_or(|at| at.is_some_and(|at| listed(p, at)))).count()
+}
+
+#[cfg(test)]
+mod count_tests {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    use super::{Filter, count_shown};
+
+    #[test]
+    fn the_number_is_what_the_page_lists() {
+        let paths: Vec<PathBuf> = ["there", "gone", ".dotted", "not-looked-at"].map(PathBuf::from).into();
+        let seen = HashMap::from([("there".into(), Some((0, false))), ("gone".into(), None), (".dotted".into(), Some((0, false)))]);
+        assert_eq!(count_shown(&paths, &seen, &Filter::default()), 3, "what is gone is not counted");
+        assert_eq!(count_shown(&paths, &seen, &Filter { dot_hidden: true, ..Default::default() }), 2, "nor what is hidden from view");
+    }
 }
 
 /// These items were deleted for good: their tags go too (the count beside the tag kept them, and a new file of that name had the tag at
