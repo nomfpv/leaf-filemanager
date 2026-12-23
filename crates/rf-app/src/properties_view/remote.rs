@@ -12,6 +12,7 @@ use rf_core::format;
 use rf_core::vpath::VPath;
 
 use super::{card, link_button, note, row, title_bar_content_width};
+use crate::remote_sizes::State;
 use crate::t;
 use crate::theme::{self, Palette};
 
@@ -51,6 +52,8 @@ pub struct RemoteProps {
     busy: bool,
     msg: Option<String>,
     frame_dark: Option<bool>,
+    /// A folder's size, once asked for.
+    size: Option<crate::remote_sizes::Sizing>,
 }
 
 fn words(e: &FsError) -> String {
@@ -64,7 +67,7 @@ fn words(e: &FsError) -> String {
 
 impl RemoteProps {
     fn new(path: VPath, cx: &mut Context<Self>) -> Self {
-        let mut v = RemoteProps { path, loaded: None, mode: Mode::new(0), on_server: Mode::new(0), busy: false, msg: None, frame_dark: None };
+        let mut v = RemoteProps { path, loaded: None, mode: Mode::new(0), on_server: Mode::new(0), busy: false, msg: None, frame_dark: None, size: None };
         v.load(cx);
         v
     }
@@ -212,7 +215,26 @@ impl Render for RemoteProps {
                 if m.modified_ms > 0 {
                     rows.push(row(&p, t!("Modified"), format::datetime_full(m.modified_ms)));
                 }
+                if m.kind == Kind::Dir && let Some(s) = &self.size {
+                    let counts = match &s.state {
+                        State::Done(m) => m.counts.map(|(files, folders)| format!(" ({} {files}, {} {folders})", t!("files:"), t!("folders:"))),
+                        _ => None,
+                    };
+                    rows.push(row(&p, t!("Size"), format!("{}{}", s.text(), counts.unwrap_or_default())));
+                    if let State::Failed(e) = &s.state {
+                        rows.push(row(&p, t!("Error"), e.clone()));
+                    }
+                }
                 body.push(card(&p, rows));
+                if m.kind == Kind::Dir {
+                    let running = self.size.as_ref().is_some_and(|s| s.running());
+                    let label = if running { t!("Stop measuring") } else { t!("Calculate size") };
+                    let b = link_button(&p, "rsize", if running { L::X } else { L::HardDrive }, label).on_click(cx.listener(move |v, _, _, cx| {
+                        v.size = (!running).then(|| crate::remote_sizes::Sizing::start(v.path.clone(), cx, |v: &mut Self| v.size.as_mut()));
+                        cx.notify();
+                    }));
+                    body.push(card(&p, vec![b.into_any_element()]));
+                }
                 if let Some(d) = d {
                     let who = |name: &Option<String>, id: Option<u32>| match (name, id) {
                         (Some(n), Some(i)) => format!("{n} ({i})"),

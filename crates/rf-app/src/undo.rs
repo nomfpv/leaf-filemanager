@@ -104,8 +104,16 @@ fn label(op: &UndoOp) -> &'static str {
 fn named(op: &UndoOp) -> String {
     match op {
         UndoOp::ByAgent { agent, op } => format!("{} ({})", label(op), t!("by {agent}").replace("{agent}", agent)),
+        // (on a server: which item and where, as it cannot be seen from the folder at hand)
+        UndoOp::RemoteRenamed { from, to } => on_server(format!("{} {} → {}", label(op), from.name(), to.name()), from.host()),
+        UndoOp::RemoteCreated { path, .. } => on_server(format!("{} {}", label(op), path.name()), path.host()),
+        UndoOp::RemoteTrashed { home, .. } => on_server(label(op).to_string(), home.host()),
         other => label(other).to_string(),
     }
+}
+
+fn on_server(what: String, host: &str) -> String {
+    t!("{what} on {host}").replace("{what}", &what).replace("{host}", host)
 }
 
 /// What Ctrl+Z would undo now and what Ctrl+Y would redo (`None`: nothing).

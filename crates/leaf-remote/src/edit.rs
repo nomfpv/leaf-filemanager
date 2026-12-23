@@ -7,6 +7,9 @@
 //! - Otherwise the new version is written to a temporary name beside the file; at the end the version on the server becomes
 //!   `name.leaf-bak` (one backup, replaced each time) and the new one takes the name (`SftpFs::open_write_keeping_backup`).
 //!   A cut connection leaves the server's file as it was.
+//! - A backend without such a write (FTP, WebDAV, a mounted share) does it in steps: the upload beside the file, then the
+//!   file to `name.leaf-bak`, then the upload to the name. At every point the old version is on the server under one of the
+//!   two names (`save_in_steps`).
 //! - The check and the final rename are separate requests: a change in that short moment is not seen (SFTP has no lock).
 
 use std::io::Read;
@@ -168,26 +171,76 @@ pub fn backup_name(name: &str) -> String {
     format!("{name}.leaf-bak")
 }
 
-fn backend(v: &VPath) -> Result<std::sync::Arc<SftpFs>, FsError> {
-    if v.scheme() != "sftp" {
-        return Err(FsError::Unsupported);
+/// The backend of `v`, for the schemes edits go back to (rclone's writes have not been reviewed).
+fn backend(v: &VPath) -> Result<std::sync::Arc<dyn Fs>, FsError> {
+    match v.scheme() {
+        "ftp" | "ftps" | "dav" | "davs" | "smb" | "nfs" => leaf_vfs::fs_for(v.scheme()),
+        _ => Err(FsError::Unsupported),
     }
-    Ok(crate::sftp_backend())
 }
 
 /// Uploads the edited `local` over `v`, unless the server's file changed since `fetched`, or `local` is empty and the
 /// server's file is not (`WouldEmpty`, unless `allow_empty`: an editor that cut the file while saving must not empty the
 /// server's). Returns what the server says about the new version (the next save compares with it). Blocks: a worker thread.
 pub fn save_back(v: &VPath, local: &Path, fetched: &Fetched, allow_empty: bool, cancelled: &dyn Fn() -> bool) -> Result<Fetched, SaveError> {
-    save_back_with(&*backend(v)?, v, local, fetched, allow_empty, cancelled)
+    if v.scheme() == "sftp" {
+        save_back_with(&crate::sftp_backend(), v, local, fetched, allow_empty, cancelled)
+    } else {
+        save_in_steps(&*backend(v)?, v, local, fetched, allow_empty, cancelled)
+    }
 }
 
 /// Uploads `local` next to `v` under a new name (`name (edited).ext`, `name (edited 2).ext`...), never over anything.
 pub fn save_as_copy(v: &VPath, local: &Path, cancelled: &dyn Fn() -> bool) -> Result<VPath, FsError> {
-    save_as_copy_with(&*backend(v)?, v, local, cancelled)
+    if v.scheme() == "sftp" {
+        save_as_copy_with(&*crate::sftp_backend(), v, local, cancelled)
+    } else {
+        save_as_copy_with(&*backend(v)?, v, local, cancelled)
+    }
 }
 
 pub(crate) fn save_back_with(fs: &SftpFs, v: &VPath, local: &Path, fetched: &Fetched, allow_empty: bool, cancelled: &dyn Fn() -> bool) -> Result<Fetched, SaveError> {
+    unchanged(fs, v, local, fetched, allow_empty)?;
+    let w = fs.open_write_keeping_backup(v, &backup_name(v.name()))?;
+    let sent = send(local, w, cancelled)?;
+    Ok(state_after(fs, v, sent))
+}
+
+/// [`save_back_with`] for a backend that can only write and rename.
+fn save_in_steps(fs: &dyn Fs, v: &VPath, local: &Path, fetched: &Fetched, allow_empty: bool, cancelled: &dyn Fn() -> bool) -> Result<Fetched, SaveError> {
+    unchanged(fs, v, local, fetched, allow_empty)?;
+    let parent = v.parent().ok_or(FsError::Denied)?;
+    let part = parent.join(&leaf_vfs::copy::part_name(v.name()));
+    let backup = leaf_vfs::names::address_child(&parent, &backup_name(v.name())).map_err(|why| FsError::Other(why.into()))?;
+    let w = fs.open_write(&part, WriteOpts::CREATE_NEW)?;
+    let uploaded = send(local, w, cancelled).and_then(|sent| match fs.stat(&part) {
+        Ok(m) if m.size != sent => Err(FsError::Other("The server did not keep the whole upload".into())),
+        // (a server may not show a part file; the write itself ended well)
+        Ok(_) | Err(FsError::NotFound) => Ok(sent),
+        Err(e) => Err(e),
+    });
+    let sent = match uploaded.and_then(|sent| fs.rename(v, &backup, true).map(|()| sent)) {
+        Ok(sent) => sent,
+        Err(e) => {
+            let _ = fs.remove(&part, false);
+            return Err(e.into());
+        }
+    };
+    if let Err(e) = fs.rename(&part, v, false) {
+        // the old version takes its name back; only then is the upload not needed (it is still on this PC)
+        return Err(SaveError::Fs(match fs.rename(&backup, v, false) {
+            Ok(()) => {
+                let _ = fs.remove(&part, false);
+                e
+            }
+            Err(_) => FsError::Other(format!("The new version could not be put in place ({e}). On the server the old one is {} and yours {}", backup.name(), part.name())),
+        }));
+    }
+    Ok(state_after(fs, v, sent))
+}
+
+/// Refuses a save over a file that is not the fetched one any more, or an empty one over a file that is not.
+fn unchanged(fs: &dyn Fs, v: &VPath, local: &Path, fetched: &Fetched, allow_empty: bool) -> Result<(), SaveError> {
     let now = fs.stat(v)?;
     if now.kind != Kind::File {
         return Err(SaveError::Fs(FsError::Other("This is not a regular file on the server any more".into())));
@@ -199,15 +252,17 @@ pub(crate) fn save_back_with(fs: &SftpFs, v: &VPath, local: &Path, fetched: &Fet
     if !allow_empty && now.size > 0 && std::fs::metadata(local).map_err(FsError::from)?.len() == 0 {
         return Err(SaveError::WouldEmpty);
     }
-    let w = fs.open_write_keeping_backup(v, &backup_name(v.name()))?;
-    let sent = send(local, w, cancelled)?;
-    // the upload is done: a failed look at the new version (tried twice) must not make the next save look like someone
-    // else's change; then its size is what was sent and its time unknown
+    Ok(())
+}
+
+/// The upload is done: a failed look at the new version (tried twice) must not make the next save look like someone else's
+/// change; then its size is what was sent and its time unknown.
+fn state_after(fs: &dyn Fs, v: &VPath, sent: u64) -> Fetched {
     match fs.stat(v).or_else(|_| fs.stat(v)) {
-        Ok(m) => Ok(Fetched::of(&m)),
+        Ok(m) => Fetched::of(&m),
         Err(e) => {
             log::info!("remote: uploaded {}, but its new state could not be read ({e})", v.name());
-            Ok(Fetched { size: sent, modified_ms: UNKNOWN_TIME })
+            Fetched { size: sent, modified_ms: UNKNOWN_TIME }
         }
     }
 }
@@ -292,4 +347,80 @@ fn send(local: &Path, mut w: Box<dyn leaf_vfs::WriteSink>, cancelled: &dyn Fn() 
     }
     w.finish()?;
     Ok(sent)
+}
+
+#[cfg(test)]
+mod steps_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use leaf_vfs::{Caps, Entry, MemFs, WriteSink};
+
+    use super::*;
+
+    /// A server that refuses every rename from the `fail_from`-th on (the first one only, when `once`).
+    struct NoRename(Arc<MemFs>, AtomicUsize, usize, bool);
+
+    impl Fs for NoRename {
+        fn caps(&self) -> Caps {
+            self.0.caps()
+        }
+        fn list(&self, d: &VPath, n: usize, c: &dyn Fn() -> bool, f: &mut dyn FnMut(Vec<Entry>)) -> Result<usize, FsError> {
+            self.0.list(d, n, c, f)
+        }
+        fn stat(&self, p: &VPath) -> Result<Meta, FsError> {
+            self.0.stat(p)
+        }
+        fn open_read(&self, p: &VPath, o: u64) -> Result<Box<dyn Read + Send>, FsError> {
+            self.0.open_read(p, o)
+        }
+        fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn WriteSink>, FsError> {
+            self.0.open_write(p, o)
+        }
+        fn mkdir(&self, p: &VPath) -> Result<(), FsError> {
+            self.0.mkdir(p)
+        }
+        fn rename(&self, a: &VPath, b: &VPath, r: bool) -> Result<(), FsError> {
+            let n = self.1.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == self.2 || (n > self.2 && !self.3) {
+                return Err(FsError::Denied);
+            }
+            self.0.rename(a, b, r)
+        }
+        fn remove(&self, p: &VPath, r: bool) -> Result<(), FsError> {
+            self.0.remove(p, r)
+        }
+        fn set_meta(&self, p: &VPath, m: &MetaChange) -> Result<(), FsError> {
+            self.0.set_meta(p, m)
+        }
+    }
+
+    #[test]
+    fn save_in_steps_never_loses_the_old_version() {
+        let dir = std::env::temp_dir().join(format!("leaf-steps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("a.txt");
+        std::fs::write(&local, b"new text").unwrap();
+        let at = |p: &str| VPath::parse(&format!("mem://steps/{p}")).unwrap();
+        let read = |fs: &dyn Fs, p: &VPath| {
+            let mut s = String::new();
+            fs.open_read(p, 0).ok()?.read_to_string(&mut s).ok()?;
+            Some(s)
+        };
+        // (the rename that fails, whether only it, where the old version is afterwards)
+        for (fail, once, old_at) in [(1, true, "d/a.txt"), (2, true, "d/a.txt"), (2, false, "d/a.txt.leaf-bak"), (9, true, "d/a.txt.leaf-bak")] {
+            let mem = Arc::new(MemFs::new());
+            mem.put_dir(&at("d"), 1);
+            mem.put_file(&at("d/a.txt"), b"old".to_vec(), 1);
+            let fs = NoRename(mem, AtomicUsize::new(0), fail, once);
+            let fetched = Fetched::of(&fs.stat(&at("d/a.txt")).unwrap());
+            let r = save_in_steps(&fs, &at("d/a.txt"), &local, &fetched, false, &|| false);
+            assert_eq!(r.is_ok(), fail == 9, "{fail} {once}");
+            assert_eq!(read(&fs, &at(old_at)).as_deref(), Some("old"), "{fail} {once}");
+            if fail == 9 {
+                assert_eq!(read(&fs, &at("d/a.txt")).as_deref(), Some("new text"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

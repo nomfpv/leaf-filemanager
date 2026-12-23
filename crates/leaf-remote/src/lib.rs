@@ -24,6 +24,7 @@ mod ftp_tests;
 pub mod hostkind;
 mod http;
 pub mod known_hosts;
+pub mod moves;
 mod prompt;
 pub mod rclone;
 pub mod secrets;
@@ -35,6 +36,7 @@ mod smbfs_tests;
 pub mod shell;
 pub mod smb;
 pub mod trash;
+pub mod walk;
 mod webdav;
 #[cfg(test)]
 mod webdav_tests;

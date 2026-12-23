@@ -37,6 +37,8 @@ pub enum Location {
     Servers,
     /// A folder that is not a local one, listed through the virtual filesystem (`leaf-vfs`): `sftp://`, `mem://`...
     Remote(crate::vpath::VPath),
+    /// A search below a folder on a server. Apart from `Search`: its root is no path of this PC, so nothing local may act on it.
+    RemoteSearch { root: crate::vpath::VPath, query: String },
     /// A full page of an extension (`rf_app::ext`): the extension's id, the page's id and the title its tab shows.
     Ext { ext: String, page: String, title: String },
 }
@@ -137,6 +139,7 @@ impl Location {
             }
             Location::Shell { parsing, .. } => Some(shell_parent(parsing)),
             Location::Remote(v) => Some(v.parent().map_or(Location::Home, Location::Remote)),
+            Location::RemoteSearch { root, .. } => Some(Location::Remote(root.clone())),
             Location::Home => None,
         }
     }
@@ -147,7 +150,7 @@ impl Location {
             Location::RecycleBin => "Trash".into(),
             Location::Settings => "Settings".into(),
             Location::Tag(_) => "Tag".into(),
-            Location::Search { query, .. } => format!("Search: {query}"),
+            Location::Search { query, .. } | Location::RemoteSearch { query, .. } => format!("Search: {query}"),
             Location::Library { name, .. } => name.clone(),
             Location::Shell { parsing, name } if name.is_empty() => shell_last_segment(parsing).to_string(),
             Location::Shell { name, .. } => name.clone(),

@@ -246,11 +246,15 @@ impl FolderView {
             crate::shell_view::copy_items(cx, self.selection_shell());
             return;
         }
-        if matches!(self.location(), rf_core::Location::Remote(_)) {
+        if self.on_server() {
             // items on a server: Paste in a local folder downloads them (a cut becomes a copy there); Paste in a folder on the
             // same server moves what was cut
-            let cut = kind == Transfer::Move && self.remote_writable_dir().is_some();
+            let cut = kind == Transfer::Move && self.remote_items_writable();
             let items = if cut { self.selection_remote_all() } else { self.selection_remote() };
+            if cut && items.iter().any(|(v, _)| leaf_remote::moves::whole_share(v)) {
+                crate::remote::refuse_share(cx);
+                return;
+            }
             crate::remote::copy_to_clipboard(items, cut, cx);
             return;
         }
@@ -304,7 +308,7 @@ impl FolderView {
     pub fn copy_path_with(&mut self, quoted: bool, cx: &mut Context<Self>) {
         // a server's items have an address, not a path
         let (selected, folder) = match self.location() {
-            rf_core::Location::Remote(dir) => (self.selection_remote_all().iter().map(|(v, _)| v.to_string()).collect(), Some(dir.to_string())),
+            rf_core::Location::Remote(dir) | rf_core::Location::RemoteSearch { root: dir, .. } => (self.selection_remote_all().iter().map(|(v, _)| v.to_string()).collect(), Some(dir.to_string())),
             _ => (self.selection_paths().iter().map(|p| p.display().to_string()).collect(), self.current_dir().map(|d| d.to_string_lossy().into_owned())),
         };
         // (nothing to copy: the clipboard keeps what it holds)
@@ -468,11 +472,11 @@ impl FolderView {
     fn paste_remote(&mut self, dir: rf_core::vpath::VPath, cx: &mut Context<Self>) {
         let after = crate::remote::refresh_when_done(cx.entity().downgrade());
         if let Some((items, cut)) = crate::remote::clipboard_items_cut(cx) {
-            let same = items.iter().all(|(v, _)| v.scheme() == dir.scheme() && v.authority() == dir.authority());
-            if cut && same {
+            // a cut is pasted once: after a move that failed or was cancelled, nothing is left that would move again
+            if cut {
                 crate::remote::clear_clipboard();
             }
-            crate::remote::transfer(cx, items, dir, cut && same, Some(after));
+            crate::remote::transfer(cx, items, dir, cut, Some(after));
             return;
         }
         let (tx, rx) = oneshot::channel();
@@ -480,18 +484,38 @@ impl FolderView {
             let _ = tx.send(leaf_sys::clipboard::get_files(owner).map_err(|e| log::warn!("paste: {e:#}")).ok().flatten());
         });
         cx.spawn(async move |_, cx| {
-            let Ok(Some((paths, _))) = rx.await else { return };
-            cx.update(|cx| crate::remote::upload(cx, paths, dir, Some(after)));
+            let Ok(Some((paths, kind))) = rx.await else { return };
+            if kind != Transfer::Move {
+                cx.update(|cx| crate::remote::upload(cx, paths, dir, Some(after)));
+                return;
+            }
+            // a cut is pasted once: the clipboard holds a copy from here on, whatever comes of the move
+            let held = paths.clone();
+            leaf_sys::sta::run(move |owner| {
+                if let Err(e) = leaf_sys::clipboard::set_files(owner, &held, Transfer::Copy) {
+                    log::warn!("clipboard: {e:#}");
+                }
+            });
+            cx.update(|cx| {
+                crate::cut_marks::clear();
+                cx.refresh_windows();
+                crate::remote::upload_move(cx, paths, dir, Some(after));
+            });
         })
         .detach();
     }
 
     pub(crate) fn paste_to(&mut self, dir: PathBuf, _window: &mut Window, cx: &mut Context<Self>) {
         // items copied in a folder on a server (and nothing copied since): downloaded here
-        if let Some(items) = crate::remote::clipboard_items(cx) {
+        if let Some((items, cut)) = crate::remote::clipboard_items_cut(cx) {
             if !crate::remote::is_address_path(&dir) && crate::archive_view::split(&dir).is_none() {
-                let after = self.select_arrived(dir.clone(), cx);
-                crate::remote::download(cx, items, dir, Some(after));
+                if cut {
+                    crate::remote::clear_clipboard();
+                    crate::remote::transfer(cx, items, leaf_vfs::LocalFs::address(&dir), true, None);
+                } else {
+                    let after = self.select_arrived(dir.clone(), cx);
+                    crate::remote::download(cx, items, dir, Some(after));
+                }
             }
             return;
         }
@@ -563,6 +587,13 @@ impl FolderView {
         if self.shell_read_only(cx) {
             return;
         }
+        if self.on_server() {
+            if self.remote_items_writable() {
+                let (items, view) = (self.selection_remote(), cx.entity().downgrade());
+                crate::remote::duplicate(cx, items, view);
+            }
+            return;
+        }
         let paths = self.selection_paths();
         let single = paths.len() == 1;
         // beside each original: in search results, a tag or a library the selected items lie in many folders, and the folder
@@ -607,9 +638,9 @@ impl FolderView {
         if !self.dual || self.renaming.is_some() {
             return;
         }
-        if matches!(self.location(), rf_core::Location::Remote(_)) {
+        if self.on_server() {
             // from a server: copied down or across; moved only within the same server (the workspace checks)
-            let mv = kind == Transfer::Move && self.remote_writable_dir().is_some();
+            let mv = kind == Transfer::Move && self.remote_items_writable();
             let items = if mv { self.selection_remote_all() } else { self.selection_remote() };
             if !items.is_empty() && (kind == Transfer::Copy || mv) {
                 cx.emit(crate::folder_view::FolderEvent::DownloadToOtherPane(items, mv));
@@ -631,7 +662,7 @@ impl FolderView {
         if self.shell_read_only(cx) {
             return;
         }
-        if self.remote_writable_dir().is_some() {
+        if self.remote_items_writable() {
             // on a server: into leaf's trash there (Shift+Delete: permanent), asked first as leaf asks
             crate::remote::delete(self.selection_remote_all(), permanent, cx.entity().downgrade(), window, cx);
             return;
@@ -718,10 +749,18 @@ impl FolderView {
             return;
         }
         if let Some(dir) = self.remote_writable_dir() {
-            let view = cx.entity().downgrade();
-            if let Some(w) = cx.active_window().or_else(|| crate::workspace::main_windows(cx).first().copied()) {
-                let _ = w.update(cx, |_, window, cx| crate::remote::new_item(dir, folder, view, window, cx));
-            }
+            // made at once under a free name, then named in the list, as locally
+            let work = cx.background_spawn(async move { crate::remote::make_new(&dir, folder) });
+            cx.spawn(async move |this, cx| match work.await {
+                Ok(name) => {
+                    let _ = this.update(cx, |v, cx| v.expect_new_item(Some(name), cx));
+                }
+                Err(e) => {
+                    let title = if folder { t!("New folder") } else { t!("New text document") };
+                    let _ = cx.update(|cx| crate::status_center::start(cx, title.to_string(), move |_| Err(anyhow::anyhow!(e))));
+                }
+            })
+            .detach();
             return;
         }
         let Some(dir) = self.current_dir() else { return };
@@ -860,6 +899,10 @@ impl FolderView {
             return;
         }
         let Some(ei) = self.cursor_entry() else { return };
+        if self.remote_of(ei).is_some_and(|v| leaf_remote::moves::whole_share(&v)) {
+            crate::remote::refuse_share(cx);
+            return;
+        }
         let e = self.entry(ei);
         // Extensions hidden: edit only the name and keep the extension (as Explorer does)
         let name = match self.hidden_extension(ei, cx) {
@@ -931,11 +974,13 @@ impl FolderView {
             }
         }
         if !new_name.is_empty() && new_name != old {
-            if let rf_core::Location::Remote(dir) = self.location().clone() {
+            if let Some(from) = self.remote_of(ei) {
                 // on a server: renamed there (never over something that has the name)
-                self.set_reselect(new_name.clone());
+                if !self.is_search() {
+                    self.set_reselect(new_name.clone());
+                }
                 let view = cx.entity().downgrade();
-                crate::remote::rename(cx, dir.join(&old), new_name, view);
+                crate::remote::rename(cx, from, new_name, view);
                 cx.notify();
                 return;
             }
@@ -1359,7 +1404,7 @@ impl FolderView {
     /// Our Properties window for the selection (or the current folder when nothing is selected).
     pub fn properties(&self, cx: &mut App) {
         // a folder on a server: its own small window (what the server says; the permission grid where it can be changed)
-        if let rf_core::history::Location::Remote(dir) = self.location() {
+        if let rf_core::history::Location::Remote(dir) | rf_core::history::Location::RemoteSearch { root: dir, .. } = self.location() {
             let item = self.selection_remote_all().into_iter().next().map_or_else(|| dir.clone(), |(v, _)| v);
             crate::properties_view::open_remote(item, cx);
             return;

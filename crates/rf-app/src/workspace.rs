@@ -528,7 +528,7 @@ fn session_text(loc: &Location) -> String {
         Location::Servers => "leaf:servers".into(),
         Location::Shell { parsing, name } => format!("{SHELL_PREFIX}{parsing}\t{name}"),
         // (an address never holds a password: VPath refuses one)
-        Location::Remote(v) if crate::remote::usable(v.scheme()) => v.to_string(),
+        Location::Remote(v) | Location::RemoteSearch { root: v, .. } if crate::remote::usable(v.scheme()) => v.to_string(),
         _ => String::new(),
     }
 }
@@ -723,6 +723,46 @@ pub(crate) fn files_changed(cx: &mut App, moves: &[(PathBuf, PathBuf)]) {
             }
         }
     });
+}
+
+/// leaf moved items on or to servers: every pane that shows the folder of one reads it again, and a search there patches its
+/// rows (`to` as in `FolderView::remote_changed`).
+pub(crate) fn server_changed(cx: &mut App, changes: Vec<(rf_core::vpath::VPath, Option<rf_core::vpath::VPath>)>) {
+    cx.defer(move |cx| {
+        let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
+        for (_, ws) in list {
+            let Some(ws) = ws.upgrade() else { continue };
+            let views: Vec<_> = ws.read(cx).tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
+            for v in views {
+                v.update(cx, |v, cx| match v.location().clone() {
+                    Location::Remote(dir) => {
+                        let shows = |p: &rf_core::vpath::VPath| p.parent().as_ref() == Some(&dir);
+                        if changes.iter().any(|(from, to)| shows(from) || to.as_ref().is_some_and(shows)) {
+                            v.refresh(cx);
+                        }
+                    }
+                    _ => v.remote_changed(changes.iter().filter(|(from, to)| to.as_ref() != Some(from)).cloned().collect(), cx),
+                });
+            }
+        }
+    });
+}
+
+/// Selects what a transfer put into the server folder `dir`, in every pane that shows it.
+pub(crate) fn select_on_server(cx: &mut App, dir: rf_core::vpath::VPath, names: Vec<String>) {
+    if names.is_empty() || dir.scheme() == "file" {
+        return;
+    }
+    let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
+    for (_, ws) in list {
+        let Some(ws) = ws.upgrade() else { continue };
+        let views: Vec<_> = ws.read(cx).tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
+        for v in views {
+            if matches!(v.read(cx).location(), Location::Remote(d) if *d == dir) {
+                v.update(cx, |v, cx| v.select_when_listed(names.clone(), cx));
+            }
+        }
+    }
 }
 
 /// Selects what was just made (they share one folder) in the newest window showing that folder, as soon as it is listed.
@@ -1381,11 +1421,11 @@ impl Workspace {
                     if let Some(dest) = dest {
                         crate::status_center::transfer(cx, *kind, paths.clone(), dest);
                     } else if let Some(dir) = other.read(cx).remote_writable_dir() {
-                        // into a folder on a server: uploaded (a move would delete here what was sent; it is not offered)
+                        // into a folder on a server: uploaded (moved: to the Trash here once it arrived)
+                        let after = crate::remote::refresh_when_done(other.downgrade());
                         if *kind == leaf_sys::fileops::Transfer::Move {
-                            crate::prompt::notice(t!("Move to other pane"), t!("Moving onto a server is not offered: copy the items, then delete them here.").to_string(), window, cx);
+                            crate::remote::upload_move(cx, paths.clone(), dir, Some(after));
                         } else {
-                            let after = crate::remote::refresh_when_done(other.downgrade());
                             crate::remote::upload(cx, paths.clone(), dir, Some(after));
                         }
                     } else {
@@ -1401,7 +1441,8 @@ impl Workspace {
                             let after = other.update(cx, |v, cx| v.select_arrived(dest.clone(), cx));
                             crate::remote::download(cx, items.clone(), dest, Some(after));
                         }
-                        (_, Some(dir)) if !*mv || items.iter().all(|(v, _)| v.scheme() == dir.scheme() && v.authority() == dir.authority()) => {
+                        (Some(dest), _) => crate::remote::transfer(cx, items.clone(), leaf_vfs::LocalFs::address(&dest), true, None),
+                        (_, Some(dir)) => {
                             let after = crate::remote::refresh_when_done(other.downgrade());
                             let me = crate::remote::refresh_when_done(emitter.downgrade());
                             let both: crate::status_center::OnDone = Box::new(move |ok, cx| {
@@ -1410,7 +1451,7 @@ impl Workspace {
                             });
                             crate::remote::transfer(cx, items.clone(), dir, *mv, Some(both));
                         }
-                        _ if *mv => crate::prompt::notice(t!("Move to other pane"), t!("Moving works within one server; copy the items instead.").to_string(), window, cx),
+                        _ if *mv => crate::prompt::notice(t!("Move to other pane"), t!("The other pane shows no folder leaf can move into.").to_string(), window, cx),
                         _ => crate::prompt::notice(t!("Copy to other pane"), t!("The other pane shows no folder leaf can copy into.").to_string(), window, cx),
                     }
                 }
@@ -2525,10 +2566,14 @@ impl Workspace {
 
     /// Searches the active tab's folder and its subfolders for `q`, and remembers the search.
     fn run_search(&mut self, q: String, window: &mut Window, cx: &mut Context<Self>) {
-        let root = search_root(self.active_tab().read(cx).location());
-        let (false, Some(root)) = (q.is_empty(), root) else { return };
+        let loc = self.active_tab().read(cx).location();
+        let to = match loc {
+            Location::Remote(root) | Location::RemoteSearch { root, .. } => Some(Location::RemoteSearch { root: root.clone(), query: q.clone() }),
+            l => search_root(l).map(|root| Location::Search { root, query: q.clone() }),
+        };
+        let (false, Some(to)) = (q.is_empty(), to) else { return };
         crate::settings::update(cx, |s| remember_search(&mut s.search_history, &q));
-        self.active_tab().clone().update(cx, |v, cx| v.navigate(Location::Search { root, query: q }, cx));
+        self.active_tab().clone().update(cx, |v, cx| v.navigate(to, cx));
         self.focus_active(window, cx);
     }
 
@@ -2539,8 +2584,8 @@ impl Workspace {
         }
         // where Enter cannot search, the box says so instead of offering chips and earlier searches that do nothing
         let loc = self.active_tab().read(cx).location();
-        if search_root(loc).is_none() {
-            let filters = matches!(loc, Location::Remote(_) | Location::Library { .. } | Location::Tag(_) | Location::Shell { .. });
+        if search_root(loc).is_none() && !matches!(loc, Location::Remote(_) | Location::RemoteSearch { .. }) {
+            let filters = matches!(loc, Location::Library { .. } | Location::Tag(_) | Location::Shell { .. });
             let text = if filters { t!("Subfolders cannot be searched here. Typing filters this list.") } else { t!("This page cannot be searched.") };
             let note = v_flex().absolute().top(px(38.)).left_0().right_0().py_1().rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(p.border).shadow_lg();
             let note = note.child(div().px_3().py_1().text_sm().text_color(p.text_secondary).child(text)).when(!filters, |d| {
@@ -2727,6 +2772,7 @@ impl Workspace {
         let text = match self.active_tab().read(cx).location() {
             Location::Path(p) => p.to_string_lossy().into_owned(),
             Location::Search { root, .. } => root.to_string_lossy().into_owned(),
+            Location::RemoteSearch { root, .. } => root.to_string(),
             _ => String::new(),
         };
         self.editing_address = true;
@@ -3741,7 +3787,7 @@ impl Workspace {
         let searching = self.search_mode;
         let live_query = self.search.read(cx).value().to_string();
         let active_query: Option<String> = match &loc {
-            Location::Search { query, .. } => Some(query.clone()),
+            Location::Search { query, .. } | Location::RemoteSearch { query, .. } => Some(query.clone()),
             _ => (!live_query.is_empty()).then_some(live_query),
         };
 
@@ -4017,8 +4063,10 @@ impl Workspace {
             tab.update(cx, |v, cx| {
                 v.set_query(String::new(), cx);
                 // leave a recursive search result back to its folder
-                if let Location::Search { root, .. } = v.location().clone() {
-                    v.navigate(Location::Path(root), cx);
+                match v.location().clone() {
+                    Location::Search { root, .. } => v.navigate(Location::Path(root), cx),
+                    Location::RemoteSearch { root, .. } => v.navigate(Location::Remote(root), cx),
+                    _ => {}
                 }
             });
         }
@@ -4034,18 +4082,20 @@ impl Workspace {
         let tab = self.active_tab().read(cx);
         let local = tab.location().path().is_some();
         // a folder on a server: what its right-click menu and its keys do there, the bar offers too
-        let remote = matches!(tab.location(), Location::Remote(_));
+        let remote = matches!(tab.location(), Location::Remote(_) | Location::RemoteSearch { .. });
         let server_writable = tab.remote_writable_dir().is_some();
         let server_shell = matches!(tab.location(), Location::Remote(v) if v.scheme() == "sftp");
         let in_folder = local || remote;
         let can_create = local || server_writable;
         // a tag's or a library's list: real paths from many folders, no folder of its own (no New, Paste, terminal or hidden-files here, as in
         // its right-click menu), but sort, view, filter and every item command work
-        let listed = matches!(tab.location(), Location::Tag(_) | Location::Library { .. });
+        let listed = matches!(tab.location(), Location::Tag(_) | Location::Library { .. } | Location::RemoteSearch { .. });
+        // a server that cannot be written to: the commands that would change it are not shown
+        let read_only_server = remote && !tab.remote_items_writable();
         let (sel, _, _) = tab.selection_summary();
         let has_sel = sel > 0;
         // a phone's folder is read-only here: changing commands are greyed out, not refused later
-        let writable_sel = has_sel && !matches!(tab.location(), Location::Shell { .. }) && (!remote || server_writable);
+        let writable_sel = has_sel && !matches!(tab.location(), Location::Shell { .. }) && (!remote || tab.remote_items_writable());
         let split = self.tabs.get(self.active).is_some_and(|t| t.right.is_some());
         // "To other pane" is off when the other pane takes nothing, or the items are inside an archive (the disk is only asked for
         // a name that looks like one)
@@ -4154,7 +4204,7 @@ impl Workspace {
         let searching = self.search_mode;
         let live_query = self.search.read(cx).value().to_string();
         let active_query: Option<String> = match self.active_tab().read(cx).location() {
-            Location::Search { query, .. } => Some(query.clone()),
+            Location::Search { query, .. } | Location::RemoteSearch { query, .. } => Some(query.clone()),
             _ => (!live_query.is_empty()).then_some(live_query),
         };
         let history = if searching { self.render_search_history(p, cx) } else { None };
@@ -4251,29 +4301,29 @@ impl Workspace {
                 })
             }))
             // Move (the mockups' name for cut): the items wait greyed until they are pasted where they go; Paste is under "More"
-            .children(on("cut").then(|| {
+            .children((on("cut") && !read_only_server).then(|| {
                 cmd("cb-cut", L::Scissors, Some("Cut"), "Cut  (Ctrl+X)", writable_sel, cx, |this, w, cx| {
                     this.with_tab(cx, |v, cx| v.copy_to_clipboard(leaf_sys::fileops::Transfer::Move, w, cx))
                 })
             }))
             // the mockups' "Move": straight into the other pane's folder; only while the tab is split
-            .children((on("cut") && split).then(|| {
+            .children((on("cut") && split && !read_only_server).then(|| {
                 // (its name from 1400 px on: in a narrower window the bar keeps the search field whole, the mockups', and this button
                 // its arrow and tooltip)
                 cmd("cb-to-pane", L::MoveRight, (self.viewport_w >= 1400.).then_some("To other pane"), "Move to other pane  (Shift+F6)", writable_sel && can_send, cx, |_, w, cx| {
                     w.dispatch_action(Box::new(crate::actions::MoveToOtherPane), cx)
                 })
             }))
-            .children(on("rename").then(|| {
+            .children((on("rename") && !read_only_server).then(|| {
                 cmd("cb-rename", L::TextCursorInput, Some("Rename"), "Rename  (F2)", writable_sel, cx, |this, w, cx| this.with_tab(cx, |v, cx| v.rename_selection(w, cx)))
             }))
-            .children(on("delete").then(|| {
+            .children((on("delete") && !read_only_server).then(|| {
                 cmd("cb-delete", L::Trash, Some("Delete"), "Delete  (Del)", writable_sel, cx, |this, w, cx| this.with_tab(cx, |v, cx| v.delete_selected(false, w, cx)))
             }))
-            .children(on("share").then(|| cmd("cb-share", L::Share2, None, "Share", writable_sel && !remote, cx, |this, w, cx| this.with_tab(cx, |v, cx| v.share(w, cx)))))
+            .children((on("share") && !remote).then(|| cmd("cb-share", L::Share2, None, "Share", writable_sel && !remote, cx, |this, w, cx| this.with_tab(cx, |v, cx| v.share(w, cx)))))
             .children(on("props").then(|| {
                 cmd("cb-props", L::Wrench, None, "Properties  (Alt+Enter)", in_folder || (listed && has_sel), cx, |this, _, cx| {
-                    this.with_tab(cx, |v, cx| if v.selection_paths().is_empty() { v.folder_properties(cx) } else { v.properties(cx) })
+                    this.with_tab(cx, |v, cx| if v.selection_summary().0 == 0 { v.folder_properties(cx) } else { v.properties(cx) })
                 })
             }))
             .children((extra("terminal") && !listed).then(|| cmd("cb-terminal", L::SquareTerminal, None, "Open in Terminal  (Ctrl+Shift+`)", local || server_shell, cx, |_, w, cx| w.dispatch_action(Box::new(OpenTerminal), cx))))
@@ -4560,7 +4610,7 @@ impl Workspace {
             Location::Changes(path) => vec![(crate::changes_view::title(path), loc.clone())],
             Location::Brain(path) => vec![(crate::brain_view::title(path), loc.clone())],
             // `server`, then one crumb per folder on it
-            Location::Remote(v) => {
+            Location::Remote(v) | Location::RemoteSearch { root: v, .. } => {
                 let root = v.root();
                 let top = if root.authority().is_empty() { root.scheme().to_string() } else { root.authority().to_string() };
                 let mut out = vec![(top, Location::Remote(root.clone()))];
@@ -5540,7 +5590,7 @@ impl Workspace {
         let details = {
             let on = cx.global::<crate::settings::Settings>().selection_details;
             let tab = self.active_tab().clone();
-            (on && !matches!(tab.read(cx).location(), Location::Remote(_)) && tab.read(cx).selection_summary().0 > 0).then(|| tab.update(cx, |t, cx| t.selection_details(cx)))
+            (on && !matches!(tab.read(cx).location(), Location::Remote(_) | Location::RemoteSearch { .. }) && tab.read(cx).selection_summary().0 > 0).then(|| tab.update(cx, |t, cx| t.selection_details(cx)))
         };
         let tab = self.active_tab().read(cx);
         let count = tab.item_count();
@@ -5549,7 +5599,7 @@ impl Workspace {
         let has_dir = details.as_ref().map_or(has_dir, |(_, pending)| has_dir && *pending);
         let loading = tab.loading;
         let ms = tab.load_ms;
-        let in_folder = tab.location().path().is_some() || matches!(tab.location(), Location::Tag(_) | Location::Library { .. } | Location::Remote(_));
+        let in_folder = tab.location().path().is_some() || matches!(tab.location(), Location::Tag(_) | Location::Library { .. } | Location::Remote(_) | Location::RemoteSearch { .. });
         let git = tab.git.clone();
         // Settings → Developer tools → "Open in editor" button
         let ide_button = {
@@ -6098,7 +6148,7 @@ fn pane_header(view: &Entity<FolderView>, marked: bool, dual: bool, p: &Palette,
         Location::Path(path) if header_shows_archive(path) => t!("Archive"),
         Location::Path(path) if leaf_sys::network::server_root(path).is_some() => t!("Network"),
         Location::Path(_) => t!("Local"),
-        Location::Search { .. } => t!("Search"),
+        Location::Search { .. } | Location::RemoteSearch { .. } => t!("Search"),
         Location::Library { .. } => t!("Library"),
         Location::Tag(_) => t!("Tag"),
         Location::Shell { .. } => t!("Device"),
@@ -6624,7 +6674,7 @@ impl Render for Workspace {
             _ => None,
         };
         // the command bar acts on folder contents: not on Home, Settings, the Recycle Bin…
-        let show_commandbar = matches!(self.active_tab().read(cx).location(), Location::Path(_) | Location::Search { .. } | Location::Library { .. } | Location::Tag(_) | Location::Shell { .. } | Location::Remote(_));
+        let show_commandbar = matches!(self.active_tab().read(cx).location(), Location::Path(_) | Location::Search { .. } | Location::Library { .. } | Location::Tag(_) | Location::Shell { .. } | Location::Remote(_) | Location::RemoteSearch { .. });
         // Adaptive layout (as Files does): a narrow window gives the list its room first by
         // hiding the preview, then the sidebar. The settings themselves are not changed.
         const LIST_MIN: f32 = 380.;

@@ -347,6 +347,15 @@ impl FolderView {
                     v.open_entry(ei, cx);
                 }
             })));
+            // a hit of a search: the folder it is in, with it selected
+            if let Some(at) = self.cursor_entry().filter(|_| self.is_search()).and_then(|ei| self.remote_of(ei))
+                && let Some(folder) = at.parent()
+            {
+                items.push(Item::action(t!("Open its folder"), icon(L::FolderOpen), act(&me, move |v, _, cx| {
+                    v.navigate(Location::Remote(folder.clone()), cx);
+                    v.set_reselect(at.name().to_string());
+                })));
+            }
             items.push(Item::Separator);
         }
         if !chosen.is_empty() {
@@ -360,29 +369,67 @@ impl FolderView {
             if self.dual {
                 let c = chosen.clone();
                 items.push(Item::action(t!("Copy to other pane"), icon(L::CopyPlus), act(&me, move |_, _, cx| cx.emit(FolderEvent::DownloadToOtherPane(c.clone(), false)))).hint("Shift+F5"));
+                if self.remote_items_writable() && !chosen.iter().any(|(v, _)| leaf_remote::moves::whole_share(v)) {
+                    items.push(Item::action(t!("Move to other pane"), icon(L::MoveRight), act(&me, |v, _, cx| v.to_other_pane(Transfer::Move, cx))).hint("Shift+F6"));
+                }
+            }
+            // one folder: beside this one, in a tab or the other pane, and kept in the sidebar
+            if let [(folder, true)] = chosen.as_slice() {
+                let to = Location::Remote(folder.clone());
+                let t2 = to.clone();
+                items.push(Item::action(t!("Open in new tab"), icon(L::SquarePlus), act(&me, move |_, _, cx| cx.emit(FolderEvent::OpenInNewTab(to.clone())))));
+                if self.dual {
+                    items.push(Item::action(t!("Open in other pane"), icon(L::PanelRight), act(&me, move |_, _, cx| cx.emit(FolderEvent::OpenInOtherPane(t2.clone())))));
+                }
+                let at = folder.clone();
+                items.push(Item::action(t!("Bookmark"), icon(L::Bookmark), act(&me, move |_, window, cx| {
+                    if crate::hosts_ui::toggle_bookmark(&at, cx).is_none() {
+                        crate::prompt::notice(t!("Bookmark this folder"), t!("This works in a folder on a saved host (Settings > Hosts).").to_string(), window, cx);
+                    }
+                })));
+            }
+            if self.remote_items_writable() && !chosen.iter().any(|(v, _)| leaf_remote::moves::whole_share(v)) {
+                items.push(Item::action(t!("Duplicate"), icon(L::Files), act(&me, |v, _, cx| v.duplicate_selected(cx))).hint("Ctrl+D"));
+            }
+            if chosen.len() == 1 && self.remote_look_target().is_some() {
+                items.push(Item::action(t!("Quick look"), icon(L::Eye), act(&me, |v, _, _| {
+                    if let Some((at, size)) = v.remote_look_target() {
+                        crate::remote::look(at, size);
+                    }
+                })).hint("Space"));
             }
         }
-        if self.remote_writable_dir().is_some() {
+        // a terminal on an SSH server, in the folder shown
+        if background && matches!(self.location(), Location::Remote(v) if v.scheme() == "sftp") {
+            items.push(Item::action(t!("Open in terminal"), icon(L::SquareTerminal), |window, cx| window.dispatch_action(Box::new(crate::actions::OpenTerminal), cx)));
+        }
+        if self.remote_items_writable() {
+            // (a search there has no folder of its own: nothing is pasted or made in it)
+            let folder = self.remote_writable_dir().is_some();
             let all = if background { Vec::new() } else { self.selection_remote_all() };
-            if !all.is_empty() {
+            // (a whole share is never moved, renamed or deleted: not offered)
+            let share = all.iter().any(|(v, _)| leaf_remote::moves::whole_share(v));
+            if !all.is_empty() && !share {
                 items.push(Item::action(t!("Cut"), icon(L::Scissors), act(&me, |v, window, cx| v.copy_to_clipboard(leaf_sys::fileops::Transfer::Move, window, cx))).hint("Ctrl+X"));
             }
-            items.push(Item::action(t!("Paste"), icon(L::Clipboard), act(&me, |v, window, cx| v.paste(window, cx))).hint("Ctrl+V"));
+            if folder {
+                items.push(Item::action(t!("Paste"), icon(L::Clipboard), act(&me, |v, window, cx| v.paste(window, cx))).hint("Ctrl+V"));
+            }
             let one_file = (!background && self.selected.len() == 1).then(|| self.remote_look_target()).flatten();
             if let Some((v, size)) = one_file {
                 // fetched, opened in the local editor, every save uploaded (refused when the server's copy changed)
-                let sftp = v.scheme() == "sftp";
-                let item = Item::action(t!("Edit"), icon(L::FilePen), act(&me, move |_, _, cx| crate::remote::edit_file(cx, v.clone(), size)));
-                items.push(if sftp { item } else { item.hint(t!("SFTP servers only")).enabled(false) });
+                items.push(Item::action(t!("Edit"), icon(L::FilePen), act(&me, move |_, _, cx| crate::remote::edit_file(cx, v.clone(), size))));
             }
-            if !background && self.selected.len() == 1 {
+            if !background && self.selected.len() == 1 && !share {
                 items.push(Item::action(t!("Rename"), icon(L::PencilLine), act(&me, |v, window, cx| v.begin_rename(window, cx))).hint("F2"));
             }
-            if !all.is_empty() {
+            if !all.is_empty() && !share {
                 items.push(Item::action(t!("Delete"), icon(L::Trash), act(&me, |v, window, cx| v.delete_selected(false, window, cx))).hint("Del"));
             }
-            items.push(Item::action(t!("New folder"), icon(L::FolderPlus), act(&me, |v, _, cx| v.create_new(true, cx))).hint("Ctrl+Shift+N"));
-            items.push(Item::action(t!("New text document"), icon(L::FilePlus), act(&me, |v, _, cx| v.create_new(false, cx))));
+            if folder {
+                items.push(Item::action(t!("New folder"), icon(L::FolderPlus), act(&me, |v, _, cx| v.create_new(true, cx))).hint("Ctrl+Shift+N"));
+                items.push(Item::action(t!("New text document"), icon(L::FilePlus), act(&me, |v, _, cx| v.create_new(false, cx))));
+            }
         } else {
             for (label, l) in [(t!("Cut"), L::Scissors), (t!("Paste"), L::Clipboard), (t!("Rename"), L::PencilLine), (t!("Delete"), L::Trash)] {
                 items.push(Item::action(label, icon(l), |_, _| {}).enabled(false));
@@ -422,7 +469,7 @@ impl FolderView {
             }
             return;
         }
-        if matches!(self.location(), rf_core::history::Location::Remote(_)) {
+        if self.on_server() {
             self.show_remote_menu(background, window, cx);
             return;
         }
@@ -681,6 +728,10 @@ impl FolderView {
     /// F2 from the menu: bulk rename for several items, inline for one.
     pub(crate) fn rename_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths = self.selection_paths();
+        if self.on_server() && self.selected.len() > 1 {
+            crate::prompt::notice(t!("Rename"), t!("Items on a server are renamed one at a time.").to_string(), window, cx);
+            return;
+        }
         if paths.len() > 1 {
             // where the menu has no "Bulk rename", the key and the button say why
             if self.is_search() {
@@ -702,7 +753,7 @@ impl FolderView {
 
     /// Properties of the current folder (background menu).
     pub(crate) fn folder_properties(&self, cx: &mut App) {
-        if let rf_core::history::Location::Remote(dir) = self.location() {
+        if let rf_core::history::Location::Remote(dir) | rf_core::history::Location::RemoteSearch { root: dir, .. } = self.location() {
             crate::properties_view::open_remote(dir.clone(), cx);
             return;
         }
