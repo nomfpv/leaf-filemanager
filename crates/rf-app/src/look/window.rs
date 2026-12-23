@@ -540,10 +540,13 @@ impl LookWindow {
                     cx.defer(super::LookManager::pin_current);
                 }),
             ))
-            .child(self.button("look-top", L::Layers, t!("Keep on top").into(), self.topmost, p).on_click(cx.listener(|v, _, _, cx| {
-                let on = !v.topmost;
-                v.set_topmost(on, cx);
-            })))
+            // (not on Linux: a window cannot ask to stay on top there)
+            .when(cfg!(windows), |d| {
+                d.child(self.button("look-top", L::Layers, t!("Keep on top").into(), self.topmost, p).on_click(cx.listener(|v, _, _, cx| {
+                    let on = !v.topmost;
+                    v.set_topmost(on, cx);
+                })))
+            })
             .child(self.button("look-share", L::Share, t!("Share").into(), false, p).on_click(cx.listener(|v, _, window, cx| v.share(window, cx))))
             .child(
                 self.button("look-openwith", L::AppWindow, t!("Open with").into(), false, p)

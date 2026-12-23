@@ -2361,21 +2361,23 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         None,
         None,
         move || {
-            vec![
-                sub(&pp, t!("Show hidden items"), Some("Ctrl+H"), switch("h1", &pp, h, move |_, cx| settings::update(cx, |s| s.show_hidden = !h))),
-                sub(
+            let mut rows = vec![sub(&pp, t!("Show hidden items"), Some("Ctrl+H"), switch("h1", &pp, h, move |_, cx| settings::update(cx, |s| s.show_hidden = !h)))];
+            // (Linux marks no file as a system one: the switch would change nothing there)
+            if cfg!(windows) {
+                rows.push(sub(
                     &pp,
                     t!("Show protected operating system files"),
                     Some(t!("System files such as desktop.ini and thumbs.db")),
                     switch("h2", &pp, sys, move |_, cx| settings::update(cx, |s| s.show_system_files = !sys)),
-                ),
-                sub(
-                    &pp,
-                    t!("Show files that start with a dot"),
-                    Some(t!("When off, items such as .git and .config are treated as hidden")),
-                    switch("h3", &pp, dot, move |_, cx| settings::update(cx, |s| s.show_dot_files = !dot)),
-                ),
-            ]
+                ));
+            }
+            rows.push(sub(
+                &pp,
+                t!("Show files that start with a dot"),
+                Some(t!("When off, items such as .git and .config are treated as hidden")),
+                switch("h3", &pp, dot, move |_, cx| settings::update(cx, |s| s.show_dot_files = !dot)),
+            ));
+            rows
         },
         cx,
     ));
@@ -2501,13 +2503,14 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("When an archive is extracted into a new folder, that folder opens in a new tab")),
         sw("open-extracted", p, s.open_after_extract, |s, v| s.open_after_extract = v),
     ));
-    v.push(card(
+    // (Windows Search: Linux has no system index leaf could ask)
+    v.push(win_only(|| card(
         p,
         L::Search,
         t!("Use the system search index"),
         Some(t!("In indexed folders, file contents are searched too and filters like kind:picture or size:>10MB work")),
         sw("search-index", p, s.search_index, |s, v| s.search_index = v),
-    ));
+    )));
     v.push(card(
         p,
         L::Zap,
@@ -3217,8 +3220,9 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 |s, v| s.look_backdrop = v,
             ),
         ),
-        card(p, L::PictureInPicture, t!("Always on top"), None, lsw("look-top", p, l.look_topmost, |s, v| s.look_topmost = v)),
-        card(p, L::PanelBottom, t!("Show in the taskbar"), None, lsw("look-taskbar", p, l.look_show_in_taskbar, |s, v| s.look_show_in_taskbar = v)),
+        // (a window cannot ask for either on Linux)
+        win_only(|| card(p, L::PictureInPicture, t!("Always on top"), None, lsw("look-top", p, l.look_topmost, |s, v| s.look_topmost = v))),
+        win_only(|| card(p, L::PanelBottom, t!("Show in the taskbar"), None, lsw("look-taskbar", p, l.look_show_in_taskbar, |s, v| s.look_show_in_taskbar = v))),
         card(
             p,
             L::AppWindow,
