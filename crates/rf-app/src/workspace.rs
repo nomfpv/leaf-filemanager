@@ -7230,8 +7230,28 @@ impl Render for Workspace {
                     Location::Path(p) if cfg!(windows) && leaf_remote::smb::unc_share(p).is_some() => crate::hosts_ui::toggle_unc_bookmark(p, cx),
                     _ => return crate::prompt::notice(t!("Bookmark this folder"), t!("This works in a folder on a saved host (Settings > Hosts).").to_string(), window, cx),
                 };
-                if done.is_none() {
-                    crate::prompt::notice(t!("Bookmark this folder"), t!("This server is not in the saved hosts. Add it under Settings > Hosts first.").to_string(), window, cx);
+                if done.is_some() {
+                    return;
+                }
+                // the server is not saved yet: offered, and the folder bookmarked with it
+                match loc {
+                    Location::Remote(v) if crate::remote::writable(&v) => {
+                        let at = v.clone();
+                        crate::hosts_ui::offer_to_save(v, move |hs| {
+                            hs.toggle_bookmark(&at);
+                        }, window, cx)
+                    }
+                    Location::Path(p) => {
+                        let unc = p.to_string_lossy();
+                        let Some((host, path)) = unc.strip_prefix(r"\\").and_then(|r| r.split_once('\\')) else { return };
+                        let path = format!("/{}", path.trim_matches('\\').replace('\\', "/"));
+                        let Ok(v) = rf_core::vpath::VPath::new("smb", host, "/") else { return };
+                        let host = host.to_string();
+                        crate::hosts_ui::offer_to_save(v, move |hs| {
+                            hs.toggle_smb_bookmark(&host, &path);
+                        }, window, cx)
+                    }
+                    _ => crate::prompt::notice(t!("Bookmark this folder"), t!("A folder of this server cannot be bookmarked.").to_string(), window, cx),
                 }
             }))
             .on_action(cx.listener(|this, _: &ShowProjectBrain, _, cx| {

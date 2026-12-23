@@ -126,6 +126,38 @@ pub fn toggle_bookmark(v: &VPath, cx: &mut App) -> Option<bool> {
     done
 }
 
+/// The entry "Bookmark" saves for a server that has none: what its address says, named after the machine.
+fn entry_for(hosts: &[Host], v: &VPath) -> Host {
+    let mut name = v.host().to_string();
+    let mut n = 1;
+    while hosts.iter().any(|h| h.name.eq_ignore_ascii_case(&name)) {
+        n += 1;
+        name = format!("{} ({n})", v.host());
+    }
+    let mut h = Host::new(&name, v.host());
+    h.scheme = v.scheme().to_string();
+    h.port = v.port();
+    h.user = v.user().map(str::to_string);
+    h.kind = HostKind::guess(&h);
+    h
+}
+
+/// "Bookmark this folder" where the server of `v` is not saved: offers to save it; `bookmark` then adds the folder to it.
+pub fn offer_to_save(v: VPath, bookmark: impl Fn(&mut Hosts) + 'static, window: &mut Window, cx: &mut App) {
+    use crate::prompt::{Button, Kind};
+    let message = format!("{}\n\n{}", v.host(), t!("This server is not in the saved hosts. Save it and bookmark this folder? No password is kept in the list."));
+    let save = Button::new(t!("Save and bookmark"), Kind::Primary, move |_, _, cx| {
+        let h = entry_for(&all(cx), &v);
+        // (one change, so one write of the file)
+        change(cx, |hs| {
+            hs.hosts.push(h);
+            bookmark(hs);
+        });
+        Ok(())
+    });
+    crate::prompt::show(t!("Bookmark this folder"), Some(message), None, vec![save, Button::cancel()], window, cx);
+}
+
 /// The host's bookmarked folders in the sidebar: shown, or folded away.
 pub fn toggle_unfolded(name: &str, cx: &mut App) {
     let name = name.to_string();
@@ -818,7 +850,20 @@ pub fn demo_hosts(cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Host, removal_note};
+    use super::{Host, entry_for, removal_note};
+    use rf_core::hosts::Hosts;
+    use rf_core::vpath::VPath;
+
+    #[test]
+    fn a_server_saved_from_its_folder_takes_the_bookmark() {
+        let v = VPath::parse("sftp://me@nas.local:2222/srv/logs").unwrap();
+        let taken = Host::new("nas.local", "nas.local");
+        let h = entry_for(std::slice::from_ref(&taken), &v);
+        assert_eq!(h.name, "nas.local (2)");
+        let mut hosts = Hosts { hosts: vec![taken, h], ..Default::default() };
+        assert_eq!(hosts.toggle_bookmark(&v), Some(true));
+        assert_eq!(hosts.hosts[1].bookmarks, ["/srv/logs"]);
+    }
 
     #[test]
     fn removing_a_server_names_the_bookmarks_that_go() {
