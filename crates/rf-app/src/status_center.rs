@@ -197,6 +197,11 @@ impl OpState {
     fn secs(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
     }
+
+    /// Undo takes back the newest step only: offered while that is still this operation's.
+    fn can_undo(&self) -> bool {
+        self.undo_mark.as_ref().and_then(|m| m.lock().ok().and_then(|g| g.clone())).is_some_and(|p| crate::undo::last_made(&p))
+    }
 }
 
 pub struct Ops {
@@ -647,7 +652,7 @@ impl OpState {
         let question = self.question.as_ref().filter(|q| q.pending()).map(|q| q.count);
         let stage = xfer::card_stage(&xfer::CardIn { outcome, ran_ms, since_end_ms, asking: question.is_some(), dismissed: self.dismissed });
         let pace = if running && !paused { self.stats.pace(self.secs(), (self.done, self.total), b) } else { Pace::default() };
-        let can_undo = self.undo_mark.as_ref().and_then(|m| m.lock().ok().and_then(|g| g.clone())).is_some_and(|p| crate::undo::last_made(&p));
+        let can_undo = self.can_undo();
         OpView {
             id: self.id,
             words: self.words.clone().unwrap_or_else(|| self.title.clone()),
@@ -2382,6 +2387,35 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette) -> AnyElement {
             div().flex_1().max_w(px(6.)).h(px(22. * b.max(0.06))).rounded(px(1.)).bg(p.accent).opacity(0.35 + 0.65 * b)
         }))
     });
+    // what the finished card offered stays on the row
+    let done = op.phase == OpPhase::Done;
+    let row_button = |id: &'static str, label: &'static str| {
+        div()
+            .id((id, op.id as usize))
+            .flex_shrink_0()
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .px_2()
+            .rounded(theme::RADIUS_SM)
+            .text_xs()
+            .text_color(p.accent)
+            .cursor_pointer()
+            .hover(|s| s.bg(p.pressed))
+            .tab_index(0)
+            .child(label)
+    };
+    let open = op.open_dest.clone().filter(|_| done).map(|dir| {
+        row_button("op-open", t!("Open destination")).on_click(move |_, _, cx| crate::workspace::route_ipc(dir.to_string_lossy().into_owned(), cx))
+    });
+    let undo = (done && op.can_undo()).then(|| {
+        let ops = ops.clone();
+        row_button("op-undo", t!("Undo")).on_click(move |_, _, cx| {
+            crate::undo::undo(cx);
+            ops.update(cx, |_, cx| cx.notify());
+        })
+    });
+    let buttons = (open.is_some() || undo.is_some()).then(|| h_flex().gap_1().children(open).children(undo));
     let icon_color = match &op.phase {
         OpPhase::Running => p.accent,
         OpPhase::Done => gpui_kit::rgb(0x30D158).into(),
@@ -2450,7 +2484,8 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette) -> AnyElement {
                                 .child(label.clone())
                                 .on_click(move |_, _, cx| run(cx))
                         })),
-                ),
+                )
+                .children(buttons),
         )
         .when(running && op.pausable, |d| {
             d.child(
