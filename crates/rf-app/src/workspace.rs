@@ -4108,7 +4108,7 @@ impl Workspace {
                 o.pane_target().is_some() || o.remote_writable_dir().is_some()
             })
             && !tab.current_dir().is_some_and(|d| crate::nav_touch::may_hold_archive(&d) && crate::archive_view::split(&d).is_some());
-        let mode = tab.view_mode;
+        let mode = tab.shown_mode();
         let sort_asc = tab.sort.dir == rf_core::SortDir::Asc;
         let sort_label: &'static str = match tab.sort.key {
             rf_core::SortKey::Name => t!("Name"),
@@ -6805,7 +6805,7 @@ impl Render for Workspace {
                 filter: Some(tab.filter.query.to_string()).filter(|q| !q.is_empty()),
                 vpn_on: false,
                 sort: tab.sort,
-                view_mode: match tab.view_mode {
+                view_mode: match tab.shown_mode() {
                     ViewMode::Details => crate::ext::ViewKind::Details,
                     ViewMode::Grid => crate::ext::ViewKind::Grid,
                     ViewMode::Columns => crate::ext::ViewKind::Columns,

@@ -96,7 +96,7 @@ fn build_item(p: &MenuPlace, b: &Build) -> Item {
     let (label, ic) = (p.label(b.ctx), icon(p.icon));
     let d = b.dir.clone();
     match p.slot {
-        Slot::Layout => Item::sub(label, ic, layout_items(me, v.view_mode, v.grid_style)),
+        Slot::Layout => Item::sub(label, ic, layout_items(me, v.shown_mode(), v.grid_style, v.current_dir().is_some())),
         Slot::Sort => Item::sub(label, ic, sort_items(me, v.sort, v.sort_offers(cx))),
         Slot::GroupBy => {
             let mut group_menu = group_items(me, v.group);
@@ -452,7 +452,7 @@ impl FolderView {
         let items = vec![
             Item::action(t!("Refresh"), icon(L::RefreshCw), act(&me, |v, _, cx| v.refresh(cx))).hint("F5"),
             Item::Separator,
-            Item::sub(t!("View"), icon(L::LayoutGrid), layout_items(&me, self.view_mode, self.grid_style)),
+            Item::sub(t!("View"), icon(L::LayoutGrid), layout_items(&me, self.shown_mode(), self.grid_style, self.current_dir().is_some())),
             Item::sub(t!("Sort"), icon(L::ArrowUpDown), sort_items(&me, self.sort, self.sort_offers(cx))),
         ];
         let at = self.menu_point(window);
@@ -777,19 +777,23 @@ pub(crate) fn redo_text(what: Option<&str>) -> String {
     }
 }
 
-fn layout_items(me: &Me, mode: ViewMode, style: crate::folder_view::GridStyle) -> Vec<Item> {
+fn layout_items(me: &Me, mode: ViewMode, style: crate::folder_view::GridStyle, columns: bool) -> Vec<Item> {
     use crate::folder_view::GridStyle;
     let layout = |label: &str, l: L, m: ViewMode, st: GridStyle, hint: &str| {
         let on = mode == m && (m != ViewMode::Grid || style == st);
         Item::action(label.to_string(), icon(l), act(me, move |v, _, cx| v.set_layout(m, st, cx))).checked(on).hint(hint.to_string())
     };
-    vec![
+    let mut items = vec![
         layout(t!("Details"), L::List, ViewMode::Details, GridStyle::Tiles, "Ctrl+Shift+1"),
         layout(t!("List"), L::TextAlignJustify, ViewMode::Grid, GridStyle::List, "Ctrl+Shift+5"),
         layout(t!("Cards"), L::LayoutList, ViewMode::Grid, GridStyle::Cards, "Ctrl+Shift+4"),
         layout(t!("Grid"), L::LayoutGrid, ViewMode::Grid, GridStyle::Tiles, "Ctrl+Shift+2"),
-        layout(t!("Columns"), L::Columns3, ViewMode::Columns, GridStyle::Tiles, "Ctrl+Shift+3"),
-    ]
+    ];
+    // (not offered where there is nothing for the columns to walk: a server, a tag page, a phone)
+    if columns {
+        items.push(layout(t!("Columns"), L::Columns3, ViewMode::Columns, GridStyle::Tiles, "Ctrl+Shift+3"));
+    }
+    items
 }
 
 fn sort_items(me: &Me, sort: rf_core::SortSpec, offers: crate::folder_view::sort_ext::SortOffers) -> Vec<Item> {
@@ -970,7 +974,7 @@ impl FolderView {
                 return;
             }
             BarMenu::View { dual, shelf } => {
-                let mut v = layout_items(&me, self.view_mode, self.grid_style);
+                let mut v = layout_items(&me, self.shown_mode(), self.grid_style, self.current_dir().is_some());
                 v.push(Item::Separator);
                 v.push(
                     Item::action(t!("Show hidden items"), icon(L::Eye), act(&me, |v, _, cx| v.toggle_hidden(cx)))

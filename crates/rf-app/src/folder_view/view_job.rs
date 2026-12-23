@@ -178,7 +178,7 @@ impl FolderView {
 
     /// Folded groups: their header stays, their items are not in the list.
     fn fold_groups(&mut self) {
-        if self.collapsed.is_empty() || self.rows.is_empty() || !matches!(self.view_mode, ViewMode::Details | ViewMode::Grid) {
+        if self.collapsed.is_empty() || self.rows.is_empty() || !matches!(self.shown_mode(), ViewMode::Details | ViewMode::Grid) {
             return;
         }
         let (visible, rows) = (std::mem::take(&mut self.visible), std::mem::take(&mut self.rows));
