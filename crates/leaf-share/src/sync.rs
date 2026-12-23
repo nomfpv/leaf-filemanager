@@ -194,6 +194,10 @@ pub(crate) fn sync_share(inner: &Arc<Inner>, id: &str, link: Arc<dyn Link>) {
                 }
             }
         }
+        // nothing to run is still a sync: the next one has to know what both sides had
+        if plan.is_empty() {
+            leaf_sync::record(&plan, &state_dir);
+        }
         let conflicts = plan.rows.iter().filter(|r| r.action == Action::Conflict && !r.is_dir()).count() as u64;
         let (handled, kept) = resolve_conflicts(inner, &rec, &plan, &remote);
         // said at once: what follows may fail or be cut off, the file is renamed already

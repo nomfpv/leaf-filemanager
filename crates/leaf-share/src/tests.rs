@@ -375,3 +375,39 @@ fn a_moved_shared_folder_is_pointed_at_its_new_place_and_no_other_is_taken() {
     wait("the file from the new place", 60, || read(moved.join("c.txt")) == "three");
     assert_eq!(names_in(&moved), ["a.txt", "b.txt", "c.txt"]);
 }
+
+#[test]
+fn a_share_with_nothing_to_copy_still_records_what_both_sides_have() {
+    let p = joined_pair();
+    std::fs::write(p.hf.join("b.txt"), "two").unwrap();
+    p.host.sync_now(&p.id);
+    wait("the second file", 20, || read(p.gf.join("b.txt")) == "two");
+    wait("the sync to end", 20, || p.host.list().iter().any(|s| s.state == State::InSync));
+    // the folder is pointed at a new place with nothing changed: the record starts again
+    let before = p.host.list()[0].last_sync_ms;
+    let moved = p.root.join("host-moved");
+    wait("the rename", 10, || std::fs::rename(&p.hf, &moved).is_ok());
+    wait("the new place taken", 20, || p.host.relocate(&p.id, &moved).is_ok());
+    wait("a sync from the new place", 60, || p.host.list().iter().any(|s| s.state == State::InSync && s.last_sync_ms > before));
+    // and a removal after it is a removal, not a file that only the friend has
+    std::fs::remove_file(moved.join("b.txt")).unwrap();
+    wait("the removal on the friend's PC", 40, || !p.gf.join("b.txt").exists());
+    assert_eq!(names_in(&moved), ["a.txt"]);
+}
+
+#[test]
+fn an_emptied_share_is_asked_about_once() {
+    let p = joined_pair();
+    p.host.set_paused(&p.id, true);
+    std::fs::remove_file(p.hf.join("a.txt")).unwrap();
+    std::fs::remove_file(p.gf.join("a.txt")).unwrap();
+    p.host.set_paused(&p.id, false);
+    wait("the question", 40, || p.host.list().iter().any(|s| s.held.is_some()));
+    let before = p.host.list()[0].last_sync_ms;
+    p.host.allow_held(&p.id);
+    wait("the confirmed sync", 40, || p.host.list().iter().any(|s| s.state == State::InSync && s.last_sync_ms > before));
+    let after = p.host.list()[0].last_sync_ms;
+    p.host.sync_now(&p.id);
+    wait("the next sync", 40, || p.host.list().iter().any(|s| s.last_sync_ms > after || s.held.is_some()));
+    assert!(p.host.list().iter().all(|s| s.held.is_none() && !matches!(s.state, State::Paused { .. })));
+}

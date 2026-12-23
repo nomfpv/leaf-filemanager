@@ -528,6 +528,12 @@ pub fn run(plan: &Plan, left_fs: &dyn Fs, right_fs: &dyn Fs, state_dir: &Path, c
     Ok(report)
 }
 
+/// Saves what both sides look like for a plan that has nothing to run: without it a removal or a change made later has no
+/// earlier run to be told from (a removed file comes back, an edit reads as a conflict, an answered question comes again).
+pub fn record(plan: &Plan, state_dir: &Path) {
+    save_state(plan, &[], &Report::default(), state_dir);
+}
+
 fn save_state(plan: &Plan, seen: &[(String, Action, Option<Seen>)], report: &Report, state_dir: &Path) {
     let mut st = plan.state.clone();
     st.entries.retain(|k, _| plan.seen.contains(k));
