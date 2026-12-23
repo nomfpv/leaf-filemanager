@@ -76,6 +76,8 @@ struct SavedJob {
     at: Option<PathBuf>,
     /// Nothing has been written yet: what has the torrent's name in the folder is not this job's.
     fresh: bool,
+    /// Held by the Downloads page's "Pause all".
+    held: bool,
 }
 
 /// Where a torrent was put: added again, it goes on there instead of under a free name.
@@ -100,6 +102,8 @@ const PLACES: usize = 200;
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(store_path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()));
 static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
 static LIVE: AtomicU64 = AtomicU64::new(0);
+/// The running jobs' pause flags, by key.
+static FLAGS: Mutex<Vec<(u64, Arc<AtomicBool>)>> = Mutex::new(Vec::new());
 
 fn store_path() -> Option<PathBuf> {
     settings::app_dir().map(|d| d.join("torrents.json"))
@@ -113,8 +117,14 @@ fn store() -> std::sync::MutexGuard<'static, Store> {
     STORE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn persist() {
-    let st = store();
+pub(crate) fn persist() {
+    let flags = FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut st = store();
+    for a in &mut st.active {
+        if let Some((_, f)) = flags.iter().find(|(key, _)| *key == a.key) {
+            a.held = crate::status_center::held_by_page(f);
+        }
+    }
     if let Some(path) = store_path()
         && let Ok(b) = serde_json::to_vec_pretty(&*st)
     {
@@ -144,7 +154,7 @@ pub fn start_magnet(magnet: String, dest: PathBuf, cx: &mut App) -> bool {
     crate::downloads::restore_all(cx);
     let Ok((name, hash)) = leaf_torrent::describe(&Source::Magnet(magnet.clone())) else { return false };
     let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
-    let job = SavedJob { key, magnet: Some(magnet), file: None, title: name.unwrap_or_else(|| short(&hash)), dest, only: None, at: None, fresh: true };
+    let job = SavedJob { key, magnet: Some(magnet), file: None, title: name.unwrap_or_else(|| short(&hash)), dest, only: None, at: None, fresh: true, held: false };
     store().active.push(job.clone());
     persist();
     run_job(job, cx);
@@ -161,7 +171,7 @@ pub fn start_file(path: PathBuf, dest: PathBuf, cx: &mut App) {
         std::fs::copy(&path, c).is_ok()
     });
     let title = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| t!("Torrent").to_string());
-    let job = SavedJob { key, magnet: None, file: Some(copy.unwrap_or(path)), title, dest, only: None, at: None, fresh: true };
+    let job = SavedJob { key, magnet: None, file: Some(copy.unwrap_or(path)), title, dest, only: None, at: None, fresh: true, held: false };
     store().active.push(job.clone());
     persist();
     run_job(job, cx);
@@ -341,6 +351,7 @@ fn run_job(job: SavedJob, cx: &mut App) {
         Box::new(move |ok, cx| {
             let id = id_cell.get();
             LIVE.fetch_sub(1, Ordering::Relaxed);
+            FLAGS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(k, _)| *k != key);
             let path = done_path.lock().unwrap_or_else(|e| e.into_inner()).clone();
             // (what the run learned, the files chosen and the place, goes into a Retry)
             let job = store().active.iter().find(|a| a.key == key).cloned().unwrap_or_else(|| job.clone());
@@ -359,6 +370,7 @@ fn run_job(job: SavedJob, cx: &mut App) {
                 // a cancelled job is added anew: what is at its place now is written into only when it is still as leaf left
                 // it, as for a torrent added again. A failed one goes on where it was.
                 let mut job = job.clone();
+                job.held = false;
                 if !failed.load(Ordering::Relaxed) {
                     (job.at, job.fresh) = (None, true);
                 }
@@ -380,7 +392,6 @@ fn run_job(job: SavedJob, cx: &mut App) {
     let saved = got.clone();
     let id = crate::status_center::start_with_id(cx, title, move |tr| work(&tr, &work_job, &got, &fail_flag), Some(on_done));
     id_cell.set(id);
-    crate::status_center::set_pausable(cx, id);
     // (the Downloads page lists it; the history keeps the hash or the file, never a tracker address: one can hold a passkey)
     let from = match (&job.file, &job.magnet) {
         (Some(f), _) => f.to_string_lossy().into_owned(),
@@ -399,6 +410,14 @@ fn run_job(job: SavedJob, cx: &mut App) {
             saved: Some(Arc::new(move || saved.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect())),
         },
     );
+    if let Some(flag) = crate::status_center::pause_flag(cx, id) {
+        FLAGS.lock().unwrap_or_else(|e| e.into_inner()).push((key, flag));
+        crate::status_center::set_pausable(cx, id);
+        if job.held {
+            crate::status_center::hold_again(cx, id);
+        }
+        persist();
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -491,6 +510,10 @@ fn work(tr: &Tracker, job: &SavedJob, got: &Arc<Mutex<Option<PathBuf>>>, failed:
     };
     if let Err(e) = std::fs::create_dir_all(&job.dest) {
         return fail(format!("{} {}\n{e}", t!("The folder could not be made:"), job.dest.display()));
+    }
+    // (held by "Pause all" before the restart: paused before the schedule looks, so that it does not count as the schedule's)
+    if job.held {
+        tr.paused.store(true, Ordering::Relaxed);
     }
     // (outside the download schedule's times it is paused like the other downloads)
     let _gated = crate::download_schedule::follow(&tr.paused);

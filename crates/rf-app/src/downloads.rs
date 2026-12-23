@@ -290,6 +290,8 @@ pub struct Request {
     pub verify: bool,
     /// Starts paused (a download that was paused when leaf was closed).
     pub paused: bool,
+    /// Starts held by the Downloads page's "Pause all" (it was when leaf was closed).
+    held: bool,
     /// The key of the saved list entry (a restored download keeps it).
     key: Option<u64>,
     /// The browser's request headers for this download (see `capture`): memory only, never in the saved list.
@@ -308,7 +310,7 @@ pub struct Request {
 
 impl Request {
     pub fn new(url: String, dest: PathBuf) -> Self {
-        Self { url: url.trim().to_string(), dest, sha256: None, verify: false, paused: false, key: None, headers: dl::Headers::default(), browser: false, sort: false, subfolder: None, vpn: None }
+        Self { url: url.trim().to_string(), dest, sha256: None, verify: false, paused: false, held: false, key: None, headers: dl::Headers::default(), browser: false, sort: false, subfolder: None, vpn: None }
     }
 }
 
@@ -357,6 +359,7 @@ pub fn persist_soon() {
     for s in &mut st.active {
         if let Some(l) = live.iter().find(|l| l.key == s.key) {
             s.paused = l.paused.load(Ordering::Relaxed) && !l.by_schedule && !crate::status_center::held_by_all(&l.paused);
+            s.held = crate::status_center::held_by_page(&l.paused);
         }
     }
     if let Some(path) = store_path()
@@ -444,7 +447,7 @@ fn restore(cx: &mut App) {
             continue;
         }
         NEXT_KEY.fetch_max(s.key + 1, Ordering::Relaxed);
-        let req = Request { key: Some(s.key), sha256: s.sha256, verify: s.verify, paused: s.paused, browser: s.browser, sort: s.sort, subfolder: s.subfolder, vpn: s.vpn, ..Request::new(s.url, s.dest) };
+        let req = Request { key: Some(s.key), sha256: s.sha256, verify: s.verify, paused: s.paused, held: s.held, browser: s.browser, sort: s.sort, subfolder: s.subfolder, vpn: s.vpn, ..Request::new(s.url, s.dest) };
         start_with(cx, req, None);
     }
 }
@@ -472,7 +475,7 @@ pub fn start_with(cx: &mut App, req: Request, after: Option<Box<dyn FnOnce(Vec<P
         let mut st = store();
         st.forget(key);
         // (the headers are not saved: `browser` says the download needs the browser again after a restart)
-        st.active.push(Saved { key, url: req.url.clone(), dest: req.dest.clone(), sha256: req.sha256.clone(), verify: req.verify, paused: req.paused, browser: req.browser, sort: req.sort, subfolder: req.subfolder.clone(), vpn: req.vpn });
+        st.active.push(Saved { key, url: req.url.clone(), dest: req.dest.clone(), sha256: req.sha256.clone(), verify: req.verify, paused: req.paused, held: req.held, browser: req.browser, sort: req.sort, subfolder: req.subfolder.clone(), vpn: req.vpn });
     }
     persist_soon();
     let title = format!("{} {} → {}", t!("Downloading"), dl::file_name(None, &req.url), rf_core::history::display_name(&req.dest));
@@ -516,7 +519,7 @@ pub fn start_with(cx: &mut App, req: Request, after: Option<Box<dyn FnOnce(Vec<P
                     t!("Retry").to_string(),
                     std::rc::Rc::new(move |cx: &mut App| {
                         crate::status_center::remove(cx, id);
-                        start_with(cx, Request { paused: false, key: None, ..req.clone() }, None);
+                        start_with(cx, Request { paused: false, held: false, key: None, ..req.clone() }, None);
                     }),
                 );
                 crate::status_center::set_result(cx, id, None, Some(retry));
@@ -528,7 +531,6 @@ pub fn start_with(cx: &mut App, req: Request, after: Option<Box<dyn FnOnce(Vec<P
     LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(live);
     let id = crate::status_center::start_with_id(cx, title, move |tr| work(&tr, &work_req, key, settings, through_vpn, (&limit, &got), &fail_flag), Some(on_done));
     id_cell.set(id);
-    crate::status_center::set_pausable(cx, id);
     crate::status_center::set_transfer(
         cx,
         id,
@@ -541,6 +543,21 @@ pub fn start_with(cx: &mut App, req: Request, after: Option<Box<dyn FnOnce(Vec<P
             saved: Some(saved_of(&arrived_note)),
         },
     );
+    if let Some(flag) = crate::status_center::pause_flag(cx, id) {
+        // (the saved list reads this flag from now on, not only once the thread runs; a user's pause is set before "Pause all"
+        // looks, or it would count as held by it)
+        if let Some(l) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|l| l.key == key) {
+            l.paused = flag.clone();
+        }
+        if req.paused {
+            flag.store(true, Ordering::Relaxed);
+        }
+        crate::status_center::set_pausable(cx, id);
+        if req.held {
+            crate::status_center::hold_again(cx, id);
+        }
+        persist_soon();
+    }
     if id != 0 {
         let limit_now = LIVE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|l| l.key == key).map(|l| (l.limit.clone(), own_limit));
         if let Some((limit, own)) = limit_now {
@@ -644,7 +661,7 @@ fn work(tr: &Tracker, req: &Request, key: u64, (segments, _, parallel, categorie
     if let Some(l) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|l| l.key == key) {
         l.paused = tr.paused.clone();
     }
-    if req.paused {
+    if req.paused || req.held {
         // came back paused: it holds no place in the line until it is resumed
         tr.paused.store(true, Ordering::Relaxed);
         (tr.on_progress)(0, 0, Some(t!("Paused").to_string()));

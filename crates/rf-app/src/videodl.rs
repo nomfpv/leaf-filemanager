@@ -466,7 +466,6 @@ pub fn start_media(cx: &mut App, m: MediaRequest, after: After) {
         LIVE.fetch_add(1, Ordering::Relaxed);
         crate::download_schedule::note_started();
     }
-    crate::status_center::set_pausable(cx, id);
     // (the download page lists it, and the history of transfers keeps it)
     crate::status_center::set_transfer(
         cx,
@@ -480,6 +479,7 @@ pub fn start_media(cx: &mut App, m: MediaRequest, after: After) {
             saved: Some(saved),
         },
     );
+    crate::status_center::set_pausable(cx, id);
 }
 
 /// leaf's VPN proxy as yt-dlp takes it, when the VPN is up and lets other programs use it.

@@ -227,6 +227,8 @@ struct SavedJob {
     sort: bool,
     priority: JobPriority,
     paused: bool,
+    /// Held by the Downloads page's "Pause all".
+    held: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -264,12 +266,13 @@ fn store() -> std::sync::MutexGuard<'static, Store> {
     STORE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn persist() {
+pub(crate) fn persist() {
     let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     let mut st = store();
     for s in &mut st.active {
         if let Some(l) = live.iter().find(|l| l.key == s.key) {
             s.paused = l.paused.load(Ordering::Relaxed) && !l.by_schedule && !crate::status_center::held_by_all(&l.paused);
+            s.held = crate::status_center::held_by_page(&l.paused);
             s.priority = l.priority;
         }
     }
@@ -428,7 +431,7 @@ fn start_named(path: PathBuf, name: String, dest: PathBuf, sort: bool, cx: &mut 
         });
     }
     let title = clean.strip_suffix(".nzb").or_else(|| clean.strip_suffix(".NZB")).unwrap_or(&clean).trim().to_string();
-    let job = SavedJob { key, nzb, folder: None, transient, title, dest, sort, priority: JobPriority::Normal, paused: false };
+    let job = SavedJob { key, nzb, folder: None, transient, title, dest, sort, priority: JobPriority::Normal, paused: false, held: false };
     store().active.push(job.clone());
     persist();
     run_job(job, cx);
@@ -511,9 +514,9 @@ fn run_job(job: SavedJob, cx: &mut App) {
                     t!("Retry").to_string(),
                     std::rc::Rc::new(move |cx: &mut App| {
                         crate::status_center::remove(cx, id);
-                        store().active.push(SavedJob { paused: false, ..job.clone() });
+                        store().active.push(SavedJob { paused: false, held: false, ..job.clone() });
                         persist();
-                        run_job(SavedJob { paused: false, ..job.clone() }, cx);
+                        run_job(SavedJob { paused: false, held: false, ..job.clone() }, cx);
                     }),
                 );
                 crate::status_center::set_result(cx, id, None, Some(retry));
@@ -523,7 +526,6 @@ fn run_job(job: SavedJob, cx: &mut App) {
     let saved_folder = got.clone();
     let id = crate::status_center::start_with_id(cx, title, move |tr| work(&tr, &work_job, &s, &limit, &got, (&fail_flag, &skip_flag)), Some(on_done));
     id_cell.set(id);
-    crate::status_center::set_pausable(cx, id);
     // (the download page lists it, and the history of transfers keeps it; the NZB file is what "Retry" starts again from)
     crate::status_center::set_transfer(
         cx,
@@ -537,6 +539,20 @@ fn run_job(job: SavedJob, cx: &mut App) {
             saved: Some(std::sync::Arc::new(move || saved_folder.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect())),
         },
     );
+    if let Some(flag) = crate::status_center::pause_flag(cx, id) {
+        // (as for the downloads: the saved queue reads this flag from now on, and a user's pause is set before "Pause all" looks)
+        if let Some(l) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|l| l.key == key) {
+            l.paused = flag.clone();
+        }
+        if job.paused {
+            flag.store(true, Ordering::Relaxed);
+        }
+        crate::status_center::set_pausable(cx, id);
+        if job.held {
+            crate::status_center::hold_again(cx, id);
+        }
+        persist();
+    }
     if id != 0 {
         let page_queue: std::rc::Rc<dyn Fn(crate::status_center::QueueAct)> = std::rc::Rc::new(move |act| queue_act(key, act));
         crate::status_center::set_download_queue(cx, id, page_queue);
@@ -735,7 +751,7 @@ fn work(tr: &Tracker, job: &SavedJob, s: &Settings, limit: &Arc<AtomicU64>, fold
         l.paused = tr.paused.clone();
     }
     // (came back paused: it waits in the line, which passes it over, until it is resumed)
-    if job.paused {
+    if job.paused || job.held {
         tr.paused.store(true, Ordering::Relaxed);
     }
     let Some(_turn) = leaf_nzb::queue::wait_turn(job.key, &tr.cancel, &tr.paused, &leaf_download::queue::is_open, |place| {
@@ -1273,7 +1289,7 @@ pub fn demo(cx: &mut App) {
     });
     let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
     let dest = dir.join("downloads");
-    let job = SavedJob { key, nzb, folder: None, transient: false, title: "Example.Release.2026".into(), dest, sort: false, priority: JobPriority::Normal, paused: true };
+    let job = SavedJob { key, nzb, folder: None, transient: false, title: "Example.Release.2026".into(), dest, sort: false, priority: JobPriority::Normal, paused: true, held: false };
     store().active.push(job.clone());
     run_job(job, cx);
 }
