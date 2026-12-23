@@ -355,6 +355,8 @@ struct Step {
     stay_marks: Marks,
     /// For the engine: another drive, or a folder only the administrator may change.
     across: Pairs,
+    /// (folder of our own, from, to): for the engine too, where the name the item has now is taken at the destination.
+    aside: Vec<(PathBuf, PathBuf, PathBuf)>,
     /// Items renamed here: their tags follow (the engine's own moves carry theirs).
     follow: Pairs,
     said: Said,
@@ -404,11 +406,15 @@ fn rename_exact(items: Pairs, marks: &Marks) -> Step {
                 // a file that has nothing to do with this
                 let odd = from.file_name() != to.file_name();
                 let taken = to.parent().zip(from.file_name()).map(|(dir, name)| dir.join(name)).filter(|p| odd && there(p));
-                match taken {
-                    Some(p) => {
-                        s.said.other(&p, t!("something else has this name now"));
-                        s.stayed.push((from, to));
-                    }
+                // ("keep both": into an empty folder of our own over there, and from there to the exact name)
+                match taken.zip(to.parent()) {
+                    Some((p, dir)) => match aside_dir(dir) {
+                        Ok(own) => s.aside.push((own, from, to)),
+                        Err(e) => {
+                            s.said.other(&p, format!("{} ({e})", t!("another file has this name, and no temporary folder could be made beside it")));
+                            s.stayed.push((from, to));
+                        }
+                    },
                     None => s.across.push((from, to)),
                 }
             }
@@ -419,6 +425,56 @@ fn rename_exact(items: Pairs, marks: &Marks) -> Step {
         }
     }
     s
+}
+
+/// A new, empty folder of our own in `parent`.
+fn aside_dir(parent: &Path) -> std::io::Result<PathBuf> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    loop {
+        let dir = parent.join(format!(".leaf-move-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        match std::fs::create_dir(fileops::verbatim(&dir)) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// `to`, or the first `name (n).ext` beside it that is free.
+fn free_beside(to: &Path) -> PathBuf {
+    let (stem, ext) = (to.file_stem().unwrap_or_default().to_string_lossy(), to.extension().map(|e| format!(".{}", e.to_string_lossy())));
+    let mut at = to.to_path_buf();
+    let mut n = 2;
+    while there(&at) {
+        at = to.with_file_name(format!("{stem} ({n}){}", ext.as_deref().unwrap_or_default()));
+        n += 1;
+    }
+    at
+}
+
+/// Takes what the engine put into our folder `own` out again, to the exact name (a free one if that was taken meanwhile), and
+/// removes the folder, which goes only when empty. Answers the engine's results with the paths the items have now.
+fn leave_aside(own: &Path, from: &Path, to: &Path, results: &[(PathBuf, PathBuf)], s: &mut Step) -> Pairs {
+    let Some(name) = from.file_name() else { return results.to_vec() };
+    let inside = own.join(name);
+    let mut at = inside.clone();
+    if there(&inside) {
+        let free = free_beside(to);
+        match fileops::rename_no_replace(&fileops::verbatim(&inside), &fileops::verbatim(&free)) {
+            Ok(()) => {
+                s.follow.push((inside.clone(), free.clone()));
+                at = free;
+            }
+            Err(e) => s.said.other(&inside, format!("{} {} ({e})", t!("left in"), own.display())),
+        }
+    }
+    let _ = std::fs::remove_dir(fileops::verbatim(own));
+    let moved = |made: &PathBuf| match made.strip_prefix(&inside) {
+        Ok(rest) if rest.as_os_str().is_empty() => at.clone(),
+        Ok(rest) => at.join(rest),
+        Err(_) => made.clone(),
+    };
+    results.iter().map(|(a, made)| (a.clone(), moved(made))).collect()
 }
 
 fn files_under(dir: &Path) -> Vec<PathBuf> {
@@ -520,12 +576,19 @@ pub(super) fn move_step(undo: bool, pairs: Pairs, marks: Marks, turn: Held, cx: 
 
 /// The items the engine has to move, one job per folder they go to; then the records.
 fn move_rest(undo: bool, state: Arc<Mutex<Step>>, turn: Held, cx: &mut App) {
-    let across = std::mem::take(&mut state.lock().unwrap().across);
-    let mut groups: BTreeMap<PathBuf, Pairs> = Default::default();
+    let (across, aside) = {
+        let mut s = state.lock().unwrap();
+        (std::mem::take(&mut s.across), std::mem::take(&mut s.aside))
+    };
+    // (the engine's destination, and whether it is a folder of our own)
+    let mut groups: BTreeMap<(PathBuf, bool), Pairs> = Default::default();
     for (from, to) in across {
         if let Some(dir) = to.parent() {
-            groups.entry(dir.to_path_buf()).or_default().push((from, to));
+            groups.entry((dir.to_path_buf(), false)).or_default().push((from, to));
         }
+    }
+    for (own, from, to) in aside {
+        groups.entry((own, true)).or_default().push((from, to));
     }
     let finish = move |state: &Mutex<Step>, cx: &mut App| {
         let mut s = state.lock().unwrap();
@@ -537,11 +600,13 @@ fn move_rest(undo: bool, state: Arc<Mutex<Step>>, turn: Held, cx: &mut App) {
         return finish(&state, cx);
     }
     let running = std::rc::Rc::new(std::cell::Cell::new(groups.len()));
-    for (dir, group) in groups {
+    for ((dir, own), group) in groups {
         let sources = group.iter().map(|(from, _)| from.clone()).collect();
         let slot = Arc::new(Mutex::new(Some(group)));
         let (in_job, filled, state, running) = (slot.clone(), state.clone(), state.clone(), running.clone());
         let held = turn.clone();
+        let own = own.then(|| dir.clone());
+        let made = own.clone();
         crate::status_center::transfer_replay(
             cx,
             Transfer::Move,
@@ -551,11 +616,19 @@ fn move_rest(undo: bool, state: Arc<Mutex<Step>>, turn: Held, cx: &mut App) {
                 let group = in_job.lock().unwrap().take()?;
                 let mut s = filled.lock().unwrap();
                 s.said = Said::default();
-                land(group, results, &mut s);
+                let results = match (&made, group.first()) {
+                    (Some(dir), Some((from, to))) => leave_aside(dir, from, to, results, &mut s),
+                    _ => results.to_vec(),
+                };
+                land(group, &results, &mut s);
                 s.said.text()
             },
             move |_, cx| {
                 let _held = held;
+                // (empty by now, or never used)
+                if let Some(dir) = &own {
+                    let _ = std::fs::remove_dir(fileops::verbatim(dir));
+                }
                 // (never run: refused for lack of room, or cancelled before it began)
                 if let Some(group) = slot.lock().unwrap().take() {
                     state.lock().unwrap().stayed.extend(group);
@@ -627,7 +700,7 @@ pub(super) fn recopy(pairs: Pairs, turn: Held, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     // (not `use super::*`: the toolkit's glob brings an attribute named `test` that shadows the real one)
-    use super::{Marks, Now, PathBuf, Step, Transfer, UndoOp, drive_there, land, mark_whole, now, pick_unchanged, rename_exact, restored, swapped, transferred};
+    use super::{Marks, Now, PathBuf, Step, Transfer, UndoOp, aside_dir, drive_there, land, leave_aside, mark_whole, now, pick_unchanged, rename_exact, restored, swapped, transferred};
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rf-undo-replay-{name}-{}", std::process::id()));
@@ -700,6 +773,23 @@ mod tests {
         std::fs::write(made.join("a"), b"a").unwrap();
         std::fs::write(made.join("mine"), b"m").unwrap();
         assert!(marks(transferred(Transfer::Copy, pair.to_vec())).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_came_through_our_own_folder_gets_the_exact_name_and_the_folder_goes() {
+        let dir = temp("aside");
+        let own = aside_dir(&dir.join("y")).unwrap();
+        let (from, to) = (dir.join("x").join("a.txt"), dir.join("y").join("a (2).txt"));
+        std::fs::write(dir.join("y").join("a.txt"), b"other").unwrap();
+        std::fs::write(own.join("a.txt"), b"mine").unwrap();
+        let mut s = Step::default();
+        let results = leave_aside(&own, &from, &to, &[(from.clone(), own.join("a.txt"))], &mut s);
+        land(vec![(from.clone(), to.clone())], &results, &mut s);
+        assert_eq!(s.done, [(from, to.clone())]);
+        assert_eq!(std::fs::read(&to).unwrap(), b"mine");
+        assert_eq!(std::fs::read(dir.join("y").join("a.txt")).unwrap(), b"other");
+        assert!(!own.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
