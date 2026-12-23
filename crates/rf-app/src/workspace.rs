@@ -986,6 +986,18 @@ fn lands_after(from: usize, to: usize) -> bool {
     from < to
 }
 
+/// What a chip's click does with the text it left in the search box.
+#[derive(Debug, PartialEq)]
+enum ChipStep {
+    /// Nothing left: the search is over, the folder is shown.
+    End,
+    Run,
+}
+
+fn chip_step(q: &str) -> ChipStep {
+    if q.trim().is_empty() { ChipStep::End } else { ChipStep::Run }
+}
+
 /// The folder "Search in ..." looks through: the one shown, or the one of the search shown. `None`: nothing to walk.
 fn search_root(loc: &Location) -> Option<PathBuf> {
     match loc {
@@ -2705,6 +2717,22 @@ impl Workspace {
         self.focus_active(window, cx);
     }
 
+    /// A chip under the search box has written `q` into it.
+    fn apply_chip(&mut self, q: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |s, cx| s.set_value(q.clone(), window, cx));
+        match chip_step(&q) {
+            ChipStep::End => {
+                let v = self.active_tab().read(cx);
+                // (with nothing searched or filtered the box just stays, empty)
+                if matches!(v.location(), Location::Search { .. } | Location::RemoteSearch { .. }) || !v.filter.query.is_empty() {
+                    self.exit_search(window, cx);
+                }
+            }
+            ChipStep::Run => self.run_search(q, window, cx),
+        }
+        cx.notify();
+    }
+
     /// Under the empty search box: the searches run before (a click runs one again).
     fn render_search_history(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.search_mode {
@@ -2765,10 +2793,7 @@ impl Workspace {
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            let q = rf_core::search_date::with_modified(&value, word);
-                            this.search.update(cx, |s, cx| s.set_value(q.clone(), window, cx));
-                            this.run_search(q, window, cx);
-                            cx.notify();
+                            this.apply_chip(rf_core::search_date::with_modified(&value, word), window, cx);
                         }),
                     ),
             );
@@ -2798,10 +2823,7 @@ impl Workspace {
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                let q = with_mode(&value, m);
-                                this.search.update(cx, |s, cx| s.set_value(q.clone(), window, cx));
-                                this.run_search(q, window, cx);
-                                cx.notify();
+                                this.apply_chip(with_mode(&value, m), window, cx);
                             }),
                         ),
                 );
@@ -7993,5 +8015,18 @@ mod window_order_tests {
         // (a closed window is no choice; one never in front comes after those that were, newest first)
         assert_eq!(order_by_use(&[1, 2, 3, 4], &[2, 9]), [2, 4, 3, 1]);
         assert_eq!(order_by_use(&[1, 2], &[]), [2, 1]);
+    }
+}
+
+#[cfg(test)]
+mod search_chip_tests {
+    use super::{ChipStep, chip_step};
+    use rf_core::search_date::with_modified;
+
+    #[test]
+    fn a_chip_that_leaves_the_box_empty_ends_the_search() {
+        assert_eq!(chip_step(&with_modified("modified:today", None)), ChipStep::End);
+        assert_eq!(chip_step(&with_modified("trip modified:today", None)), ChipStep::Run);
+        assert_eq!(chip_step(&with_modified("", Some("week"))), ChipStep::Run);
     }
 }
