@@ -3314,10 +3314,14 @@ impl Workspace {
         if v.scheme() == "smb" {
             // the system's session with the server (Windows) or the mount (Linux), and the passwords saved for its shares
             let d = c.clone();
+            let trash = c.clone();
             items.push(Item::Separator);
             items.push(Item::action(t!("Disconnect"), MenuIcon::Lucide(L::Unplug), move |_: &mut Window, cx: &mut App| crate::remote::disconnect(&d, cx)));
             let f = c.clone();
             items.push(Item::action(t!("Forget saved password"), MenuIcon::Lucide(L::Lock), move |_: &mut Window, cx: &mut App| crate::hosts_ui::forget_for(&f, cx)));
+            if crate::remote::has_server_trash("smb") {
+                items.push(Item::action(t!("Empty server trash"), MenuIcon::Lucide(L::Trash), move |_: &mut Window, cx: &mut App| crate::remote::empty_trash(trash.clone(), cx)));
+            }
         }
         if matches!(v.scheme(), "sftp" | "ftp" | "ftps" | "dav" | "davs") {
             items.push(Item::Separator);

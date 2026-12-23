@@ -446,7 +446,7 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             .child(button(("host-edit", i), p, t!("Edit"), move |w, cx| edit_dialog(Some(edit.clone()), w, cx)))
             .child(button(("host-remove", i), p, t!("Remove"), move |w, cx| ask_remove(remove.clone(), w, cx)))
             // B7: deletes into leaf's trash on the server, or permanent (per host)
-            .when(matches!(h.scheme.as_str(), "sftp" | "ftp" | "ftps" | "dav" | "davs"), |d| {
+            .when(crate::remote::has_server_trash(&h.scheme), |d| {
                 let name = h.name.clone();
                 let label = if h.no_trash { t!("Server trash: off") } else { t!("Server trash: on") };
                 d.child(button(("host-trash", i), p, label, move |_, cx| {

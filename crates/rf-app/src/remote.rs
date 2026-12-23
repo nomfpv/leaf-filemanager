@@ -1771,8 +1771,14 @@ pub(crate) fn refuse_share(cx: &mut App) {
 
 /// Whether deletes on the server of `v` go into leaf's trash there (B7): SFTP, FTP, WebDAV and SMB hosts, unless the saved host has it
 /// turned off (`trash=off`).
+/// Whether deletes on servers of this scheme can go into leaf's trash there (SMB: leaf's own client, Linux; on Windows a
+/// share is an ordinary folder of the system's).
+pub fn has_server_trash(scheme: &str) -> bool {
+    matches!(scheme, "sftp" | "ftp" | "ftps" | "dav" | "davs") || (cfg!(unix) && scheme == "smb")
+}
+
 fn trash_on(v: &VPath, cx: &mut App) -> bool {
-    matches!(v.scheme(), "sftp" | "ftp" | "ftps" | "dav" | "davs" | "smb") && !crate::hosts_ui::all(cx).iter().any(|h| h.no_trash && h.is_server_of(v))
+    has_server_trash(v.scheme()) && !crate::hosts_ui::all(cx).iter().any(|h| h.no_trash && h.is_server_of(v))
 }
 
 /// Deletes items on a server. Into leaf's trash on that server (`.leaf-trash` in the login folder; Ctrl+Z puts them back)
@@ -1832,15 +1838,10 @@ pub fn delete(items: Vec<(VPath, bool)>, permanent: bool, view: WeakEntity<crate
     ask_permanent(items, None, view, window, cx);
 }
 
-/// Whether a delete on a server asks first, as on this computer: with "only for permanent deletion", a move into the server's
-/// trash (Ctrl+Z puts it back) does not.
+/// Whether a delete on a server asks first. A final one (Shift+Delete, or the server's trash is off) always does, whatever the
+/// setting says: nothing brings it back. A move into the server's trash asks only when every delete does.
 fn asks_first(pref: crate::settings::DeletePref, to_trash: bool) -> bool {
-    use crate::settings::DeletePref;
-    match pref {
-        DeletePref::Always => true,
-        DeletePref::PermanentOnly => !to_trash,
-        DeletePref::Never => false,
-    }
+    !to_trash || pref == crate::settings::DeletePref::Always
 }
 
 /// "Delete permanently?" for `items` on a server; `why`: the reason they did not go into leaf's trash.
@@ -2047,19 +2048,26 @@ pub fn empty_trash(v: VPath, cx: &mut App) {
     let probe = v.clone();
     let work = cx.background_executor().spawn(async move {
         let fs = leaf_vfs::fs_for(probe.scheme())?;
-        let home = leaf_remote::home(&probe)?;
-        let (n, bytes) = leaf_remote::trash::usage(&*fs, &home, &|| false)?;
-        Ok::<_, FsError>((home, n, bytes))
+        // (SMB keeps a trash in every share: all of them are looked at)
+        let homes = if probe.scheme() == "smb" { leaf_remote::trash::share_homes(&*fs, &probe, &|| false)? } else { vec![leaf_remote::home(&probe)?] };
+        leaf_remote::trash::held(&*fs, &homes, &|| false)
     });
     cx.spawn(async move |cx| {
         let r = work.await;
         cx.update(|cx| {
             in_some_window(cx, move |window, cx| match r {
                 Err(e) => crate::prompt::notice(t!("Empty server trash"), format!("{host}: {}", crate::i18n::td(&e.to_string())), window, cx),
-                Ok((_, 0, _)) => crate::prompt::notice(t!("Empty server trash"), format!("{} {host}.", t!("leaf's trash is empty on")), window, cx),
-                Ok((home, n, bytes)) => {
+                Ok(held) if held.is_empty() => crate::prompt::notice(t!("Empty server trash"), format!("{} {host}.", t!("leaf's trash is empty on")), window, cx),
+                Ok(held) => {
+                    let n = held.iter().fold(0u64, |a, (_, n, _)| a.saturating_add(*n));
+                    let bytes = held.iter().fold(0u64, |a, (_, _, b)| a.saturating_add(*b));
+                    let shares = if held[0].0.scheme() == "smb" {
+                        format!("\n{} {}", t!("In the shares:"), held.iter().map(|(h, _, _)| h.name()).collect::<Vec<_>>().join(", "))
+                    } else {
+                        String::new()
+                    };
                     let msg = format!(
-                        "{} {host}: {} ({})\n\n{}",
+                        "{} {host}: {} ({}){shares}\n\n{}",
                         t!("leaf's trash on"),
                         crate::i18n::items(n as usize),
                         rf_core::format::size(bytes),
@@ -2071,11 +2079,13 @@ pub fn empty_trash(v: VPath, cx: &mut App) {
                         None,
                         vec![
                             crate::prompt::Button::new(t!("Empty"), crate::prompt::Kind::Danger, move |_, _, cx| {
-                                let home = home.clone();
-                                let title = format!("{} ({})", t!("Emptying the server's trash"), home.host());
+                                let held = held.clone();
+                                let title = format!("{} ({})", t!("Emptying the server's trash"), held[0].0.host());
                                 crate::status_center::start(cx, title, move |tr| {
-                                    let fs = leaf_vfs::fs_for(home.scheme()).map_err(anyhow_of)?;
-                                    leaf_remote::trash::empty(&*fs, &home, &|| tr.cancel.load(Ordering::Relaxed)).map_err(anyhow_of)?;
+                                    for (home, _, _) in &held {
+                                        let fs = leaf_vfs::fs_for(home.scheme()).map_err(anyhow_of)?;
+                                        leaf_remote::trash::empty(&*fs, home, &|| tr.cancel.load(Ordering::Relaxed)).map_err(anyhow_of)?;
+                                    }
                                     Ok(true)
                                 });
                                 Ok(())
@@ -2483,9 +2493,9 @@ mod tests {
     #[test]
     fn a_delete_into_the_servers_trash_asks_only_when_every_delete_asks() {
         use crate::settings::DeletePref::{Always, Never, PermanentOnly};
-        assert!(!asks_first(PermanentOnly, true) && asks_first(PermanentOnly, false));
-        assert!(asks_first(Always, true) && asks_first(Always, false));
-        assert!(!asks_first(Never, true) && !asks_first(Never, false));
+        assert!(asks_first(Always, true) && !asks_first(PermanentOnly, true) && !asks_first(Never, true));
+        // a final delete on a server always asks
+        assert!([Always, PermanentOnly, Never].into_iter().all(|p| asks_first(p, false)));
     }
 
     #[test]
