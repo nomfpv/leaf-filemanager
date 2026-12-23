@@ -853,6 +853,15 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
         crate::quick_search::toggle(cx);
         return true;
     }
+    // leaf started again without a folder: the window that is open comes to the front, with no new tab
+    if msg.trim().is_empty() && !force_tab {
+        let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
+        for (handle, ws) in list.into_iter().rev() {
+            if ws.upgrade().is_some() && handle.update(cx, |_, window, _| window.activate_window()).is_ok() {
+                return true;
+            }
+        }
+    }
     let (loc, select) = parse_launch(&msg);
     // (with "open folders from other programs in a new window" on, no window takes it as a tab: issue 77)
     let list = if cx.global::<crate::settings::Settings>().launch_in_new_window && !force_tab {
