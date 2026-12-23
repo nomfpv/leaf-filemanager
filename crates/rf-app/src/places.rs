@@ -6,6 +6,15 @@ use gpui_kit::assets::IconName as L;
 use gpui_kit::*;
 use leaf_sys::{Drive, DriveKind, KnownFolder};
 
+/// The drives to list, less those the user hides by the folder they are mounted at (Linux; on Windows the backend drops the
+/// hidden letters itself).
+pub(crate) fn without_hidden(drives: Vec<Drive>, hidden: &[String]) -> Vec<Drive> {
+    if cfg!(windows) {
+        return drives;
+    }
+    drives.into_iter().filter(|d| !hidden.iter().any(|h| std::path::Path::new(h) == d.root)).collect()
+}
+
 /// Drive display name with the generic fallback labels translated ("Yerel Disk (C:)").
 pub fn drive_name(d: &Drive) -> String {
     if d.label.is_empty() {
@@ -146,11 +155,14 @@ impl Places {
         let mut hidden = leaf_sys::drives::hidden();
         // and the pins, when they change anywhere (a pinned folder deleted or renamed: `pins_follow`)
         let mut pins = cx.global::<crate::settings::Settings>().pinned.clone();
+        let mut hidden_roots = cx.global::<crate::settings::Settings>().hidden_drives.clone();
         cx.observe_global::<crate::settings::Settings>(move |p, cx| {
             let now = leaf_sys::drives::hidden();
             let now_pins = cx.global::<crate::settings::Settings>().pinned.clone();
-            if now != hidden || now_pins != pins {
+            let now_roots = cx.global::<crate::settings::Settings>().hidden_drives.clone();
+            if now != hidden || now_pins != pins || now_roots != hidden_roots {
                 hidden = now;
+                hidden_roots = now_roots;
                 pins = now_pins;
                 p.refresh(cx);
             }
@@ -306,7 +318,7 @@ impl Places {
                     })
                     .collect(),
             };
-            // (less the drives the user hides and the ones Explorer hides)
+            // (less the drives the user hides and the ones Explorer hides; those hidden by folder go below)
             let drives = leaf_sys::drives::visible_drives();
             let libraries = leaf_sys::libraries::list();
             let network = leaf_sys::network::network_shortcuts();
@@ -327,6 +339,14 @@ impl Places {
             let pin_names = cx.background_spawn(async move { leaf_sys::localized::warm(pin_paths) });
             let _ = this.update(cx, |p, cx| {
                 p.pinned = pinned;
+                // (Linux) a mount that was listed and is gone (ejected, pulled out): the tabs on it go Home, as on Windows
+                if cfg!(not(windows)) {
+                    for gone in p.drives.iter().filter(|old| !drives.iter().any(|d| d.root == old.root)) {
+                        let root = gone.root.clone();
+                        cx.defer(move |cx| crate::workspace::release_mount(&root, cx));
+                    }
+                }
+                let drives = without_hidden(drives, &cx.global::<crate::settings::Settings>().hidden_drives);
                 if crate::ext::active() {
                     let space: Vec<(PathBuf, u64, u64)> = drives.iter().map(|d| (d.root.clone(), d.free, d.total)).collect();
                     crate::ext::note_drives(&space, cx);
@@ -357,7 +377,7 @@ impl Places {
                 }
                 let drives = cx.background_spawn(async move { leaf_sys::drives::visible_drives() }).await;
                 let _ = this.update(cx, |p, cx| {
-                    p.drives = drives;
+                    p.drives = without_hidden(drives, &cx.global::<crate::settings::Settings>().hidden_drives);
                     cx.notify();
                 });
             }

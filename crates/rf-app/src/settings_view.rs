@@ -1178,6 +1178,45 @@ fn hidden_drives_card(p: &Palette, s: &Settings) -> AnyElement {
     let by_explorer = leaf_sys::drives::policy_hidden();
     let present = leaf_sys::drives::drive_mask();
     let mut row = h_flex().flex_wrap().gap_2().items_center().justify_end();
+    // no letters elsewhere: a button per mounted drive (and per folder the setting names), by the folder it is mounted at
+    if !cfg!(windows) {
+        let mut roots: Vec<(std::path::PathBuf, String)> = leaf_sys::drives::list_drives().into_iter().map(|d| (d.root.clone(), crate::places::drive_name(&d))).collect();
+        for h in s.hidden_drives.iter().filter(|h| h.starts_with('/')) {
+            if !roots.iter().any(|(r, _)| r == std::path::Path::new(h)) {
+                roots.push((std::path::PathBuf::from(h), h.clone()));
+            }
+        }
+        for (i, (root, name)) in roots.into_iter().enumerate() {
+            let off = s.hidden_drives.iter().any(|h| std::path::Path::new(h) == root);
+            row = row.child(
+                h_flex()
+                    .id(("mount-hide", i))
+                    .h(px(28.))
+                    .px_2p5()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded(theme::RADIUS_SM)
+                    .border_1()
+                    .border_color(if off { p.accent } else { p.border })
+                    .bg(p.hover)
+                    .text_sm()
+                    .when(off, |d| d.text_color(p.text_secondary))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(p.pressed))
+                    .child(Icon::new(if off { L::EyeOff } else { L::Eye }).size(px(14.)))
+                    .child(name)
+                    .on_click(move |_, _, cx| {
+                        let key = root.to_string_lossy().into_owned();
+                        settings::update(cx, move |s| {
+                            s.hidden_drives.retain(|h| *h != key);
+                            if !off {
+                                s.hidden_drives.push(key);
+                            }
+                        })
+                    }),
+            );
+        }
+    }
     for (i, letter) in leaf_sys::drives::letters_of_mask(present | hidden).into_iter().enumerate() {
         let bit = leaf_sys::drives::letter_bit(letter).unwrap_or(0);
         let (off, forced) = (hidden & bit != 0, by_explorer & bit != 0);

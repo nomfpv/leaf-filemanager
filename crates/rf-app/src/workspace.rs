@@ -446,6 +446,18 @@ pub fn release_drive(letter: char, cx: &mut App) {
     }
 }
 
+/// (Linux) The mount at `root` is gone: every window's tabs on it go Home.
+pub(crate) fn release_mount(root: &Path, cx: &mut App) {
+    if root.parent().is_none() {
+        return;
+    }
+    let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
+    for (handle, ws) in list {
+        let Some(ws) = ws.upgrade() else { continue };
+        let _ = handle.update(cx, |_, _, cx| ws.update(cx, |w, cx| w.release_mount(root, cx)));
+    }
+}
+
 /// Whether any app window (not a menu / flyout popup) is still open.
 /// Whether the pane the user works in, in the window `window`, shows Settings.
 pub(crate) fn shows_settings(window: AnyWindowHandle, cx: &App) -> bool {
@@ -1997,9 +2009,10 @@ impl Workspace {
     fn crumb_menu(&mut self, dir: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let is_drives = dir.is_none();
         // List on a worker (can stall on network/optical drives); the shell thread only shows the menu.
+        let hidden = cx.global::<crate::settings::Settings>().hidden_drives.clone();
         let listing = cx.background_spawn(async move {
             let mut entries: Vec<(String, PathBuf)> = match &dir {
-                None => leaf_sys::drives::visible_drives().into_iter().map(|d| (crate::places::drive_name(&d), d.root)).collect(),
+                None => crate::places::without_hidden(leaf_sys::drives::visible_drives(), &hidden).into_iter().map(|d| (crate::places::drive_name(&d), d.root)).collect(),
                 Some(d) => {
                     let mut v = Vec::new();
                     let _ = leaf_sys::list_dir(d, 4096, &|| false, &mut |b| {
@@ -2105,6 +2118,23 @@ impl Workspace {
         self.release_tree_drive(letter, cx);
         if moved {
             log::info!("{letter}: is being removed; its panes went Home");
+        }
+        cx.notify();
+    }
+
+    fn release_mount(&mut self, root: &Path, cx: &mut Context<Self>) {
+        let views: Vec<Entity<FolderView>> =
+            self.tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
+        let mut moved = false;
+        for v in views {
+            if v.read(cx).location().path().is_some_and(|p| p.starts_with(root)) {
+                v.update(cx, |v, cx| v.navigate(Location::Home, cx));
+                moved = true;
+            }
+        }
+        if moved {
+            self.close_quick_look(cx);
+            self.images.update(cx, |c, _| c.cancel_pending());
         }
         cx.notify();
     }
