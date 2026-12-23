@@ -91,13 +91,14 @@ pub(crate) fn require_text_names<P: AsRef<Path>>(paths: &[P]) -> anyhow::Result<
 thread_local! {
     /// Tests: act as a file system without `renameat2` flags (NFS, FUSE without rename2).
     pub(crate) static NO_RENAME2: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: with [`NO_RENAME2`], a server that renames over nothing, not even our own placeholder (SFTP without posix-rename).
+    static NO_OVERWRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Plain rename that fails (`AlreadyExists`) instead of silently replacing an existing target. Where the file system does not know
 /// `RENAME_NOREPLACE` (NFS rejects any rename flag; FUSE file systems without rename2, such as ntfs-3g, sshfs and gvfs mounts,
-/// answer EINVAL): a file (or link) is linked under the new name (which fails when the name is taken) and then unlinked under the
-/// old one; a folder, and a file where there are no hard links, claims the name with an empty one of its kind, which the rename
-/// then replaces.
+/// answer EINVAL), the name is claimed with an empty item of its kind, which the rename then replaces. Not link + unlink: a
+/// program that saves over `from` between the two would have its new file removed, while a rename carries whatever is there.
 pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(test)]
     let forced = NO_RENAME2.with(|f| f.get());
@@ -113,19 +114,70 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
         return Err(e);
     }
     let m = std::fs::symlink_metadata(from)?;
-    if m.is_dir() {
-        // (EINVAL is also the answer for moving a folder into itself: nothing is made in there)
-        if to.starts_with(from) {
-            return Err(e);
-        }
-        return rename_over_claim(from, to, &m);
+    // (EINVAL is also the answer for moving a folder into itself: nothing is made in there)
+    if m.is_dir() && to.starts_with(from) {
+        return Err(e);
     }
+    rename_over_claim(from, to, &m)
+}
+
+/// Claims `to` with an empty folder (`mkdir`) or an empty file (`O_EXCL`), either of which fails when the name is taken, and renames
+/// `from` (what `m` says it is) over that. When the rename fails, only the empty placeholder goes again.
+fn rename_over_claim(from: &Path, to: &Path, m: &std::fs::Metadata) -> io::Result<()> {
+    let is_dir = m.is_dir();
+    if is_dir {
+        std::fs::DirBuilder::new().mode(0o700).create(to)?;
+    } else {
+        drop(std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(to)?);
+    }
+    let claim = std::fs::symlink_metadata(to)?.ino();
+    #[cfg(test)]
+    let refused = NO_OVERWRITE.with(|f| f.get());
+    #[cfg(not(test))]
+    let refused = false;
+    let moved = if refused { Err(io::Error::from_raw_os_error(libc::EEXIST)) } else { std::fs::rename(from, to) };
+    let Err(e) = moved else { return Ok(()) };
+    let gone = std::fs::symlink_metadata(from).is_err_and(|g| g.kind() == io::ErrorKind::NotFound);
+    match std::fs::symlink_metadata(to) {
+        // (the reply was lost: it did move)
+        Ok(t) if gone && t.dev() == m.dev() && t.ino() == m.ino() => Ok(()),
+        // (only our placeholder: a name someone put there meanwhile is theirs; a folder goes only while empty)
+        Ok(t) if t.ino() == claim && (if is_dir { t.is_dir() } else { t.len() == 0 }) => {
+            let cleared = if is_dir { std::fs::remove_dir(to) } else { std::fs::remove_file(to) };
+            if !matches!(e.raw_os_error(), Some(libc::EEXIST | libc::ENOTEMPTY)) {
+                return Err(e);
+            }
+            // "It exists" was said of our own placeholder: the name is free. Handed on as it is, a caller would take the name
+            // for taken and try the next one, for ever.
+            let cannot = io::Error::from_raw_os_error(libc::EOPNOTSUPP);
+            if is_dir || cleared.is_err() {
+                return Err(cannot);
+            }
+            link_over(from, to, m, cannot)
+        }
+        _ => Err(e),
+    }
+}
+
+/// The second way for a file on a server that renames over nothing: a second name, then the old one goes. Only while `from`
+/// still is the item `m` describes; a newer one saved there stays where it is.
+fn link_over(from: &Path, to: &Path, m: &std::fs::Metadata, cannot: io::Error) -> io::Result<()> {
     // link() does not follow a symlink (linkat without AT_SYMLINK_FOLLOW): the link itself gets the second name
     match std::fs::hard_link(from, to) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
-        // (no hard links here, or not allowed for another user's file)
-        Err(_) => return rename_over_claim(from, to, &m),
+        Err(_) => return Err(cannot),
+    }
+    let now = std::fs::symlink_metadata(from);
+    let same = now.as_ref().is_ok_and(|n| (n.dev(), n.ino(), n.size(), n.mtime(), n.mtime_nsec()) == (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec()));
+    match now {
+        // (the old name is gone already: the new one may be the only one left, it stays)
+        Err(g) if g.kind() == io::ErrorKind::NotFound => return Ok(()),
+        _ if !same => {
+            let _ = std::fs::remove_file(to);
+            return Err(io::Error::other("the file changed while it was being renamed"));
+        }
+        _ => {}
     }
     if let Err(e) = std::fs::remove_file(from) {
         // An error does not prove the old name is still there (NFS: the reply was lost and the retry says ENOENT). The new
@@ -141,31 +193,6 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
         };
     }
     Ok(())
-}
-
-/// Claims `to` with an empty folder (`mkdir`) or an empty file (`O_EXCL`), either of which fails when the name is taken, and renames
-/// `from` (what `m` says it is) over that. When the rename fails, only the empty placeholder goes again.
-fn rename_over_claim(from: &Path, to: &Path, m: &std::fs::Metadata) -> io::Result<()> {
-    let is_dir = m.is_dir();
-    if is_dir {
-        std::fs::DirBuilder::new().mode(0o700).create(to)?;
-    } else {
-        drop(std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(to)?);
-    }
-    let claim = std::fs::symlink_metadata(to)?.ino();
-    std::fs::rename(from, to).or_else(|e| {
-        let gone = std::fs::symlink_metadata(from).is_err_and(|g| g.kind() == io::ErrorKind::NotFound);
-        match std::fs::symlink_metadata(to) {
-            // (the reply was lost: it did move)
-            Ok(t) if gone && t.dev() == m.dev() && t.ino() == m.ino() => Ok(()),
-            // (only our placeholder: a name someone put there meanwhile is theirs; a folder goes only while empty)
-            Ok(t) if t.ino() == claim && (if is_dir { t.is_dir() } else { t.len() == 0 }) => {
-                let _ = if is_dir { std::fs::remove_dir(to) } else { std::fs::remove_file(to) };
-                Err(e)
-            }
-            _ => Err(e),
-        }
-    })
 }
 
 /// Puts `bytes` in place of the file at `path` with no moment where the file is half written (the text editor's save): they go to
@@ -305,6 +332,26 @@ mod tests {
         std::fs::write(root.join("to/c\u{FFFD}"), b"c").unwrap();
         assert!(require_text_names(&[root.join("to/c\u{FFFD}")]).is_ok());
         assert!(require_text_names(&[raw]).is_ok());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_server_that_renames_over_nothing_does_not_make_the_name_look_taken() {
+        let root = std::env::temp_dir().join(format!("leaf-unix-rename-noover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::write(root.join("a"), b"a").unwrap();
+        NO_RENAME2.with(|f| f.set(true));
+        NO_OVERWRITE.with(|f| f.set(true));
+        let file = rename_no_replace(&root.join("a"), &root.join("b"));
+        let dir = rename_no_replace(&root.join("dir"), &root.join("dir2"));
+        NO_RENAME2.with(|f| f.set(false));
+        NO_OVERWRITE.with(|f| f.set(false));
+        file.unwrap();
+        assert_eq!(std::fs::read(root.join("b")).unwrap(), b"a");
+        assert!(!root.join("a").exists());
+        assert_ne!(dir.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert!(root.join("dir").is_dir() && !root.join("dir2").exists(), "the placeholder is gone");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
