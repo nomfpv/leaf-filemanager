@@ -305,6 +305,10 @@ impl History {
         }
         self.forward.clear();
     }
+    /// The place shown got another name: it is replaced where it stands, Back and Forward stay as they are.
+    pub fn replace(&mut self, to: Location) {
+        self.current = to.cleaned();
+    }
     pub fn can_back(&self) -> bool {
         !self.back.is_empty()
     }

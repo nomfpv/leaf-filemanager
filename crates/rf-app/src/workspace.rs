@@ -722,10 +722,44 @@ pub(crate) fn files_changed(cx: &mut App, moves: &[(PathBuf, PathBuf)]) {
             let Some(ws) = ws.upgrade() else { continue };
             let views: Vec<_> = ws.read(cx).tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
             for v in views {
-                v.update(cx, |v, cx| v.files_changed(&moves, cx));
+                // a pane showing a renamed or moved folder, or something in it, goes with it
+                let now = location_after(v.read(cx).location(), &moves);
+                v.update(cx, |v, cx| match now {
+                    Some(now) => v.follow_rename(now, cx),
+                    None => v.files_changed(&moves, cx),
+                });
             }
         }
     });
+}
+
+/// Where `loc` is after `moves` (renames and moves, old and new path); `None`: its folder stayed where it was.
+fn location_after(loc: &Location, moves: &[(PathBuf, PathBuf)]) -> Option<Location> {
+    let after = |p: &Path| -> Option<PathBuf> {
+        moves.iter().find_map(|(from, to)| {
+            let mut parts = p.components();
+            for f in from.components() {
+                let here = parts.next()?;
+                if !rf_core::pathkey::name_eq(&here.as_os_str().to_string_lossy(), &f.as_os_str().to_string_lossy()) {
+                    return None;
+                }
+            }
+            let rest = parts.as_path();
+            // (joining nothing would add a separator)
+            Some(if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) })
+        })
+    };
+    let now = match loc {
+        Location::Path(p) => Location::Path(after(p)?),
+        Location::Search { root, query } => Location::Search { root: after(root)?, query: query.clone() },
+        Location::DiskUsage(p) => Location::DiskUsage(after(p)?),
+        Location::BuildJunk(p) => Location::BuildJunk(after(p)?),
+        Location::Changes(p) => Location::Changes(after(p)?),
+        Location::Brain(p) => Location::Brain(after(p)?),
+        Location::Duplicates(v) => Location::Duplicates(v.iter().map(|p| after(p).unwrap_or_else(|| p.clone())).collect()),
+        _ => return None,
+    };
+    (now != *loc).then_some(now)
 }
 
 /// leaf moved items on or to servers: every pane that shows the folder of one reads it again, and a search there patches its
@@ -3676,24 +3710,13 @@ impl Workspace {
         );
     }
 
-    /// After a sidebar folder was renamed: its pin follows it, and so does every tab that showed it or a folder inside it.
+    /// After a sidebar folder was renamed: its pin follows it (the tabs that showed it follow with `files_changed`).
     fn place_renamed(&mut self, from: &std::path::Path, to: &std::path::Path, cx: &mut Context<Self>) {
         let pins = self.current_pins(cx);
         if let Some(list) = crate::places::pins_after(&pins, from, Some(to)) {
             crate::settings::update(cx, |s| s.pinned = Some(list));
         }
         self.places.update(cx, |p, cx| p.refresh(cx));
-        for t in &self.tabs {
-            for v in std::iter::once(&t.left).chain(t.right.as_ref()) {
-                let moved = match v.read(cx).location() {
-                    Location::Path(p) => p.strip_prefix(from).ok().map(|rest| to.join(rest)),
-                    _ => None,
-                };
-                if let Some(now) = moved {
-                    v.update(cx, |v, cx| v.navigate(Location::Path(now), cx));
-                }
-            }
-        }
     }
 
     /// Folders dropped on the sidebar's pin area get pinned (files are ignored, as in Explorer).
@@ -7877,6 +7900,27 @@ mod tab_drop_tests {
                 let at = |x: usize| tabs.iter().position(|v| *v == x).unwrap();
                 assert_eq!(at(from) > at(to), lands_after(from, to), "{from} -> {to}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod follow_rename_tests {
+    use super::location_after;
+    use rf_core::history::Location;
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_pane_follows_its_folder_and_no_other() {
+        let at = |p: &[&str]| p.iter().collect::<PathBuf>();
+        let moves = [(at(&["top", "old"]), at(&["top", "new"]))];
+        let path = |p: &[&str]| Location::Path(at(p));
+        assert_eq!(location_after(&path(&["top", "old"]), &moves), Some(path(&["top", "new"])));
+        assert_eq!(location_after(&path(&["top", "old", "in"]), &moves), Some(path(&["top", "new", "in"])));
+        let search = |p: &[&str]| Location::Search { root: at(p), query: "x".into() };
+        assert_eq!(location_after(&search(&["top", "old"]), &moves), Some(search(&["top", "new"])));
+        for stays in [path(&["top"]), path(&["top", "older"]), path(&["top", "new"]), Location::Home] {
+            assert_eq!(location_after(&stays, &moves), None, "{stays:?}");
         }
     }
 }

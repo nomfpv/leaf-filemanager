@@ -1095,6 +1095,13 @@ impl FolderView {
         self.load(cx);
     }
 
+    /// leaf renamed or moved the folder shown (or one above it): the same place under its new name, no new step in the history.
+    pub(crate) fn follow_rename(&mut self, to: Location, cx: &mut Context<Self>) {
+        self.history.replace(to);
+        self.forget_pending_selection();
+        self.load(cx);
+    }
+
     /// Leaving a folder: a rename box that waits for its new item, and pasted files still to be selected, stay behind.
     fn forget_pending_selection(&mut self) {
         self.rename_after_load = false;

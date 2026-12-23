@@ -279,17 +279,24 @@ pub fn retry_delete(cx: &mut App, paths: Vec<PathBuf>, permanent: bool, _record:
 /// A rename again as administrator (never over an existing name).
 pub fn retry_rename(cx: &mut App, from: PathBuf, new_name: String) {
     let title = format!("{} {}", t!("Renaming as administrator:"), rf_core::history::display_name(&from));
+    let moved = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let moved_out = moved.clone();
     crate::status_center::start_with(
         cx,
         title,
         move |t| {
             let (ok, pairs, _) = done(call(Request::Rename { path: from.clone(), new_name }, &t, true, &mut Vec::new())?)?;
             if let Some((a, b)) = pairs.into_iter().next() {
+                moved_out.lock().unwrap().push((a.clone(), b.clone()));
                 crate::undo::push(crate::undo::UndoOp::Renamed { from: a, to: b });
             }
             Ok(ok)
         },
-        Some(Box::new(|_, cx| notify_status(cx))),
+        Some(Box::new(move |_, cx| {
+            // (tags, layouts and the panes showing the folder go with it)
+            crate::tags::follow(cx, &std::mem::take(&mut *moved.lock().unwrap()));
+            notify_status(cx)
+        })),
     );
 }
 
