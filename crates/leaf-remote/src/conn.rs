@@ -484,11 +484,25 @@ async fn connect(cfg: &Config, prompter: &Arc<dyn Prompter>, shared: &Arc<Shared
     let opened = match (t.access, decided) {
         (FileAccess::Shell, _) => Err(SftpOpen::Refused("the host is set to Shell".into())),
         (_, Some(true)) => Err(SftpOpen::Refused("this host has no SFTP (found earlier in this run)".into())),
-        _ => open_sftp(cfg, &handle).await,
+        _ => match open_sftp(cfg, &handle).await {
+            // (accepted, then nothing: what Dropbear does on a router without an sftp-server. Whether that is it, the server can say)
+            Err(SftpOpen::Silent(why)) => {
+                if has_no_sftp_program(cfg, &handle).await {
+                    Err(SftpOpen::Refused(format!("{why}, and it has no sftp-server program")))
+                } else {
+                    Err(SftpOpen::Failed(FsError::Other(format!(
+                        "SFTP did not start on this server ({why}). If the server has no SFTP, set the host's File access to Shell (Hosts, \
+                         Edit) and leaf reaches its files through shell commands."
+                    ))))
+                }
+            }
+            r => r,
+        },
     };
     let (sftp, statvfs, posix_rename, home) = match opened {
         Ok(x) => x,
         Err(SftpOpen::Failed(e)) => return Err(e),
+        Err(SftpOpen::Silent(why)) => return Err(FsError::Other(why)),
         Err(SftpOpen::Refused(why)) if t.access == FileAccess::Sftp => return Err(FsError::Other(format!("The server has no SFTP: {why}"))),
         Err(SftpOpen::Refused(why)) if decided == Some(false) => {
             return Err(FsError::Other(format!(
@@ -524,6 +538,9 @@ enum SftpOpen {
     /// The server has no SFTP for this login (it refused the subsystem, on a connection that is still up): the shell may
     /// stand in.
     Refused(String),
+    /// The subsystem was accepted or its channel closed, and nothing spoke SFTP, on a connection that is still up: either the
+    /// server has no SFTP after all, or its SFTP is broken for a moment (see [`has_no_sftp_program`]).
+    Silent(String),
     /// Anything else (the line broke, a time limit): an error as before.
     Failed(FsError),
 }
@@ -543,9 +560,10 @@ enum SftpStart {
     NoAnswer(String),
 }
 
-/// What a failed SFTP start means. Only an explicit refusal of the subsystem, on a connection that is still up, lets the
-/// shell stand in (`Refused`): every other cause may be a server whose SFTP is only broken for a moment, and a silent switch
-/// to commands that run `rm` and `mv` there is not leaf's to make. That is an error naming the host's "File access: Shell".
+/// What a failed SFTP start means. An explicit refusal of the subsystem, on a connection that is still up, lets the shell stand in
+/// (`Refused`). Every other cause may be a server whose SFTP is only broken for a moment, and a silent switch to commands that run
+/// `rm` and `mv` there is not leaf's to make: that is `Silent`, and the shell stands in only when the server itself shows that it
+/// has no SFTP program. Else it is an error naming the host's "File access: Shell".
 fn sftp_failure(start: SftpStart, alive: bool) -> SftpOpen {
     let why = match &start {
         SftpStart::Refused => "the server refused the SFTP subsystem".to_string(),
@@ -556,11 +574,44 @@ fn sftp_failure(start: SftpStart, alive: bool) -> SftpOpen {
     match start {
         _ if !alive => SftpOpen::Failed(offline(why)),
         SftpStart::Refused => SftpOpen::Refused(why),
-        _ => SftpOpen::Failed(FsError::Other(format!(
-            "SFTP did not start on this server ({why}). If the server has no SFTP, set the host's File access to Shell (Hosts, \
-             Edit) and leaf reaches its files through shell commands."
-        ))),
+        _ => SftpOpen::Silent(why),
     }
+}
+
+/// Looks for the program every SSH server without a built-in SFTP starts for it, at the places the systems put it. Prints
+/// `leaf-sftp-none` only when the whole look ran and found none; a server with `internal-sftp` (OpenSSH) says so in its settings.
+const SFTP_PROGRAM: &str = "n=; for p in /usr/libexec/sftp-server /usr/libexec/openssh/sftp-server /usr/lib/openssh/sftp-server \
+/usr/lib/ssh/sftp-server /usr/lib/sftp-server /usr/lib/misc/sftp-server /usr/local/libexec/sftp-server /usr/sbin/sftp-server \
+/usr/bin/sftp-server /opt/libexec/sftp-server /opt/lib/openssh/sftp-server /opt/bin/sftp-server; do if [ -e \"$p\" ]; then n=1; fi; done; \
+if command -v sftp-server >/dev/null 2>&1; then n=1; fi; \
+if grep -rqs '^[[:space:]]*Subsystem[[:space:]]' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; then n=1; fi; \
+if [ -e /etc/ssh/sshd_config ] && [ ! -r /etc/ssh/sshd_config ]; then n=1; fi; \
+if [ -z \"$n\" ]; then echo leaf-sftp-none; else echo leaf-sftp-there; fi";
+
+/// Whether the server shows that it has no SFTP at all (see [`SFTP_PROGRAM`]). No answer, a menu or anything unclear is `false`.
+async fn has_no_sftp_program(cfg: &Config, handle: &client::Handle<Client>) -> bool {
+    let ask = async {
+        let mut ch = handle.channel_open_session().await.ok()?;
+        ch.exec(true, crate::hostkind::posix(SFTP_PROGRAM).as_bytes()).await.ok()?;
+        let mut out: Vec<u8> = Vec::new();
+        while let Some(m) = ch.wait().await {
+            match m {
+                russh::ChannelMsg::Data { data } => out.extend_from_slice(&data),
+                russh::ChannelMsg::Close => break,
+                _ => {}
+            }
+            if out.len() > 64 * 1024 {
+                return None;
+            }
+        }
+        Some(String::from_utf8_lossy(&out).into_owned())
+    };
+    matches!(tokio::time::timeout(cfg.op_timeout, ask).await, Ok(Some(t)) if says_no_sftp(&t))
+}
+
+fn says_no_sftp(out: &str) -> bool {
+    let l: Vec<&str> = out.lines().map(str::trim).filter(|l| l.starts_with("leaf-sftp-")).collect();
+    l == ["leaf-sftp-none"]
 }
 
 /// The SFTP channel: the subsystem request and its answer, then SFTP's version exchange and the home folder.
@@ -1212,11 +1263,16 @@ mod tests {
         assert!(matches!(sftp_failure(SftpStart::Refused, true), SftpOpen::Refused(_)));
         for start in [SftpStart::Closed, SftpStart::Ended(127), SftpStart::NoAnswer("unexpected bytes".into())] {
             match sftp_failure(start.clone(), true) {
-                SftpOpen::Failed(FsError::Other(m)) => assert!(m.contains("File access to Shell"), "{start:?}: {m}"),
+                SftpOpen::Silent(m) => assert!(!m.is_empty(), "{start:?}"),
                 other => panic!("{start:?} must be an error, not {other:?}"),
             }
         }
         // the connection itself broke: offline, never the shell
         assert!(matches!(sftp_failure(SftpStart::Refused, false), SftpOpen::Failed(FsError::Offline(_))));
+        // the shell stands in only on the server's own clear word
+        assert!(says_no_sftp("Welcome\r\nleaf-sftp-none\r\n"));
+        for unclear in ["", "leaf-sftp-there", "leaf-sftp-none\nleaf-sftp-there", "sh: leaf-sftp-none: not found", "1) Logout\n2) Shell"] {
+            assert!(!says_no_sftp(unclear), "{unclear}");
+        }
     }
 }
