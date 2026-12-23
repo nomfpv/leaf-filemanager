@@ -79,14 +79,27 @@ fn commit_dialog(view: View, root: PathBuf, window: &mut Window, cx: &mut App) {
         }
         let (root, view) = (root.clone(), view.clone());
         let title = format!("{} {}", t!("Committing:"), repo_name(&root));
+        // (a refusal over merge conflicts names the files: shown as a dialog, a Status Center line cannot hold the list)
+        let refused = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let said = refused.clone();
         crate::status_center::start_with(
             cx,
             title,
             move |_| {
-                git::commit_all(&root, &msg)?;
+                git::commit_all(&root, &msg).inspect_err(|e| {
+                    let e = e.to_string();
+                    if e.starts_with("Nothing was committed:") {
+                        *said.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                    }
+                })?;
                 Ok(true)
             },
-            Some(Box::new(move |_, cx| refresh(&view, cx))),
+            Some(Box::new(move |_, cx| {
+                refresh(&view, cx);
+                if let Some(e) = refused.lock().ok().and_then(|mut g| g.take()) {
+                    crate::ask_window::front(cx, move |window, cx| error_dialog(t!("Couldn't commit"), e, window, cx));
+                }
+            })),
         );
         Ok(())
     });

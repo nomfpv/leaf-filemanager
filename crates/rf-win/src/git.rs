@@ -807,12 +807,58 @@ pub fn has_changes(root: &Path) -> bool {
     git_text(root, &["status", "--porcelain"], "").is_ok_and(|t| !t.trim().is_empty())
 }
 
+/// `-z` output of `ls-files -u` / `--resolve-undo` (`mode oid stage<TAB>path`) as its paths, each once.
+fn index_paths(raw: &str) -> Vec<String> {
+    let mut v: Vec<String> = raw.split('\0').filter_map(|r| r.split_once('\t')).map(|(_, p)| p.to_string()).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// One path a line, cut off where a dialog has no more room.
+fn listed(paths: &[String]) -> String {
+    let mut s = paths.iter().take(15).map(String::as_str).collect::<Vec<_>>().join("\n");
+    if paths.len() > 15 {
+        s.push_str(&format!("\nand {} more", paths.len() - 15));
+    }
+    s
+}
+
+fn has_conflict_markers(file: &Path) -> bool {
+    std::fs::read(file).is_ok_and(|b| b.split(|&c| c == b'\n').any(|l| l.starts_with(b"<<<<<<< ") || l.starts_with(b">>>>>>> ")))
+}
+
+/// A merge (or rebase, cherry-pick, revert) must be really resolved before everything is committed: `add -A` would take a
+/// conflicted file as it is, markers included, and end the merge.
+fn refuse_open_conflicts(root: &Path) -> Result<()> {
+    let open = index_paths(&git_text(root, &["ls-files", "-u", "-z"], "Couldn't check for conflicts")?);
+    if !open.is_empty() {
+        bail!(
+            "Nothing was committed: these files are still in conflict. Resolve them, mark each as resolved (git add <file>), then commit again.\n{}",
+            listed(&open)
+        );
+    }
+    let merging = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD"]
+        .iter()
+        .any(|h| run_git(root, &["rev-parse", "-q", "--verify", h]).is_ok_and(|o| o.status.success()));
+    if merging {
+        // (files that were conflicted and are marked resolved: git remembers which)
+        let mut left = index_paths(&git_text(root, &["ls-files", "--resolve-undo", "-z"], "Couldn't check for conflicts")?);
+        left.retain(|p| has_conflict_markers(&root.join(p)));
+        if !left.is_empty() {
+            bail!("Nothing was committed: these files still have conflict markers (<<<<<<<). Remove them, then commit again.\n{}", listed(&left));
+        }
+    }
+    Ok(())
+}
+
 /// Stages everything and commits it with `message`.
 pub fn commit_all(root: &Path, message: &str) -> Result<()> {
     let message = message.trim();
     if message.is_empty() {
         bail!("The commit message is empty");
     }
+    refuse_open_conflicts(root)?;
     if !has_changes(root) {
         bail!("Nothing to commit");
     }
@@ -1396,6 +1442,26 @@ u UU N... 100644 100644 100644 100644 a b c conflict.txt\0\
         let err = fetch(&lonely, &mut |_| {}).unwrap_err().to_string();
         assert!(err.starts_with("git fetch failed: "), "{err}");
         assert!(err.len() > "git fetch failed: ".len());
+    }
+
+    #[test]
+    fn commit_is_refused_while_a_merge_has_conflicts_or_markers() {
+        let Some(fx) = fixture("merge-commit") else { return };
+        let repo = &fx.repo;
+        conflicting_setup(repo);
+        assert!(git(repo, &["commit", "-q", "-am", "mine"]));
+        assert!(!git(repo, &["merge", "other"]));
+        let head = git_out(repo, &["rev-parse", "HEAD"]);
+        let err = commit_all(repo, "done").unwrap_err().to_string();
+        assert!(err.contains("still in conflict") && err.contains("a.txt"), "{err}");
+        // marked resolved with the markers still in it
+        assert!(git(repo, &["add", "a.txt"]));
+        let err = commit_all(repo, "done").unwrap_err().to_string();
+        assert!(err.contains("conflict markers") && err.contains("a.txt"), "{err}");
+        assert_eq!(git_out(repo, &["rev-parse", "HEAD"]), head, "nothing was committed");
+        std::fs::write(repo.join("a.txt"), "both\n").unwrap();
+        commit_all(repo, "done").unwrap();
+        assert!(status(repo).unwrap().is_clean());
     }
 
     #[test]
