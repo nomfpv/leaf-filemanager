@@ -119,6 +119,17 @@ pub(crate) fn score(label: &str, q: &str) -> Option<i32> {
     Some(50 - gaps)
 }
 
+/// How well a command fits `q`, to sort by: its title holding the words beats a keyword holding them, which beats a title that
+/// only has the letters in order.
+fn command_score(title: &str, keywords: &[&str], q: &str) -> Option<(u8, i32)> {
+    let in_title = score(title, q);
+    if q.is_empty() || title.to_lowercase().contains(q) {
+        return in_title.map(|s| (2, s));
+    }
+    let in_keyword = keywords.iter().filter_map(|k| k.to_lowercase().find(q).map(|i| 100 - i as i32)).max();
+    in_keyword.map(|s| (1, s)).or_else(|| in_title.map(|s| (0, s)))
+}
+
 fn as_path(q: &str) -> Option<PathBuf> {
     let t = q.trim().trim_matches('"');
     let looks = t.len() >= 2 && (t.as_bytes()[1] == b':' || t.starts_with("\\\\") || t.starts_with('%') || (!cfg!(windows) && t.starts_with('/')));
@@ -144,8 +155,9 @@ fn filter_tabs(tabs: &[TabEntry], q: &str) -> Vec<Row> {
 fn filter(mode: PaletteMode, cmds: &[Cmd], folders: &[crate::folder_history::Visit], query: &str) -> Vec<Row> {
     let q = query.trim().to_lowercase();
     let cmds = if matches!(mode, PaletteMode::Folders | PaletteMode::Tabs) { &[][..] } else { cmds };
-    let mut by_cmd: Vec<(i32, usize)> = cmds.iter().enumerate().filter_map(|(i, c)| score(crate::i18n::t(c.title), &q).map(|s| (s, i))).collect();
-    by_cmd.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut ranked: Vec<((u8, i32), usize)> = cmds.iter().enumerate().filter_map(|(i, c)| command_score(crate::i18n::t(c.title), c.keywords, &q).map(|s| (s, i))).collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let by_cmd: Vec<(i32, usize)> = ranked.into_iter().map(|((_, s), i)| (s, i)).collect();
     let by_folder: Vec<(i32, PathBuf)> = match mode {
         PaletteMode::Commands { with_folders: true } if !q.is_empty() => {
             crate::folder_history::rank(folders, &q).into_iter().take(FOLDERS_AMONG_COMMANDS).map(|(s, v)| (s, v.path.clone())).collect()
@@ -445,6 +457,19 @@ mod tests {
         assert_eq!(folders(&all), [r"D:\Projects\leaf", r"C:\Users\user\Downloads", r"C:\Windows"]);
         assert_eq!(all.len(), 3, "no commands");
         assert_eq!(folders(&filter(PaletteMode::Folders, &cmds, &v, "leaf")), [r"D:\Projects\leaf"]);
+    }
+
+    #[test]
+    fn a_keyword_finds_a_command_and_a_title_comes_first() {
+        use super::command_score;
+        let refresh = command_score("Refresh", &["reload"], "reload");
+        assert!(refresh.is_some(), "by its keyword");
+        assert!(command_score("Reload the list", &[], "reload") > refresh, "a title before a keyword");
+        assert!(refresh > command_score("Remove the old address", &[], "reload"), "a keyword before scattered letters");
+        assert!(command_score("Refresh", &["reload"], "zzz").is_none());
+        let cmds = commands();
+        let found = filter(PaletteMode::Commands { with_folders: false }, &cmds, &[], "reload");
+        assert!(found.iter().any(|r| matches!(r, Row::Cmd(i) if cmds[*i].id == "Refresh")));
     }
 
     #[test]
