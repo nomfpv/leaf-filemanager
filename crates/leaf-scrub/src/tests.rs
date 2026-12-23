@@ -354,6 +354,14 @@ fn scrub_docx_whose_text_names_the_company() {
     let mut doc = String::new();
     std::io::Read::read_to_string(&mut z.by_name("word/document.xml").unwrap(), &mut doc).unwrap();
     assert!(doc.contains("Example Corp"));
+    // the same name left behind as a comment's author is still found
+    let left = d.join("left.docx");
+    make_zip(
+        &left,
+        &[("word/document.xml", "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:ins w:author=\"Example Corp\"><w:r><w:t>Example Corp</w:t></w:r></w:ins></w:p></w:body></w:document>")],
+    );
+    let before = inspect(&src, &opts()).unwrap();
+    assert!(second::second_look(&src, &left, &before, Family::Ooxml, &opts()).is_err());
     let _ = fs::remove_dir_all(&d);
 }
 
