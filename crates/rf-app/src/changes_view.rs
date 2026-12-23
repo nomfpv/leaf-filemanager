@@ -544,7 +544,7 @@ impl ChangesView {
     fn render_row(&self, i: usize, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         match &self.rows[i] {
             Row::Group(dir, n) => {
-                let name = if dir.is_empty() { t!("(top of the repository)").to_string() } else { dir.replace('/', "\\") };
+                let name = if dir.is_empty() { t!("(top of the repository)").to_string() } else { crate::git_ui::shown_path(dir) };
                 h_flex()
                     .id(("changes-row", i))
                     .w_full()
@@ -568,7 +568,7 @@ impl ChangesView {
                 let name = c.path.rsplit('/').next().unwrap_or(&c.path).to_string();
                 let color = kind_color(c.kind, p);
                 let state = format!("{}{}", crate::i18n::t(c.kind.label()), if c.staged { format!(" ({})", t!("staged")) } else { String::new() });
-                let was = c.from.as_ref().map(|f| format!("\u{2190} {}", f.replace('/', "\\")));
+                let was = c.from.as_ref().map(|f| format!("\u{2190} {}", crate::git_ui::shown_path(f)));
                 let size = if c.kind == Kind::Deleted { String::new() } else { format::size(it.size) };
                 let when = if it.modified_ms > 0 { format::datetime(it.modified_ms) } else { String::new() };
                 let p2 = it.path.clone();
@@ -1128,7 +1128,7 @@ impl ChangesView {
                                 C::Added if tick => ("\u{2212}", t!("To the Trash"), p.danger),
                                 C::Added => ("?", t!("Added since: stays"), p.text_tertiary),
                             };
-                            let (dir, name) = rel.rsplit_once('/').map_or((String::new(), rel.clone()), |(d, n)| (d.replace('/', "\\"), n.to_string()));
+                            let (dir, name) = rel.rsplit_once('/').map_or((String::new(), rel.clone()), |(d, n)| (crate::git_ui::shown_path(d), n.to_string()));
                             h_flex()
                                 .id(("checkpoint-plan-row", i))
                                 .w_full()

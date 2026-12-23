@@ -249,7 +249,7 @@ impl Workspace {
             .list
             .iter()
             .enumerate()
-            .map(|(i, w)| crate::command_palette::TabEntry { label: w.label(), detail: w.path.to_string_lossy().into_owned(), closed: false, id: i })
+            .map(|(i, w)| crate::command_palette::TabEntry { label: w.label(), detail: crate::git_ui::shown_path(&w.path.to_string_lossy()), closed: false, id: i })
             .collect()
     }
 
@@ -302,7 +302,7 @@ fn new_worktree_dialog(root: PathBuf, list: Vec<Worktree>, branches: Vec<String>
                 return Err(t!("A branch with this name exists: choose Existing branch to check it out").to_string());
             }
             if existing && let Some(w) = list.iter().find(|w| w.branch.as_deref() == Some(name.as_str())) {
-                return Err(format!("{} {}", t!("This branch is already checked out in"), w.path.display()));
+                return Err(format!("{} {}", t!("This branch is already checked out in"), crate::git_ui::shown_path(&w.path.to_string_lossy())));
             }
             let (root, main, me) = (root.clone(), main.clone(), me.clone());
             window.defer(cx, move |window, cx| folder_dialog(root, main, name, existing, me, window, cx));

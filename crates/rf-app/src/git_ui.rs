@@ -83,6 +83,11 @@ fn run_op(cx: &mut App, title: String, root: PathBuf, op: fn(&Path, &mut dyn FnM
     );
 }
 
+/// A path as git writes it (`/`), with this system's separator.
+pub(crate) fn shown_path(path: &str) -> String {
+    path.replace('/', std::path::MAIN_SEPARATOR_STR)
+}
+
 /// The number of changed files the Changes page lists, from git's folder marks: ignored entries are not changes. The marks
 /// hold an untracked folder as one entry, so with one there the page's own list (`listed`) is counted.
 pub(crate) fn change_count(files: &HashMap<PathBuf, FileState>, is_folder: impl Fn(&Path) -> bool, listed: impl FnOnce() -> Option<usize>) -> usize {

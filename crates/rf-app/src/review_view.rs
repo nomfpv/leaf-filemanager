@@ -989,7 +989,7 @@ impl ReviewView {
         let f = &self.files[i];
         let on = self.selected.as_deref() == Some(f.rel.as_str());
         let hov = self.hover == Some(i);
-        let (dir, name) = f.rel.rsplit_once('/').map_or((String::new(), f.rel.clone()), |(d, n)| (d.replace('/', "\\"), n.to_string()));
+        let (dir, name) = f.rel.rsplit_once('/').map_or((String::new(), f.rel.clone()), |(d, n)| (crate::git_ui::shown_path(d), n.to_string()));
         let color = kind_color(f.kind, p);
         let rel = f.rel.clone();
         h_flex()
@@ -1069,7 +1069,7 @@ impl ReviewView {
             .flex_shrink_0()
             .border_b_1()
             .border_color(p.divider)
-            .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(it.rel.replace('/', "\\")))
+            .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(crate::git_ui::shown_path(&it.rel)))
             .child(div().flex_shrink_0().text_xs().text_color(if it.accepted { p.success } else { kind_color(it.kind, p) }).child(state))
             .child(div().flex_1())
             .when(partly, |d| {
