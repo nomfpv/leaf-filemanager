@@ -272,9 +272,11 @@ pub fn proxy_secret_id(user: &str, host: &str, port: u16) -> leaf_remote::Secret
     leaf_remote::SecretId::password("proxy", user, host, port)
 }
 
-/// The categories a request is sorted by: the settings' list when sorting is on and the request is for the download folder.
-fn categories_for(req: &Request, s: &Settings) -> Vec<(String, Vec<String>)> {
-    if req.sort && s.download_sort { s.download_categories.iter().map(|c| (c.folder.clone(), c.exts.clone())).collect() } else { Vec::new() }
+/// The categories a request is sorted by: the settings' list when sorting is on and the request is for the download folder,
+/// however it was added.
+pub fn categories_for(req: &Request, s: &Settings) -> Vec<(String, Vec<String>)> {
+    let key = rf_core::pathkey::path_key_trimmed;
+    if s.download_sort && (req.sort || key(&req.dest) == key(&default_folder(s))) { s.download_categories.iter().map(|c| (c.folder.clone(), c.exts.clone())).collect() } else { Vec::new() }
 }
 
 /// What a download is asked for.
@@ -295,8 +297,8 @@ pub struct Request {
     /// It came from the browser with the browser's sign-in (Cookie / Authorization): after a restart those are gone and it has to
     /// be started from the browser again.
     pub browser: bool,
-    /// The folder is the download folder: the settings' categories sort the file into a subfolder ("Download here…" and a folder
-    /// given on the command line never do).
+    /// The folder was chosen as the download folder (the browser, the command line without a folder): the settings' categories
+    /// sort the file into a subfolder. A `dest` that is the download folder is sorted without this too ([`categories_for`]).
     pub sort: bool,
     /// The subfolder an earlier run chose (kept in the saved list): reused when the download is taken up again.
     subfolder: Option<String>,
@@ -1025,7 +1027,7 @@ fn show_password(title: String, host: String, user: String, plain_basic: bool, k
 #[cfg(test)]
 mod tests {
     // (not `super::*`: the toolkit's own `test` attribute would come with it)
-    use super::{arrived_now, saved_of};
+    use super::{Request, arrived_now, categories_for, saved_of};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
@@ -1037,5 +1039,15 @@ mod tests {
         // what `on_done` takes for itself, then what the Downloads page asks afterwards
         assert_eq!(arrived_now(&arrived), vec![file.clone()]);
         assert_eq!(saved(), vec![file]);
+    }
+
+    #[test]
+    fn the_download_folder_is_sorted_however_a_download_was_added() {
+        let folder = std::env::temp_dir().join("leaf-sorted-downloads");
+        let s = crate::settings::Settings { download_folder: folder.to_string_lossy().into_owned(), download_sort: true, ..Default::default() };
+        // (the page's "Add" makes a request without the `sort` mark)
+        let into = |dest: PathBuf| categories_for(&Request::new("https://example.com/a.mp4".into(), dest), &s);
+        assert!(!into(folder.clone()).is_empty());
+        assert!(into(folder.join("elsewhere")).is_empty());
     }
 }

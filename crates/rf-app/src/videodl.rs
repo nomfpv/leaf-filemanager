@@ -417,7 +417,7 @@ pub fn start_media(cx: &mut App, m: MediaRequest, after: After) {
         exe,
         parallel: s.download_parallel.clamp(1, 16) as usize,
         limit: u64::from(s.download_speed_limit) << 20,
-        categories: if m.req.sort && s.download_sort { s.download_categories.iter().map(|c| (c.folder.clone(), c.exts.clone())).collect() } else { Vec::new() },
+        categories: crate::downloads::categories_for(&m.req, s),
         through_vpn: m.req.vpn.unwrap_or(s.vpn_downloads),
         ffmpeg: yt::find_ffmpeg().is_some(),
     };
