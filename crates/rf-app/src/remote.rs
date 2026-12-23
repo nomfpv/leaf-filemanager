@@ -606,7 +606,22 @@ pub fn open_file(cx: &mut App, v: VPath, size: u64) {
         return;
     }
     let said = v.clone();
-    crate::status_center::start(cx, format!("{} {name}", t!("Opening from the server:")), move |tr| {
+    let opened = Arc::new(AtomicBool::new(false));
+    let opened_w = opened.clone();
+    let id = Arc::new(AtomicU64::new(0));
+    let id_done = id.clone();
+    // what opens is a copy, and a change to it goes nowhere: said once per server and run, on the job's own line once the
+    // copy has opened (no dialog in the way of the server's questions)
+    let done: crate::status_center::OnDone = Box::new(move |_, cx| {
+        static TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        if !tell_read_only(&mut TOLD.lock().unwrap_or_else(|e| e.into_inner()), &said, opened.load(Ordering::Relaxed)) {
+            return;
+        }
+        let how = if writable(&said) { t!("Edit changes it on the server") } else { t!("to change it, save it on this PC and upload it") };
+        let line = format!("{} {} · {how}", t!("Opened as a read-only copy:"), said.name());
+        crate::status_center::set_result(cx, id_done.load(Ordering::Relaxed), Some(line), None);
+    });
+    let started = crate::status_center::start_with_id(cx, format!("{} {name}", t!("Opening from the server:")), move |tr| {
         let cancel = tr.cancel.clone();
         let mut progress = |d: u64, total: u64| {
             tr.bytes.set(d, total);
@@ -618,23 +633,20 @@ pub fn open_file(cx: &mut App, v: VPath, size: u64) {
             Err(e) => return Err(anyhow_of(e)),
         };
         leaf_sys::openrules::open(&local)?;
+        opened_w.store(true, Ordering::Relaxed);
         Ok(true)
-    });
-    // said once per file and run: what opens is a copy, and a change to it goes nowhere
-    static TOLD: Mutex<Vec<VPath>> = Mutex::new(Vec::new());
-    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
-    if !told.contains(&said) {
-        let how = if writable(&said) {
-            t!("To change it on the server, use Edit in the file's right-click menu.")
-        } else {
-            t!("This kind of server has no Edit: save your changes on this PC and upload the file.")
-        };
-        let msg = format!("{}\n\n{} {how}", said.name(), t!("This opens a read-only copy of the file on the server."));
-        told.push(said);
-        if let Some(w) = crate::workspace::main_windows(cx).first().copied() {
-            let _ = w.update(cx, |_, window, cx| crate::prompt::notice(t!("Read-only copy"), msg, window, cx));
-        }
+    }, Some(done));
+    id.store(started, Ordering::Relaxed);
+}
+
+/// Whether to say now that `v` opened as a read-only copy: its server has not been told about, and the copy did open.
+fn tell_read_only(told: &mut Vec<String>, v: &VPath, opened: bool) -> bool {
+    let server = format!("{}://{}", v.scheme(), v.authority());
+    if !opened || told.contains(&server) {
+        return false;
     }
+    told.push(server);
+    true
 }
 
 /// leaf-look for a file on a server: a copy (up to 64 MB) is fetched first, in the background. What keeps it from showing is
@@ -2395,7 +2407,17 @@ mod tests {
 
     use rf_core::Location;
 
-    use super::{TailStep, tail_step, upgrade_address_path};
+    use super::{TailStep, tail_step, tell_read_only, upgrade_address_path};
+
+    #[test]
+    fn the_read_only_copy_is_said_once_for_a_server_and_only_when_it_opened() {
+        let v = |a: &str| leaf_vfs::VPath::parse(a).unwrap();
+        let mut told = Vec::new();
+        assert!(!tell_read_only(&mut told, &v("sftp://nas.local/a.txt"), false));
+        assert!(tell_read_only(&mut told, &v("sftp://nas.local/a.txt"), true));
+        assert!(!tell_read_only(&mut told, &v("sftp://nas.local/dir/b.txt"), true));
+        assert!(tell_read_only(&mut told, &v("ftp://nas.local/a.txt"), true));
+    }
 
     #[test]
     fn a_followed_file_that_was_emptied_or_replaced_starts_over() {
