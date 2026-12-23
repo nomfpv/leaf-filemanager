@@ -2539,9 +2539,23 @@ impl Workspace {
         }
     }
 
-    /// Up/Down move the highlight; Escape closes the list.
-    fn address_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.editing_address || self.addr_suggest.is_empty() {
+    /// Up/Down move the highlight; Escape closes the list, and with no list ends the edit.
+    fn address_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing_address {
+            return;
+        }
+        if ev.keystroke.key == "escape" {
+            if self.addr_suggest.is_empty() {
+                // (the box shows the open folder again, and the keyboard is the list's)
+                self.editing_address = false;
+                self.focus_active(window, cx);
+            }
+            self.clear_suggestions();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.addr_suggest.is_empty() {
             return;
         }
         let n = self.addr_suggest.len();
@@ -2554,10 +2568,6 @@ impl Workspace {
             "up" => {
                 self.addr_sel = Some(self.addr_sel.map_or(n - 1, |i| (i + n - 1) % n));
                 cx.stop_propagation();
-                cx.notify();
-            }
-            "escape" => {
-                self.clear_suggestions();
                 cx.notify();
             }
             _ => {}
@@ -3876,7 +3886,7 @@ impl Workspace {
             .relative()
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if this.search_mode && ev.keystroke.key == "escape" {
-                    this.exit_search(window, cx);
+                    this.escape_search(window, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -4058,8 +4068,25 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Escape in the search box: empties it first (and ends what it searched or filtered), then gives the keyboard back.
+    fn escape_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.read(cx).value().is_empty() {
+            self.search_mode = false;
+            self.focus_active(window, cx);
+            cx.notify();
+        } else {
+            self.drop_search(window, cx);
+        }
+    }
+
     fn exit_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_mode = false;
+        self.drop_search(window, cx);
+        self.focus_active(window, cx);
+    }
+
+    /// Empties the search box, takes the name filter off and leaves a search's results for its folder.
+    fn drop_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.update(cx, |s, cx| s.set_value("", window, cx));
         if let Some(tab) = self.tabs.get(self.active).map(|t| t.view().clone()) {
             tab.update(cx, |v, cx| {
@@ -4072,7 +4099,6 @@ impl Workspace {
                 }
             });
         }
-        self.focus_active(window, cx);
         cx.notify();
     }
 
@@ -4252,7 +4278,7 @@ impl Workspace {
             .children(history)
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if this.search_mode && ev.keystroke.key == "escape" {
-                    this.exit_search(window, cx);
+                    this.escape_search(window, cx);
                     cx.stop_propagation();
                     return;
                 }
