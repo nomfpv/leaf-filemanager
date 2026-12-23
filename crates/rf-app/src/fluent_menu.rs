@@ -1199,10 +1199,12 @@ impl Render for MenuView {
     /// The in-window fallback (popup mode renders through `LevelView`s instead).
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
-        let vp = window.viewport_size();
-        let area = Bounds::new(point(px(0.), px(0.)), vp);
+        // (Linux: the surface has a shadow border around the window, which `viewport_size` and pointer positions count and this
+        // layer, inside it, does not; zero elsewhere and when maximized)
+        let (vp, pad) = (window.viewport_size(), gpui_kit::component::window_paddings(window));
+        let area = Bounds::new(point(px(0.), px(0.)), size(vp.width - pad.left - pad.right, vp.height - pad.top - pad.bottom));
         let levels = self.levels();
-        let rects = self.layout(area, self.pos);
+        let rects = self.layout(area, self.pos - point(pad.left, pad.top));
         let mut panels: Vec<AnyElement> = Vec::new();
         for (lv, (items, r)) in levels.iter().zip(&rects).enumerate() {
             let (x, y) = (f32::from(r.origin.x), f32::from(r.origin.y));
