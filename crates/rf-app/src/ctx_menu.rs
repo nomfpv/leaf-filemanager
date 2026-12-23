@@ -547,6 +547,13 @@ impl FolderView {
         cx.spawn(async move |_, cx| {
             let (result, own, targets, packaged) = rx.await.unwrap_or_else(|_| (Err("cancelled".into()), Vec::new(), Vec::new(), Vec::new()));
             let _ = cx.update(|cx| {
+                let (packaged, result) = match result {
+                    Ok((session, shell)) => {
+                        let (packaged, shell) = merge_entries(packaged, shell);
+                        (packaged, Ok((session, shell)))
+                    }
+                    Err(e) => (merge_entries(packaged, Vec::new()).0, Err(e)),
+                };
                 let (more, open_with, new) = match result {
                     Ok((session, shell)) => split_shell_items(&me, session, shell, background, cx),
                     Err(e) => {
@@ -1274,6 +1281,8 @@ type OwnProgram = (String, Option<leaf_sys::thumbs::Bgra>);
 /// A packaged app's command for the menu, with its icon read on the worker.
 struct Packaged {
     id: usize,
+    /// The class of the command (`{...}`, lower case); empty for one under another.
+    class: String,
     title: String,
     icon: Option<leaf_sys::thumbs::Bgra>,
     enabled: bool,
@@ -1286,6 +1295,7 @@ fn packaged_commands(shown: Vec<leaf_sys::pkgverbs::Shown>) -> Vec<Packaged> {
         .into_iter()
         .map(|s| Packaged {
             id: s.id,
+            class: s.class,
             // (the menu marks no access keys: "&Open in Terminal" is "Open in Terminal")
             title: s.title.replace("&&", "\u{1}").replace('&', "").replace('\u{1}', "&"),
             icon: s.icon.and_then(|p| leaf_sys::thumbs::get_image(&p, 32, leaf_sys::thumbs::Kind::Icon).ok()),
@@ -1293,6 +1303,31 @@ fn packaged_commands(shown: Vec<leaf_sys::pkgverbs::Shown>) -> Vec<Packaged> {
             sub: packaged_commands(s.sub),
         })
         .collect()
+}
+
+/// What two entries are the same by: the title without case, "&", spaces and a trailing ellipsis.
+fn same_title(title: &str) -> String {
+    let t: String = title.chars().filter(|c| *c != '&' && !c.is_whitespace()).flat_map(char::to_lowercase).collect();
+    t.trim_end_matches(['…', '.']).to_string()
+}
+
+/// No entry twice: the packaged apps' commands and the classic menu's items, without what the other list (or the list itself)
+/// already has and without the commands leaf has its own of. Two with the same title and no submenu are one: the packaged one stays.
+fn merge_entries(mut packaged: Vec<Packaged>, mut classic: Vec<ShellItem>) -> (Vec<Packaged>, Vec<ShellItem>) {
+    use std::collections::HashSet;
+    let (mut shown, mut ours) = (HashSet::new(), HashSet::new());
+    packaged.retain(|p| {
+        if HIDDEN_VERBS.contains(&p.class.as_str()) {
+            ours.insert(same_title(&p.title));
+            return false;
+        }
+        !p.sub.is_empty() || shown.insert(same_title(&p.title))
+    });
+    classic.retain(|c| {
+        let title = same_title(&c.label);
+        c.separator || !c.children.is_empty() || !(shown.contains(&title) || ours.contains(&title))
+    });
+    (packaged, classic)
 }
 
 fn packaged_items(cmds: Vec<Packaged>) -> Vec<Item> {
@@ -1646,4 +1681,59 @@ fn copy_path_items(me: &Me, items: &[PathBuf]) -> Vec<Item> {
     rows.into_iter()
         .map(|(label, kind)| Item::action(label, icon(L::ClipboardCopy), act(me, move |v, _, cx| v.copy_path_as(kind, cx))))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Packaged, merge_entries, same_title};
+    use leaf_sys::ctxmenu::ShellItem;
+
+    const TERMINAL: &str = "{9f156763-7844-4dc4-b2b1-901f640f5155}";
+
+    fn packaged(title: &str, class: &str, sub: Vec<Packaged>) -> Packaged {
+        Packaged { id: 0, class: class.into(), title: title.into(), icon: None, enabled: true, sub }
+    }
+
+    fn classic(label: &str, children: Vec<ShellItem>) -> ShellItem {
+        ShellItem { id: 1, label: label.into(), hint: None, verb: String::new(), icon: None, enabled: true, separator: false, children }
+    }
+
+    fn merged(p: Vec<Packaged>, c: Vec<ShellItem>) -> (Vec<String>, Vec<String>) {
+        let (p, c) = merge_entries(p, c);
+        (p.into_iter().map(|p| p.title).collect(), c.into_iter().map(|c| c.label).collect())
+    }
+
+    #[test]
+    fn a_title_is_the_same_whatever_its_case_marks_and_dots() {
+        for other in ["edit with notepad", "Edit with &Notepad…", "Edit  with Notepad...", "EDITWITHNOTEPAD"] {
+            assert_eq!(same_title(other), same_title("Edit with Notepad"), "{other}");
+        }
+        assert_ne!(same_title("Edit with Notepad"), same_title("Edit with Notepad++"));
+    }
+
+    #[test]
+    fn an_entry_of_both_menus_stays_once_as_the_packaged_one() {
+        let (p, c) = merged(
+            vec![packaged("ChatGPT", "{1}", Vec::new()), packaged("ChatGPT", "{2}", Vec::new())],
+            vec![classic("&ChatGPT…", Vec::new()), classic("7-Zip", Vec::new())],
+        );
+        assert_eq!(p, ["ChatGPT"]);
+        assert_eq!(c, ["7-Zip"]);
+    }
+
+    #[test]
+    fn entries_with_a_submenu_are_both_kept() {
+        let (p, c) = merged(
+            vec![packaged("NanaZip", "{1}", vec![packaged("Extract", "", Vec::new())])],
+            vec![classic("NanaZip", Vec::new()), classic("WinRAR", vec![classic("Add", Vec::new())])],
+        );
+        assert_eq!(p, ["NanaZip"]);
+        assert_eq!(c, ["NanaZip", "WinRAR"]);
+    }
+
+    #[test]
+    fn the_terminal_of_windows_is_in_neither_list() {
+        let (p, c) = merged(vec![packaged("In Terminal öffnen", TERMINAL, Vec::new())], vec![classic("In Terminal öffnen", Vec::new())]);
+        assert!(p.is_empty() && c.is_empty(), "{p:?} {c:?}");
+    }
 }
