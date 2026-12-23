@@ -627,14 +627,6 @@ fn level_height(items: &[Item], quick: bool, m: &Metrics) -> f32 {
 }
 
 impl MenuView {
-    /// The right-click on the icon row: turns the setting to "normal entries" and shows this menu that way at once.
-    fn quick_to_rows(&mut self, cx: &mut Context<Self>) {
-        crate::settings::update(cx, |s| s.menu.quick_row = false);
-        let mut rows = quick_rows(std::mem::take(&mut self.quick), !self.root.is_empty());
-        rows.extend(self.root.iter().cloned());
-        self.set_root(rows, cx);
-    }
-
     /// Replaces the top-level items (a drop-down whose content arrives late).
     pub fn set_root(&mut self, items: Vec<Item>, cx: &mut Context<Self>) {
         self.root = Rc::new(items);
@@ -832,13 +824,8 @@ impl MenuView {
                     .child(Icon::new(q.icon).size(px(16.))),
             );
         }
-        let row = row.on_mouse_down(
-            MouseButton::Right,
-            cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                this.quick_to_rows(cx);
-                cx.stop_propagation();
-            }),
-        );
+        // a right press on the icons does nothing (it used to switch the icon row off for good)
+        let row = row.on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
         v_flex().child(row).child(div().h(px(1.)).mx(px(-liquid::metrics(self.liquid).pad_x)).bg(p.divider)).into_any_element()
     }
 
