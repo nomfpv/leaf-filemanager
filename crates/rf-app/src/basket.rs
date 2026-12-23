@@ -26,10 +26,13 @@ fn save(b: &Baskets) {
     }
 }
 
-/// Says what happened to the basket `name`, and to how many items.
+/// Says what happened to the basket `name`, and to how many items: quietly in the status bar, or in a dialog when the bar is hidden.
 fn done(what: &str, name: &str, n: Option<usize>, window: &mut Window, cx: &mut App) {
     let count = n.map(|n| format!(": {}", crate::i18n::items(n))).unwrap_or_default();
-    prompt::notice(t!("Basket"), format!("{what} \"{name}\"{count}"), window, cx);
+    let msg = format!("{what} \"{name}\"{count}");
+    if !crate::status_note::show(msg.clone(), window, cx) {
+        prompt::notice(t!("Basket"), msg, window, cx);
+    }
 }
 
 /// Adds the items to the active basket of their project.

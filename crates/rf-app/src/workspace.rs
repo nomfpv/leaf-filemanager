@@ -470,6 +470,11 @@ fn workspace_of(window: AnyWindowHandle, cx: &App) -> Option<Entity<Workspace>> 
     cx.try_global::<OpenWorkspaces>()?.0.iter().find(|(h, _)| h.window_id() == window.window_id())?.1.upgrade()
 }
 
+/// Whether `window` is a main window (has a status bar).
+pub(crate) fn is_main_window(window: AnyWindowHandle, cx: &App) -> bool {
+    workspace_of(window, cx).is_some()
+}
+
 /// The oldest main window that is still open, with its workspace.
 pub(crate) fn first_main_window(cx: &App) -> Option<(AnyWindowHandle, Entity<Workspace>)> {
     let open = cx.windows();
@@ -5632,7 +5637,7 @@ impl Workspace {
         out
     }
 
-    fn render_statusbar(&mut self, p: &Palette, strip_bar_w: Option<f32>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_statusbar(&mut self, p: &Palette, strip_bar_w: Option<f32>, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         // the status line's own colours (Index: an inverted readout)
         let p = &p.for_status();
         // Settings > "Selection details": read off the UI thread, asked for only while something is selected
@@ -5815,6 +5820,13 @@ impl Workspace {
                 left = left.child(s);
                 busy = true;
             }
+        }
+        // a short passing note for this window (e.g. basket add/remove)
+        if let Some(note) = crate::status_note::current(window, cx) {
+            if in_folder {
+                left = left.child(dot());
+            }
+            left = left.child(div().text_color(p.text).overflow_hidden().text_ellipsis().whitespace_nowrap().child(note));
         }
         // a running operation's strip, given what else this bar holds (it takes the room that is left)
         let strip = strip_bar_w.and_then(|bar_w| {
@@ -6850,7 +6862,7 @@ impl Render for Workspace {
         let cards = (surface == crate::transfer_view::Surface::Card)
             .then(|| crate::transfer_view::cards(&self.ops, &p, if show_statusbar { 44.0 } else { 12.0 }, cx))
             .flatten();
-        let status = self.render_statusbar(&p, strip_bar_w, cx);
+        let status = self.render_statusbar(&p, strip_bar_w, window, cx);
         if crate::ext::active() {
             let (count, bytes, _) = self.active_tab().read(cx).selection_summary();
             crate::ext::note_selection(count, bytes, cx);
