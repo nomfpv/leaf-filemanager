@@ -138,12 +138,17 @@ pub fn unc_login(path: &Path, err: &std::io::Error) -> Option<Result<(), String>
     })
 }
 
-/// "Disconnect" of a network place, off the UI thread: leaf's own SMB session (Linux) is closed, and what the system mounted
-/// is let go (`gio mount -u`); a refusal or a missing `gio` is told in a dialog.
+/// "Disconnect" of a network place, off the UI thread: leaf's own session is closed (SFTP, FTP, WebDAV; SMB on Linux), and
+/// what the system mounted is let go (`gio mount -u`); a refusal or a missing `gio` is told in a dialog.
 pub fn disconnect(v: &VPath, cx: &mut App) {
     let uri = format!("{}://{}{}", v.scheme(), v.authority(), v.path());
     let v = v.clone();
     let work = cx.background_executor().spawn(async move {
+        // (leaf's own connection alone: the system has nothing mounted for these)
+        if matches!(v.scheme(), "sftp" | "ftp" | "ftps" | "dav" | "davs") {
+            leaf_remote::disconnect(&v);
+            return Ok(());
+        }
         let own = cfg!(unix) && v.scheme() == "smb";
         let closed = own && leaf_remote::disconnect_smb(&v);
         match leaf_sys::network::disconnect(&uri) {

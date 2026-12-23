@@ -3322,6 +3322,8 @@ impl Workspace {
         if matches!(v.scheme(), "sftp" | "ftp" | "ftps" | "dav" | "davs") {
             items.push(Item::Separator);
             let d = c.clone();
+            let e = c.clone();
+            items.push(Item::action(t!("Disconnect"), MenuIcon::Lucide(L::Unplug), move |_: &mut Window, cx: &mut App| crate::remote::disconnect(&e, cx)));
             items.push(Item::action(t!("Forget saved password"), MenuIcon::Lucide(L::Lock), move |_: &mut Window, cx: &mut App| crate::hosts_ui::forget_for(&c, cx)));
             items.push(Item::action(t!("Empty server trash"), MenuIcon::Lucide(L::Trash), move |_: &mut Window, cx: &mut App| crate::remote::empty_trash(d.clone(), cx)));
         }

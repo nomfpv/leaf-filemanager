@@ -458,8 +458,8 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                     });
                 }))
             })
-            // an SMB host: ends the system's session with the server (Windows) or lets go of the mount (Linux), never forced
-            .when(h.scheme.eq_ignore_ascii_case("smb") || h.scheme.eq_ignore_ascii_case("nfs"), |d| {
+            // ends leaf's session with the server; an SMB or NFS host: the system's (Windows) or the mount (Linux), never forced
+            .when(matches!(h.scheme.to_ascii_lowercase().as_str(), "smb" | "nfs" | "sftp" | "ftp" | "ftps" | "dav" | "davs"), |d| {
                 let address = h.address();
                 d.child(button(("host-disconnect", i), p, t!("Disconnect"), move |_, cx| {
                     if let Ok(v) = VPath::parse(&address) {

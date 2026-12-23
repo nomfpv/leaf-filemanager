@@ -280,6 +280,33 @@ impl Shared {
         lock(&self.passwords).retain(|k, _| !k.to_ascii_lowercase().ends_with(&suffix));
     }
 
+    /// "Disconnect": the connections to `host:port` (any user) are let go and the passwords kept for them forgotten. Work
+    /// still running on one finishes on it. True: one was open.
+    pub fn disconnect(&self, host: &str, port: u16) -> bool {
+        self.forget_passwords_of(host, port);
+        let suffix = format!("@{}", known_hosts::host_name(host, port)).to_ascii_lowercase();
+        let mut slots = Vec::new();
+        lock(&self.pool).retain(|k, slot| {
+            let theirs = k.to_ascii_lowercase().ends_with(&suffix);
+            if theirs {
+                slots.push(slot.clone());
+            }
+            !theirs
+        });
+        let mut had = false;
+        for slot in slots {
+            if let Ok(mut g) = slot.try_lock()
+                && let Some(c) = g.take()
+            {
+                had = true;
+                if c.busy.load(Ordering::Relaxed) == 0 {
+                    close(c);
+                }
+            }
+        }
+        had
+    }
+
     /// Closes every connection (the tests' "the line dropped").
     #[cfg(test)]
     pub fn drop_all(&self) {
