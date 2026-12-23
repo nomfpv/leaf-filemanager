@@ -251,6 +251,11 @@ struct Marquee {
     base: HashSet<u32>,
 }
 
+/// The lists of items a name filter narrows: folders, search results, servers, libraries, tags and shell folders.
+fn typing_can_filter(loc: &Location) -> bool {
+    loc.path().is_some() || matches!(loc, Location::Remote(_) | Location::RemoteSearch { .. } | Location::Library { .. } | Location::Tag(_) | Location::Shell { .. })
+}
+
 pub enum FolderEvent {
     OpenInNewTab(Location),
     BulkRename(Vec<PathBuf>),
@@ -4300,7 +4305,7 @@ impl FolderView {
         }
         let Some(ch) = ev.keystroke.key_char.as_ref().filter(|c| !c.chars().any(|c| c.is_control())) else { return };
         // Settings → "Typing filters this folder" (OneCommander's way, issue 106): the letters go to the filter bar instead
-        if !ch.is_empty() && cx.global::<crate::settings::Settings>().type_to_filter && self.location().path().is_some() {
+        if !ch.is_empty() && cx.global::<crate::settings::Settings>().type_to_filter && typing_can_filter(self.location()) {
             cx.emit(FolderEvent::StartFilter(ch.clone()));
             cx.stop_propagation();
             return;
