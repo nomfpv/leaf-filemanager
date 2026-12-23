@@ -477,9 +477,10 @@ fn resolve_target(root: &Path, branch: &str) -> Result<Target> {
     bail!("Branch not found: {branch}")
 }
 
-/// Never `--force`: git itself refuses to touch what is not committed.
+/// Never `--force`: git itself refuses to touch what is not committed, and with the flag ignored files too (it overwrites them
+/// without a word otherwise).
 fn switch_to(root: &Path, target: &Target) -> Result<()> {
-    let mut args: Vec<&str> = vec!["switch"];
+    let mut args: Vec<&str> = vec!["switch", "--no-overwrite-ignore"];
     match target {
         Target::Local(n) => args.push(n),
         Target::Track(r) => {
@@ -523,6 +524,40 @@ pub fn pending_changes(root: &Path) -> Result<Pending> {
         }
     }
     Ok(p)
+}
+
+/// Ignored files here that the other branch has a file of its own for. Asked before anything is stashed or switched: a stash does
+/// not take them, so bringing changes along or discarding them cannot help.
+fn refuse_ignored_in_the_way(root: &Path, target: &Target) -> Result<()> {
+    let rev = match target {
+        Target::Local(n) => format!("refs/heads/{n}"),
+        Target::Track(r) => format!("refs/remotes/{r}"),
+    };
+    // (no commit yet: nothing to compare, git's own refusal is left)
+    let Ok(added) = git_text(root, &["diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", "HEAD", &rev, "--"], "") else { return Ok(()) };
+    let mut found: Vec<String> = Vec::new();
+    for path in added.split('\0').filter(|p| !p.is_empty()) {
+        // what is there at that path, or the file where the other branch has a folder
+        let there = Path::new(path)
+            .ancestors()
+            .filter(|a| !a.as_os_str().is_empty())
+            .find_map(|a| std::fs::symlink_metadata(root.join(a)).ok().map(|m| (a, m.is_dir())));
+        let Some((at, dir)) = there else { continue };
+        if dir && at != Path::new(path) {
+            continue;
+        }
+        let at = at.to_string_lossy().into_owned();
+        if !found.contains(&at) && run_git(root, &["check-ignore", "-q", "--", &at])?.status.success() {
+            found.push(at);
+        }
+    }
+    if !found.is_empty() {
+        bail!(
+            "Couldn't switch the branch: an ignored file is in the way. The other branch has its own file there: move or rename yours, then switch again.\n{}",
+            listed(&found)
+        );
+    }
+    Ok(())
 }
 
 /// A stash leaf made: its commit, and the message it is listed under.
@@ -578,6 +613,7 @@ fn stash_back(root: &Path, kept: &Kept) -> Result<()> {
 /// (or just switches to it when it already exists). Gives back the stash left in place, when one is (a discard).
 pub fn checkout(root: &Path, branch: &str, mode: CheckoutMode) -> Result<Option<Kept>> {
     let target = resolve_target(root, branch)?;
+    refuse_ignored_in_the_way(root, &target)?;
     match mode {
         CheckoutMode::Normal => switch_to(root, &target).map(|()| None),
         CheckoutMode::Discard => {
