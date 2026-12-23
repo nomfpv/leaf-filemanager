@@ -2250,8 +2250,12 @@ impl Workspace {
     }
 
     fn navigate(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
+        let stays = self.active_tab().read(cx).stays_on(&loc);
         self.active_tab().clone().update(cx, |v, cx| v.navigate(loc, cx));
-        self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        // (the filter of the folder stays, so the text in the box that made it stays too)
+        if !stays {
+            self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        }
         self.focus_active(window, cx);
     }
 

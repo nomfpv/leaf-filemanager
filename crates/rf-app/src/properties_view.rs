@@ -931,13 +931,10 @@ impl PropsView {
             let mut renamed = None;
             if let Some(n) = new_name {
                 let from = paths[0].clone();
-                let to = from.with_file_name(&n);
-                if to.exists() && !n.eq_ignore_ascii_case(&file_name(&from)) {
-                    return Err(t!("An item with this name already exists").to_string());
+                if let Some(to) = rename_item(&from, &n)? {
+                    renamed = Some((from, to.clone()));
+                    paths[0] = to;
                 }
-                std::fs::rename(&from, &to).map_err(|e| e.to_string())?;
-                renamed = Some((from, to.clone()));
-                paths[0] = to;
             }
             Ok::<_, String>((paths, renamed))
         });
@@ -2312,6 +2309,22 @@ impl Render for PropsView {
     }
 }
 
+/// The name field's rename, as the list does it: never over another item (`std::fs::rename` replaces one, and where case counts
+/// `A.txt` beside `a.txt` is another file). `None`: the system was told not to go on.
+fn rename_item(from: &Path, name: &str) -> Result<Option<PathBuf>, String> {
+    let taken = || t!("An item with this name already exists").to_string();
+    let to = from.with_file_name(name);
+    // (a change of case only may find the item itself: `rename` tells the two apart)
+    if to.exists() && !name.eq_ignore_ascii_case(&file_name(from)) {
+        return Err(taken());
+    }
+    match leaf_sys::fileops::rename(from, name) {
+        Ok(done) => Ok(done.then_some(to)),
+        Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) => Err(taken()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ARCHIVE, AtomicBool, NOT_INDEXED, Path, READONLY, attrs_from, is_pe, is_root, merge_attrs, signable, title_bar_content_width, walk};
@@ -2344,6 +2357,28 @@ mod tests {
         assert!(signable(Path::new("kur.msi")) && signable(Path::new("a.ps1")) && !signable(Path::new("a.png")));
         let root = Path::new(if cfg!(windows) { r"C:\" } else { "/" });
         assert!(is_root(root) && !is_root(&crate::test_paths::osp(r"C:\Windows")));
+    }
+
+    #[test]
+    fn a_change_of_case_never_replaces_another_file() {
+        let d = std::env::temp_dir().join(format!("rf-props-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.txt"), b"small").unwrap();
+        // (where case does not count, this writes into a.txt: one file, and the rename is of its case only)
+        std::fs::write(d.join("A.txt"), b"big").unwrap();
+        let two = std::fs::read_dir(&d).unwrap().count() == 2;
+        let r = super::rename_item(&d.join("a.txt"), "A.txt");
+        if two {
+            assert!(r.is_err(), "{r:?}");
+            assert_eq!(std::fs::read(d.join("a.txt")).unwrap(), b"small");
+        }
+        assert_eq!(std::fs::read(d.join("A.txt")).unwrap(), b"big");
+        // another name that is taken
+        std::fs::write(d.join("b.txt"), b"b").unwrap();
+        assert!(super::rename_item(&d.join("b.txt"), "A.txt").is_err());
+        assert_eq!(std::fs::read(d.join("A.txt")).unwrap(), b"big");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

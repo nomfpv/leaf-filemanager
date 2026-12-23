@@ -29,6 +29,7 @@ use crate::places::{self, Places};
 use crate::theme::{self, Palette};
 
 /// Details columns that are as wide as what they show.
+pub(crate) mod after_delete;
 mod auto_cols;
 /// Columns for any Windows property (the "Diğer sütunlar…" columns).
 pub(crate) mod prop_cols;
@@ -610,6 +611,8 @@ pub struct FolderView {
     reselect_many: Option<(Vec<String>, Instant, Vec<Arc<str>>)>,
     /// Begin inline rename on the next render (needs a Window).
     pending_rename: bool,
+    /// A delete under way, for the row to select once its items are out of the list (see `after_delete`).
+    after_delete: Option<after_delete::Pending>,
     /// A recent item of the Home page pressed with the left button, and where: moved far enough, it is dragged out (`drag_paths_out`).
     pub(crate) home_press: Option<(PathBuf, Point<Pixels>)>,
     /// The Home page is in Customize mode (its widgets show size, move and remove buttons).
@@ -932,6 +935,7 @@ impl FolderView {
             soft_pending: None,
             held: HeldChanges::default(),
             reread_error: None,
+            after_delete: None,
             space_hold: None,
             soft_started: Instant::now(),
             _watch: None,
@@ -1085,6 +1089,12 @@ impl FolderView {
             self.recycle = None; // fresh listing each visit
         }
         self.home_edit = false;
+        // the folder already open: it stays as it is, with its selection, scroll place and filter, as in Explorer (F5 reads it again)
+        if self.stays_on(&to) {
+            self.apply_reselect(cx);
+            cx.notify();
+            return;
+        }
         match &to {
             Location::Search { .. } | Location::RemoteSearch { .. } => crate::usage::bump(crate::usage::Counter::Searches, 1),
             l if l.path().is_some() => crate::usage::bump(crate::usage::Counter::FoldersOpened, 1),
@@ -1094,6 +1104,15 @@ impl FolderView {
         self.forget_pending_selection();
         self.filter.query.clear();
         self.load(cx);
+    }
+
+    /// Whether going to `to` leaves the view as it is: a folder that is open and listed. (A search run again, a fresh Trash and
+    /// a folder that would not open are loaded.)
+    pub(crate) fn stays_on(&self, to: &Location) -> bool {
+        matches!(to, Location::Home | Location::Path(_) | Location::Remote(_) | Location::Shell { .. } | Location::Settings)
+            && self.error.is_none()
+            && self.reread_error.is_none()
+            && to.clone().cleaned() == *self.location()
     }
 
     /// Leaving a folder: a rename box that waits for its new item, and pasted files still to be selected, stay behind.
@@ -1910,6 +1929,7 @@ impl FolderView {
             self.selected.clear();
             self.cursor = None;
             self.anchor = None;
+            self.after_delete = None;
             // (a rubber band or a press under way holds indices and places of the listing that is going)
             self.marquee = None;
             self.drag_origin = None;
@@ -2670,6 +2690,7 @@ impl FolderView {
                 self.reselect = Some(name);
             }
         }
+        self.after_delete_apply(cx);
         // in the columns layout a folder is entered on its first item, as in yazi (issue 51: "When entering a folder, you first have
         // to press down on the arrow keys to focus on the top entry"): Right goes on into it at once
         if self.view_mode == ViewMode::Columns && self.cursor.is_none() && self.reselect.is_none() && !self.loading && !self.visible.is_empty() {
@@ -3360,6 +3381,28 @@ impl FolderView {
         cx.notify();
     }
 
+    /// Page Up and Page Down: by what the list shows at once, rows in the lists and rows of tiles in the Grid.
+    fn move_page(&mut self, down: bool, extend: bool, cx: &mut Context<Self>) {
+        // (the list's own padding above and below)
+        let (pad, row_h) = match self.view_mode {
+            ViewMode::Grid => (8., self.grid_row_h()),
+            ViewMode::Columns => (4., px(28.)),
+            ViewMode::Details => (4., self.row_h()),
+        };
+        let view_h = self.scroll.0.borrow().base_handle.bounds().size.height;
+        let rows = page_rows(f32::from(view_h), pad, f32::from(row_h)) as isize;
+        let sign = if down { 1 } else { -1 };
+        if self.view_mode != ViewMode::Grid {
+            self.move_cursor(sign * rows, extend, cx);
+            return;
+        }
+        // (a row of tiles at a time: the grouped Grid's rows are not all full; with no cursor yet the first step is the whole move)
+        let rows = if self.cursor.is_some() { rows } else { 1 };
+        for _ in 0..rows {
+            self.move_cursor(sign * self.row_step(), extend, cx);
+        }
+    }
+
     fn grid_tile_w(&self) -> Pixels {
         match self.grid_style {
             GridStyle::Tiles => px(self.grid_base_w()),
@@ -3929,7 +3972,8 @@ impl FolderView {
             self.cursor = Some(vi);
         }
         let pick_on_release = waits.then_some((ei, ev.modifiers.control, ev.modifiers.shift));
-        self.drag_origin = Some(RowPress { ei, origin: ev.position, open_on_release: plain && single && ev.click_count == 1, pick_on_release });
+        let only_on_release = press_collapses(plain, self.selected.contains(&ei), self.selected.len(), ev.click_count, single);
+        self.drag_origin = Some(RowPress { ei, origin: ev.position, open_on_release: plain && single && ev.click_count == 1, pick_on_release, only_on_release });
         // Explorer: a click on the name of the item that was already the only one selected
         // renames it, once the double-click time passes without a second click or a drag
         if plain && !single && ev.click_count == 1 && on_name && was_only && had_focus && !was_renaming {
@@ -3962,6 +4006,13 @@ impl FolderView {
         if let Some((_, ctrl, shift)) = self.drag_origin.as_ref().and_then(|p| p.pick_on_release).filter(|p| p.0 == ei) {
             self.drag_origin = None;
             self.pick_row(vi, ctrl, shift);
+            cx.notify();
+            return;
+        }
+        // a plain click on one of several selected items: only it stays (a drag has taken `drag_origin` by now)
+        if self.drag_origin.as_ref().is_some_and(|press| press.only_on_release && press.ei == ei) && !ev.modifiers.control && !ev.modifiers.shift {
+            self.drag_origin = None;
+            self.select_only(vi);
             cx.notify();
             return;
         }
@@ -4158,6 +4209,9 @@ impl FolderView {
         let (x0, x1) = (f32::from(m.start.x.min(cur.x)), f32::from(m.start.x.max(cur.x)));
         let (y0, y1) = (f32::from(m.start.y.min(cur.y)), f32::from(m.start.y.max(cur.y)));
         let mut sel = m.base.clone();
+        // the rows the box is on, top to bottom; and whether it was pulled towards the first of them
+        let mut hit: Vec<usize> = Vec::new();
+        let (up, left) = (cur.y < m.start.y, cur.x < m.start.x);
         let n = self.visible.len();
         if n > 0 && (y1 - y0 > 2.0 || x1 - x0 > 2.0) {
             match self.view_mode {
@@ -4177,9 +4231,7 @@ impl FolderView {
                             } else {
                                 r
                             };
-                            if let Some(&ei) = self.visible.get(vi) {
-                                sel.insert(ei);
-                            }
+                            hit.push(vi);
                         }
                     }
                 }
@@ -4200,9 +4252,7 @@ impl FolderView {
                         for u in u0..=u1 {
                             if let Some(GridUnit::Tiles { start, len, .. }) = units.0.get(u) {
                                 for c in c0..=c1.min(len - 1) {
-                                    if let Some(&ei) = self.visible.get(start + c) {
-                                        sel.insert(ei);
-                                    }
+                                    hit.push(start + c);
                                 }
                             }
                         }
@@ -4215,7 +4265,7 @@ impl FolderView {
                             for c in c0..=c1 {
                                 let vi = r * cols + c;
                                 if vi < n {
-                                    sel.insert(self.visible[vi]);
+                                    hit.push(vi);
                                 }
                             }
                         }
@@ -4223,7 +4273,16 @@ impl FolderView {
                 }
             }
         }
+        hit.retain(|&vi| vi < n);
+        sel.extend(hit.iter().map(|&vi| self.visible[vi]));
         self.selected = sel;
+        // the arrows and Shift+click go on from the box, as in Explorer: the anchor on the item where it began, the cursor on
+        // the one it was pulled to (a slice of a grouped Grid's row names its tiles again, hence min and max)
+        if let (Some(&first), Some(&last)) = (hit.iter().min(), hit.iter().max()) {
+            let cols = if self.view_mode == ViewMode::Grid { self.grid_cols.max(1) } else { 1 };
+            let backwards = if self.view_mode == ViewMode::Grid && first / cols == last / cols { left } else { up };
+            (self.anchor, self.cursor) = if backwards { (Some(last), Some(first)) } else { (Some(first), Some(last)) };
+        }
         cx.notify();
     }
 
@@ -7396,12 +7455,12 @@ impl Render for FolderView {
                 }
                 ViewMode::Details => {}
             }))
-            .on_action(cx.listener(|this, _: &PageDown, _, cx| this.move_cursor(20, false, cx)))
-            .on_action(cx.listener(|this, _: &PageUp, _, cx| this.move_cursor(-20, false, cx)))
+            .on_action(cx.listener(|this, _: &PageDown, _, cx| this.move_page(true, false, cx)))
+            .on_action(cx.listener(|this, _: &PageUp, _, cx| this.move_page(false, false, cx)))
             .on_action(cx.listener(|this, _: &SelectFirst, _, cx| this.move_cursor(isize::MIN / 2, false, cx)))
             .on_action(cx.listener(|this, _: &SelectLast, _, cx| this.move_cursor(isize::MAX / 2, false, cx)))
-            .on_action(cx.listener(|this, _: &ExtendPageDown, _, cx| this.move_cursor(20, true, cx)))
-            .on_action(cx.listener(|this, _: &ExtendPageUp, _, cx| this.move_cursor(-20, true, cx)))
+            .on_action(cx.listener(|this, _: &ExtendPageDown, _, cx| this.move_page(true, true, cx)))
+            .on_action(cx.listener(|this, _: &ExtendPageUp, _, cx| this.move_page(false, true, cx)))
             .on_action(cx.listener(|this, _: &ExtendFirst, _, cx| this.move_cursor(isize::MIN / 2, true, cx)))
             .on_action(cx.listener(|this, _: &ExtendLast, _, cx| this.move_cursor(isize::MAX / 2, true, cx)))
             .on_action(cx.listener(|this, _: &ExtendLeft, _, cx| {
@@ -7685,6 +7744,34 @@ struct RowPress {
     open_on_release: bool,
     /// A Ctrl or Shift press on a selected item (entry, ctrl, shift): applied on release, unless it became a drag.
     pick_on_release: Option<(u32, bool, bool)>,
+    /// A plain press on one of several selected items: the press keeps them all (they can be dragged), the release selects this one.
+    only_on_release: bool,
+}
+
+/// How many whole rows of height `row_h` a list `view_h` high (with `pad` above and below) shows; at least one.
+fn page_rows(view_h: f32, pad: f32, row_h: f32) -> usize {
+    (((view_h - 2. * pad) / row_h.max(1.)).floor() as usize).max(1)
+}
+
+/// Whether a press on a row selects just that row once the button comes up without a drag, as in Explorer. Not for the second
+/// press of a double click, nor where one click opens the item (the release opens it then).
+fn press_collapses(plain: bool, in_selection: bool, selected: usize, click_count: usize, single_click_opens: bool) -> bool {
+    plain && in_selection && selected > 1 && click_count == 1 && !single_click_opens
+}
+
+#[cfg(test)]
+mod click_tests {
+    use super::press_collapses;
+
+    #[test]
+    fn a_plain_click_on_one_of_several_selected_items_keeps_only_it() {
+        assert!(press_collapses(true, true, 20, 1, false));
+        assert!(!press_collapses(false, true, 20, 1, false), "Ctrl and Shift pick or take a range");
+        assert!(!press_collapses(true, false, 20, 1, false), "outside the selection the press selects at once");
+        assert!(!press_collapses(true, true, 1, 1, false), "the only selected item stays (the slow click renames it)");
+        assert!(!press_collapses(true, true, 20, 2, false), "the second press of a double click");
+        assert!(!press_collapses(true, true, 20, 1, true), "one click opens it");
+    }
 }
 
 /// Whether a click that Windows counts as the second of a double click is one HERE: its first click was made in this same listing

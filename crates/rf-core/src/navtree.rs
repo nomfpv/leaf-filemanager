@@ -479,6 +479,14 @@ impl NavTree {
         }
     }
 
+    /// The node the keyboard is on: where it was last put, else (none yet, the open folder changed since, or its row is in a
+    /// closed branch) the open folder's own row. Never the closed folder that only stands for the open one: Del must not hit it
+    /// by itself.
+    fn cursor_id(&self) -> Option<NodeId> {
+        let shown = |&id: &NodeId| self.row_index(id).is_some();
+        self.cursor.filter(shown).or_else(|| self.selected.filter(shown))
+    }
+
     /// The row of a node, if it has one. O(1): this runs for the cursor and the open folder at every frame.
     pub fn row_index(&self, id: NodeId) -> Option<usize> {
         let p = *self.row_of.get(id as usize)? as usize;
@@ -500,7 +508,7 @@ impl NavTree {
             loading: matches!(n.load, Load::Loading(_)),
             slow: matches!(n.load, Load::Loading(t) if now_ms.saturating_sub(t) >= SLOW_LOAD_MS),
             selected: self.selected == Some(row.id),
-            cursor: self.cursor == Some(row.id),
+            cursor: self.cursor_id() == Some(row.id),
             root: n.root,
             hidden: n.hidden,
             own_icon: n.own_icon,
@@ -967,6 +975,9 @@ impl NavTree {
     pub fn follow(&mut self, target: Option<&Path>, now_ms: u64, open_branch: bool) -> Vec<LoadRequest> {
         match target {
             None => {
+                if self.selected_key.is_some() {
+                    self.cursor = None;
+                }
                 self.selected = None;
                 self.selected_key = None;
                 self.reveal = None;
@@ -975,6 +986,10 @@ impl NavTree {
             }
             Some(p) => {
                 let key = norm(p);
+                // another folder is open: the keyboard goes where it is, not where it was left (Del hit the folder left)
+                if self.selected_key.as_deref() != Some(key.as_str()) {
+                    self.cursor = None;
+                }
                 self.selected = None;
                 self.selected_key = Some(key.clone());
                 self.reveal = Some(key);
@@ -1125,7 +1140,7 @@ impl NavTree {
     }
 
     pub fn cursor_row(&self) -> Option<usize> {
-        self.cursor.and_then(|c| self.row_index(c))
+        self.cursor_id().and_then(|c| self.row_index(c))
     }
 
     fn node_rows_from(&self, start: usize, forward: bool) -> Option<usize> {
@@ -1815,6 +1830,39 @@ mod tests {
         t.set_cursor(sys);
         t.toggle(id_of(&t, r"C:\"), 9);
         assert_eq!(t.cursor_row(), Some(1));
+    }
+
+    #[test]
+    #[cfg_attr(not(windows), ignore = "Windows paths: case and drive letters count; the Linux twin is linux_keys_are_exact")]
+    fn the_cursor_goes_with_the_open_folder() {
+        let docs = r"C:\Users\user\Documents";
+        let mut t = tree();
+        follow_all(&mut t, docs, 0);
+        // the folder was clicked in the tree, then the list went elsewhere: Del and F2 hit what is highlighted now
+        t.select_node(id_of(&t, docs));
+        follow_all(&mut t, r"C:\Windows", 1);
+        let at = |t: &NavTree| t.cursor_row().map(|r| t.info(&t.rows()[r], 0).path.to_path_buf());
+        assert_eq!(at(&t), Some(PathBuf::from(r"C:\Windows")));
+        assert!(t.info(&t.rows()[t.cursor_row().unwrap()], 0).cursor, "and it is drawn there");
+        // moved by the arrows, it stays while the same folder is open
+        t.key(TreeKey::Up, 2);
+        let moved = at(&t);
+        assert_ne!(moved, Some(PathBuf::from(r"C:\Windows")));
+        follow_all(&mut t, r"C:\Windows", 3);
+        assert_eq!(at(&t), moved);
+        // away and back again is a change too
+        follow_all(&mut t, docs, 4);
+        follow_all(&mut t, r"C:\Windows", 5);
+        assert_eq!(at(&t), Some(PathBuf::from(r"C:\Windows")));
+        // the open folder is in a branch that stays closed: the folder standing for it is not hit by itself
+        t.follow(Some(Path::new(r"D:\x\y")), 6, false);
+        assert_eq!(t.cursor_row(), None);
+        assert!(t.marked_row().is_some_and(|(_, own)| !own));
+        // nor while the way to the open folder is still being listed
+        let mut t = tree();
+        let reqs = t.follow(Some(Path::new(docs)), 0, true);
+        assert!(!reqs.is_empty());
+        assert_eq!(t.cursor_row(), None);
     }
 
     #[test]
