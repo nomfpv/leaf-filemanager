@@ -648,6 +648,19 @@ fn level_height(items: &[Item], quick: bool, m: &Metrics) -> f32 {
     m.pad_y * 2. + if quick { QUICK_H } else { 0. } + items.iter().map(|i| i.height(m)).sum::<f32>()
 }
 
+/// The scroll offset (zero or negative) that has row `ix` inside a list `view` high; `offset` itself when it already is.
+fn revealed(items: &[Item], ix: usize, offset: f32, view: f32, m: &Metrics) -> f32 {
+    let top: f32 = items.iter().take(ix).map(|i| i.height(m)).sum();
+    let bottom = top + items.get(ix).map_or(0., |i| i.height(m));
+    if top + offset < 0. {
+        -top
+    } else if bottom + offset > view {
+        view - bottom
+    } else {
+        offset
+    }
+}
+
 /// No separator at the start or the end, never two in a row.
 fn tidy(items: Vec<Item>) -> Vec<Item> {
     let mut out: Vec<Item> = Vec::with_capacity(items.len());
@@ -926,8 +939,23 @@ impl MenuView {
             i = (i + dir).rem_euclid(n);
             if items[i as usize].selectable() {
                 self.hl = Some((lv, i as usize));
+                self.reveal_highlight();
                 return;
             }
+        }
+    }
+
+    /// Scrolls the highlighted row's level so that the keys never walk the highlight out of sight.
+    fn reveal_highlight(&self) {
+        let Some((lv, ix)) = self.hl else { return };
+        let levels = self.levels();
+        let (Some(items), Some(path)) = (levels.get(lv), self.open.get(..lv)) else { return };
+        // (no handle, or one that was never drawn scrolling: the level is at its top)
+        let Some(handle) = self.scrolls.borrow().get(path).cloned() else { return };
+        let view = f32::from(handle.bounds().size.height);
+        if view > 0. {
+            let at = handle.offset();
+            handle.set_offset(point(at.x, px(revealed(items, ix, f32::from(at.y), view, &liquid::metrics(self.liquid)))));
         }
     }
 
@@ -955,6 +983,7 @@ impl MenuView {
                     let parent = self.open[lv - 1];
                     self.open.truncate(lv - 1);
                     self.hl = Some((lv - 1, parent));
+                    self.reveal_highlight();
                     cx.notify();
                 }
             }
@@ -1229,7 +1258,7 @@ impl Render for MenuView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Capsule, EDGE, Item, MenuIcon, Pending, Placed, QUICK_H, Shape, capped, capsule_target, inlined, level_height, more_row, place_levels};
+    use super::{Capsule, EDGE, Item, MenuIcon, Pending, Placed, QUICK_H, Shape, capped, capsule_target, inlined, level_height, more_row, place_levels, revealed};
     use gpui_kit::{Bounds, point, px, size};
     use std::rc::Rc;
     use crate::liquid::metrics;
@@ -1245,6 +1274,16 @@ mod tests {
             Item::Separator => "-".into(),
             Item::Action { label, .. } | Item::Sub { label, .. } => label.to_string(),
         }
+    }
+
+    #[test]
+    fn the_highlighted_row_is_scrolled_into_view() {
+        let m = metrics(false);
+        let items = rows(20, 0);
+        let view = 5. * m.row_h;
+        assert_eq!(revealed(&items, 3, 0., view, &m), 0., "in view: nothing moves");
+        assert_eq!(revealed(&items, 9, 0., view, &m), -5. * m.row_h, "below: it becomes the last one");
+        assert_eq!(revealed(&items, 2, -5. * m.row_h, view, &m), -2. * m.row_h, "above: it becomes the first one");
     }
 
     #[test]
