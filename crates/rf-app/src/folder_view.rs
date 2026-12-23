@@ -6125,6 +6125,8 @@ impl FolderView {
                         if this.entries[ei as usize].is_dir() {
                             if let Some(p) = this.path_of(ei) {
                                 cx.emit(FolderEvent::OpenInNewTab(Location::Path(p)));
+                            } else if let Some(v) = this.remote_of(ei) {
+                                cx.emit(FolderEvent::OpenInNewTab(Location::Remote(v)));
                             }
                         }
                     }),
@@ -7831,6 +7833,10 @@ impl FolderView {
 impl FolderView {
     #[cfg(not(windows))]
     fn drag_out_value(&self, ei: u32, cx: &App) -> Option<ExternalPaths> {
+        // (a server's rows carry addresses, `remote_drag_value`; a second drag on one row ends the program)
+        if self.on_server() {
+            return None;
+        }
         let paths = match self.carried(ei, cx) {
             Carried::One => vec![self.path_of(ei)?],
             Carried::Selection => self.selection_paths(),
