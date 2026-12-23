@@ -156,8 +156,8 @@ pub fn palette(v: View<'_>) -> AnyElement {
     let past = (folders && s.palette_folder_history).then(|| {
         v_flex()
             .gap_0p5()
-            .child(row(v, L::Folder, "holiday-photos", "", "C:\\Users\\user\\Pictures\\holiday-photos", false))
-            .child(row(v, L::Folder, "house-plans", "", "C:\\Users\\user\\Documents\\house-plans", false))
+            .child(row(v, L::Folder, "holiday-photos", "", if cfg!(windows) { "C:\\Users\\user\\Pictures\\holiday-photos" } else { "/home/user/Pictures/holiday-photos" }, false))
+            .child(row(v, L::Folder, "house-plans", "", if cfg!(windows) { "C:\\Users\\user\\Documents\\house-plans" } else { "/home/user/Documents/house-plans" }, false))
     });
     let window = card(v)
         .w(relative(0.88))

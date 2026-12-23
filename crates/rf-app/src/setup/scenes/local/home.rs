@@ -105,7 +105,7 @@ fn body(v: View<'_>, id: &str, z: Size) -> AnyElement {
             .grid()
             .grid_cols(if z == Size::Small { 1 } else { 2 })
             .gap_2()
-            .children([("System (C:)", 0.64, 182, 512), ("Data (D:)", 0.31, 690, 1000)].map(|(name, frac, free, total)| {
+            .children([(if cfg!(windows) { "System (C:)" } else { "System" }, 0.64, 182, 512), (if cfg!(windows) { "Data (D:)" } else { "Data" }, 0.31, 690, 1000)].map(|(name, frac, free, total)| {
                 v_flex()
                     .min_w_0()
                     .gap_1()

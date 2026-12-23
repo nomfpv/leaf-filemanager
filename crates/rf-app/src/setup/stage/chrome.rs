@@ -343,7 +343,7 @@ fn drive_rows(s: &Settings, words: bool) -> Vec<Side> {
         .filter(|(l, ..)| !s.hidden_drives.iter().any(|h| h.eq_ignore_ascii_case(l)))
         .map(|(l, name, total, free)| {
             let text = if words { format!("{} {} {}", model::size_text(*free, s.decimal_sizes), t!("free of"), model::size_text(*total, s.decimal_sizes)) } else { String::new() };
-            let mut r = side(if *l == "E" { L::Usb } else { L::HardDrive }, format!("{name} ({l}:)"));
+            let mut r = side(if *l == "E" { L::Usb } else { L::HardDrive }, if cfg!(windows) { format!("{name} ({l}:)") } else { name.to_string() });
             r.used = Some((1.0 - *free as f32 / *total as f32, text));
             r
         })
@@ -502,7 +502,7 @@ pub fn status(d: &Draw, w: f32, h: f32, items: &[Item], ignored: usize) -> AnyEl
         if ignored > 0 {
             left = left.child(dot()).child(format!("{ignored} {}", t!("ignored items hidden")));
         }
-        left = left.child(dot()).child(div().text_color(p.text_tertiary).child(format!("{} {} C:", model::size_text(214_000_000_000, s.decimal_sizes), t!("free on"))));
+        left = left.child(dot()).child(div().text_color(p.text_tertiary).child(format!("{} {} {}", model::size_text(214_000_000_000, s.decimal_sizes), t!("free on"), if cfg!(windows) { "C:" } else { "/" })));
     }
     h_flex()
         .relative()

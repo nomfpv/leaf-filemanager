@@ -602,7 +602,8 @@ fn miller(d: &Draw, dir: Dir, items: Vec<Item>, w: f32, h: f32) -> Listed {
 fn home(d: &Draw, w: f32) -> Listed {
     let (p, s, k) = (&d.p, d.s, d.k);
     let fs = d.fs(p.fs);
-    let tiles = ["System (C:)", "Games (D:)", "USB Drive (E:)"]
+    let names = if cfg!(windows) { ["System (C:)", "Games (D:)", "USB Drive (E:)"] } else { ["System", "Games", "USB Drive"] };
+    let tiles = names
         .iter()
         .zip(["C", "D", "E"])
         .filter(|(_, l)| !s.hidden_drives.iter().any(|h| h.eq_ignore_ascii_case(l)))
