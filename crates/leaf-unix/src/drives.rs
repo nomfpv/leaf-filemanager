@@ -103,14 +103,13 @@ fn from_mountinfo(text: &str) -> Vec<Drive> {
         if mount == "/boot" || mount == "/boot/efi" {
             continue;
         }
-        let (total, free) = crate::volume::space(Path::new(&mount)).unwrap_or((0, 0));
         out.push(Drive {
             kind: kind_of(&fs, &source, &mount),
             root: PathBuf::from(&mount),
             letter: None,
             label: label_of(&mount),
-            total,
-            free,
+            total: 0,
+            free: 0,
             fs,
         });
     }
@@ -121,6 +120,9 @@ fn from_mountinfo(text: &str) -> Vec<Drive> {
 pub fn list_drives() -> Vec<Drive> {
     let text = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     let mut v = from_mountinfo(&text);
+    for d in &mut v {
+        (d.total, d.free) = crate::volume::space(&d.root).unwrap_or((0, 0));
+    }
     v.sort_by_key(|d| d.root != Path::new("/"));
     v.extend(phones(&text));
     v
@@ -217,8 +219,61 @@ pub fn slow_to_read(path: &Path) -> bool {
         .is_some_and(|d| matches!(d.kind, DriveKind::Network | DriveKind::Optical))
 }
 
+/// On Windows the letters that are there; here a number that changes when a listed mount appears, goes or gets another source, which
+/// is all the sidebar compares. A thread of its own waits for the kernel to say the mount table changed.
 pub fn drive_mask() -> u32 {
-    0
+    static WATCH: std::sync::Once = std::sync::Once::new();
+    WATCH.call_once(watch_mounts);
+    MOUNTS.load(Ordering::Relaxed)
+}
+
+static MOUNTS: AtomicU32 = AtomicU32::new(0);
+
+/// The listed mounts of a mountinfo text as one number. Mounts that are not listed (containers, tmpfs) do not count.
+fn signature(mountinfo: &str) -> u32 {
+    use std::hash::{Hash, Hasher};
+    let shown = from_mountinfo(mountinfo);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for line in mountinfo.lines().filter_map(parse_mount_line) {
+        if shown.iter().any(|d| d.root == Path::new(&line.0)) {
+            line.hash(&mut h);
+        }
+    }
+    h.finish() as u32
+}
+
+fn watch_mounts() {
+    use std::io::{Read, Seek};
+    use std::os::fd::AsRawFd;
+    let Ok(mut file) = std::fs::File::open("/proc/self/mountinfo") else { return };
+    let read = |file: &mut std::fs::File| {
+        let mut text = String::new();
+        file.rewind().and_then(|()| file.read_to_string(&mut text)).map(|_| MOUNTS.store(signature(&text), Ordering::Relaxed))
+    };
+    // (the first reading here: the first answer already stands for the list)
+    let _ = read(&mut file);
+    let spawned = std::thread::Builder::new().name("leaf-mounts".into()).spawn(move || {
+        loop {
+            // the kernel marks the open file with POLLPRI and POLLERR when the table changed; no time limit, nothing to do until then
+            let mut p = libc::pollfd { fd: file.as_raw_fd(), events: libc::POLLPRI, revents: 0 };
+            // SAFETY: one pollfd that lives through the call, of a file this thread owns.
+            if unsafe { libc::poll(&mut p, 1, -1) } < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                log::warn!("drives: mounts are no longer watched: {e}");
+                break;
+            }
+            if let Err(e) = read(&mut file) {
+                log::warn!("drives: mounts are no longer watched: {e}");
+                break;
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        log::warn!("drives: mounts are not watched: {e}");
+    }
 }
 
 #[cfg(test)]
@@ -241,6 +296,18 @@ mod tests {
         assert_eq!(d[1].kind, DriveKind::Removable);
         assert_eq!(d[2].root, Path::new("/home"));
         assert_eq!(d[2].fs, "btrfs");
+    }
+
+    #[test]
+    fn only_a_change_of_the_listed_mounts_counts() {
+        let root = "26 1 8:2 / / rw shared:1 - ext4 /dev/sda2 rw\n";
+        let stick = "40 26 8:17 / /run/media/me/STICK rw - vfat /dev/sdb1 rw\n";
+        let other = "40 26 8:33 / /run/media/me/STICK rw - vfat /dev/sdc1 rw\n";
+        let tmp = "41 26 0:50 / /run/user/1000 rw - tmpfs tmpfs rw\n";
+        assert_eq!(signature(root), signature(&format!("{root}{tmp}")));
+        assert_eq!(signature(root), signature(&root.replace("rw shared:1", "ro shared:7")));
+        assert_ne!(signature(root), signature(&format!("{root}{stick}")));
+        assert_ne!(signature(&format!("{root}{stick}")), signature(&format!("{root}{other}")));
     }
 }
 
