@@ -770,15 +770,13 @@ impl FolderView {
             let inner = inner.to_string_lossy().replace('\\', "/").trim_matches('/').to_string();
             if folder {
                 let name = crate::archive_view::unique_name(t!("New folder"), "", &taken);
-                crate::archive_view::mkdir_inside(cx, archive, inner, name.clone());
-                self.set_reselect(name);
+                crate::archive_view::mkdir_inside(cx, archive, inner, name);
             } else {
                 let name = crate::archive_view::unique_name(t!("New text document"), ".txt", &taken);
                 let tmp = std::env::temp_dir().join(format!("leaf-new-{}", std::process::id()));
                 let file = tmp.join(&name);
                 if std::fs::create_dir_all(&tmp).and_then(|_| std::fs::write(&file, b"")).is_ok() {
                     crate::archive_view::add_into(cx, archive, std::path::PathBuf::from(inner), vec![file]);
-                    self.set_reselect(name);
                 }
             }
             return;
@@ -967,8 +965,7 @@ impl FolderView {
             let from_path = self.parent_of(ei).map(|d| d.join(&old));
             if let Some((archive, inner)) = from_path.as_deref().and_then(crate::archive_view::split_inside) {
                 let inner = inner.to_string_lossy().replace('\\', "/");
-                crate::archive_view::rename_inside(cx, archive, inner, new_name.clone());
-                self.set_reselect(new_name);
+                crate::archive_view::rename_inside(cx, archive, inner, new_name);
                 cx.notify();
                 return;
             }

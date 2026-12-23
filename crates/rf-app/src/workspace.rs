@@ -777,6 +777,37 @@ pub(crate) fn files_changed(cx: &mut App, moves: &[(PathBuf, PathBuf)]) {
     });
 }
 
+/// An archive was edited (`dir`: the folder inside it, `added`: the names that are new there, `gone`: see
+/// [`crate::archive_view::Gone`]): every pane showing something in it reads it again, those of `dir` with the new items selected,
+/// and one that showed a renamed or deleted folder goes with it.
+pub(crate) fn archive_changed(cx: &mut App, archive: PathBuf, dir: String, added: Vec<String>, gone: crate::archive_view::Gone) {
+    // (deferred, as `files_changed`)
+    cx.defer(move |cx| {
+        let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
+        let shown_dir = dir.split('/').filter(|c| !c.is_empty()).fold(archive.clone(), |p, c| p.join(c));
+        for (_, ws) in list {
+            let Some(ws) = ws.upgrade() else { continue };
+            let views: Vec<_> = ws.read(cx).tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
+            for v in views {
+                let Some(path) = v.read(cx).location().path().map(Path::to_path_buf) else { continue };
+                let under = |of: &PathBuf| rf_core::pathkey::after_moves(&path, &[(of.clone(), of.clone())]).is_some();
+                if !under(&archive) {
+                    continue;
+                }
+                let elsewhere = gone.iter().find(|(old, _)| under(old)).and_then(|(old, new)| match new {
+                    Some(new) => rf_core::pathkey::after_moves(&path, &[(old.clone(), new.clone())]),
+                    None => old.parent().map(Path::to_path_buf),
+                });
+                v.update(cx, |v, cx| match elsewhere {
+                    Some(to) => v.follow_rename(Location::Path(to), cx),
+                    None if !added.is_empty() && rf_core::pathkey::same_path(&path, &shown_dir) => v.select_when_listed(added.clone(), cx),
+                    None => v.soft_reload(cx),
+                });
+            }
+        }
+    });
+}
+
 /// Where `loc` is after `moves` (renames and moves, old and new path); `None`: its folder stayed where it was.
 fn location_after(loc: &Location, moves: &[(PathBuf, PathBuf)]) -> Option<Location> {
     let after = |p: &Path| rf_core::pathkey::after_moves(p, moves);

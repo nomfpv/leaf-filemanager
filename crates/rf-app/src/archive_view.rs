@@ -111,11 +111,58 @@ pub fn needs_password_now(archive: &Path) -> bool {
     options(archive).password.is_none() && rf_archive::needs_password(archive).unwrap_or(false)
 }
 
+/// What an edit took away or renamed: the item's full path (archive and path inside it), and its new one (`None`: deleted).
+pub(crate) type Gone = Vec<(PathBuf, Option<PathBuf>)>;
+
+/// The full path of `inner` (`/` separated) in `archive`.
+fn full_path(archive: &Path, inner: &str) -> PathBuf {
+    inner.split('/').filter(|c| !c.is_empty()).fold(archive.to_path_buf(), |p, c| p.join(c))
+}
+
+/// The names in the folder `dir` of `archive`; `None` when it cannot be listed.
+fn names_in(archive: &Path, dir: &str) -> Option<Vec<String>> {
+    list_inside(archive, Path::new(dir)).ok().map(|es| es.iter().map(|e| e.name.to_string()).collect())
+}
+
+/// One edit of `archive` in the Status Center. No watcher sees inside an archive: when it is over, every list showing it reads it
+/// again, and what is new in the folder `dir` of it is selected. `gone`: see [`Gone`].
+fn edit_job(
+    cx: &mut gpui_kit::App,
+    title: String,
+    archive: PathBuf,
+    dir: String,
+    gone: Gone,
+    work: impl FnOnce(Arc<leaf_sys::fileops::Tracker>) -> anyhow::Result<bool> + Send + 'static,
+) {
+    let added = Arc::new(Mutex::new(Vec::<String>::new()));
+    let added_out = added.clone();
+    let (a, d) = (archive.clone(), dir.clone());
+    crate::status_center::start_with(
+        cx,
+        title,
+        move |t| {
+            let before = names_in(&a, &d);
+            let r = work(t);
+            if let (Ok(true), Some(before)) = (&r, before) {
+                let mut now = names_in(&a, &d).unwrap_or_default();
+                now.retain(|n| !before.contains(n));
+                *added_out.lock().unwrap() = now;
+            }
+            r
+        },
+        Some(Box::new(move |ok, cx| {
+            let added = std::mem::take(&mut *added.lock().unwrap());
+            let gone = if ok { gone } else { Vec::new() };
+            crate::workspace::archive_changed(cx, archive, dir, added, gone);
+        })),
+    );
+}
+
 /// Paste / drop into an archive's folder view: adds `sources` under `inner`.
 pub fn add_into(cx: &mut gpui_kit::App, archive: PathBuf, inner: PathBuf, sources: Vec<PathBuf>) {
     let title = format!("{} {} → {}", t!("Adding to archive:"), crate::i18n::items(sources.len()), rf_core::history::display_name(&archive));
     let inner_dir = inner.to_string_lossy().replace('\\', "/").trim_matches('/').to_string();
-    crate::status_center::start(cx, title, move |t| {
+    edit_job(cx, title, archive.clone(), inner_dir.clone(), Vec::new(), move |t| {
         let cancel = t.cancel.clone();
         let opts = options(&archive);
         let mut prog = crate::status_center::archive_progress_pub(&t);
@@ -144,7 +191,9 @@ pub(crate) fn say_originals_stay(cx: &mut gpui_kit::App) {
 /// F2 inside an archive: renames the entry (a folder renames everything below it).
 pub fn rename_inside(cx: &mut gpui_kit::App, archive: PathBuf, inner: String, new_name: String) {
     let title = format!("{} {} → {new_name}", t!("Renaming in archive:"), inner.rsplit('/').next().unwrap_or_default());
-    crate::status_center::start(cx, title, move |t| {
+    let dir = inner.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+    let gone = vec![(full_path(&archive, &inner), Some(full_path(&archive, &dir).join(&new_name)))];
+    edit_job(cx, title, archive.clone(), dir, gone, move |t| {
         let cancel = t.cancel.clone();
         let opts = options(&archive);
         let mut prog = crate::status_center::archive_progress_pub(&t);
@@ -162,7 +211,7 @@ pub fn rename_inside(cx: &mut gpui_kit::App, archive: PathBuf, inner: String, ne
 /// "New folder" inside an archive.
 pub fn mkdir_inside(cx: &mut gpui_kit::App, archive: PathBuf, inner_dir: String, name: String) {
     let title = format!("{} {name}", t!("Creating folder in archive:"));
-    crate::status_center::start(cx, title, move |t| {
+    edit_job(cx, title, archive.clone(), inner_dir.clone(), Vec::new(), move |t| {
         let cancel = t.cancel.clone();
         let opts = options(&archive);
         let mut prog = crate::status_center::archive_progress_pub(&t);
@@ -193,7 +242,9 @@ pub fn unique_name(base: &str, ext: &str, taken: &[String]) -> String {
 /// Delete inside an archive (selection of an archive's folder view).
 pub fn delete_inside(cx: &mut gpui_kit::App, archive: PathBuf, inners: Vec<String>) {
     let title = format!("{} {} ← {}", t!("Deleting from archive:"), crate::i18n::items(inners.len()), rf_core::history::display_name(&archive));
-    crate::status_center::start(cx, title, move |t| {
+    let dir = inners.first().and_then(|i| i.rsplit_once('/')).map(|(d, _)| d.to_string()).unwrap_or_default();
+    let gone = inners.iter().map(|i| (full_path(&archive, i), None)).collect();
+    edit_job(cx, title, archive.clone(), dir, gone, move |t| {
         let cancel = t.cancel.clone();
         let opts = options(&archive);
         let mut prog = crate::status_center::archive_progress_pub(&t);
