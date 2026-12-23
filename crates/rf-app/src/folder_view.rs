@@ -3928,7 +3928,8 @@ impl FolderView {
             self.cursor = Some(vi);
         }
         let pick_on_release = waits.then_some((ei, ev.modifiers.control, ev.modifiers.shift));
-        self.drag_origin = Some(RowPress { ei, origin: ev.position, open_on_release: plain && single && ev.click_count == 1, pick_on_release });
+        let only_on_release = press_collapses(plain, self.selected.contains(&ei), self.selected.len(), ev.click_count, single);
+        self.drag_origin = Some(RowPress { ei, origin: ev.position, open_on_release: plain && single && ev.click_count == 1, pick_on_release, only_on_release });
         // Explorer: a click on the name of the item that was already the only one selected
         // renames it, once the double-click time passes without a second click or a drag
         if plain && !single && ev.click_count == 1 && on_name && was_only && had_focus && !was_renaming {
@@ -3961,6 +3962,13 @@ impl FolderView {
         if let Some((_, ctrl, shift)) = self.drag_origin.as_ref().and_then(|p| p.pick_on_release).filter(|p| p.0 == ei) {
             self.drag_origin = None;
             self.pick_row(vi, ctrl, shift);
+            cx.notify();
+            return;
+        }
+        // a plain click on one of several selected items: only it stays (a drag has taken `drag_origin` by now)
+        if self.drag_origin.as_ref().is_some_and(|press| press.only_on_release && press.ei == ei) && !ev.modifiers.control && !ev.modifiers.shift {
+            self.drag_origin = None;
+            self.select_only(vi);
             cx.notify();
             return;
         }
@@ -7550,6 +7558,29 @@ struct RowPress {
     open_on_release: bool,
     /// A Ctrl or Shift press on a selected item (entry, ctrl, shift): applied on release, unless it became a drag.
     pick_on_release: Option<(u32, bool, bool)>,
+    /// A plain press on one of several selected items: the press keeps them all (they can be dragged), the release selects this one.
+    only_on_release: bool,
+}
+
+/// Whether a press on a row selects just that row once the button comes up without a drag, as in Explorer. Not for the second
+/// press of a double click, nor where one click opens the item (the release opens it then).
+fn press_collapses(plain: bool, in_selection: bool, selected: usize, click_count: usize, single_click_opens: bool) -> bool {
+    plain && in_selection && selected > 1 && click_count == 1 && !single_click_opens
+}
+
+#[cfg(test)]
+mod click_tests {
+    use super::press_collapses;
+
+    #[test]
+    fn a_plain_click_on_one_of_several_selected_items_keeps_only_it() {
+        assert!(press_collapses(true, true, 20, 1, false));
+        assert!(!press_collapses(false, true, 20, 1, false), "Ctrl and Shift pick or take a range");
+        assert!(!press_collapses(true, false, 20, 1, false), "outside the selection the press selects at once");
+        assert!(!press_collapses(true, true, 1, 1, false), "the only selected item stays (the slow click renames it)");
+        assert!(!press_collapses(true, true, 20, 2, false), "the second press of a double click");
+        assert!(!press_collapses(true, true, 20, 1, true), "one click opens it");
+    }
 }
 
 /// Whether a click that Windows counts as the second of a double click is one HERE: its first click was made in this same listing
