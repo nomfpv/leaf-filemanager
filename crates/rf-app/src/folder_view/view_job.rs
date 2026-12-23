@@ -69,11 +69,13 @@ impl FolderView {
                 sort_ext::Folders::Each(self.shell_items.iter().map(|c| c.fs_path.as_deref().and_then(std::path::Path::parent).unwrap_or(std::path::Path::new("")).into()).collect())
             } else if !self.parents.is_empty() {
                 sort_ext::Folders::Each(self.parents.clone())
+            } else if !self.remote_parents.is_empty() {
+                sort_ext::Folders::Each(self.remote_parents.iter().map(|v| std::path::Path::new(v.path()).into()).collect())
             } else {
                 sort_ext::Folders::Same(self.location().path().map(std::path::Path::to_path_buf).unwrap_or_default())
             }
         };
-        match self.group {
+        match self.effective_group() {
             GroupBy::Tag => {
                 let (tags, folders) = (self.tag_snap.clone(), folders());
                 Box::new(move |es, i| es.get(i as usize).and_then(|e| tags.get(&folders.of(i as usize).join(&*e.name)).cloned()).unwrap_or((u32::MAX, "No tag".into())))
@@ -93,7 +95,7 @@ impl FolderView {
         self.jobs.view = None;
         self.jobs.resort_again = false;
         let entries = self.entries.clone();
-        let (filter, sort, group) = (self.filter.clone(), self.sort, self.group);
+        let (filter, sort, group) = (self.filter.clone(), self.sort, self.effective_group());
         // the same entries in the same order: only the filter or grouping changed
         let cached = self.sorted_cache.as_ref().filter(|(s, g, v)| *s == sort && *g == self.entries_gen && v.len() == entries.len()).map(|c| c.2.clone());
         // (ranks for a sort by tag or path; None for every other key)
@@ -137,7 +139,7 @@ impl FolderView {
     pub(super) fn try_install_view(&mut self, view: Option<View>, cx: &mut Context<Self>) -> bool {
         match view {
             // (a grouping that needs the tag store or the parents was not computed off this thread)
-            Some(v) if v.len == self.entries.len() && v.spec == (self.filter.clone(), self.sort, self.group) && !self.group.needs_extra() => {
+            Some(v) if v.len == self.entries.len() && v.spec == (self.filter.clone(), self.sort, self.effective_group()) && !self.effective_group().needs_extra() => {
                 // (and whatever was still being made is older than this)
                 self.jobs.stamp.view += 1;
                 self.jobs.view = None;
@@ -246,7 +248,7 @@ impl FolderView {
             change
         };
         let old = self.entries.clone();
-        let (filter, sort, group) = (self.filter.clone(), self.sort, self.group);
+        let (filter, sort, group) = (self.filter.clone(), self.sort, self.effective_group());
         let sorted_old = self.sorted_cache.as_ref().filter(|(s, g, v)| *s == sort && *g == self.entries_gen && v.len() == old.len()).map(|c| c.2.clone());
         // (a sort by tag keeps the ranks of the changed files, so that a modified tagged file stays where it was)
         let old_ranks = self.sortx_fresh_ranks();
@@ -312,7 +314,7 @@ impl FolderView {
 
     fn install_swap(&mut self, new: Swapped, cx: &mut Context<Self>) {
         let (was_selected, applying) = (self.selected.len(), Instant::now());
-        let view = new.view.filter(|v| v.spec == (self.filter.clone(), self.sort, self.group));
+        let view = new.view.filter(|v| v.spec == (self.filter.clone(), self.sort, self.effective_group()));
         // (a grouping by a property keeps its groups until the new ones are made)
         self.props_before_swap();
         if new.sorted.is_none() {

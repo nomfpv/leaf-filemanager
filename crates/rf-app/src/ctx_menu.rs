@@ -99,7 +99,7 @@ fn build_item(p: &MenuPlace, b: &Build) -> Item {
         Slot::Layout => Item::sub(label, ic, layout_items(me, v.view_mode, v.grid_style)),
         Slot::Sort => Item::sub(label, ic, sort_items(me, v.sort, v.sort_offers(cx))),
         Slot::GroupBy => {
-            let mut group_menu = group_items(me, v.group);
+            let mut group_menu = group_items(me, v.effective_group(), v.several_folders());
             group_menu.extend(v.property_group_items(me, cx));
             Item::sub(label, ic, group_menu)
         }
@@ -850,9 +850,9 @@ fn order_items(me: &Me, sort: rf_core::SortSpec) -> Vec<Item> {
     ]
 }
 
-fn group_items(me: &Me, group: GroupBy) -> Vec<Item> {
+fn group_items(me: &Me, group: GroupBy, several_folders: bool) -> Vec<Item> {
     let grp = |label: &str, g: GroupBy| Item::action(label.to_string(), MenuIcon::None, act(me, move |v, _, cx| v.set_group(g, cx))).checked(group == g);
-    vec![
+    let mut items = vec![
         grp(t!("None"), GroupBy::None),
         grp(t!("Name"), GroupBy::Name),
         grp(t!("Type"), GroupBy::Type),
@@ -863,8 +863,12 @@ fn group_items(me: &Me, group: GroupBy) -> Vec<Item> {
         grp(t!("Date created"), GroupBy::Created),
         grp(t!("Size"), GroupBy::Size),
         grp(t!("Tag"), GroupBy::Tag),
-        grp(t!("Folder"), GroupBy::Folder),
-    ]
+    ];
+    // (in one folder, grouping by folder is one group headed by that folder)
+    if several_folders {
+        items.push(grp(t!("Folder"), GroupBy::Folder));
+    }
+    items
 }
 
 /// Drop-down menus of the command bar.
@@ -950,7 +954,7 @@ impl FolderView {
                     Item::sub(t!("Sort"), icon(L::ArrowUpDown), sort_items(&me, self.sort, self.sort_offers(cx))),
                     Item::sub(t!("Group by"), icon(L::ListTree), {
                         // (the chosen property columns follow the fixed keys; none chosen: nothing is added)
-                        let mut g = group_items(&me, self.group);
+                        let mut g = group_items(&me, self.effective_group(), self.several_folders());
                         g.extend(self.property_group_items(&me, cx));
                         g
                     }),

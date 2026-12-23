@@ -2411,7 +2411,7 @@ impl FolderView {
                 })
                 .ok();
         } else {
-        let spec = (self.filter.clone(), self.sort, self.group);
+        let spec = (self.filter.clone(), self.sort, self.effective_group());
         std::thread::Builder::new()
             .name("rf-list".into())
             .spawn(move || {
@@ -2597,7 +2597,7 @@ impl FolderView {
         } else {
             self.jobs.listing_view = view.filter(|_| !done);
             // (appended as they came: a grouped list keeps the rows it has until the end)
-            if self.group == GroupBy::None {
+            if self.effective_group() == GroupBy::None {
                 let from = had.min(self.entries.len());
                 let (entries, filter) = (&self.entries, &self.filter);
                 self.visible.extend((from as u32..entries.len() as u32).filter(|&i| filter.accepts(&entries[i as usize])));
@@ -3036,6 +3036,24 @@ impl FolderView {
         self.adaptive_pending = adaptive;
     }
 
+}
+
+/// `group` as it is applied: grouping by folder only where the items come from several folders (a saved layout or the default can
+/// ask for it in a plain folder). Pure.
+fn grouping(group: GroupBy, several_folders: bool) -> GroupBy {
+    if group == GroupBy::Folder && !several_folders { GroupBy::None } else { group }
+}
+
+#[cfg(test)]
+mod grouping_tests {
+    use super::{GroupBy, grouping};
+
+    #[test]
+    fn grouping_by_folder_needs_several_folders() {
+        assert_eq!(grouping(GroupBy::Folder, false), GroupBy::None);
+        assert_eq!(grouping(GroupBy::Folder, true), GroupBy::Folder);
+        assert_eq!(grouping(GroupBy::Type, false), GroupBy::Type);
+    }
 }
 
 /// The layout the Settings defaults give a folder that has none of its own.
@@ -4831,6 +4849,16 @@ impl FolderView {
     /// Results from many folders (search, tag): entries carry their own parent folder.
     pub fn is_search(&self) -> bool {
         matches!(self.location(), Location::Search { .. } | Location::RemoteSearch { .. } | Location::Tag(_) | Location::Library { .. })
+    }
+
+    /// Whether the items shown come from more than one folder (a search, a tag's page, a library, rows of several folders).
+    pub(crate) fn several_folders(&self) -> bool {
+        self.is_search() || !self.parents.is_empty()
+    }
+
+    /// The grouping the list is made with: the chosen one, unless it means nothing here.
+    pub(crate) fn effective_group(&self) -> GroupBy {
+        grouping(self.group, self.several_folders())
     }
 
     /// Folder containing entry `ei` (differs per entry in search results).
