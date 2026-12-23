@@ -59,6 +59,9 @@ pub struct LookWindow {
     pub(crate) hwnd: isize,
     /// Her yüklemede artar: içerik geçiş animasyonu yeniden başlar.
     load_gen: u64,
+    /// The file leaf follows on a server: its changes come as messages, so the folder watch leaves it alone (a reload would
+    /// lose the place in it).
+    tailed: Option<PathBuf>,
     /// Otomatik yeniden yükleme: dosyanın klasörü izlenir.
     _watch: Option<leaf_sys::watch::DirWatch>,
     _watch_task: Option<Task<()>>,
@@ -227,6 +230,7 @@ impl LookWindow {
             _hide: None,
             _settle: None,
             _loading: None,
+            tailed: None,
             _subs: subs,
             viewer,
             programmatic: (0.0, 0.0),
@@ -367,7 +371,7 @@ impl LookWindow {
                 if reload {
                     let _ = this.update_in(cx, |v, window, cx| {
                         // (not under the editor: a change on disk is asked about when the edits are saved)
-                        if v.path == path && !v.viewer.editing(cx) {
+                        if v.path == path && v.tailed.as_ref() != Some(&path) && !v.viewer.editing(cx) {
                             v.reload_viewer(false, window, cx);
                         }
                     });
@@ -413,6 +417,15 @@ impl LookWindow {
             v.path = path;
             v.reload_viewer(true, window, cx);
         });
+    }
+
+    /// The followed file shown here changed (or following just started). A viewer that cannot take that in reads it again,
+    /// whatever "Reload when the file changes" says.
+    pub(crate) fn tail(&mut self, step: super::ipc::TailStep, window: &mut Window, cx: &mut Context<Self>) {
+        self.tailed = Some(self.path.clone());
+        if !self.viewer.editing(cx) && !self.viewer.tail(step, cx) && step != super::ipc::TailStep::Open {
+            self.reload_viewer(false, window, cx);
+        }
     }
 
     /// F5 / Yeniden yükle: aynı dosya, aynı boyut.

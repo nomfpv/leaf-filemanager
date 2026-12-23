@@ -4410,8 +4410,8 @@ impl FolderView {
         if self.remote_tail.take().is_some() {
             return true;
         }
-        let Some((v, size)) = self.remote_look_target() else { return false };
-        self.remote_tail = Some(crate::remote::follow(v, size));
+        let Some((v, _)) = self.remote_look_target() else { return false };
+        self.remote_tail = Some(crate::remote::follow(v));
         true
     }
 

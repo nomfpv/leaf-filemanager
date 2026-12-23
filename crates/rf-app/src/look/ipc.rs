@@ -27,6 +27,8 @@ pub enum Msg {
     Toggle(PathBuf),
     /// Seçim değişti: açıksa bu dosyaya geç, değilse bir şey yapma.
     Follow(PathBuf),
+    /// The copy of a followed server file (Alt+F in leaf): show it at its end, or take in what changed in it.
+    Tail(PathBuf, TailStep),
     Close,
     /// Ayar dosyası değişti.
     Reload,
@@ -42,6 +44,14 @@ impl Msg {
             Msg::Show(p, o) => format!("{PREFIX}show|{}|{}", opts(o), p.display()),
             Msg::Toggle(p) => format!("{PREFIX}toggle|{}", p.display()),
             Msg::Follow(p) => format!("{PREFIX}follow|{}", p.display()),
+            Msg::Tail(p, step) => {
+                let step = match step {
+                    TailStep::Open => "open",
+                    TailStep::Grew => "grew",
+                    TailStep::Restarted => "restarted",
+                };
+                format!("{PREFIX}tail|{step}|{}", p.display())
+            }
             Msg::Close => format!("{PREFIX}close"),
             Msg::Reload => format!("{PREFIX}reload"),
             Msg::Quit => format!("{PREFIX}quit"),
@@ -70,12 +80,32 @@ impl Msg {
             }
             "toggle" => Msg::Toggle(PathBuf::from(arg)),
             "follow" => Msg::Follow(PathBuf::from(arg)),
+            "tail" => {
+                let (step, path) = arg.split_once('|')?;
+                let step = match step {
+                    "open" => TailStep::Open,
+                    "grew" => TailStep::Grew,
+                    "restarted" => TailStep::Restarted,
+                    _ => return None,
+                };
+                Msg::Tail(PathBuf::from(path), step)
+            }
             "close" => Msg::Close,
             "reload" => Msg::Reload,
             "quit" => Msg::Quit,
             _ => return None,
         })
     }
+}
+
+/// What a followed file's copy did ([`Msg::Tail`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TailStep {
+    /// Following starts: show the copy.
+    Open,
+    Grew,
+    /// The copy was written anew.
+    Restarted,
 }
 
 /// leaf-look'tan leaf'a giden ileti.
@@ -152,7 +182,7 @@ pub fn send(msg: Msg, start: bool) {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Msg, ToApp};
+    use super::{Msg, TailStep, ToApp};
     use crate::look::ShowOpts;
 
     #[test]
@@ -162,6 +192,8 @@ mod tests {
             Msg::Show(p.clone(), ShowOpts { topmost: true, pin: false }),
             Msg::Toggle(p.clone()),
             Msg::Follow(p.clone()),
+            Msg::Tail(p.clone(), TailStep::Open),
+            Msg::Tail(p.clone(), TailStep::Restarted),
             Msg::Close,
             Msg::Reload,
             Msg::Quit,

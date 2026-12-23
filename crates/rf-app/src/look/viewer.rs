@@ -133,6 +133,11 @@ pub trait Viewer: 'static {
     fn on_key(&mut self, _key: &str, _mods: &Modifiers, _window: &mut Window, _cx: &mut App) -> bool {
         false
     }
+    /// A followed server file changed (`ipc::Msg::Tail`): take it in and stay at the end if the view was there. False: this
+    /// viewer cannot, the window reads the file again.
+    fn tail(&mut self, _step: super::ipc::TailStep, _cx: &mut App) -> bool {
+        false
+    }
     fn cleanup(&mut self) {}
     /// A file is being edited (the text viewer's editor): the window leaves the keys to the editor (only Esc and the modified ones
     /// come to [`Viewer::on_key`]), does not close when it loses the focus, and does not reload the file under the editor.

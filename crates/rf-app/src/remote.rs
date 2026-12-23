@@ -668,23 +668,32 @@ const TAIL_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 const TAIL_START: u64 = 1 << 20;
 const TAIL_STEP: u64 = 8 << 20;
 
-/// Starts following `v` (`size` as the listing showed it) and shows its tail in leaf-look.
-pub fn follow(v: VPath, size: u64) -> Tail {
+/// Starts following `v` and shows its tail in leaf-look.
+pub fn follow(v: VPath) -> Tail {
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = stop.clone();
     std::thread::Builder::new()
         .name("rf-remote-tail".into())
         .spawn(move || {
+            use crate::look::ipc::{Msg, TailStep as Say, send};
             let mut shown = false;
-            let mut offset = None::<u64>;
-            let mut local = tail_path(&v);
+            let mut seen = None;
+            let local = tail_path(&v);
             while !flag.load(Ordering::Relaxed) {
-                match tail_step(&v, size, &mut local, &mut offset) {
-                    Ok(()) if !shown => {
+                match leaf_vfs::fs_for(v.scheme()).and_then(|fs| tail_step(&*fs, &v, &local, &mut seen)) {
+                    Ok(step) => {
+                        // the viewer is opened once; after that it is only told (closed by the user, it stays closed)
+                        let say = match step {
+                            _ if !shown => Some(Say::Open),
+                            TailStep::Same => None,
+                            TailStep::Appended => Some(Say::Grew),
+                            TailStep::Restarted => Some(Say::Restarted),
+                        };
+                        if let Some(say) = say {
+                            send(Msg::Tail(local.clone(), say), say == Say::Open);
+                        }
                         shown = true;
-                        crate::look::ipc::send(crate::look::ipc::Msg::Toggle(local.clone()), true);
                     }
-                    Ok(()) => {}
                     Err(e) => log::warn!("remote: following {v}: {e}"),
                 }
                 let mut waited = std::time::Duration::ZERO;
@@ -705,35 +714,75 @@ fn tail_path(v: &VPath) -> PathBuf {
     dir.map_or(p.clone(), |d| d.join(p.file_name().unwrap_or_default()))
 }
 
-/// One look: the first one writes the end of the file, later ones add what grew past `offset`; a file that got smaller is
-/// started over.
-fn tail_step(v: &VPath, _size: u64, local: &mut PathBuf, offset: &mut Option<u64>) -> Result<(), FsError> {
-    use std::io::{Read as _, Write as _};
-    let fs = leaf_vfs::fs_for(v.scheme())?;
+/// What one look at a followed file did to its copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TailStep {
+    Same,
+    Appended,
+    /// The copy was written anew: the first look, or the server's file was emptied or replaced.
+    Restarted,
+}
+
+/// How many bytes before the offset are read again: other bytes there now mean another file under the same name.
+const TAIL_CHECK: u64 = 256;
+
+/// One look: the first one writes the end of the file, later ones add what grew past the offset in `seen` (with the time the
+/// file had then). A file that got smaller, or no longer has at the offset what the copy ends with, is started over.
+fn tail_step(fs: &dyn Fs, v: &VPath, local: &Path, seen: &mut Option<(u64, i64)>) -> Result<TailStep, FsError> {
+    use std::io::{Read as _, Seek as _, Write as _};
     let now = fs.stat(v)?;
     if now.kind != leaf_vfs::Kind::File {
         return Err(FsError::Other("This is not a regular file on the server".into()));
     }
-    let (from, fresh) = match *offset {
-        Some(o) if now.size >= o => (o, false),
-        _ => (now.size.saturating_sub(TAIL_START), true),
-    };
-    if !fresh && now.size == from {
-        return Ok(());
+    // the offset to go on from, and the last bytes of the copy that must still stand before it on the server
+    let mut go_on = None;
+    if let Some((o, modified)) = *seen
+        && now.size >= o
+    {
+        if now.size == o && now.modified_ms == modified {
+            return Ok(TailStep::Same);
+        }
+        if let Ok(mut copy) = std::fs::File::open(local) {
+            let k = TAIL_CHECK.min(o).min(copy.metadata()?.len());
+            let mut end = vec![0; k as usize];
+            copy.seek(std::io::SeekFrom::End(-(k as i64)))?;
+            copy.read_exact(&mut end)?;
+            go_on = Some((o, end));
+        }
     }
     make_cache_dir(local)?;
-    let mut out = if fresh {
-        std::fs::File::create(&*local)?
-    } else {
-        std::fs::OpenOptions::new().append(true).open(&*local)?
+    let mut src = None;
+    if let Some((o, end)) = &go_on {
+        let mut r = fs.open_read(v, o - end.len() as u64)?;
+        let mut again = vec![0; end.len()];
+        if r.read_exact(&mut again).is_ok() && again == *end {
+            src = Some((r, *o));
+        }
+    }
+    let fresh = src.is_none();
+    let (src, from) = match src {
+        Some(s) => s,
+        None => {
+            let from = now.size.saturating_sub(TAIL_START);
+            (fs.open_read(v, from)?, from)
+        }
     };
-    let mut src = fs.open_read(v, from)?.take(now.size.saturating_sub(from).min(TAIL_STEP));
-    let n = std::io::copy(&mut src, &mut out)?;
+    let mut out = if fresh {
+        std::fs::File::create(local)?
+    } else {
+        std::fs::OpenOptions::new().append(true).open(local)?
+    };
+    let mut part = src.take(now.size.saturating_sub(from).min(TAIL_STEP));
+    let n = std::io::copy(&mut part, &mut out)?;
     // read on to the end when it is near: a reader dropped before it cuts an FTP connection, and every look would log in again
-    let _ = std::io::copy(&mut src.into_inner().take(TAIL_STEP), &mut std::io::sink());
+    let _ = std::io::copy(&mut part.into_inner().take(TAIL_STEP), &mut std::io::sink());
     out.flush()?;
-    *offset = Some(from + n);
-    Ok(())
+    *seen = Some((from + n, now.modified_ms));
+    Ok(match (fresh, n) {
+        (true, _) => TailStep::Restarted,
+        (false, 0) => TailStep::Same,
+        (false, _) => TailStep::Appended,
+    })
 }
 
 // ------------------------------------------------------------------------------------------------ downloads
@@ -2326,7 +2375,29 @@ mod tests {
 
     use rf_core::Location;
 
-    use super::upgrade_address_path;
+    use super::{TailStep, tail_step, upgrade_address_path};
+
+    #[test]
+    fn a_followed_file_that_was_emptied_or_replaced_starts_over() {
+        let fs = leaf_vfs::MemFs::new();
+        let v = leaf_vfs::VPath::parse("mem://tail/app.log").unwrap();
+        let dir = std::env::temp_dir().join(format!("leaf-test-tail-{}", std::process::id()));
+        let local = dir.join("app.log");
+        let mut seen = None;
+        let mut look = |data: &str, time: i64| {
+            fs.put_file(&v, data.as_bytes().to_vec(), time);
+            let step = tail_step(&fs, &v, &local, &mut seen).unwrap();
+            (step, std::fs::read_to_string(&local).unwrap())
+        };
+        assert_eq!(look("one\n", 1), (TailStep::Restarted, "one\n".into()));
+        assert_eq!(look("one\n", 1), (TailStep::Same, "one\n".into()));
+        assert_eq!(look("one\ntwo\n", 2), (TailStep::Appended, "one\ntwo\n".into()));
+        assert_eq!(look("", 3), (TailStep::Restarted, "".into()));
+        assert_eq!(look("three\n", 4), (TailStep::Appended, "three\n".into()));
+        // another file under the name, longer than what was read
+        assert_eq!(look("a new log, longer\n", 5), (TailStep::Restarted, "a new log, longer\n".into()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn old_ftp_path_with_a_password_upgrades_without_it() {
