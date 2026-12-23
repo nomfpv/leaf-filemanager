@@ -191,27 +191,148 @@ pub(crate) fn checked(t: &Trash) -> Option<Trash> {
     Some(t.clone())
 }
 
-/// Every trash folder that exists and passes [`checked`] (none are made): the home trash, then each mount's.
+/// File systems that never hold anyone's files: not looked at for a trash. (`autofs`: a look would mount what waits there.)
+const NO_TRASH_FS: &[&str] = &[
+    "proc", "sysfs", "devtmpfs", "devpts", "cgroup", "cgroup2", "securityfs", "debugfs", "tracefs", "configfs", "fusectl", "pstore",
+    "bpf", "mqueue", "hugetlbfs", "autofs", "binfmt_misc", "rpc_pipefs", "nsfs", "efivarfs", "selinuxfs", "squashfs", "fuse.portal",
+];
+
+/// File systems on this machine's own disks and memory. Every other one (shares, FUSE) may never answer.
+const LOCAL_FS: &[&str] = &[
+    "ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "zfs", "bcachefs", "jfs", "reiserfs", "nilfs2", "tmpfs", "ramfs", "vfat",
+    "exfat", "ntfs", "ntfs3", "hfsplus", "iso9660", "udf", "overlay",
+];
+
+/// How long the list waits for the trash of a mount that may be gone.
+const MOUNT_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// (mount point, file system) of a mountinfo text, one per mount point: the last one is what a path there reaches. Every mount
+/// is here, not only those listed as drives: /tmp, a second mount of one btrfs file system, ... all can have a trash.
+fn mounts(mountinfo: &str) -> Vec<(PathBuf, String)> {
+    let mut out: Vec<(PathBuf, String)> = Vec::new();
+    for line in mountinfo.lines() {
+        let Some((mount, fs, _)) = crate::drives::parse_mount_line(line) else { continue };
+        let mount = PathBuf::from(mount);
+        out.retain(|(m, _)| *m != mount);
+        out.push((mount, fs));
+    }
+    out
+}
+
+/// Whether a look at `top` could hang: it, or a folder above it, is mounted from something that may be gone.
+fn may_hang(top: &Path, mounts: &[(PathBuf, String)]) -> bool {
+    mounts.iter().any(|(m, fs)| top.starts_with(m) && !LOCAL_FS.contains(&fs.as_str()) && !NO_TRASH_FS.contains(&fs.as_str()))
+}
+
+/// The list of top folders leaf has put something into the trash of: a nested btrfs subvolume has a trash of its own and is in no
+/// mount table. NUL between the paths (a name may hold a line break).
+fn remembered_file() -> Option<PathBuf> {
+    std::env::var_os("LEAF_CONFIG_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(leaf_common::portable::data_dir)
+        .or_else(|| dirs::data_local_dir().map(|d| d.join("leaf")))
+        .map(|d| d.join("trash-folders"))
+}
+
+fn remembered_in(file: &Path) -> Vec<PathBuf> {
+    let bytes = std::fs::read(file).unwrap_or_default();
+    bytes.split(|&b| b == 0).filter(|p| !p.is_empty()).map(|p| PathBuf::from(std::ffi::OsStr::from_bytes(p))).collect()
+}
+
+fn remember_in(file: &Path, top: &Path) -> io::Result<()> {
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tops = remembered_in(file);
+    if tops.iter().any(|t| t == top) {
+        return Ok(());
+    }
+    tops.push(top.to_path_buf());
+    // (bounded: the oldest go first)
+    let skip = tops.len().saturating_sub(200);
+    let bytes: Vec<u8> = tops[skip..].iter().flat_map(|t| t.as_os_str().as_bytes().iter().copied().chain([0])).collect();
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, file).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// `t` when it passes [`checked`], with the number that tells two ways to one folder apart.
+fn usable(t: &Trash) -> Option<(Trash, (u64, u64))> {
+    let t = checked(t)?;
+    let m = std::fs::symlink_metadata(&t.dir).ok()?;
+    Some((t, (m.dev(), m.ino())))
+}
+
+/// [`usable`] of each candidate, in their order. Those of a mount that may be gone are asked on a thread of their own, and the list
+/// waits [`MOUNT_LIMIT`] for them at most; while such a thread is stuck no second one is started for that folder.
+fn usable_all(cands: Vec<Trash>, mounts: &[(PathBuf, String)]) -> Vec<Trash> {
+    use std::collections::HashMap;
+    use std::time::Instant;
+    static ASKING: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, Instant>>> = std::sync::LazyLock::new(Default::default);
+    let mut found: Vec<Option<(Trash, (u64, u64))>> = cands.iter().map(|_| None).collect();
+    let mut slow: HashMap<PathBuf, Vec<(usize, Trash)>> = HashMap::new();
+    for (i, c) in cands.into_iter().enumerate() {
+        match c.top.clone() {
+            Some(top) if may_hang(&top, mounts) => slow.entry(top).or_default().push((i, c)),
+            _ => found[i] = usable(&c),
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    for (top, list) in slow {
+        let mut asking = ASKING.lock().unwrap_or_else(|e| e.into_inner());
+        if asking.get(&top).is_some_and(|since| since.elapsed() >= MOUNT_LIMIT) {
+            continue;
+        }
+        asking.entry(top.clone()).or_insert_with(Instant::now);
+        let (tx, key) = (tx.clone(), top.clone());
+        let spawned = std::thread::Builder::new().name("leaf-trash".into()).spawn(move || {
+            for (i, c) in list {
+                let _ = tx.send((i, usable(&c)));
+            }
+            ASKING.lock().unwrap_or_else(|e| e.into_inner()).remove(&top);
+        });
+        if let Err(e) = spawned {
+            asking.remove(&key);
+            log::warn!("trash: a mount is not looked at ({e})");
+        }
+    }
+    drop(tx);
+    let until = Instant::now() + MOUNT_LIMIT;
+    while let Ok((i, t)) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        found[i] = t;
+    }
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for (t, id) in found.into_iter().flatten() {
+        if !seen.contains(&id) {
+            seen.push(id);
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// Every trash folder that exists and passes [`checked`] (none are made): the home trash, those leaf has used, then each mount's.
 pub(crate) fn all_trashes() -> Vec<Trash> {
     let mut cands = Vec::new();
     if let Some(home) = home_trash_dir() {
         cands.push(Trash { dir: home, top: None });
     }
-    for d in crate::drives::list_drives() {
-        let top = d.root.clone();
+    let mounts = mounts(&std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default());
+    // (tests look at no list of the user's)
+    let mut tops = if cfg!(test) { Vec::new() } else { remembered_file().map(|f| remembered_in(&f)).unwrap_or_default() };
+    tops.extend(mounts.iter().filter(|(_, fs)| !NO_TRASH_FS.contains(&fs.as_str())).map(|(m, _)| m.clone()));
+    for top in tops {
         for t in [top.join(".Trash").join(uid().to_string()), top.join(format!(".Trash-{}", uid()))] {
             cands.push(Trash { dir: t, top: Some(top.clone()) });
         }
     }
-    let mut out: Vec<Trash> = Vec::new();
-    for c in cands {
-        if let Some(t) = checked(&c) {
-            if !out.iter().any(|o| o.dir == t.dir) {
-                out.push(t);
-            }
-        }
-    }
-    out
+    usable_all(cands, &mounts)
 }
 
 /// Opens `files/` or `info/` of a checked trash through descriptors that follow no link (the trash folder, then the sub-folder),
@@ -406,7 +527,15 @@ pub fn trash_tracked(paths: &[PathBuf], tracker: Arc<Tracker>) -> anyhow::Result
         }
         (tracker.on_progress)(total, i as u32, p.file_name().map(|n| n.to_string_lossy().into_owned()));
         match put(t, p) {
-            Ok(dst) => tracker.results.lock().unwrap().push(((*p).clone(), dst)),
+            Ok(dst) => {
+                tracker.results.lock().unwrap().push(((*p).clone(), dst));
+                // (tests write no list of the user's)
+                if let (false, Some(top), Some(file)) = (cfg!(test), &t.top, remembered_file()) {
+                    if let Err(e) = remember_in(&file, top) {
+                        log::warn!("trash: {} not remembered ({e})", top.display());
+                    }
+                }
+            }
             Err(e) if cannot_trash(&e, t, p) => unable.push((*p).clone()),
             Err(e) => failed.push(format!("{}: {e}", p.display())),
         }
@@ -755,6 +884,31 @@ mod tests {
         assert!(cannot_trash(&other, &t, &root.join("work/f")));
         assert!(!cannot_trash(&io::Error::from_raw_os_error(libc::EINVAL), &t, &root));
         assert!(!cannot_trash(&io::Error::from_raw_os_error(libc::EACCES), &t, &root.join("work/f")));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn every_mount_and_every_used_trash_is_looked_at() {
+        let text = "22 1 0:20 / / rw - ext4 /dev/a rw\n\
+            23 22 0:21 / /tmp rw - tmpfs tmpfs rw\n\
+            24 22 0:22 / /net rw - autofs systemd-1 rw\n\
+            25 22 0:23 / /net rw - nfs4 server:/x rw\n";
+        let m = mounts(text);
+        assert_eq!(m.len(), 3);
+        assert!(!may_hang(Path::new("/tmp"), &m));
+        assert!(may_hang(Path::new("/net"), &m), "the share over its automount point");
+        assert!(may_hang(Path::new("/net/sub"), &m));
+        let root = std::env::temp_dir().join(format!("leaf-unix-trash-remember-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let file = root.join("trash-folders");
+        for top in ["/a", "/b\nc", "/a"] {
+            remember_in(&file, Path::new(top)).unwrap();
+        }
+        assert_eq!(remembered_in(&file), vec![PathBuf::from("/a"), PathBuf::from("/b\nc")]);
+        // two ways to one folder are one trash
+        let t = Trash { dir: root.join("Trash"), top: None };
+        ready(&t, std::fs::metadata(&root).unwrap().dev()).unwrap();
+        assert_eq!(usable_all(vec![t.clone(), t.clone()], &m).len(), 1);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
