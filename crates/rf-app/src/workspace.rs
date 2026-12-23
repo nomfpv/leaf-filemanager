@@ -785,6 +785,12 @@ pub(crate) fn archive_changed(cx: &mut App, archive: PathBuf, dir: String, added
     cx.defer(move |cx| {
         let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
         let shown_dir = dir.split('/').filter(|c| !c.is_empty()).fold(archive.clone(), |p, c| p.join(c));
+        // what left that folder under its name (renamed or deleted)
+        let left: Vec<String> = gone
+            .iter()
+            .filter(|(old, _)| old.parent().is_some_and(|d| rf_core::pathkey::same_path(d, &shown_dir)))
+            .filter_map(|(old, _)| old.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
         for (_, ws) in list {
             let Some(ws) = ws.upgrade() else { continue };
             let views: Vec<_> = ws.read(cx).tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
@@ -800,7 +806,11 @@ pub(crate) fn archive_changed(cx: &mut App, archive: PathBuf, dir: String, added
                 });
                 v.update(cx, |v, cx| match elsewhere {
                     Some(to) => v.follow_rename(Location::Path(to), cx),
-                    None if !added.is_empty() && rf_core::pathkey::same_path(&path, &shown_dir) => v.select_when_listed(added.clone(), cx),
+                    None if !added.is_empty() && rf_core::pathkey::same_path(&path, &shown_dir) => {
+                        // (the wait ends when the selection changes: the old name must not be in it when its row goes)
+                        v.deselect_names(&left);
+                        v.select_when_listed(added.clone(), cx)
+                    }
                     None => v.soft_reload(cx),
                 });
             }

@@ -2647,6 +2647,12 @@ impl FolderView {
         names
     }
 
+    /// Takes the items called one of `names` out of the selection: they are leaving the folder under that name.
+    pub(crate) fn deselect_names(&mut self, names: &[String]) {
+        let entries = &self.entries;
+        self.selected.retain(|&i| !entries.get(i as usize).is_some_and(|e| names.iter().any(|n| *n.as_str() == *e.name)));
+    }
+
     /// Where a name asked for by `reselect` has to be: see `meant`.
     fn reselect_folder(&self) -> Option<Option<PathBuf>> {
         self.is_search().then(|| self.current_dir())
