@@ -39,6 +39,8 @@ To write it again: `LEAF_WRITE_FEATURES=1 cargo test -p rf-app features_md`.
 | Bookmark remote folder | Adds the folder shown on a saved host to that host's bookmarks, shown under it in the sidebar; run it again in a bookmarked folder to take the bookmark away. |  |
 | Go to folder alias | Opens a folder by its short name: type @ and the name in the address bar. | `@` |
 | Search past folders | Finds a folder you went to before. | `Ctrl+P` |
+| Add or edit alias | Gives the selected folder a short name to type as @name in the address bar, or changes or removes it. |  |
+| Pin or unpin folder | Adds the selected folder (or the folder shown) to the sidebar, or takes it off. |  |
 | Open | Opens the selected file or folder. | `Enter` |
 | Next part of the window | Moves the keyboard to the next part: address bar, folder tree, file list. | `Tab` |
 | Previous part of the window | Moves the keyboard to the part before. | `Shift+Tab`, `Shift+Tab` |
@@ -103,6 +105,13 @@ To write it again: `LEAF_WRITE_FEATURES=1 cargo test -p rf-app features_md`.
 | Open with | Opens the selected file in a program you choose. |  |
 | Properties | Shows the details of the selected items. | `Alt+Enter` |
 | Context menu | Opens the right-click menu for the selected items. | `Shift+F10`, `Menu` |
+| Create archive | Packs the selected items into an archive: you choose its name, format, compression level, password and part size. |  |
+| Extract here | Extracts the selected archives into the folder they are in. |  |
+| Extract to a new folder | Extracts each selected archive into a new folder named after it, next to it. |  |
+| Tags | Opens a small menu at the selected item to add or take away tags. |  |
+| Create shortcut | Makes a shortcut to each selected item beside it. |  |
+| New folder with selection | Makes a new folder here and moves the selected items into it. |  |
+| Flatten folder | Moves the files of all subfolders of the selected folder up into it and removes the emptied subfolders, after asking; needs "Show the flatten option" in Settings. |  |
 | Redo | Does again what Undo took back. | `Ctrl+Y` |
 
 ## Copying paths
@@ -201,6 +210,11 @@ To write it again: `LEAF_WRITE_FEATURES=1 cargo test -p rf-app features_md`.
 | End lane | Ends the lane this folder is in, after showing its commits and uncommitted files: review its changes, merge it into its base branch (only when both folders are clean and nothing conflicts), remove its worktree (refused while it has work that is not merged), or discard it to the Trash. |  |
 | Organize folder | Sorts the folder's files into folders by kind. |  |
 | Agent rules | Lists the permission rules Claude Code reads for this project (allow, ask, deny; user, project and local file) and removes the ones you tick. |  |
+| Show disk usage | Shows what takes up the space in the selected folder, or in the folder shown when nothing is selected. |  |
+| Leave out of the search index | Keeps the selected folder out of the search index; run it again to take it back in. |  |
+| Set as desktop background | Makes the selected picture the desktop background. |  |
+| Run as administrator | Starts the selected program with administrator rights. (Windows only) |  |
+| Install font | Installs the selected font files for your user account. |  |
 
 ## The viewer (Space)
 

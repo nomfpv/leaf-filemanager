@@ -172,6 +172,20 @@ gpui_kit::actions!(
         NewBasket,
         CopyBasketAsContext,
         CopyBasketAsMentions,
+        CreateArchive,
+        ExtractHere,
+        ExtractToFolder,
+        ChooseTags,
+        CreateShortcut,
+        NewFolderWithSelection,
+        ShowDiskUsage,
+        FlattenFolder,
+        EditFolderAlias,
+        LeaveOutOfIndex,
+        SetAsBackground,
+        RunAsAdministrator,
+        InstallFont,
+        PinOrUnpin,
     ]
 );
 
