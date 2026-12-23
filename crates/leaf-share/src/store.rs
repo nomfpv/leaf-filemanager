@@ -67,6 +67,9 @@ pub struct ShareRec {
     pub last_sync_ms: i64,
     #[serde(default)]
     pub last_result: String,
+    /// The last sync did not get everything across.
+    #[serde(default)]
+    pub last_failed: bool,
     /// Globs left out on both sides, besides what `.leafignore` in the folder says.
     #[serde(default)]
     pub exclude: Vec<String>,

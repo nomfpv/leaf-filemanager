@@ -20,9 +20,10 @@ const MAX_FRAME: usize = 64 << 20;
 #[serde(tag = "t", rename_all = "kebab-case")]
 pub enum Open {
     /// The first connection: the invite's secret.
-    Join { proto: u32, share: String, secret: String, name: String, #[serde(default)] ext: bool },
-    /// Every later one. `ext`: this leaf understands the extension notice (`ext_msg`); an older leaf does not send the field.
-    Resume { proto: u32, share: String, name: String, #[serde(default)] ext: bool },
+    Join { proto: u32, share: String, secret: String, name: String, #[serde(default)] ext: bool, #[serde(default)] status: bool },
+    /// Every later one. `ext`: this leaf understands the extension notice (`ext_msg`); `status`: it understands [`Notice::Status`].
+    /// An older leaf does not send these fields.
+    Resume { proto: u32, share: String, name: String, #[serde(default)] ext: bool, #[serde(default)] status: bool },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -49,11 +50,23 @@ pub enum Notice {
     Left,
     /// What the sender's setting for the friend's changes is now (the sharing PC tells the friend).
     CanWrite { can_write: bool },
+    /// How the sharing PC's sync of this folder stands (sent only to a leaf whose `status` in [`Open`] is true).
+    Status { state: HostState },
     /// A message for the app's extensions (`ext_msg`): the payload as lower-case hex. Dropped unless the receiver allowed it.
     Ext { kind: u16, hex: String },
     /// A notice of a kind this leaf does not know (a newer leaf's): skipped. Made by [`read_notice`], never sent.
     #[serde(other)]
     Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostState {
+    Syncing,
+    Synced,
+    /// The last sync did not get everything across.
+    Failed,
+    Paused,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -391,6 +391,10 @@ fn ask_existing(invite: String, parent: PathBuf, name: String, window: &mut Wind
 fn state_text(s: &ShareInfo) -> String {
     match &s.state {
         State::InSync => t!("In sync").to_string(),
+        State::Connected => t!("Connected").to_string(),
+        State::Failed => t!("Not in sync").to_string(),
+        State::PeerSyncing => t!("Syncing").to_string(),
+        State::PeerPaused => t!("Paused on the other PC").to_string(),
         State::Syncing { files } if *files > 0 => format!("{} {files} {}", t!("Syncing"), if *files == 1 { t!("file") } else { t!("files") }),
         State::Syncing { .. } => t!("Comparing\u{2026}").to_string(),
         State::Waiting { address } if address.is_empty() || s.role == Role::Host => t!("Waiting for the other PC").to_string(),
@@ -511,10 +515,14 @@ pub fn section(p: &Palette, cx: &mut App) -> Option<Div> {
     for (i, s) in shares.into_iter().enumerate() {
         let who = if s.peer_name.is_empty() { t!("nobody yet").to_string() } else { s.peer_name.clone() };
         let mut line = state_text(&s);
-        if s.last_sync_ms > 0 {
-            line = format!("{line} \u{b7} {} {} \u{2014} {}", t!("Last sync"), format::datetime(s.last_sync_ms), s.last_result);
-        }
         let paused = matches!(s.state, State::Paused { .. });
+        if s.last_sync_ms > 0 {
+            line = format!("{line} \u{b7} {} {}", t!("Last sync"), format::datetime(s.last_sync_ms));
+        }
+        // (a first sync that failed has no last sync, and is the one to tell about; a pause has its reason in the state)
+        if !paused && !s.last_result.is_empty() {
+            line = format!("{line} \u{2014} {}", s.last_result);
+        }
         let host = s.role == Role::Host;
         let (s1, s2, s3, s4, s5) = (s.clone(), s.clone(), s.clone(), s.clone(), s.clone());
         let mut buttons = h_flex().gap_2().items_center().flex_shrink_0();

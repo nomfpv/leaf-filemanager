@@ -14,6 +14,7 @@ use crate::remote::{RemoteFs, SCHEME};
 use crate::service::Inner;
 use crate::store::ShareRec;
 use crate::transport::Link;
+use crate::wire::HostState;
 
 fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -64,6 +65,14 @@ fn set_syncing(inner: &Inner, id: &str, n: Option<u64>) {
     inner.listener.changed();
 }
 
+/// Tells the friend's PC how the sync stands (only the sharing PC knows). Blocks: the sync's own thread.
+fn tell(inner: &Inner, id: &str, state: HostState) {
+    if let Some(s) = inner.session(id) {
+        inner.rt.block_on(s.tell(state));
+    }
+}
+
+/// `ok`: everything got across, and both folders are the same now.
 fn finish(inner: &Inner, id: &str, ok: bool, result: String) {
     {
         let mut store = lock(&inner.store);
@@ -71,11 +80,13 @@ fn finish(inner: &Inner, id: &str, ok: bool, result: String) {
             if ok {
                 s.last_sync_ms = crate::now_ms();
             }
+            s.last_failed = !ok;
             s.last_result = result;
             store.save();
         }
     }
     set_syncing(inner, id, None);
+    tell(inner, id, if ok { HostState::Synced } else { HostState::Failed });
 }
 
 pub(crate) fn sync_share(inner: &Arc<Inner>, id: &str, link: Arc<dyn Link>) {
@@ -86,9 +97,12 @@ pub(crate) fn sync_share(inner: &Arc<Inner>, id: &str, link: Arc<dyn Link>) {
     let job = job_of(&rec);
     let cancelled = || stop.load(Ordering::Relaxed) || link.is_closed();
     set_syncing(inner, id, Some(0));
+    tell(inner, id, HostState::Syncing);
     let allowed = rec.allowed.clone();
     let mut summary = String::new();
-    for _round in 0..3 {
+    // whether the last round left both folders the same
+    let mut ok = false;
+    for round in 0..3 {
         // one way ("They can change files" is off): what the friend changed or made there is put aside before anything else
         let planned = leaf_sync::plan_share(&job, &LocalFs, &remote, &state_dir, &cancelled, !rec.friend_can_write, allowed.as_ref());
         let plan = match planned {
@@ -96,6 +110,7 @@ pub(crate) fn sync_share(inner: &Arc<Inner>, id: &str, link: Arc<dyn Link>) {
                 let reason = held_reason(&held);
                 finish(inner, id, false, reason.clone());
                 inner.hold(id, &reason, held);
+                tell(inner, id, HostState::Paused);
                 return;
             }
             Ok((mut p, own, None)) => {
@@ -107,12 +122,13 @@ pub(crate) fn sync_share(inner: &Arc<Inner>, id: &str, link: Arc<dyn Link>) {
                         store.save();
                     }
                 }
-                put_aside(&mut p, &own, &remote, &state_dir);
+                ok = put_aside(&mut p, &own, &remote, &state_dir) == 0;
                 p
             }
             Err(e) if is_refusal(&e) => {
                 finish(inner, id, false, e.message.clone());
                 inner.pause(id, &e.message);
+                tell(inner, id, HostState::Paused);
                 return;
             }
             Err(e) => {
@@ -144,6 +160,7 @@ pub(crate) fn sync_share(inner: &Arc<Inner>, id: &str, link: Arc<dyn Link>) {
                     } else {
                         report.summary()
                     };
+                    ok &= report.failed.is_empty();
                     if report.cancelled {
                         finish(inner, id, false, summary);
                         return;
@@ -152,6 +169,7 @@ pub(crate) fn sync_share(inner: &Arc<Inner>, id: &str, link: Arc<dyn Link>) {
                 Err(e) if is_refusal(&e) => {
                     finish(inner, id, false, e.message.clone());
                     inner.pause(id, &e.message);
+                    tell(inner, id, HostState::Paused);
                     return;
                 }
                 Err(e) => {
@@ -160,11 +178,19 @@ pub(crate) fn sync_share(inner: &Arc<Inner>, id: &str, link: Arc<dyn Link>) {
                 }
             }
         }
-        if resolve_conflicts(inner, &rec, &plan, &remote) == 0 {
+        let conflicts = plan.rows.iter().filter(|r| r.action == Action::Conflict && !r.is_dir()).count() as u64;
+        let handled = resolve_conflicts(inner, &rec, &plan, &remote);
+        ok &= handled == conflicts;
+        if handled == 0 {
             break;
         }
+        // (no round is left to copy them across)
+        ok &= round < 2;
     }
-    finish(inner, id, true, if summary.is_empty() { "In sync".into() } else { summary });
+    if summary.is_empty() {
+        summary = if ok { "nothing to copy" } else { "not everything could be synced" }.into();
+    }
+    finish(inner, id, ok, summary);
 }
 
 fn hash_local(p: &Path) -> std::io::Result<Vec<u8>> {
@@ -212,9 +238,10 @@ pub fn own_name(name: &str, date: &str, n: u32, folder: bool) -> String {
 }
 
 /// Gives the friend's own files of a one-way share a name of their own, beside what is received. What cannot be renamed is not
-/// replaced or removed either.
-fn put_aside(plan: &mut Plan, own: &[usize], remote: &RemoteFs, state_dir: &Path) {
+/// replaced or removed either: returns how many that is.
+fn put_aside(plan: &mut Plan, own: &[usize], remote: &RemoteFs, state_dir: &Path) -> usize {
     let date = today();
+    let mut stuck = 0;
     for &i in own {
         let row = &plan.rows[i];
         let (replaced, folder) = (row.action == Action::ToRight, row.is_dir());
@@ -243,9 +270,13 @@ fn put_aside(plan: &mut Plan, own: &[usize], remote: &RemoteFs, state_dir: &Path
             // the received file now takes a free name
             Some(()) if replaced => row.right = None,
             Some(()) => {}
-            None => row.action = Action::Skip,
+            None => {
+                row.action = Action::Skip;
+                stuck += 1;
+            }
         }
     }
+    stuck
 }
 
 /// `report.docx` -> `report (conflict from Neo's PC 2026-11-21).docx` (a number after the date when that is taken).

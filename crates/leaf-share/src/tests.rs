@@ -215,15 +215,15 @@ fn a_peer_not_stored_for_the_share_gets_nothing() {
     let port = p.host.port();
     // a device that never joined
     let stranger = p.root.join("stranger");
-    assert_eq!(raw_open(&stranger, port, Open::Resume { proto: PROTO, share: p.id.clone(), name: "x".into(), ext: false }), None);
+    assert_eq!(raw_open(&stranger, port, Open::Resume { proto: PROTO, share: p.id.clone(), name: "x".into(), ext: false, status: false }), None);
     // the friend itself, for a share it is not stored for
     let other = p.root.join("other");
     std::fs::create_dir_all(&other).unwrap();
     let other_id = p.host.create(&other).unwrap();
     let friend = p.root.join("g").join("id");
-    assert_eq!(raw_open(&friend, port, Open::Resume { proto: PROTO, share: other_id, name: "x".into(), ext: false }), None);
+    assert_eq!(raw_open(&friend, port, Open::Resume { proto: PROTO, share: other_id, name: "x".into(), ext: false, status: false }), None);
     // while the friend, for its share, is answered
-    assert!(matches!(raw_open(&friend, port, Open::Resume { proto: PROTO, share: p.id.clone(), name: "x".into(), ext: false }), Some(OpenReply::Welcome { .. })));
+    assert!(matches!(raw_open(&friend, port, Open::Resume { proto: PROTO, share: p.id.clone(), name: "x".into(), ext: false, status: false }), Some(OpenReply::Welcome { .. })));
 }
 
 #[test]
@@ -233,17 +233,17 @@ fn an_expired_or_reused_invite_is_refused() {
     let stranger = p.root.join("stranger");
     // used once already (by the friend)
     let used = Invite::parse(&p.invite).unwrap();
-    assert_eq!(raw_open(&stranger, port, Open::Join { proto: PROTO, share: used.share, secret: used.secret, name: "x".into(), ext: false }), None);
+    assert_eq!(raw_open(&stranger, port, Open::Join { proto: PROTO, share: used.share, secret: used.secret, name: "x".into(), ext: false, status: false }), None);
     // ran out
     let other = p.root.join("other");
     std::fs::create_dir_all(&other).unwrap();
     let other_id = p.host.create(&other).unwrap();
     let old = Invite::parse(&p.host.invite_until(&other_id, "127.0.0.1", crate::now_ms() - 1000).unwrap()).unwrap();
     assert!(p.guest.join(&old.to_text(), &p.root.join("j2")).is_err(), "the joining side refuses it too");
-    assert_eq!(raw_open(&stranger, port, Open::Join { proto: PROTO, share: old.share.clone(), secret: old.secret.clone(), name: "x".into(), ext: false }), None);
+    assert_eq!(raw_open(&stranger, port, Open::Join { proto: PROTO, share: old.share.clone(), secret: old.secret.clone(), name: "x".into(), ext: false, status: false }), None);
     // a good one for the same share is answered (the code is asked: the stranger never met this PC)
     let good = Invite::parse(&p.host.invite(&other_id, "127.0.0.1").unwrap()).unwrap();
-    assert_eq!(raw_open(&stranger, port, Open::Join { proto: PROTO, share: good.share, secret: good.secret, name: "x".into(), ext: false }), Some(OpenReply::Pair));
+    assert_eq!(raw_open(&stranger, port, Open::Join { proto: PROTO, share: good.share, secret: good.secret, name: "x".into(), ext: false, status: false }), Some(OpenReply::Pair));
 }
 
 #[test]
@@ -332,4 +332,16 @@ fn an_ordinary_deletion_goes_through_and_a_mass_deletion_asks_first() {
     assert_eq!(names_in(&p.gf).len(), 21);
     p.host.allow_held(&p.id);
     wait("the confirmed removal", 30, || names_in(&p.gf).len() == 6);
+}
+
+#[test]
+fn the_friends_pc_says_in_sync_only_when_the_sharing_pc_does() {
+    let p = joined_pair();
+    wait("the friend hears of it", 20, || p.guest.list().iter().any(|s| s.state == State::InSync && s.last_sync_ms > 0));
+    // the folder is emptied: the share pauses, and the friend's PC no longer reads "in sync"
+    std::fs::remove_file(p.hf.join("a.txt")).unwrap();
+    wait("the pause on both PCs", 30, || {
+        p.host.list().iter().any(|s| matches!(s.state, State::Paused { .. })) && p.guest.list().iter().any(|s| s.state == State::PeerPaused)
+    });
+    assert_eq!(read(p.gf.join("a.txt")), "one");
 }

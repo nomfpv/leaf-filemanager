@@ -15,7 +15,7 @@ use crate::folder::{Folder, err_kind};
 use crate::store::{INVITE_LIFE_MS, Invite, InviteRec, PeerRec, Role, ShareRec, Store, random_hex, sha256_hex};
 use crate::transport::{Link, Quic, RecvHalf, SendHalf, Transport};
 use crate::ext_msg;
-use crate::wire::{self, Notice, Op, Open, OpenReply, PROTO, PairConfirm, Reply, Request};
+use crate::wire::{self, HostState, Notice, Op, Open, OpenReply, PROTO, PairConfirm, Reply, Request};
 
 /// How long a user has to confirm the code.
 const PAIR_TIME: Duration = Duration::from_secs(180);
@@ -88,7 +88,14 @@ pub trait ShareListener: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
     InSync,
+    /// Connected, and nothing has said yet that both folders are the same.
+    Connected,
+    /// The last sync did not get everything across.
+    Failed,
     Syncing { files: u64 },
+    /// On a joined share: the sharing PC is syncing, or has paused the share.
+    PeerSyncing,
+    PeerPaused,
     /// Not connected; the address being dialed, or where the friend was last seen (may be empty).
     Waiting { address: String },
     /// A shared folder nobody joined yet.
@@ -131,9 +138,17 @@ pub(crate) struct Session {
     ext_tx: Mutex<ext_msg::Limiter>,
     /// The other leaf said in its hello that it understands extension messages.
     peer_ext: AtomicBool,
+    /// The other leaf takes [`Notice::Status`].
+    wants_status: bool,
 }
 
 impl Session {
+    pub(crate) async fn tell(&self, state: HostState) {
+        if self.wants_status {
+            self.notice(&Notice::Status { state }).await;
+        }
+    }
+
     async fn notice(&self, n: &Notice) {
         let mut s = self.ctl.lock().await;
         if let Err(e) = wire::write_frame(&mut *s, n).await {
@@ -148,6 +163,8 @@ pub(crate) struct Live {
     pub(crate) stop: Arc<AtomicBool>,
     pub(crate) syncing: Option<u64>,
     joining: bool,
+    /// On a joined share: what the sharing PC last said over this link (an older leaf says nothing).
+    peer: Option<HostState>,
     _watch: Option<leaf_sys::tree_watch::TreeWatch>,
 }
 
@@ -304,6 +321,7 @@ impl ShareService {
                 allowed: None,
                 last_sync_ms: 0,
                 last_result: String::new(),
+                last_failed: false,
                 exclude: Vec::new(),
                 invites: Vec::new(),
                 allow_ext: false,
@@ -379,7 +397,7 @@ impl ShareService {
         std::fs::create_dir_all(folder).map_err(|e| format!("The folder could not be made ({e})"))?;
         let t = self.inner.ensure_transport()?;
         let share = inv.share.clone();
-        lock(&self.inner.live).insert(share.clone(), Live { wake: Arc::new(Notify::new()), stop: Arc::new(AtomicBool::new(false)), syncing: None, joining: true, _watch: None });
+        lock(&self.inner.live).insert(share.clone(), Live { wake: Arc::new(Notify::new()), stop: Arc::new(AtomicBool::new(false)), syncing: None, joining: true, peer: None, _watch: None });
         self.inner.listener.changed();
         let inner = self.inner.clone();
         let folder = folder.to_path_buf();
@@ -594,8 +612,20 @@ impl Inner {
             State::NoFriend
         } else if !connected {
             State::Waiting { address: address.clone() }
-        } else {
+        } else if s.role == Role::Guest {
+            match l.and_then(|l| l.peer) {
+                Some(HostState::Syncing) => State::PeerSyncing,
+                Some(HostState::Synced) => State::InSync,
+                Some(HostState::Failed) => State::Failed,
+                Some(HostState::Paused) => State::PeerPaused,
+                None => State::Connected,
+            }
+        } else if s.last_failed {
+            State::Failed
+        } else if s.last_sync_ms > 0 {
             State::InSync
+        } else {
+            State::Connected
         };
         ShareInfo {
             id: s.id.clone(),
@@ -615,6 +645,25 @@ impl Inner {
             held: s.held.clone(),
             allow_ext: s.allow_ext,
         }
+    }
+
+    /// On a joined share: the sharing PC said how its sync stands.
+    fn host_says(&self, share: &str, state: HostState) {
+        if let Some(l) = lock(&self.live).get_mut(share) {
+            l.peer = Some(state);
+        }
+        if matches!(state, HostState::Synced | HostState::Failed) {
+            let mut store = lock(&self.store);
+            if let Some(s) = store.get_mut(share) {
+                s.last_failed = state == HostState::Failed;
+                if state == HostState::Synced {
+                    s.last_sync_ms = crate::now_ms();
+                    s.last_result = String::new();
+                }
+                store.save();
+            }
+        }
+        self.listener.changed();
     }
 
     /// An extension message arrived on `share`'s link: passed on only when both switches allow it, it is small and not too frequent.
@@ -758,7 +807,7 @@ impl Inner {
                 None
             }
         };
-        lock(&self.live).insert(id.to_string(), Live { wake: wake.clone(), stop: stop.clone(), syncing: None, joining: false, _watch: watch });
+        lock(&self.live).insert(id.to_string(), Live { wake: wake.clone(), stop: stop.clone(), syncing: None, joining: false, peer: None, _watch: watch });
         let inner = self.clone();
         let id = id.to_string();
         match rec.role {
@@ -824,6 +873,11 @@ impl Inner {
             }
             // (a resume, a new address: dial now)
             dial_wake.notify_one();
+            // something changed here: "in sync" is not known until the sharing PC says so again
+            let was_synced = lock(&self.live).get_mut(&id).is_some_and(|l| l.peer == Some(HostState::Synced) && l.peer.take().is_some());
+            if was_synced {
+                self.listener.changed();
+            }
             if let Some(sess) = self.session(&id) {
                 sess.notice(&Notice::Changed).await;
             }
@@ -892,6 +946,9 @@ impl Inner {
         if let Some(old) = lock(&self.sessions).insert(id.to_string(), sess) {
             old.link.close();
         }
+        if let Some(l) = lock(&self.live).get_mut(id) {
+            l.peer = None;
+        }
         self.link_event(id, true);
         self.listener.changed();
     }
@@ -905,7 +962,7 @@ impl Inner {
             anyhow::bail!("another device answered at {}", peer.address);
         }
         let (mut s, mut r) = link.open().await?;
-        wire::write_frame(&mut s, &Open::Resume { proto: PROTO, share: rec.id.clone(), name: self.cfg.name.clone(), ext: true }).await?;
+        wire::write_frame(&mut s, &Open::Resume { proto: PROTO, share: rec.id.clone(), name: self.cfg.name.clone(), ext: true, status: true }).await?;
         let reply: OpenReply = match tokio::time::timeout(HELLO_TIME, wire::read_frame(&mut r)).await {
             Ok(Ok(r)) => r,
             _ => {
@@ -934,7 +991,7 @@ impl Inner {
 
     /// The friend's side of a connection: answers the sharing PC's file requests and hears its notices.
     fn start_guest_session(self: &Arc<Self>, id: &str, folder: PathBuf, link: Arc<dyn Link>, ctl: SendHalf, mut ctl_recv: RecvHalf, peer_ext: bool) {
-        let sess = Arc::new(Session { link: link.clone(), ctl: tokio::sync::Mutex::new(ctl), ext_rx: Mutex::default(), ext_tx: Mutex::default(), peer_ext: AtomicBool::new(peer_ext) });
+        let sess = Arc::new(Session { link: link.clone(), ctl: tokio::sync::Mutex::new(ctl), ext_rx: Mutex::default(), ext_tx: Mutex::default(), peer_ext: AtomicBool::new(peer_ext), wants_status: false });
         self.put_session(id, sess.clone());
         let (inner, share) = (self.clone(), id.to_string());
         self.rt.spawn(async move {
@@ -956,6 +1013,7 @@ impl Inner {
                         inner.listener.changed();
                     }
                     Notice::Changed | Notice::Unknown => {}
+                    Notice::Status { state } => inner.host_says(&share, state),
                     Notice::Ext { kind, hex } => inner.ext_in(&share, &sess, kind, &hex),
                 }
             }
@@ -992,7 +1050,7 @@ impl Inner {
         let refused = || "The other PC did not take the invite: it may have run out or been used already. Ask your friend for a new one".to_string();
         let broken = |e: anyhow::Error| format!("The connection broke off ({e:#})");
         let (mut s, mut r) = link.open().await.map_err(broken)?;
-        wire::write_frame(&mut s, &Open::Join { proto: PROTO, share: inv.share.clone(), secret: inv.secret.clone(), name: self.cfg.name.clone(), ext: true }).await.map_err(broken)?;
+        wire::write_frame(&mut s, &Open::Join { proto: PROTO, share: inv.share.clone(), secret: inv.secret.clone(), name: self.cfg.name.clone(), ext: true, status: true }).await.map_err(broken)?;
         let mut reply: OpenReply = match tokio::time::timeout(HELLO_TIME, wire::read_frame(&mut r)).await {
             Ok(Ok(x)) => x,
             _ => {
@@ -1032,6 +1090,7 @@ impl Inner {
                 allowed: None,
                 last_sync_ms: 0,
                 last_result: String::new(),
+                last_failed: false,
                 exclude: Vec::new(),
                 invites: Vec::new(),
                 allow_ext: false,
@@ -1081,7 +1140,7 @@ impl Inner {
             return;
         };
         match open {
-            Open::Resume { proto, share, name, ext: guest_ext } if proto == PROTO => {
+            Open::Resume { proto, share, name, ext: guest_ext, status } if proto == PROTO => {
                 let ok = {
                     let mut store = lock(&self.store);
                     match store.get_mut(&share) {
@@ -1106,9 +1165,9 @@ impl Inner {
                     link.close();
                     return;
                 }
-                self.start_host_session(&share, link, s, r, guest_ext);
+                self.start_host_session(&share, link, s, r, guest_ext, status);
             }
-            Open::Join { proto, share, secret, name, ext: guest_ext } if proto == PROTO => {
+            Open::Join { proto, share, secret, name, ext: guest_ext, status } if proto == PROTO => {
                 let good = {
                     let mut store = lock(&self.store);
                     let hash = sha256_hex(&secret);
@@ -1153,15 +1212,15 @@ impl Inner {
                     link.close();
                     return;
                 }
-                self.start_host_session(&share, link, s, r, guest_ext);
+                self.start_host_session(&share, link, s, r, guest_ext, status);
             }
             _ => link.close(),
         }
     }
 
     /// The sharing PC's side of a connection: hears the friend's notices; syncs on connect.
-    fn start_host_session(self: &Arc<Self>, id: &str, link: Arc<dyn Link>, ctl: SendHalf, mut ctl_recv: RecvHalf, peer_ext: bool) {
-        let sess = Arc::new(Session { link, ctl: tokio::sync::Mutex::new(ctl), ext_rx: Mutex::default(), ext_tx: Mutex::default(), peer_ext: AtomicBool::new(peer_ext) });
+    fn start_host_session(self: &Arc<Self>, id: &str, link: Arc<dyn Link>, ctl: SendHalf, mut ctl_recv: RecvHalf, peer_ext: bool, wants_status: bool) {
+        let sess = Arc::new(Session { link, ctl: tokio::sync::Mutex::new(ctl), ext_rx: Mutex::default(), ext_tx: Mutex::default(), peer_ext: AtomicBool::new(peer_ext), wants_status });
         self.put_session(id, sess.clone());
         self.wake(id);
         let (inner, share) = (self.clone(), id.to_string());
@@ -1175,7 +1234,7 @@ impl Inner {
                         sess.link.close();
                         break;
                     }
-                    Notice::CanWrite { .. } | Notice::Unknown => {}
+                    Notice::CanWrite { .. } | Notice::Status { .. } | Notice::Unknown => {}
                     Notice::Ext { kind, hex } => inner.ext_in(&share, &sess, kind, &hex),
                 }
             }
