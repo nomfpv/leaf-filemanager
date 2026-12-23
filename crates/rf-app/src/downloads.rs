@@ -206,6 +206,7 @@ pub fn from_message(rest: &str, cx: &mut App) -> bool {
 }
 
 pub fn start_cli(url: String, folder: Option<String>, cx: &mut App) {
+    restore_all(cx);
     let sort = folder.is_none();
     // `leaf download x.nzb [folder]`: a Usenet job
     if crate::usenet::is_nzb(Path::new(&url)) {
@@ -349,23 +350,17 @@ fn store() -> std::sync::MutexGuard<'static, Store> {
 
 /// Writes the saved list (the paused marks read from the downloads as they are now).
 pub fn persist_soon() {
-    let snapshot = {
-        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-        let mut st = store();
-        for s in &mut st.active {
-            if let Some(l) = live.iter().find(|l| l.key == s.key) {
-                s.paused = l.paused.load(Ordering::Relaxed) && !l.by_schedule && !crate::status_center::held_by_all(&l.paused);
-            }
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut st = store();
+    for s in &mut st.active {
+        if let Some(l) = live.iter().find(|l| l.key == s.key) {
+            s.paused = l.paused.load(Ordering::Relaxed) && !l.by_schedule && !crate::status_center::held_by_all(&l.paused);
         }
-        st.clone()
-    };
-    if let Some(path) = store_path() {
-        std::thread::spawn(move || {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            snapshot.save(&path);
-        });
+    }
+    if let Some(path) = store_path()
+        && let Ok(bytes) = serde_json::to_vec_pretty(&*st)
+    {
+        dl::store::save_soon(path, bytes);
     }
 }
 
@@ -411,9 +406,36 @@ pub fn settings_changed(cx: &App) {
     }
 }
 
+/// Reads the saved queues and takes up what was not finished: once per process, however it was started. Everything that can
+/// start a job calls this first, so a new job never gets the key (and with it the files and the saved entry) of a saved one.
+pub fn restore_all(cx: &mut App) {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // (the keys of all three queues, also of a module that is off: its saved jobs stay)
+    let next = store().active.iter().map(|s| s.key + 1).max().unwrap_or(1);
+    NEXT_KEY.fetch_max(next, Ordering::Relaxed);
+    crate::usenet::seed_keys();
+    crate::torrent::seed_keys();
+    // (before the jobs: a queue outside its scheduled time is closed before the first of them asks for a turn)
+    crate::download_schedule::start(cx);
+    // (a module that is off starts nothing: no download is taken up, no timer runs, no Usenet job is looked at)
+    if crate::modules::enabled(cx, crate::modules::Module::Downloads) {
+        restore(cx);
+    }
+    init_ui(cx);
+    if crate::modules::enabled(cx, crate::modules::Module::Usenet) {
+        crate::usenet::init(cx);
+    }
+    if crate::modules::enabled(cx, crate::modules::Module::Torrent) {
+        crate::torrent::init(cx);
+    }
+}
+
 /// The downloads that were not finished when leaf was last closed, started again: each resumes from its part file, the paused ones
 /// come back paused, the others wait their turn in the Status Center.
-pub fn restore(cx: &mut App) {
+fn restore(cx: &mut App) {
     let saved = std::mem::take(&mut store().active);
     for s in saved {
         if dl::has_password(&s.url) || !dl::is_http_url(&s.url) {
@@ -431,6 +453,7 @@ pub fn start(cx: &mut App, url: String, dest: PathBuf, after: Option<Box<dyn FnO
 }
 
 pub fn start_with(cx: &mut App, req: Request, after: Option<Box<dyn FnOnce(Vec<PathBuf>, &mut App)>>) {
+    restore_all(cx);
     if dl::has_password(&req.url) {
         log::warn!("download: an address with a password is not taken");
         return;

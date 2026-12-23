@@ -200,15 +200,16 @@ fn a_saved_queue_comes_back_and_resumes_byte_identical() {
     let file = dir.join("downloads.json");
     let mut store = store::Store::default();
     store.active.push(store::Saved { key: 7, url: url(&srv, "/f.bin"), dest: dir.clone(), sha256: None, verify: false, paused: true, browser: false, sort: false, subfolder: None, vpn: None });
-    for i in 0..60 {
+    let many = store::HISTORY as u64 + 10;
+    for i in 0..many {
         store.remember(store::Past { url: format!("http://h/{i}"), dest: dir.clone(), ok: i % 2 == 0, when: i });
     }
     store.save(&file);
-    // the next start: the list is read back, the history holds the last 50, and the saved download carries on from its part
+    // the next start: the list is read back, the history holds the last ones, and the saved download carries on from its part
     let back = store::Store::load(&file);
     assert_eq!(back, store);
     assert_eq!(back.history.len(), store::HISTORY);
-    assert_eq!(back.history[0].when, 59, "newest first");
+    assert_eq!(back.history[0].when, many - 1, "newest first");
     srv.cut_after.store(usize::MAX, Ordering::SeqCst);
     let saved = &back.active[0];
     let h = host(Resolve::KeepBoth);
@@ -558,5 +559,28 @@ fn downloads_of_one_name_never_share_a_partial_file() {
     let out = download(&url(&sa, "/f.bin"), &dir, &opts(0), &Control::default(), &host(Resolve::KeepBoth)).unwrap();
     assert!(matches!(out, Outcome::Saved(ref p) if p == &dir.join("f.bin")), "{out:?}");
     assert_eq!((std::fs::read(dir.join("f.bin")).unwrap(), std::fs::read(dir.join("f (2).bin")).unwrap()), (a, b));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn saves_of_one_list_end_with_the_newest() {
+    let dir = tmp("save-soon");
+    let file = dir.join("list.json");
+    let turn = Arc::new(std::sync::Mutex::new(0u32));
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            let (turn, file) = (turn.clone(), file.clone());
+            std::thread::spawn(move || {
+                for _ in 0..50 {
+                    let mut n = turn.lock().unwrap();
+                    *n += 1;
+                    store::save_soon(file.clone(), n.to_string().repeat(100).into_bytes());
+                }
+            })
+        })
+        .collect();
+    threads.into_iter().for_each(|t| t.join().unwrap());
+    store::flush();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "400".repeat(100));
     let _ = std::fs::remove_dir_all(&dir);
 }

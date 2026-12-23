@@ -2,12 +2,14 @@
 //! own `.leaf-part.state`) and the last finished or failed ones. A small JSON file; addresses with a password never get here, nor
 //! a browser's cookies or sign-in headers (see [`Saved::browser`]).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex};
 
 use serde::{Deserialize, Serialize};
 
 /// Finished and failed downloads that are remembered.
-pub const HISTORY: usize = 50;
+pub const HISTORY: usize = 500;
 
 /// A download that had not finished.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -50,6 +52,64 @@ pub struct Past {
     pub when: u64,
 }
 
+struct Writer {
+    pending: BTreeMap<PathBuf, Vec<u8>>,
+    running: bool,
+    writing: bool,
+}
+
+static WRITER: Mutex<Writer> = Mutex::new(Writer { pending: BTreeMap::new(), running: false, writing: false });
+static WRITTEN: Condvar = Condvar::new();
+
+/// Writes `bytes` to `path` (next to it first, then renamed over it) on the one thread that writes the saved lists, so two
+/// saves never share a temporary file and an older one never lands after a newer one. Only the newest content of a path is
+/// kept. Call it while still holding the lock the content was read under: the order of the calls is then the order of the
+/// content.
+pub fn save_soon(path: PathBuf, bytes: Vec<u8>) {
+    let mut w = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    w.pending.insert(path, bytes);
+    if !w.running {
+        w.running = std::thread::Builder::new().name("leaf-save".into()).spawn(write_pending).is_ok();
+    }
+    WRITTEN.notify_all();
+}
+
+/// Waits until everything given to [`save_soon`] is on the disk.
+pub fn flush() {
+    let mut w = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    while w.running && (w.writing || !w.pending.is_empty()) {
+        w = WRITTEN.wait(w).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+fn write_pending() {
+    let mut w = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let Some((path, bytes)) = w.pending.pop_first() else {
+            w = WRITTEN.wait(w).unwrap_or_else(|e| e.into_inner());
+            continue;
+        };
+        w.writing = true;
+        drop(w);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        write_whole(&path, &bytes);
+        w = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        w.writing = false;
+        WRITTEN.notify_all();
+    }
+}
+
+fn write_whole(path: &Path, bytes: &[u8]) {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Store {
     #[serde(default)]
@@ -65,14 +125,8 @@ impl Store {
     }
 
     pub fn save(&self, path: &Path) {
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        if let Ok(bytes) = serde_json::to_vec_pretty(self)
-            && std::fs::write(&tmp, bytes).is_ok()
-            && std::fs::rename(&tmp, path).is_err()
-        {
-            let _ = std::fs::remove_file(&tmp);
+        if let Ok(bytes) = serde_json::to_vec_pretty(self) {
+            write_whole(path, &bytes);
         }
     }
 

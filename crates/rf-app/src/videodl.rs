@@ -376,6 +376,7 @@ struct Plan {
 }
 
 pub fn start_media(cx: &mut App, m: MediaRequest, after: After) {
+    crate::downloads::restore_all(cx);
     let s = cx.global::<Settings>();
     let Some(exe) = exe(s) else {
         return notice(cx, t!("Video page"), format!("{} {}", t!("yt-dlp is not installed. To install it:"), yt::install_hint()));

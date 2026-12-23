@@ -97,19 +97,11 @@ fn store() -> std::sync::MutexGuard<'static, Store> {
 }
 
 fn persist() {
-    let snapshot = store().clone();
-    if let Some(path) = store_path() {
-        std::thread::spawn(move || {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if let Ok(b) = serde_json::to_vec_pretty(&snapshot) {
-                let tmp = path.with_extension("json.tmp");
-                if std::fs::write(&tmp, b).is_ok() {
-                    let _ = std::fs::rename(&tmp, &path);
-                }
-            }
-        });
+    let st = store();
+    if let Some(path) = store_path()
+        && let Ok(b) = serde_json::to_vec_pretty(&*st)
+    {
+        leaf_download::store::save_soon(path, b);
     }
 }
 
@@ -132,6 +124,7 @@ fn short(hash: &str) -> String {
 
 /// A magnet link as a torrent job whose result goes into `dest`. `false`: it is not a magnet link leaf can read.
 pub fn start_magnet(magnet: String, dest: PathBuf, cx: &mut App) -> bool {
+    crate::downloads::restore_all(cx);
     let Ok((name, hash)) = leaf_torrent::describe(&Source::Magnet(magnet.clone())) else { return false };
     let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
     let job = SavedJob { key, magnet: Some(magnet), file: None, title: name.unwrap_or_else(|| short(&hash)), dest, only: None };
@@ -143,6 +136,7 @@ pub fn start_magnet(magnet: String, dest: PathBuf, cx: &mut App) -> bool {
 
 /// A .torrent file as a torrent job whose result goes into `dest`.
 pub fn start_file(path: PathBuf, dest: PathBuf, cx: &mut App) {
+    crate::downloads::restore_all(cx);
     let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
     // (leaf keeps its own copy: the job survives a restart even when the file was a temporary download)
     let copy = copies_dir().map(|d| d.join(format!("{key}.torrent"))).filter(|c| {
@@ -172,12 +166,17 @@ pub fn start_again(from: &str, dest: PathBuf, cx: &mut App) -> bool {
     }
 }
 
+/// New jobs count on from the keys the saved list and leaf's copies of .torrent files use.
+pub fn seed_keys() {
+    let copies = copies_dir().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten();
+    let copied = copies.filter_map(|e| e.path().file_stem()?.to_str()?.parse::<u64>().ok());
+    let next = store().active.iter().map(|a| a.key).chain(copied).max().map_or(1, |k| k + 1);
+    NEXT_KEY.fetch_max(next, Ordering::Relaxed);
+}
+
 /// The torrents that were not finished when leaf was closed, started again (what is on disk is checked and kept).
 fn restore(cx: &mut App) {
     let saved = store().active.clone();
-    for s in &saved {
-        NEXT_KEY.fetch_max(s.key + 1, Ordering::Relaxed);
-    }
     for s in saved {
         run_job(s, cx);
     }

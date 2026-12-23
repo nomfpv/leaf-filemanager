@@ -264,31 +264,20 @@ fn store() -> std::sync::MutexGuard<'static, Store> {
 }
 
 fn persist() {
-    let snapshot = {
-        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-        let mut st = store();
-        for s in &mut st.active {
-            if let Some(l) = live.iter().find(|l| l.key == s.key) {
-                s.paused = l.paused.load(Ordering::Relaxed) && !l.by_schedule && !crate::status_center::held_by_all(&l.paused);
-                s.priority = l.priority;
-            }
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut st = store();
+    for s in &mut st.active {
+        if let Some(l) = live.iter().find(|l| l.key == s.key) {
+            s.paused = l.paused.load(Ordering::Relaxed) && !l.by_schedule && !crate::status_center::held_by_all(&l.paused);
+            s.priority = l.priority;
         }
-        let mut snapshot = st.clone();
-        snapshot.active.retain(|a| !a.transient);
-        snapshot
-    };
-    if let Some(path) = store_path() {
-        std::thread::spawn(move || {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if let Ok(b) = serde_json::to_vec_pretty(&snapshot) {
-                let tmp = path.with_extension("json.tmp");
-                if std::fs::write(&tmp, b).is_ok() {
-                    let _ = std::fs::rename(&tmp, &path);
-                }
-            }
-        });
+    }
+    let mut snapshot = st.clone();
+    snapshot.active.retain(|a| !a.transient);
+    if let Some(path) = store_path()
+        && let Ok(b) = serde_json::to_vec_pretty(&snapshot)
+    {
+        leaf_download::store::save_soon(path, b);
     }
 }
 
@@ -417,6 +406,7 @@ fn drop_passwords(gone: &[PastJob]) {
 
 /// [`start`] for an NZB whose file name is `name` (the watch folder renames what it takes).
 fn start_named(path: PathBuf, name: String, dest: PathBuf, sort: bool, cx: &mut App) {
+    crate::downloads::restore_all(cx);
     let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
     // (leaf keeps its own copy: the job survives a restart even when the NZB was a temporary download. The copy's name
     // has no `{{password}}`: that goes to the keyring, never into usenet.json)
@@ -443,13 +433,16 @@ fn start_named(path: PathBuf, name: String, dest: PathBuf, sort: bool, cx: &mut 
     run_job(job, cx);
 }
 
+/// New jobs count on from the keys the saved queue and history use.
+pub fn seed_keys() {
+    let st = store();
+    let next = st.active.iter().map(|a| a.key).chain(st.history.iter().map(|h| h.key)).max().map_or(1, |k| k + 1);
+    NEXT_KEY.fetch_max(next, Ordering::Relaxed);
+}
+
 /// The jobs that were not finished when leaf was closed, started again (each resumes from its folder).
-pub fn restore(cx: &mut App) {
-    let saved = std::mem::take(&mut store().active);
-    for s in &saved {
-        NEXT_KEY.fetch_max(s.key + 1, Ordering::Relaxed);
-    }
-    store().active = saved.clone();
+fn restore(cx: &mut App) {
+    let saved = store().active.clone();
     for s in saved.into_iter().filter(|s| s.nzb.exists()) {
         run_job(s, cx);
     }
