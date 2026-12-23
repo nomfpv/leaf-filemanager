@@ -217,7 +217,7 @@ impl FolderView {
     /// libraries, tags or the shell's virtual folders (their files are not at a path the property
     /// system opens).
     fn props_applicable(&self) -> bool {
-        if self.view_mode != ViewMode::Details {
+        if self.shown_mode() != ViewMode::Details {
             return false;
         }
         let Location::Path(p) = self.location() else { return false };

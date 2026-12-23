@@ -213,6 +213,49 @@ pub fn usage(fs: &dyn Fs, home: &VPath, cancelled: &dyn Fn() -> bool) -> Result<
     Ok((files, bytes))
 }
 
+/// The login folders whose trash "Empty server trash" looks at on an SMB server, which keeps one in each share: every share
+/// the server lists, and the one the address names (a hidden share is in no list).
+pub fn share_homes(fs: &dyn Fs, v: &VPath, cancelled: &dyn Fn() -> bool) -> Result<Vec<VPath>, FsError> {
+    let top = v.root();
+    let named = v.segments().next().and_then(|s| leaf_vfs::names::address_child(&top, s).ok());
+    let mut shares = Vec::new();
+    match fs.list(&top, 1024, cancelled, &mut |b| shares.extend(b)) {
+        Ok(_) => {}
+        Err(e @ (FsError::Offline(_) | FsError::Cancelled | FsError::Auth(_))) => return Err(e),
+        Err(e) => return named.map(|n| vec![n]).ok_or(e),
+    }
+    let mut homes: Vec<VPath> = shares.iter().filter_map(|e| leaf_vfs::names::address_child(&top, &e.name).ok()).collect();
+    if let Some(n) = named
+        && !homes.iter().any(|h| h.name().eq_ignore_ascii_case(n.name()))
+    {
+        homes.push(n);
+    }
+    Ok(homes)
+}
+
+/// What one login folder's trash holds: the folder, how many files and links, how many bytes.
+pub type Held = (VPath, u64, u64);
+
+/// The `homes` whose trash holds something. A share that cannot be read is passed over (leaf put nothing there), unless
+/// nothing is found at all: then its error is told.
+pub fn held(fs: &dyn Fs, homes: &[VPath], cancelled: &dyn Fn() -> bool) -> Result<Vec<Held>, FsError> {
+    let (mut found, mut failed) = (Vec::new(), None);
+    for home in homes {
+        match usage(fs, home, cancelled) {
+            Ok((0, _)) => {}
+            Ok((files, bytes)) => found.push((home.clone(), files, bytes)),
+            Err(e @ (FsError::Offline(_) | FsError::Cancelled | FsError::Auth(_))) => return Err(e),
+            Err(e) => {
+                failed.get_or_insert(e);
+            }
+        }
+    }
+    match failed {
+        Some(e) if found.is_empty() => Err(e),
+        _ => Ok(found),
+    }
+}
+
 /// "Empty server trash": removes everything inside `.leaf-trash` of the login folder `home` (each entry by the backend's
 /// recursive remove, which unlinks links and never goes through them), then the trash folder itself when it is empty.
 /// Nothing outside the trash folder is touched.

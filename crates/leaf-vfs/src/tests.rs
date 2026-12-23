@@ -294,6 +294,21 @@ fn drive_letter_names_stay_inside() {
     assert_eq!(std::fs::read_dir(dest).unwrap().count(), 1, "nothing else beside the target");
 }
 
+/// A server may take names this PC cannot (`a:b`, `x?`): they are copied to it, and left out only on the way here.
+#[test]
+fn a_name_only_this_pc_refuses_is_copied_between_servers() {
+    let mem = MemFs::new();
+    let top = VPath::parse("mem://names/top").unwrap();
+    mem.put_file(&top.join("a:b.txt"), b"x".to_vec(), 1);
+    mem.put_file(&top.join("fine.txt"), b"y".to_vec(), 1);
+    let other = VPath::parse("mem://names/other").unwrap();
+    let mut progress = |_: &copy::Progress| {};
+    let mut conflict = |_: &VPath, _: &Meta| Conflict::Replace;
+    let r = Copy::new(&mem, &mem, &|| false, &mut progress, &mut conflict).run(&top, &other).unwrap();
+    assert!(r.refused.is_empty());
+    assert_eq!(names(&mem, &other), ["a:b.txt", "fine.txt"]);
+}
+
 #[test]
 fn registry_and_test_servers() {
     assert!(has_backend("mem") && has_backend("FILE"));

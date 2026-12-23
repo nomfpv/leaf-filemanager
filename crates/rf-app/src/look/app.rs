@@ -100,6 +100,13 @@ fn handle(msg: Msg, cx: &mut App) {
                 LookManager::switch(p, cx);
             }
         }
+        Msg::Tail(p, step) => {
+            if step == super::ipc::TailStep::Open {
+                super::system::app_source(cx);
+                super::system::show_filtered(p.clone(), ShowOpts::default(), cx);
+            }
+            LookManager::tail(p, step, cx);
+        }
         Msg::Close => LookManager::close(cx),
         Msg::Reload => {
             cx.set_global(LookSettings::load());

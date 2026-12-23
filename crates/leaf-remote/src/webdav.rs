@@ -181,6 +181,19 @@ impl WebDavFs {
         }
     }
 
+    /// "Disconnect": the server `host:port` (both schemes, any user) is let go, with its kept connections and sign-ins of
+    /// this run. True: it had answered one of them.
+    pub fn disconnect(&self, host: &str, port: u16) -> bool {
+        let suffix = format!("{}:{port}", host.to_ascii_lowercase());
+        let mut had = false;
+        lock(&self.inner.shared.servers).retain(|k, s| {
+            let theirs = k.ends_with(&suffix) && k[..k.len() - suffix.len()].ends_with(['/', '@']);
+            had |= theirs && s.connected.load(Ordering::Relaxed);
+            !theirs
+        });
+        had
+    }
+
     /// Whether the server of `v` has answered a request in this run (never connects).
     pub fn target_connected(&self, v: &VPath) -> bool {
         let Ok(t) = target(&self.inner.cfg, v) else { return false };

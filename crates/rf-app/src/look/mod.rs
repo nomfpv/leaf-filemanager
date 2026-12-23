@@ -221,6 +221,20 @@ impl LookManager {
         Self::with_active(cx, |v, w, cx| v.set_path(path, w, cx));
     }
 
+    /// A followed file (see `ipc::Msg::Tail`): every window that shows it takes in the change; no window is opened for it.
+    pub fn tail(path: PathBuf, step: ipc::TailStep, cx: &mut App) {
+        let path = windows_slashes(path);
+        let m = Self::global(cx);
+        let all: Vec<_> = m.active.iter().chain(m.pinned.iter()).copied().collect();
+        for h in all {
+            let _ = h.update(cx, |v, w, cx| {
+                if v.path == path {
+                    v.tail(step, w, cx);
+                }
+            });
+        }
+    }
+
     pub fn run_and_close(cx: &mut App) {
         if let Some(p) = Self::current_path(cx) {
             leaf_sys::sta::run(move |_| {

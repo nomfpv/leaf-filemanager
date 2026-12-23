@@ -37,6 +37,11 @@ pub fn all(cx: &mut App) -> Vec<Host> {
     hosts
 }
 
+/// Whether the row `h` is a remote of rclone's own configuration (see `all`): there is nothing of leaf's to remove.
+fn from_rclone(saved: &[Host], h: &Host) -> bool {
+    h.scheme == "rclone" && !saved.iter().any(|s| s.scheme == "rclone" && s.host == h.host)
+}
+
 fn change(cx: &mut App, f: impl FnOnce(&mut Hosts)) {
     all(cx);
     let store = cx.global_mut::<Store>();
@@ -51,6 +56,31 @@ fn change(cx: &mut App, f: impl FnOnce(&mut Hosts)) {
         });
     }
     cx.refresh_windows();
+}
+
+/// What goes with a saved server when it is removed from the list.
+fn removal_note(h: &Host) -> String {
+    let list = t!("The server is taken out of the list. Nothing on the server itself is deleted.");
+    match h.bookmarks.len() {
+        0 => list.to_string(),
+        1 => format!("{list}\n\n{}", t!("Its bookmark is removed with it.")),
+        n => format!("{list}\n\n{} {n}", t!("Bookmarks removed with it:")),
+    }
+}
+
+/// "Remove" on a saved server: asks first, there is no way back.
+fn ask_remove(h: Host, window: &mut Window, cx: &mut App) {
+    use crate::prompt::{Button, Kind};
+    let title = format!("{} {}?", t!("Remove the server"), h.name);
+    let message = removal_note(&h);
+    let remove = Button::new(t!("Remove"), Kind::Danger, move |_, _, cx| {
+        let name = h.name.clone();
+        change(cx, move |hs| hs.hosts.retain(|o| o.name != name));
+        Ok(())
+    });
+    // (Enter presses the primary button: Cancel)
+    let cancel = Button::new(t!("Cancel"), Kind::Primary, |_, _, _| Ok(()));
+    crate::prompt::show(title, Some(message), None, vec![remove, cancel], window, cx);
 }
 
 /// Where opening the host goes: its start folder as a remote place; an SFTP or FTP host without one opens in the folder the
@@ -99,6 +129,38 @@ pub fn toggle_bookmark(v: &VPath, cx: &mut App) -> Option<bool> {
     let mut done = None;
     change(cx, |hs| done = hs.toggle_bookmark(v));
     done
+}
+
+/// The entry "Bookmark" saves for a server that has none: what its address says, named after the machine.
+fn entry_for(hosts: &[Host], v: &VPath) -> Host {
+    let mut name = v.host().to_string();
+    let mut n = 1;
+    while hosts.iter().any(|h| h.name.eq_ignore_ascii_case(&name)) {
+        n += 1;
+        name = format!("{} ({n})", v.host());
+    }
+    let mut h = Host::new(&name, v.host());
+    h.scheme = v.scheme().to_string();
+    h.port = v.port();
+    h.user = v.user().map(str::to_string);
+    h.kind = HostKind::guess(&h);
+    h
+}
+
+/// "Bookmark this folder" where the server of `v` is not saved: offers to save it; `bookmark` then adds the folder to it.
+pub fn offer_to_save(v: VPath, bookmark: impl Fn(&mut Hosts) + 'static, window: &mut Window, cx: &mut App) {
+    use crate::prompt::{Button, Kind};
+    let message = format!("{}\n\n{}", v.host(), t!("This server is not in the saved hosts. Save it and bookmark this folder? No password is kept in the list."));
+    let save = Button::new(t!("Save and bookmark"), Kind::Primary, move |_, _, cx| {
+        let h = entry_for(&all(cx), &v);
+        // (one change, so one write of the file)
+        change(cx, |hs| {
+            hs.hosts.push(h);
+            bookmark(hs);
+        });
+        Ok(())
+    });
+    crate::prompt::show(t!("Bookmark this folder"), Some(message), None, vec![save, Button::cancel()], window, cx);
 }
 
 /// The host's bookmarked folders in the sidebar: shown, or folded away.
@@ -383,16 +445,14 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         v.push(div().text_sm().text_color(p.text_secondary).child(t!("No hosts saved yet.")).into_any_element());
     }
     for (i, h) in hosts.into_iter().enumerate() {
-        let (edit, remove) = (h.clone(), h.name.clone());
+        let (edit, remove) = (h.clone(), h.clone());
+        let rclones = from_rclone(&cx.global::<Store>().0.hosts, &h);
         let controls = h_flex()
             .gap_2()
             .child(button(("host-edit", i), p, t!("Edit"), move |w, cx| edit_dialog(Some(edit.clone()), w, cx)))
-            .child(button(("host-remove", i), p, t!("Remove"), move |_, cx| {
-                let name = remove.clone();
-                change(cx, move |hs| hs.hosts.retain(|o| o.name != name));
-            }))
+            .when(!rclones, |d| d.child(button(("host-remove", i), p, t!("Remove"), move |w, cx| ask_remove(remove.clone(), w, cx))))
             // B7: deletes into leaf's trash on the server, or permanent (per host)
-            .when(matches!(h.scheme.as_str(), "sftp" | "ftp" | "ftps" | "dav" | "davs"), |d| {
+            .when(crate::remote::has_server_trash(&h.scheme), |d| {
                 let name = h.name.clone();
                 let label = if h.no_trash { t!("Server trash: off") } else { t!("Server trash: on") };
                 d.child(button(("host-trash", i), p, label, move |_, cx| {
@@ -404,8 +464,8 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                     });
                 }))
             })
-            // an SMB host: ends the system's session with the server (Windows) or lets go of the mount (Linux), never forced
-            .when(h.scheme.eq_ignore_ascii_case("smb") || h.scheme.eq_ignore_ascii_case("nfs"), |d| {
+            // ends leaf's session with the server; an SMB or NFS host: the system's (Windows) or the mount (Linux), never forced
+            .when(matches!(h.scheme.to_ascii_lowercase().as_str(), "smb" | "nfs" | "sftp" | "ftp" | "ftps" | "dav" | "davs"), |d| {
                 let address = h.address();
                 d.child(button(("host-disconnect", i), p, t!("Disconnect"), move |_, cx| {
                     if let Ok(v) = VPath::parse(&address) {
@@ -422,6 +482,9 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         }
         if let Some(k) = &h.key_file {
             desc.push_str(&format!("  ·  {} {k}", t!("key")));
+        }
+        if rclones {
+            desc.push_str(&format!("  ·  {}", t!("from rclone's configuration (\"rclone config\" changes or removes it)")));
         }
         let icon = host_icon(&h, 20., p, crate::logos::on(cx));
         v.push(shell(p).child(card_body_with(p, icon, h.name.clone().into(), Some(desc.into()), Some(controls))).into_any_element());
@@ -792,4 +855,39 @@ pub fn demo_hosts(cx: &mut App) {
     probes.0.insert("Test box".into(), Probe { online: Some(false), at: now, ..Probe::default() });
     cx.set_global(probes);
     cx.global_mut::<Store>().0.hosts = hosts;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Host, entry_for, from_rclone, removal_note};
+    use rf_core::hosts::Hosts;
+    use rf_core::vpath::VPath;
+
+    #[test]
+    fn a_remote_of_rclones_configuration_offers_no_remove() {
+        let mut listed = Host::new("rclone: drive", "drive");
+        listed.scheme = "rclone".into();
+        assert!(from_rclone(&[], &listed));
+        assert!(!from_rclone(std::slice::from_ref(&listed), &listed), "one saved in leaf can be removed");
+        assert!(!from_rclone(&[], &Host::new("nas", "nas.local")));
+    }
+
+    #[test]
+    fn a_server_saved_from_its_folder_takes_the_bookmark() {
+        let v = VPath::parse("sftp://me@nas.local:2222/srv/logs").unwrap();
+        let taken = Host::new("nas.local", "nas.local");
+        let h = entry_for(std::slice::from_ref(&taken), &v);
+        assert_eq!(h.name, "nas.local (2)");
+        let mut hosts = Hosts { hosts: vec![taken, h] };
+        assert_eq!(hosts.toggle_bookmark(&v), Some(true));
+        assert_eq!(hosts.hosts[1].bookmarks, ["/srv/logs"]);
+    }
+
+    #[test]
+    fn removing_a_server_names_the_bookmarks_that_go() {
+        let mut h = Host::new("nas", "nas.local");
+        assert!(!removal_note(&h).contains("bookmark"));
+        h.bookmarks = vec!["/a".into(), "/b".into()];
+        assert!(removal_note(&h).ends_with("Bookmarks removed with it: 2"));
+    }
 }

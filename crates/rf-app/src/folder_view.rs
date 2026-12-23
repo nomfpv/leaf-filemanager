@@ -776,6 +776,11 @@ impl Focusable for FolderView {
     }
 }
 
+/// See [`FolderView::shown_mode`]; `walkable`: the place is a folder the columns can walk.
+fn shown(mode: ViewMode, walkable: bool) -> ViewMode {
+    if mode == ViewMode::Columns && !walkable { ViewMode::Details } else { mode }
+}
+
 impl FolderView {
     pub fn new(location: Location, places: Entity<Places>, images: Entity<ImageCache>, cx: &mut Context<Self>) -> Self {
         cx.observe(&places, |_, _, cx| cx.notify()).detach();
@@ -2763,7 +2768,7 @@ impl FolderView {
         self.after_delete_apply(cx);
         // in the columns layout a folder is entered on its first item, as in yazi (issue 51: "When entering a folder, you first have
         // to press down on the arrow keys to focus on the top entry"): Right goes on into it at once
-        if self.view_mode == ViewMode::Columns && self.cursor.is_none() && self.reselect.is_none() && !self.loading && !self.visible.is_empty() {
+        if self.shown_mode() == ViewMode::Columns && self.cursor.is_none() && self.reselect.is_none() && !self.loading && !self.visible.is_empty() {
             self.select_only(0);
         }
         let _ = cx;
@@ -3212,7 +3217,7 @@ impl FolderView {
     }
 
     fn grouped(&self) -> bool {
-        self.view_mode == ViewMode::Details && !self.rows.is_empty()
+        self.shown_mode() == ViewMode::Details && !self.rows.is_empty()
     }
 
     /// The Grid with group headers (`GridUnit`).
@@ -3400,7 +3405,7 @@ impl FolderView {
     /// The keyboard came to the list with Tab (issue 38): the item it is on (else the first selected) is brought into view; with
     /// nothing selected the first item is selected, so the move of the keyboard can be seen.
     pub(crate) fn keyboard_entered(&mut self, cx: &mut Context<Self>) {
-        if self.visible.is_empty() || self.view_mode == ViewMode::Columns {
+        if self.visible.is_empty() || self.shown_mode() == ViewMode::Columns {
             return;
         }
         let vi = self.cursor.filter(|&c| c < self.visible.len()).or_else(|| self.visible.iter().position(|ei| self.selected.contains(ei)));
@@ -3454,7 +3459,7 @@ impl FolderView {
     /// Page Up and Page Down: by what the list shows at once, rows in the lists and rows of tiles in the Grid.
     fn move_page(&mut self, down: bool, extend: bool, cx: &mut Context<Self>) {
         // (the list's own padding above and below)
-        let (pad, row_h) = match self.view_mode {
+        let (pad, row_h) = match self.shown_mode() {
             ViewMode::Grid => (8., self.grid_row_h()),
             ViewMode::Columns => (4., px(28.)),
             ViewMode::Details => (4., self.row_h()),
@@ -3530,7 +3535,7 @@ impl FolderView {
 
     /// The "Size" slider's position for the current layout (`None`: it has no sizes).
     pub fn layout_size(&self) -> Option<u8> {
-        match (self.view_mode, self.grid_style) {
+        match (self.shown_mode(), self.grid_style) {
             (ViewMode::Details, _) => Some(self.row_size),
             (ViewMode::Grid, GridStyle::Tiles) => Some(self.grid_size),
             _ => None,
@@ -3538,7 +3543,7 @@ impl FolderView {
     }
 
     pub fn set_layout_size(&mut self, n: u8, cx: &mut Context<Self>) {
-        match (self.view_mode, self.grid_style) {
+        match (self.shown_mode(), self.grid_style) {
             (ViewMode::Details, _) => self.row_size = n.min(ROW_SIZES.len() as u8 - 1),
             (ViewMode::Grid, GridStyle::Tiles) => self.grid_size = n.min(GRID_SIZES.len() as u8 - 1),
             _ => return,
@@ -3571,6 +3576,12 @@ impl FolderView {
 
     fn row_step(&self) -> isize {
         if self.view_mode == ViewMode::Grid { self.grid_cols.max(1) as isize } else { 1 }
+    }
+
+    /// The view on the screen. The columns walk the folders of this computer: a server, a tag page or a phone has none, and the
+    /// list is shown there (the choice stays, and the columns come back in the next folder).
+    pub(crate) fn shown_mode(&self) -> ViewMode {
+        shown(self.view_mode, self.current_dir().is_some())
     }
 
     pub fn set_view_mode(&mut self, m: ViewMode, cx: &mut Context<Self>) {
@@ -4284,7 +4295,7 @@ impl FolderView {
         let (up, left) = (cur.y < m.start.y, cur.x < m.start.x);
         let n = self.visible.len();
         if n > 0 && (y1 - y0 > 2.0 || x1 - x0 > 2.0) {
-            match self.view_mode {
+            match self.shown_mode() {
                 ViewMode::Details => {
                     let pad = 4.0;
                     let h = f32::from(self.row_h());
@@ -4537,11 +4548,12 @@ impl FolderView {
     /// Alt+F in a folder on a server: follows the file under the cursor (a log), or stops following. Returns false when there is
     /// no such file here.
     pub(crate) fn toggle_remote_follow(&mut self) -> bool {
-        if self.remote_tail.take().is_some() {
+        // (one that "Disconnect" ended is started anew)
+        if self.remote_tail.take().is_some_and(|t| !t.is_over()) {
             return true;
         }
-        let Some((v, size)) = self.remote_look_target() else { return false };
-        self.remote_tail = Some(crate::remote::follow(v, size));
+        let Some((v, _)) = self.remote_look_target() else { return false };
+        self.remote_tail = Some(crate::remote::follow(v));
         true
     }
 
@@ -5167,7 +5179,7 @@ impl FolderView {
     /// The spot just under the cursor's row (without a selection: the list's top left), for the Menu key and Shift+F10, as in
     /// Explorer. `None` where the list's place is not known (columns view, nothing drawn): then at the pointer.
     fn keyboard_menu_point(&mut self) -> Option<Point<Pixels>> {
-        if self.view_mode == ViewMode::Columns {
+        if self.shown_mode() == ViewMode::Columns {
             return None;
         }
         let (bounds, offset) = {
@@ -6635,7 +6647,7 @@ impl FolderView {
             // (a search that found nothing is no empty folder)
             let msg = if self.filter.query.is_empty() && !matches!(self.location(), Location::Search { .. } | Location::RemoteSearch { .. }) { t!("This folder is empty") } else { t!("No matching items") };
             empty_state(p, L::FolderOpen, msg.to_string(), "").into_any_element()
-        } else if self.view_mode == ViewMode::Columns {
+        } else if self.shown_mode() == ViewMode::Columns {
             self.render_columns(p, cx)
         } else if self.view_mode == ViewMode::Grid {
             let avail = self.content_width - px(2. * GRID_PAD_X);
@@ -6681,7 +6693,7 @@ impl FolderView {
         )
         .absolute()
         .size_full();
-        let header = (self.view_mode == ViewMode::Details).then(|| self.render_header(p, cx));
+        let header = (self.shown_mode() == ViewMode::Details).then(|| self.render_header(p, cx));
         v_flex()
             .size_full()
             .relative()
@@ -7263,7 +7275,7 @@ impl Render for FolderView {
             });
         }
         let p = Palette::for_window(window);
-        if self.view_mode == ViewMode::Details {
+        if self.shown_mode() == ViewMode::Details {
             self.refresh_auto_cols(window, cx);
         }
         self.show_column_menu(window, cx);
@@ -7513,12 +7525,12 @@ impl Render for FolderView {
             .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.move_cursor(-this.row_step(), false, cx)))
             .on_action(cx.listener(|this, _: &ExtendNext, _, cx| this.move_cursor(this.row_step(), true, cx)))
             .on_action(cx.listener(|this, _: &ExtendPrev, _, cx| this.move_cursor(-this.row_step(), true, cx)))
-            .on_action(cx.listener(|this, _: &SelectLeft, _, cx| match this.view_mode {
+            .on_action(cx.listener(|this, _: &SelectLeft, _, cx| match this.shown_mode() {
                 ViewMode::Grid => this.move_cursor(-1, false, cx),
                 ViewMode::Columns => this.up(cx),
                 ViewMode::Details => {}
             }))
-            .on_action(cx.listener(|this, _: &SelectRight, _, cx| match this.view_mode {
+            .on_action(cx.listener(|this, _: &SelectRight, _, cx| match this.shown_mode() {
                 ViewMode::Grid => this.move_cursor(1, false, cx),
                 ViewMode::Columns => {
                     if let Some(ei) = this.cursor_entry().filter(|&ei| this.entries[ei as usize].is_dir()) {
@@ -8349,6 +8361,7 @@ fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palet
     }
     let (color, border) = (p.selection, p.accent);
     let hover_target = target.clone();
+    let row = if is_dir { server_drop_folder(row, target.clone(), p) } else { row };
     row.drag_over::<ExternalPaths>(move |s, paths, _, _| {
         if valid_item_drop(paths.paths(), &hover_target, is_dir) { s.bg(color).border_1().border_color(border) } else { s }
     })
@@ -8375,6 +8388,14 @@ fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palet
             crate::ops::drop_on_program(target.clone(), paths.paths().to_vec(), window, cx);
         }
     })
+}
+
+/// A local folder row takes items dragged from a server too: downloaded into that folder (without this the drop went through
+/// to the list and landed in the folder shown).
+fn server_drop_folder(row: Stateful<Div>, target: PathBuf, p: &Palette) -> Stateful<Div> {
+    let (color, border) = (p.selection, p.accent);
+    row.drag_over::<crate::remote::RemoteDrag>(move |s, _, _, _| s.bg(color).border_1().border_color(border))
+        .on_drop(move |d: &crate::remote::RemoteDrag, _, cx| crate::remote::download(cx, d.0.clone(), target.clone(), None))
 }
 
 fn valid_item_drop(sources: &[PathBuf], target: &std::path::Path, is_dir: bool) -> bool {
@@ -8642,5 +8663,17 @@ fn fresh_step(age_ms: i64) -> Option<f32> {
         a if a < 5 * MIN => Some(0.7),
         a if a < 15 * MIN / 2 => Some(0.45),
         _ => Some(0.22),
+    }
+}
+
+#[cfg(test)]
+mod shown_tests {
+    use super::{ViewMode, shown};
+
+    #[test]
+    fn columns_give_way_to_the_list_where_there_is_no_folder_to_walk() {
+        assert!(shown(ViewMode::Columns, false) == ViewMode::Details);
+        assert!(shown(ViewMode::Columns, true) == ViewMode::Columns);
+        assert!(shown(ViewMode::Grid, false) == ViewMode::Grid);
     }
 }

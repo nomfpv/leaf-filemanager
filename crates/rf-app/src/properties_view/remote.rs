@@ -17,7 +17,8 @@ use crate::t;
 use crate::theme::{self, Palette};
 
 /// Opens the Properties window of the item at `v` (one window per call), on the display of the window in front.
-pub fn open(v: VPath, cx: &mut App) {
+/// `selected`: how many items the Properties were asked for; only `v`, the first, is shown (the window says so).
+pub fn open(v: VPath, selected: usize, cx: &mut App) {
     let display = cx.active_window().and_then(|w| w.update(cx, |_, w, cx| w.display(cx).map(|d| d.id())).ok().flatten());
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(display, size(px(480.), px(560.)), cx))),
@@ -31,7 +32,7 @@ pub fn open(v: VPath, cx: &mut App) {
     if let Err(e) = gpui_kit::open_window(options, cx, move |window, cx| {
         crate::glass::keep_out_of_capture(crate::look::window::hwnd_of(window));
         window.activate_window();
-        cx.new(|cx| RemoteProps::new(v, cx))
+        cx.new(|cx| RemoteProps::new(v, selected, cx))
     }) {
         log::error!("remote properties window: {e:#}");
     }
@@ -45,6 +46,7 @@ struct Loaded {
 
 pub struct RemoteProps {
     path: VPath,
+    selected: usize,
     loaded: Option<Result<Loaded, String>>,
     /// The grid as edited, and as the server has it.
     mode: Mode,
@@ -66,8 +68,8 @@ fn words(e: &FsError) -> String {
 }
 
 impl RemoteProps {
-    fn new(path: VPath, cx: &mut Context<Self>) -> Self {
-        let mut v = RemoteProps { path, loaded: None, mode: Mode::new(0), on_server: Mode::new(0), busy: false, msg: None, frame_dark: None, size: None };
+    fn new(path: VPath, selected: usize, cx: &mut Context<Self>) -> Self {
+        let mut v = RemoteProps { path, selected, loaded: None, mode: Mode::new(0), on_server: Mode::new(0), busy: false, msg: None, frame_dark: None, size: None };
         v.load(cx);
         v
     }
@@ -190,6 +192,9 @@ impl Render for RemoteProps {
 
         let mut body: Vec<AnyElement> = Vec::new();
         let mut icon = L::File;
+        if self.selected > 1 {
+            body.push(note(&p, &format!("{} {}. {}", t!("Items selected:"), self.selected, t!("Only the first one is shown here: select one item to see its properties."))));
+        }
         match &self.loaded {
             None => body.push(note(&p, t!("Loading…"))),
             Some(Err(e)) => body.push(card(&p, vec![row(&p, t!("Error"), e.clone())])),

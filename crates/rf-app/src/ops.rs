@@ -492,7 +492,12 @@ impl FolderView {
             let _ = tx.send(leaf_sys::clipboard::get_files(owner).map_err(|e| log::warn!("paste: {e:#}")).ok().flatten());
         });
         cx.spawn(async move |_, cx| {
-            let Ok(Some((paths, kind))) = rx.await else { return };
+            let Some((paths, kind)) = rx.await.ok().flatten() else {
+                // text, a picture or nothing: say why nothing arrives
+                let why = t!("The clipboard holds no files. Copy files or folders first; text or a picture can be pasted on this computer and uploaded.").to_string();
+                cx.update(|cx| crate::status_center::start(cx, t!("Nothing to paste").to_string(), move |_| Err(anyhow::anyhow!(why))));
+                return;
+            };
             if kind != Transfer::Move {
                 cx.update(|cx| crate::remote::upload(cx, paths, dir, Some(after)));
                 return;
@@ -1406,8 +1411,10 @@ impl FolderView {
     pub fn properties(&self, cx: &mut App) {
         // a folder on a server: its own small window (what the server says; the permission grid where it can be changed)
         if let rf_core::history::Location::Remote(dir) | rf_core::history::Location::RemoteSearch { root: dir, .. } = self.location() {
-            let item = self.selection_remote_all().into_iter().next().map_or_else(|| dir.clone(), |(v, _)| v);
-            crate::properties_view::open_remote(item, cx);
+            let all = self.selection_remote_all();
+            let selected = all.len();
+            let item = all.into_iter().next().map_or_else(|| dir.clone(), |(v, _)| v);
+            crate::properties_view::open_remote(item, selected, cx);
             return;
         }
         let mut paths = self.selection_paths();

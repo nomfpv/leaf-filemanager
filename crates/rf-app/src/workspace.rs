@@ -2248,8 +2248,9 @@ impl Workspace {
             && !crate::folder_view::QUICK_LOOK_OPEN.load(Ordering::Relaxed)
             && let Some((v, size)) = self.active_tab().read(cx).remote_look_target()
         {
-            crate::remote::look(v, size);
-            crate::folder_view::QUICK_LOOK_OPEN.store(true, Ordering::Relaxed);
+            if crate::remote::look(v, size, cx) {
+                crate::folder_view::QUICK_LOOK_OPEN.store(true, Ordering::Relaxed);
+            }
             cx.notify();
             return;
         }
@@ -3579,14 +3580,20 @@ impl Workspace {
         if v.scheme() == "smb" {
             // the system's session with the server (Windows) or the mount (Linux), and the passwords saved for its shares
             let d = c.clone();
+            let trash = c.clone();
             items.push(Item::Separator);
             items.push(Item::action(t!("Disconnect"), MenuIcon::Lucide(L::Unplug), move |_: &mut Window, cx: &mut App| crate::remote::disconnect(&d, cx)));
             let f = c.clone();
             items.push(Item::action(t!("Forget saved password"), MenuIcon::Lucide(L::Lock), move |_: &mut Window, cx: &mut App| crate::hosts_ui::forget_for(&f, cx)));
+            if crate::remote::has_server_trash("smb") {
+                items.push(Item::action(t!("Empty server trash"), MenuIcon::Lucide(L::Trash), move |_: &mut Window, cx: &mut App| crate::remote::empty_trash(trash.clone(), cx)));
+            }
         }
         if matches!(v.scheme(), "sftp" | "ftp" | "ftps" | "dav" | "davs") {
             items.push(Item::Separator);
             let d = c.clone();
+            let e = c.clone();
+            items.push(Item::action(t!("Disconnect"), MenuIcon::Lucide(L::Unplug), move |_: &mut Window, cx: &mut App| crate::remote::disconnect(&e, cx)));
             items.push(Item::action(t!("Forget saved password"), MenuIcon::Lucide(L::Lock), move |_: &mut Window, cx: &mut App| crate::hosts_ui::forget_for(&c, cx)));
             items.push(Item::action(t!("Empty server trash"), MenuIcon::Lucide(L::Trash), move |_: &mut Window, cx: &mut App| crate::remote::empty_trash(d.clone(), cx)));
         }
@@ -4406,7 +4413,7 @@ impl Workspace {
                 o.pane_target().is_some() || o.remote_writable_dir().is_some()
             })
             && !tab.current_dir().is_some_and(|d| crate::nav_touch::may_hold_archive(&d) && crate::archive_view::split(&d).is_some());
-        let mode = tab.view_mode;
+        let mode = tab.shown_mode();
         let sort_asc = tab.sort.dir == rf_core::SortDir::Asc;
         let sort_label: &'static str = match tab.sort.key {
             rf_core::SortKey::Name => t!("Name"),
@@ -7135,7 +7142,7 @@ impl Render for Workspace {
                 filter: Some(tab.filter.query.to_string()).filter(|q| !q.is_empty()),
                 vpn_on: false,
                 sort: tab.sort,
-                view_mode: match tab.view_mode {
+                view_mode: match tab.shown_mode() {
                     ViewMode::Details => crate::ext::ViewKind::Details,
                     ViewMode::Grid => crate::ext::ViewKind::Grid,
                     ViewMode::Columns => crate::ext::ViewKind::Columns,
@@ -7560,8 +7567,28 @@ impl Render for Workspace {
                     Location::Path(p) if cfg!(windows) && leaf_remote::smb::unc_share(p).is_some() => crate::hosts_ui::toggle_unc_bookmark(p, cx),
                     _ => return crate::prompt::notice(t!("Bookmark this folder"), t!("This works in a folder on a saved host (Settings > Hosts).").to_string(), window, cx),
                 };
-                if done.is_none() {
-                    crate::prompt::notice(t!("Bookmark this folder"), t!("This server is not in the saved hosts. Add it under Settings > Hosts first.").to_string(), window, cx);
+                if done.is_some() {
+                    return;
+                }
+                // the server is not saved yet: offered, and the folder bookmarked with it
+                match loc {
+                    Location::Remote(v) if crate::remote::writable(&v) => {
+                        let at = v.clone();
+                        crate::hosts_ui::offer_to_save(v, move |hs| {
+                            hs.toggle_bookmark(&at);
+                        }, window, cx)
+                    }
+                    Location::Path(p) => {
+                        let unc = p.to_string_lossy();
+                        let Some((host, path)) = unc.strip_prefix(r"\\").and_then(|r| r.split_once('\\')) else { return };
+                        let path = format!("/{}", path.trim_matches('\\').replace('\\', "/"));
+                        let Ok(v) = rf_core::vpath::VPath::new("smb", host, "/") else { return };
+                        let host = host.to_string();
+                        crate::hosts_ui::offer_to_save(v, move |hs| {
+                            hs.toggle_smb_bookmark(&host, &path);
+                        }, window, cx)
+                    }
+                    _ => crate::prompt::notice(t!("Bookmark this folder"), t!("A folder of this server cannot be bookmarked.").to_string(), window, cx),
                 }
             }))
             .on_action(cx.listener(|this, _: &ShowProjectBrain, _, cx| {

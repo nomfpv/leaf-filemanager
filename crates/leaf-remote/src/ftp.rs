@@ -285,6 +285,20 @@ impl FtpFs {
         lock(&self.inner.shared.passwords).retain(|k, _| !k.ends_with(&suffix));
     }
 
+    /// "Disconnect": the server `host:port` (both schemes, any user) is let go, with its passwords of this run. Work still
+    /// running keeps its connection until it is done. True: one was open.
+    pub fn disconnect(&self, host: &str, port: u16) -> bool {
+        self.forget_passwords(host, port);
+        let suffix = format!("@{}:{port}", host.to_ascii_lowercase());
+        let mut had = false;
+        lock(&self.inner.shared.servers).retain(|k, s| {
+            let theirs = k.ends_with(&suffix);
+            had |= theirs && lock(&s.state).open > 0;
+            !theirs
+        });
+        had
+    }
+
     /// Whether a connection to the server of `v` is open now (never connects).
     pub fn target_connected(&self, v: &VPath) -> bool {
         let Ok(t) = target(&self.inner.cfg, v) else { return false };

@@ -295,6 +295,11 @@ impl Viewer for TextViewer {
         }
         true
     }
+    fn tail(&mut self, step: crate::look::ipc::TailStep, cx: &mut App) -> bool {
+        let Some(view) = &self.view else { return false };
+        view.update(cx, |v, cx| v.tail(step, cx));
+        true
+    }
     fn cleanup(&mut self) {
         self.view = None;
     }
@@ -329,6 +334,8 @@ pub struct TextView {
     /// Follow mode (Alt+F): the file is looked at again every moment, appended lines are added and the list stays at the end.
     follow: bool,
     _follow_task: Option<Task<()>>,
+    /// A file leaf follows on a server: the list was at the end when it last grew, so it stays there.
+    stick: bool,
     /// The listener of the indexing run an append started (the one before it is done by then).
     _follow_index: Option<Task<()>>,
     /// Horizontal scroll (px) when lines don't wrap.
@@ -396,6 +403,7 @@ impl TextView {
             _tasks: Vec::new(),
             follow: false,
             _follow_task: None,
+            stick: false,
             _follow_index: None,
             hoff: 0.,
             cols: Default::default(),
@@ -480,7 +488,7 @@ impl TextView {
         let old = self.list.item_count();
         if n > old {
             self.list.splice(old..old, n - old);
-            if self.follow {
+            if self.follow || self.stick {
                 self.list.scroll_to(ListOffset { item_ix: n - 1, offset_in_item: px(0.) });
             }
         }
@@ -516,6 +524,15 @@ impl TextView {
         if !self.follow {
             return false;
         }
+        if !self.take_growth(f, cx) {
+            self.follow = false;
+            return false;
+        }
+        true
+    }
+
+    /// Takes in what was appended to the file. A file that got smaller is read afresh; false then.
+    fn take_growth(&mut self, f: Arc<TextFile>, cx: &mut Context<Self>) -> bool {
         let was_done = f.is_indexed();
         match f.grow() {
             rf_core::textload::Grown::Same => {}
@@ -527,13 +544,37 @@ impl TextView {
                 }
             }
             rf_core::textload::Grown::Truncated => {
-                self.follow = false;
                 let path = f.path().to_path_buf();
                 self.reload(&path, cx);
                 return false;
             }
         }
         true
+    }
+
+    /// A followed server file (leaf tells when its copy changed): see `ipc::Msg::Tail`.
+    fn tail(&mut self, step: crate::look::ipc::TailStep, cx: &mut Context<Self>) {
+        use crate::look::ipc::TailStep;
+        let n = self.list.item_count();
+        let at_end = n == 0 || self.list.bounds_for_item(n - 1).is_some_and(|b| b.bottom() <= self.list.viewport_bounds().bottom() + px(2.));
+        self.stick = step == TailStep::Open || at_end;
+        match (step, self.file.clone()) {
+            (TailStep::Open, _) => {
+                if n > 0 {
+                    self.list.scroll_to(ListOffset { item_ix: n - 1, offset_in_item: px(0.) });
+                }
+            }
+            (TailStep::Grew, Some(f)) => {
+                self.take_growth(f, cx);
+            }
+            _ => {
+                // (written anew: it starts over, at its end)
+                self.stick = true;
+                let path = self.path.clone();
+                self.reload(&path, cx);
+            }
+        }
+        cx.notify();
     }
 
     /// Reads the file afresh (after a truncate): the list starts over.
