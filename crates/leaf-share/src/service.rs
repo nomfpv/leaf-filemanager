@@ -900,15 +900,8 @@ impl Inner {
         crate::folder::mark_if_unmarked(&rec.folder, id);
         let wake = Arc::new(Notify::new());
         let stop = Arc::new(AtomicBool::new(false));
-        let w = wake.clone();
-        let watch = match leaf_sys::tree_watch::watch_tree(&rec.folder, Duration::from_millis(500), move |_| w.notify_one()) {
-            Ok(w) => Some(w),
-            Err(e) => {
-                log::warn!("share: {} cannot be watched ({e:#}); it syncs on connect and every 15 minutes", rec.folder.display());
-                None
-            }
-        };
-        lock(&self.live).insert(id.to_string(), Live { wake: wake.clone(), stop: stop.clone(), syncing: None, joining: false, peer: None, _watch: watch });
+        lock(&self.live).insert(id.to_string(), Live { wake: wake.clone(), stop: stop.clone(), syncing: None, joining: false, peer: None, _watch: None });
+        self.watch(id, rec.folder.clone(), wake.clone(), stop.clone());
         let inner = self.clone();
         let id = id.to_string();
         match rec.role {
@@ -922,6 +915,31 @@ impl Inner {
                 self.rt.spawn(async move { inner2.dial_loop(id2, dw, stop2).await });
                 self.rt.spawn(async move { inner.guest_notify_loop(id, wake, dial_wake, stop).await });
             }
+        }
+    }
+
+    /// Sets up the folder watch on a thread of its own: Linux takes one watch per subfolder, too long for the caller (the UI
+    /// thread, when a folder is shared).
+    fn watch(self: &Arc<Self>, id: &str, folder: PathBuf, wake: Arc<Notify>, stop: Arc<AtomicBool>) {
+        let (inner, id) = (self.clone(), id.to_string());
+        let run = move || {
+            let w = wake.clone();
+            let watch = match leaf_sys::tree_watch::watch_tree(&folder, Duration::from_millis(500), move |_| w.notify_one()) {
+                Ok(w) => w,
+                Err(e) => {
+                    log::warn!("share: {} cannot be watched ({e:#}); it syncs on connect and every 15 minutes", folder.display());
+                    return;
+                }
+            };
+            // (left, stopped or pointed elsewhere meanwhile: the watch is for nobody)
+            if let Some(l) = lock(&inner.live).get_mut(&id).filter(|l| Arc::ptr_eq(&l.stop, &stop)) {
+                l._watch = Some(watch);
+                // what changed while the watch was being set up
+                wake.notify_one();
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("leaf-share-watch".into()).spawn(run) {
+            log::warn!("share: no thread for a folder watch: {e}");
         }
     }
 
