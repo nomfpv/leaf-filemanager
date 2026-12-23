@@ -284,6 +284,25 @@ impl Workspace {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn add_now(root: PathBuf, branch: String, existing: bool, f2: PathBuf, folder: PathBuf, me: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
+    let work = cx.background_spawn(async move { gitread::add_worktree(&root, &branch, !existing, &f2) });
+    window
+        .spawn(cx, async move |cx| {
+            let res = work.await;
+            let _ = cx.update(|window, cx| match res {
+                Ok(()) => {
+                    let _ = me.update(cx, |ws, cx| {
+                        ws.wt_forget();
+                        ws.open_tab(Location::Path(folder), window, cx);
+                    });
+                }
+                Err(text) => crate::prompt::notice(t!("The worktree could not be added"), text, window, cx),
+            });
+        })
+        .detach();
+}
+
 fn folder_dialog(root: PathBuf, main: PathBuf, branch: String, existing: bool, me: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
     use crate::prompt::{Button, Kind};
     let start = default_folder(&main, &branch);
@@ -296,21 +315,10 @@ fn folder_dialog(root: PathBuf, main: PathBuf, branch: String, existing: bool, m
             return Err(t!("The folder exists and is not empty. Choose a folder that does not exist yet.").to_string());
         }
         let (root, branch, me, f2) = (root.clone(), branch.clone(), me.clone(), folder.clone());
-        let work = cx.background_spawn(async move { gitread::add_worktree(&root, &branch, !existing, &f2) });
-        window
-            .spawn(cx, async move |cx| {
-                let res = work.await;
-                let _ = cx.update(|window, cx| match res {
-                    Ok(()) => {
-                        let _ = me.update(cx, |ws, cx| {
-                            ws.wt_forget();
-                            ws.open_tab(Location::Path(folder), window, cx);
-                        });
-                    }
-                    Err(text) => crate::prompt::notice(t!("The worktree could not be added"), text, window, cx),
-                });
-            })
-            .detach();
+        let handle = window.window_handle();
+        crate::git_ui::with_filters(root.clone(), cx, move |cx| {
+            let _ = handle.update(cx, |_, window, cx| add_now(root, branch, existing, f2, folder, me, window, cx));
+        });
         Ok(())
     });
     crate::prompt::show(

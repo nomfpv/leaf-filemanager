@@ -19,12 +19,64 @@ fn refresh(view: &View, cx: &mut App) {
     let _ = view.update(cx, |v, cx| v.refresh(cx));
 }
 
+/// Runs `then` when the repository's own filters may run for what follows. A repository whose own config names programs for
+/// its files (git-crypt, a merge driver) is asked about once; Cancel: nothing happens. (The git call itself refuses without the answer.)
+pub(crate) fn with_filters(root: PathBuf, cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
+    let window = cx.active_window();
+    let asked = root.clone();
+    let task = cx.background_executor().spawn(async move {
+        let shown = leaf_proc::git::filter_question(&asked);
+        let every_time = !shown.is_empty() && leaf_proc::git::asks_every_time(&asked);
+        (shown, every_time)
+    });
+    cx.spawn(async move |cx| {
+        let (shown, every_time) = task.await;
+        cx.update(|cx| match window {
+            Some(handle) if !shown.is_empty() => {
+                let then = std::rc::Rc::new(std::cell::Cell::new(Some(then)));
+                let _ = handle.update(cx, |_, window, cx| {
+                    let mut text = format!(
+                        "\"{}\" {}\n\n{}\n\n{}",
+                        repo_name(&root),
+                        t!("names these programs in its own settings. git runs them on your files when you commit, switch or merge."),
+                        shown.join("\n"),
+                        t!("Allow them only if you set up this repository yourself or trust where it came from.")
+                    );
+                    if every_time {
+                        text.push_str("\n\n");
+                        text.push_str(&t!("leaf will ask this again each time: a command here runs files of this folder, and those can change."));
+                    }
+                    let allow = Button::new(t!("Allow"), Kind::Primary, move |_, window, cx| {
+                        leaf_proc::git::allow_filters(&root, &shown).map_err(|e| format!("{} {e}", t!("The answer could not be saved:")))?;
+                        if let Some(then) = then.take() {
+                            window.defer(cx, move |_, cx| then(cx));
+                        }
+                        Ok(())
+                    });
+                    prompt::show(t!("Run this repository's programs?"), Some(text), None, vec![allow, Button::cancel()], window, cx);
+                });
+            }
+            _ => then(cx),
+        });
+    })
+    .detach();
+}
+
 /// Pull / Push / Sync / Fetch menu.
 pub fn sync_menu(view: View, root: PathBuf, ahead: u32, behind: u32, pos: Point<Pixels>, window: &mut Window, cx: &mut App) {
     type Op = fn(&Path, &mut dyn FnMut(&str)) -> anyhow::Result<()>;
     let item = |label: &str, icon: L, hint: Option<String>, title: &'static str, op: Op| {
         let (view, root) = (view.clone(), root.clone());
-        let mut it = Item::action(label.to_string(), MenuIcon::Lucide(icon), move |_, cx| run_op(cx, format!("{}: {}", crate::i18n::t(title), repo_name(&root)), root.clone(), op, view.clone()));
+        let mut it = Item::action(label.to_string(), MenuIcon::Lucide(icon), move |_, cx| {
+            let title_text = format!("{}: {}", crate::i18n::t(title), repo_name(&root));
+            // (pull and sync write the files: the repository's filters are asked about first)
+            if matches!(title, "Pulling" | "Syncing") {
+                let (root, view) = (root.clone(), view.clone());
+                with_filters(root.clone(), cx, move |cx| run_op(cx, title_text, root, op, view));
+            } else {
+                run_op(cx, title_text, root.clone(), op, view.clone());
+            }
+        });
         if let Some(h) = hint {
             it = it.hint(h);
         }
@@ -79,28 +131,30 @@ fn commit_dialog(view: View, root: PathBuf, window: &mut Window, cx: &mut App) {
         }
         let (root, view) = (root.clone(), view.clone());
         let title = format!("{} {}", t!("Committing:"), repo_name(&root));
-        // (a refusal over merge conflicts names the files: shown as a dialog, a Status Center line cannot hold the list)
-        let refused = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
-        let said = refused.clone();
-        crate::status_center::start_with(
-            cx,
-            title,
-            move |_| {
-                git::commit_all(&root, &msg).inspect_err(|e| {
-                    let e = e.to_string();
-                    if e.starts_with("Nothing was committed:") {
-                        *said.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+        with_filters(root.clone(), cx, move |cx| {
+            // (a refusal over merge conflicts names the files: shown as a dialog, a Status Center line cannot hold the list)
+            let refused = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+            let said = refused.clone();
+            crate::status_center::start_with(
+                cx,
+                title,
+                move |_| {
+                    git::commit_all(&root, &msg).inspect_err(|e| {
+                        let e = e.to_string();
+                        if e.starts_with("Nothing was committed:") {
+                            *said.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                        }
+                    })?;
+                    Ok(true)
+                },
+                Some(Box::new(move |_, cx| {
+                    refresh(&view, cx);
+                    if let Some(e) = refused.lock().ok().and_then(|mut g| g.take()) {
+                        crate::ask_window::front(cx, move |window, cx| error_dialog(t!("Couldn't commit"), e, window, cx));
                     }
-                })?;
-                Ok(true)
-            },
-            Some(Box::new(move |_, cx| {
-                refresh(&view, cx);
-                if let Some(e) = refused.lock().ok().and_then(|mut g| g.take()) {
-                    crate::ask_window::front(cx, move |window, cx| error_dialog(t!("Couldn't commit"), e, window, cx));
-                }
-            })),
-        );
+                })),
+            );
+        });
         Ok(())
     });
     prompt::show(
@@ -280,6 +334,11 @@ pub fn branch_menu(view: View, root: PathBuf, pos: Point<Pixels>, window: &mut W
 
 fn checkout(view: View, root: PathBuf, branch: String, mode: CheckoutMode, window: &mut Window, cx: &mut App) {
     let handle = window.window_handle();
+    with_filters(root.clone(), cx, move |cx| checkout_allowed(view, root, branch, mode, handle, cx));
+}
+
+/// [`checkout`], once the repository's filters may run.
+fn checkout_allowed(view: View, root: PathBuf, branch: String, mode: CheckoutMode, handle: AnyWindowHandle, cx: &mut App) {
     let task = cx.background_executor().spawn({
         let (root, branch) = (root.clone(), branch.clone());
         async move {
@@ -421,18 +480,17 @@ fn new_branch_dialog(view: View, root: PathBuf, window: &mut Window, cx: &mut Ap
                 }
                 let (view, root) = (view.clone(), root.clone());
                 let handle = window.window_handle();
-                let task = cx.background_executor().spawn({
-                    let (root, name) = (root.clone(), name.clone());
-                    async move { git::create_branch(&root, &name, None, true).map_err(|e| format!("{e:#}")) }
+                with_filters(root.clone(), cx, move |cx| {
+                    let task = cx.background_executor().spawn(async move { git::create_branch(&root, &name, None, true).map_err(|e| format!("{e:#}")) });
+                    cx.spawn(async move |cx| {
+                        let r = task.await;
+                        let _ = cx.update_window(handle, |_, window, cx| match r {
+                            Ok(()) => refresh(&view, cx),
+                            Err(e) => error_dialog(t!("Couldn't create branch"), e, window, cx),
+                        });
+                    })
+                    .detach();
                 });
-                cx.spawn(async move |cx| {
-                    let r = task.await;
-                    let _ = cx.update_window(handle, |_, window, cx| match r {
-                        Ok(()) => refresh(&view, cx),
-                        Err(e) => error_dialog(t!("Couldn't create branch"), e, window, cx),
-                    });
-                })
-                .detach();
                 Ok(())
             }),
             Button::cancel(),

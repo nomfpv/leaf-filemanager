@@ -291,6 +291,14 @@ fn base_dialog(main: PathBuf, name: String, folder: PathBuf, agent: Option<Custo
 /// `git worktree add` off the interface's thread; then the record, a tab on the lane, and the agent.
 #[allow(clippy::too_many_arguments)]
 fn create_lane(main: PathBuf, name: String, base: String, folder: PathBuf, agent: Option<CustomAction>, me: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
+    let handle = window.window_handle();
+    crate::git_ui::with_filters(main.clone(), cx, move |cx| {
+        let _ = handle.update(cx, |_, window, cx| create_lane_allowed(main, name, base, folder, agent, me, window, cx));
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_lane_allowed(main: PathBuf, name: String, base: String, folder: PathBuf, agent: Option<CustomAction>, me: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
     let (m, n, b, f) = (main.clone(), name.clone(), base.clone(), folder.clone());
     let work = cx.background_spawn(async move { leaf_dev::lanes::add(&m, &n, &b, &f) });
     window
@@ -317,6 +325,32 @@ fn create_lane(main: PathBuf, name: String, base: String, folder: PathBuf, agent
                     }
                 }
                 Err(e) => crate::prompt::notice(t!("The lane could not be made"), error_text(&e), window, cx),
+            });
+        })
+        .detach();
+}
+
+/// "Merge into base", once the repository's filters may run.
+fn merge_lane(lane: Lane, window: &mut Window, cx: &mut App) {
+    let l = lane.clone();
+    let work = cx.background_spawn(async move { leaf_dev::lanes::merge(&l.repo, &l.path, &l.branch, &l.base) });
+    let base = lane.base.clone();
+    window
+        .spawn(cx, async move |cx| {
+            let res = work.await;
+            let _ = cx.update(|window, cx| {
+                crate::lanes::refresh(cx);
+                match res {
+                    Ok(how) => {
+                        let how = match how {
+                            Merged::FastForward => t!("fast-forward"),
+                            Merged::MergeCommit => t!("with a merge commit"),
+                            Merged::Nothing => t!("nothing was new"),
+                        };
+                        crate::prompt::notice(t!("Lane merged"), format!("{} {base} ({how}). {}", t!("Merged into"), t!("The lane stays until you remove it.")), window, cx);
+                    }
+                    Err(e) => crate::prompt::notice(t!("The lane was not merged"), error_text(&e), window, cx),
+                }
             });
         })
         .detach();
@@ -371,28 +405,10 @@ fn end_dialog(lane: Lane, info: leaf_dev::lanes::EndInfo, me: WeakEntity<Workspa
             if !info.base_dirty.is_empty() {
                 return Err(t!("The base branch's folder has uncommitted changes.").to_string());
             }
-            let l = lane.clone();
-            let work = cx.background_spawn(async move { leaf_dev::lanes::merge(&l.repo, &l.path, &l.branch, &l.base) });
-            let base = lane.base.clone();
-            window
-                .spawn(cx, async move |cx| {
-                    let res = work.await;
-                    let _ = cx.update(|window, cx| {
-                        crate::lanes::refresh(cx);
-                        match res {
-                            Ok(how) => {
-                                let how = match how {
-                                    Merged::FastForward => t!("fast-forward"),
-                                    Merged::MergeCommit => t!("with a merge commit"),
-                                    Merged::Nothing => t!("nothing was new"),
-                                };
-                                crate::prompt::notice(t!("Lane merged"), format!("{} {base} ({how}). {}", t!("Merged into"), t!("The lane stays until you remove it.")), window, cx);
-                            }
-                            Err(e) => crate::prompt::notice(t!("The lane was not merged"), error_text(&e), window, cx),
-                        }
-                    });
-                })
-                .detach();
+            let (lane, handle) = (lane.clone(), window.window_handle());
+            crate::git_ui::with_filters(lane.repo.clone(), cx, move |cx| {
+                let _ = handle.update(cx, |_, window, cx| merge_lane(lane, window, cx));
+            });
             Ok(())
         }
     });

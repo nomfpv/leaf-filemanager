@@ -183,6 +183,11 @@ pub fn read_file(p: &Path) -> Result<Vec<u8>, Fail> {
 
 static USER_UID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 
+/// The user leaf runs as (`--user`); in tests, where no helper was started, this process's own.
+pub fn user_uid() -> u32 {
+    USER_UID.get().copied().unwrap_or_else(|| unsafe { libc::getuid() })
+}
+
 /// The editor's save (see the Windows twin): the part file must be a plain file of the user with one link; the target a plain
 /// file with one link. The new bytes go to a new file in the target's folder (`O_EXCL`, through the folder's descriptor), get the
 /// old file's owner and mode, and are renamed over the target's name (`renameat`, folder descriptor to itself): no step follows

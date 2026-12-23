@@ -656,12 +656,7 @@ fn pdf(path: &Path) -> Result<Vec<String>> {
     if doc.catalog().is_ok_and(|c| c.has(b"Perms") || c.has(b"DSS")) {
         v.push("signature data".into());
     }
-    for o in doc.objects.values() {
-        let d = match o {
-            Object::Dictionary(d) => d,
-            Object::Stream(s) => &s.dict,
-            _ => continue,
-        };
+    for d in crate::pdf::dicts(&doc) {
         for k in [b"Metadata".as_slice(), b"Thumb", b"PieceInfo", b"LastModified"] {
             if d.has(k) {
                 v.push(format!("a /{} entry", String::from_utf8_lossy(k)));

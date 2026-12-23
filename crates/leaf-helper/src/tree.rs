@@ -376,15 +376,16 @@ fn free_name(dir: &Node, name: &OsStr) -> Result<OsString, Fail> {
     Err(Fail::Failed { denied: false, detail: "no free name".into() })
 }
 
-/// The folder `name` in `dir` to copy into: new, or (merging) the existing real folder, its kind read from the merge handle itself.
-fn dir_for(dir: &Node, name: &OsStr, merge: bool) -> Result<Node, Fail> {
+/// The folder `name` in `dir` to copy into: new (`true`), or (merging) the existing real folder, its kind read from the merge handle
+/// itself. A folder that was there keeps its owner, rights and times.
+fn dir_for(dir: &Node, name: &OsStr, merge: bool) -> Result<(Node, bool), Fail> {
     if merge {
         match node::open_child(dir, name, Want::Merge) {
             Ok(n) => {
                 return match node::kind(&n)? {
                     Kind::Dir => {
                         clean_stale(&n, ".leaf-helper-", ".part");
-                        Ok(n)
+                        Ok((n, false))
                     }
                     Kind::Link => Err(Refusal::Link.into()),
                     _ => Err(Refusal::WrongKind.into()),
@@ -396,7 +397,7 @@ fn dir_for(dir: &Node, name: &OsStr, merge: bool) -> Result<Node, Fail> {
             Err(e) => return Err(e.into()),
         }
     }
-    node::make_dir(dir, name).map_err(Into::into)
+    node::make_dir(dir, name).map(|n| (n, true)).map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -416,7 +417,7 @@ enum Filed {
 
 /// Copies (or moves) the file `name` of `src_dir` (seen as `look`) to `target` in `dst_dir`, through a temp file.
 #[allow(clippy::too_many_arguments)]
-fn copy_file(src_dir: &Node, name: &OsStr, look: &Node, dst_dir: &Node, target: &OsStr, replace: bool, mv: bool, pr: &mut Progress, out: &mut Outcome) -> Result<Filed, Fail> {
+fn copy_file(src_dir: &Node, name: &OsStr, look: &Node, dst_dir: &Node, target: &OsStr, owner: node::Owner, replace: bool, mv: bool, pr: &mut Progress, out: &mut Outcome) -> Result<Filed, Fail> {
     pr.add(0, Some(name));
     let src = match node::reopen(src_dir, name, look, Want::Read { move_source: mv }) {
         Ok(s) => s,
@@ -484,6 +485,9 @@ fn copy_file(src_dir: &Node, name: &OsStr, look: &Node, dst_dir: &Node, target: 
             return Ok(Filed::Kept);
         }
     }
+    // (looked at before it is replaced: in a folder that is not the user's, the new content gets the old file's owner and rights)
+    let old = replace.then(|| node::open_child(dst_dir, target, Want::Look).ok()).flatten().filter(|n| matches!(node::kind(n), Ok(Kind::File { .. }))).and_then(|n| node::stamp(&n).ok());
+    let stamp = node::given(stamp, owner, old);
     if let Err(e) = node::finish_file(dst_dir, &f, &tmp, target, replace) {
         node::discard(dst_dir, &tmp, f);
         return Err(e.into());
@@ -506,15 +510,18 @@ fn copy_one(src_parent: &Node, name: &OsStr, dst_parent: &Node, target: &OsStr, 
     match node::kind(&look)? {
         Kind::Link => return Err(Refusal::Link.into()),
         Kind::Cloud => return Err(cloud()),
-        Kind::File { .. } => return Ok(copy_file(src_parent, name, &look, dst_parent, target, replace, mv, pr, out)? == Filed::Done),
+        Kind::File { .. } => return Ok(copy_file(src_parent, name, &look, dst_parent, target, node::owner_for(dst_parent)?, replace, mv, pr, out)? == Filed::Done),
         Kind::Dir => {}
     }
     let src = node::reopen(src_parent, name, &look, if mv { Want::ListDelete } else { Want::List })?;
     let stamp = node::stamp(&src)?;
-    let d = dir_for(dst_parent, target, replace)?;
+    let (d, made) = dir_for(dst_parent, target, replace)?;
+    // whose the new items are: decided by the folder that was there, and handed down into the folders made here
+    let owner = node::owner_for(if made { dst_parent } else { &d })?;
     let kids = node::children(&src)?;
-    // (source folder, target folder, the source folder's name, its times and attributes, names still to do)
-    let mut stack: Vec<(Node, Node, OsString, node::Stamp, Vec<OsString>)> = vec![(src, d, name.to_os_string(), stamp, kids)];
+    // (source folder, target folder, the source folder's name, its times and attributes, names still to do, whose the new items
+    // are, whether the target folder was made here)
+    let mut stack: Vec<(Node, Node, OsString, node::Stamp, Vec<OsString>, node::Owner, bool)> = vec![(src, d, name.to_os_string(), stamp, kids, owner, made)];
     let mut all = true;
     while !stack.is_empty() {
         if pr.cancelled() {
@@ -533,7 +540,7 @@ fn copy_one(src_parent: &Node, name: &OsStr, dst_parent: &Node, target: &OsStr, 
                     // a link where the look found none: swapped in meanwhile; stop here
                     Kind::Link => return Err(Refusal::Link.into()),
                     Kind::Cloud => return Err(cloud()),
-                    Kind::File { .. } => match copy_file(&f.0, &child, &c, &f.1, &child, replace, mv, pr, out)? {
+                    Kind::File { .. } => match copy_file(&f.0, &child, &c, &f.1, &child, f.5, replace, mv, pr, out)? {
                         Filed::Done => {}
                         Filed::Kept => all = false,
                         Filed::Cancelled => return Ok(false),
@@ -541,16 +548,19 @@ fn copy_one(src_parent: &Node, name: &OsStr, dst_parent: &Node, target: &OsStr, 
                     Kind::Dir => {
                         let s = node::reopen(&f.0, &child, &c, if mv { Want::ListDelete } else { Want::List })?;
                         let stamp = node::stamp(&s)?;
-                        let sub = dir_for(&f.1, &child, replace)?;
+                        let (sub, made) = dir_for(&f.1, &child, replace)?;
+                        let owner = if made { f.5 } else { node::owner_for(&sub)? };
                         let kids = node::children(&s)?;
-                        stack.push((s, sub, child, stamp, kids));
+                        stack.push((s, sub, child, stamp, kids, owner, made));
                     }
                 }
             }
             None => {
-                let Some((s, d, sname, stamp, _)) = stack.pop() else { break };
+                let Some((s, d, sname, stamp, _, owner, made)) = stack.pop() else { break };
                 // the folder's times last (what was written into it changed them)
-                let _ = node::apply_dir(&d, &stamp);
+                if made {
+                    let _ = node::apply_dir(&d, &node::given(stamp, owner, None));
+                }
                 if mv {
                     let p = stack.last().map(|f| &f.0).unwrap_or(src_parent);
                     // only when empty: what stayed or appeared in it meanwhile stays, and so does the folder

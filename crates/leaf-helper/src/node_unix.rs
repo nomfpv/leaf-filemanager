@@ -277,6 +277,28 @@ pub fn stamp(n: &Node) -> std::io::Result<Stamp> {
     })
 }
 
+/// Whose a new item in a folder is to be: `None` the source's owner (the folder is the user's own), else that folder's.
+pub type Owner = Option<(u32, u32)>;
+
+/// Asked of a folder that was there before the copy. In a system folder (or another user's) what is copied must not stay the
+/// user's: any of their programs could change it afterwards.
+pub fn owner_for(folder: &Node) -> std::io::Result<Owner> {
+    let st = stat_fd(folder.fd.as_raw_fd())?;
+    Ok((st.st_uid != crate::unix::user_uid()).then_some((st.st_uid, st.st_gid)))
+}
+
+/// `s` as it is applied: for another owner's folder that owner (as `sudo cp` would leave it), nobody else may write it, and a
+/// replaced file (`old`) keeps its own owner and rights.
+pub fn given(mut s: Stamp, owner: Owner, old: Option<Stamp>) -> Stamp {
+    if let Some((uid, gid)) = owner {
+        (s.uid, s.gid, s.mode) = match old {
+            Some(o) => (o.uid, o.gid, o.mode),
+            None => (uid, gid, s.mode & !0o022),
+        };
+    }
+    s
+}
+
 /// The copy keeps the SOURCE's owner and group (a copy made as root would otherwise belong to root; the destination folder's
 /// owner is not taken over, as a copy by the user would not either) and its mode WITHOUT setuid and setgid (a set-id program
 /// copied as root must not become one by the copy; the sticky bit stays). Times last.

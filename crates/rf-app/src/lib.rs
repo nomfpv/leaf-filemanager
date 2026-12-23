@@ -935,6 +935,10 @@ pub fn run_with(ext: ext::Extensions) {
         }
         agents::init(cx);
         lanes::init(cx);
+        // which repositories may run filters of their own: the answers live in leaf's folder, never in the repository
+        if let Some(d) = settings::app_dir() {
+            leaf_proc::git::set_trust_file(d.join("git-filters.txt"));
+        }
         // leaf-look ayrı süreç: önceden başlatılır ki ilk Boşluk beklemesin (testlerde değil)
         if cx.global::<settings::Settings>().look_enabled && std::env::var_os("LEAF_MULTI_INSTANCE").is_none() {
             warmup::when_quiet(1, || look::ipc::send(look::ipc::Msg::Wake, true));

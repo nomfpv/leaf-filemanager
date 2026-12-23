@@ -132,7 +132,9 @@ pub fn git_tracks(dir: &Path) -> Option<bool> {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
     let mut c = Command::new("git");
-    c.arg("-C").arg(dir).args(["ls-files", "--cached", "--", "."]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    c.arg("-C").arg(dir);
+    leaf_proc::git::args(&mut c, dir, &["ls-files", "--cached", "--", "."]).ok()?;
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

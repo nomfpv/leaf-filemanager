@@ -95,8 +95,11 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    let args: Vec<std::ffi::OsString> = args.into_iter().map(|a| a.as_ref().to_os_string()).collect();
+    let mut c = git(dir);
+    leaf_proc::git::args(&mut c, dir, &args).map_err(|detail| LaneError::Git { what: "git was not run".into(), detail })?;
     let _turn = leaf_proc::GIT.enter();
-    let o = leaf_proc::output_helper(git(dir).args(args), Some(std::time::Duration::from_secs(120))).map_err(|e| LaneError::Git { what: "git could not be started".into(), detail: e.to_string() })?;
+    let o = leaf_proc::output_helper(&mut c, Some(std::time::Duration::from_secs(120))).map_err(|e| LaneError::Git { what: "git could not be started".into(), detail: e.to_string() })?;
     Ok(Out {
         ok: o.status.success(),
         code: o.status.code(),
@@ -357,7 +360,8 @@ pub fn merge(repo: &Path, dir: &Path, branch: &str, base: &str) -> Result<Merged
     let probe = exec(&base_dir, ["merge-tree", "--write-tree", "--name-only", "--no-messages", "HEAD", &head])?;
     match probe.code {
         Some(0) => {}
-        Some(1) => {
+        // (with a merge driver of the repository's own the probe, which runs none, cannot tell: the merge below does)
+        Some(1) if !leaf_proc::git::has_merge_driver(&base_dir) => {
             let mut files: Vec<String> = Vec::new();
             for l in probe.stdout.lines().skip(1).map(str::trim).take_while(|l| !l.is_empty()) {
                 if !files.iter().any(|f| f == l) {
@@ -366,6 +370,7 @@ pub fn merge(repo: &Path, dir: &Path, branch: &str, base: &str) -> Result<Merged
             }
             return Err(LaneError::Conflicts(files));
         }
+        Some(1) => {}
         // an older git: try the merge without committing and take it back on a conflict (the base worktree was clean)
         _ => {
             let o = exec(&base_dir, ["merge", "--no-commit", "--no-ff", &head])?;
@@ -387,8 +392,9 @@ pub fn merge(repo: &Path, dir: &Path, branch: &str, base: &str) -> Result<Merged
     if o.ok {
         Ok(Merged::MergeCommit)
     } else {
+        let files: Vec<String> = gitread::status(&base_dir).unwrap_or_default().into_iter().filter(|c| c.kind == gitread::Kind::Conflicted).map(|c| c.path).collect();
         let _ = exec(&base_dir, ["merge", "--abort"]);
-        Err(failed("git did not merge", &o))
+        Err(if files.is_empty() { failed("git did not merge", &o) } else { LaneError::Conflicts(files) })
     }
 }
 

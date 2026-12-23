@@ -236,7 +236,7 @@ pub fn prepare(base: &Path, roots: &[PathBuf], max_file_bytes: u64, max_total_by
             break;
         }
         total += text.len();
-        let flagged = secrets::scan(&text).into_iter().next().map(|f| (f.kind.label().to_string(), f.line, f.excerpt));
+        let flagged = secrets::scan(name, &text).into_iter().next().map(|f| (f.kind.label().to_string(), f.line, f.excerpt));
         p.files.push(PFile { rel: c.rel.clone(), size, text, flagged });
     }
     Some(p)

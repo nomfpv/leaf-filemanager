@@ -234,6 +234,29 @@ fn scrub_pdf_info_and_xmp_gone_and_still_opens() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// ARCB-2: a comment written inline in the page's annotation list loses its author and date too.
+#[test]
+fn scrub_pdf_inline_comment_loses_its_author() {
+    use lopdf::{Dictionary, Document, Object, Stream, dictionary};
+    let d = tmp_dir("pdf-inline");
+    let src = d.join("a.pdf");
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let content = doc.add_object(Stream::new(Dictionary::new(), b"BT ET".to_vec()));
+    let note = dictionary! { "Type" => "Annot", "Subtype" => "Text", "Rect" => vec![0.into(), 0.into(), 10.into(), 10.into()], "T" => Object::string_literal("Inline Author"), "Contents" => Object::string_literal("a note") };
+    let page = doc.add_object(dictionary! { "Type" => "Page", "Parent" => pages_id, "Contents" => content, "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()], "Annots" => vec![Object::Dictionary(note)] });
+    doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog);
+    doc.save(&src).unwrap();
+    assert!(inspect(&src, &opts()).unwrap().findings.iter().any(|f| f.label == "Comment author names"));
+    let dst = clean_copy_name(&src);
+    clean_to(&src, &dst, &opts(), &no_cancel).unwrap();
+    let bytes = fs::read(&dst).unwrap();
+    assert!(!contains(&bytes, b"Inline Author") && contains(&bytes, b"a note"));
+    let _ = fs::remove_dir_all(&d);
+}
+
 /// An attached PDF stored unpacked brings its own `startxref ... %%EOF`: it is not an earlier saved version of the document, the
 /// file cleans; a real incremental update still counts.
 #[test]
