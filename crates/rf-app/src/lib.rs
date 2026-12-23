@@ -337,7 +337,9 @@ fn open_placed(
 pub(crate) fn quit_when_idle(cx: &mut App) {
     // (an app or file the quick search is still starting counts as running work)
     let running = |cx: &App| cx.try_global::<status_center::OpsGlobal>().map_or(0, |g| g.0.read(cx).running()) + quick_search::launching();
-    if running(cx) == 0 {
+    // (and a sleep or shut down that still has its notice to show)
+    let busy = move |cx: &App| running(cx) > 0 || download_schedule::notice_pending(cx);
+    if !busy(cx) {
         save_and_quit(cx);
         return;
     }
@@ -347,7 +349,7 @@ pub(crate) fn quit_when_idle(cx: &mut App) {
             if workspace::any_main_window(cx) {
                 return Some(false);
             }
-            (running(cx) == 0).then_some(true)
+            (!busy(cx)).then_some(true)
         });
         match done {
             Some(true) => {

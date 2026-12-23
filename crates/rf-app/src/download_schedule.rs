@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui_kit::*;
 
@@ -169,33 +169,57 @@ fn step(state: u8, own_open: bool, due: bool) -> Step {
 
 static COUNTING: AtomicBool = AtomicBool::new(false);
 
+/// How often the countdown looks at itself.
+const TICK: Duration = Duration::from_millis(500);
+/// The ticks the notice has to be on screen before the PC may sleep or shut down. Counted rather than read off the clock: time in
+/// which leaf did not run (the PC asleep) is not time the notice was seen.
+const NOTICE_TICKS: u64 = NOTICE_SECS * 2;
+
+/// Whether a sleep or shut down notice is due or running: leaf must not end before it was seen, even with no window left.
+pub fn notice_pending(cx: &App) -> bool {
+    notice_due(COUNTING.load(Ordering::Relaxed), RUNNING.load(Ordering::Relaxed), HAD_WORK.load(Ordering::Relaxed) && FINISHED_ONE.load(Ordering::Relaxed), cx.global::<Settings>().download_when_done)
+}
+
+/// `counting`: the notice is up; `timer`: the queue is being watched; `marked`: a download was started and one finished.
+fn notice_due(counting: bool, timer: bool, marked: bool, when: WhenDone) -> bool {
+    counting || (timer && marked && matches!(when, WhenDone::Sleep | WhenDone::Shutdown))
+}
+
 /// The notice: a dialog that counts down and can be cancelled (or left with Esc, which cancels too); then the PC does it. It is shown
 /// when no other dialog is open (it waits its turn), and only its own dialog counts: if something else takes the place on screen, the
-/// PC is left as it is.
+/// PC is left as it is. With no window open, one is opened for it.
 fn countdown(action: leaf_sys::power::Action, cx: &mut App) {
     if COUNTING.swap(true, Ordering::Relaxed) {
         return;
     }
-    let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) else {
+    // (a main window only: a menu or the preview draws no dialog)
+    let main = crate::workspace::main_windows(cx);
+    let active = cx.active_window().map(|w| w.window_id());
+    let w = main.iter().find(|w| Some(w.window_id()) == active).or_else(|| main.first()).copied().or_else(|| {
+        crate::open_main_window(None, None, None, cx);
+        crate::workspace::main_windows(cx).into_iter().next()
+    });
+    let Some(w) = w else {
         log::warn!("downloads done: no window to ask in, the PC is left as it is");
         COUNTING.store(false, Ordering::Relaxed);
         return;
     };
     let sleep = action == leaf_sys::power::Action::Sleep;
     let state = Rc::new(Cell::new(0u8));
+    let seen = Rc::new(Cell::new(0u64));
     cx.spawn(async move |cx| {
-        let mut shown: Option<(Entity<prompt::DialogView>, Instant)> = None;
+        let mut shown: Option<Entity<prompt::DialogView>> = None;
         loop {
-            cx.background_executor().timer(Duration::from_millis(500)).await;
-            let Some((own, deadline)) = shown.clone() else {
+            cx.background_executor().timer(TICK).await;
+            let Some(own) = shown.clone() else {
                 // waits until no dialog is open in the window, then shows its own
                 let r = w.update(cx, |_, window, cx| {
                     if prompt::current(window, cx).is_some() {
                         return None;
                     }
-                    let deadline = Instant::now() + Duration::from_secs(NOTICE_SECS);
+                    let ticks = seen.clone();
                     let live: Rc<dyn Fn() -> String> = Rc::new(move || {
-                        let left = deadline.saturating_duration_since(Instant::now()).as_secs() + 1;
+                        let left = NOTICE_TICKS.saturating_sub(ticks.get()).div_ceil(2);
                         format!("{} {left} {}", if sleep { t!("The downloads are done. This PC goes to sleep in") } else { t!("The downloads are done. This PC shuts down in") }, t!("seconds."))
                     });
                     let (now, stop) = (state.clone(), state.clone());
@@ -210,17 +234,19 @@ fn countdown(action: leaf_sys::power::Action, cx: &mut App) {
                         }),
                     ];
                     prompt::show_live(if sleep { t!("Sleep") } else { t!("Shut down") }, live, Vec::new(), buttons, window, cx);
-                    prompt::current(window, cx).map(|e| (e, deadline))
+                    // (a minimized or covered window would count down unseen)
+                    window.activate_window();
+                    prompt::current(window, cx)
                 });
                 match r {
-                    Ok(Some(d)) => shown = Some(d),
-                    Ok(None) => {}
+                    Ok(d) => shown = d,
                     Err(_) => break,
                 }
                 continue;
             };
             let Ok(own_open) = w.update(cx, |_, window, cx| prompt::current(window, cx).is_some_and(|c| c == own)) else { break };
-            match step(state.get(), own_open, Instant::now() >= deadline) {
+            seen.set(seen.get() + 1);
+            match step(state.get(), own_open, seen.get() >= NOTICE_TICKS) {
                 Step::Go => {
                     let _ = w.update(cx, |_, window, cx| {
                         if prompt::current(window, cx).is_some_and(|c| c == own) {
@@ -245,7 +271,18 @@ fn countdown(action: leaf_sys::power::Action, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Step, step};
+    use super::{Step, WhenDone, notice_due, step};
+
+    #[test]
+    fn leaf_waits_for_a_notice_that_is_still_to_come() {
+        // the queue just ran dry: stay until the notice was seen
+        assert!(notice_due(false, true, true, WhenDone::Shutdown));
+        assert!(notice_due(true, false, false, WhenDone::Sleep));
+        // nothing to announce: no reason to stay
+        assert!(!notice_due(false, true, true, WhenDone::Close));
+        assert!(!notice_due(false, true, false, WhenDone::Sleep));
+        assert!(!notice_due(false, false, true, WhenDone::Sleep));
+    }
 
     #[test]
     fn only_the_countdowns_own_dialog_counts() {
