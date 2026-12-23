@@ -249,9 +249,26 @@ struct Store {
     history: Vec<PastJob>,
 }
 
+impl Store {
+    /// Adds the jobs of `new`, a later list (a job's key is its own: see `seed_keys`).
+    fn merge(&mut self, new: Store) {
+        for a in new.active {
+            if !self.active.iter().any(|o| o.key == a.key) {
+                self.active.push(a);
+            }
+        }
+        let old = std::mem::replace(&mut self.history, new.history);
+        for h in old {
+            if !self.history.iter().any(|o| o.key == h.key && o.when == h.when) {
+                self.history.push(h);
+            }
+        }
+    }
+}
+
 const HISTORY: usize = 100;
 
-static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(store_path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()));
+static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(store_path().map(|p| leaf_download::store::open_list(&p, Store::merge)).unwrap_or_default()));
 static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
 
 fn store_path() -> Option<PathBuf> {
@@ -440,7 +457,7 @@ fn start_named(path: PathBuf, name: String, dest: PathBuf, sort: bool, cx: &mut 
 /// New jobs count on from the keys the saved queue and history use.
 pub fn seed_keys() {
     let st = store();
-    let next = st.active.iter().map(|a| a.key).chain(st.history.iter().map(|h| h.key)).max().map_or(1, |k| k + 1);
+    let next = st.active.iter().map(|a| a.key).chain(st.history.iter().map(|h| h.key)).max().map_or(1, |k| k + 1).max(leaf_download::store::first_key(store_path().as_deref()));
     NEXT_KEY.fetch_max(next, Ordering::Relaxed);
 }
 

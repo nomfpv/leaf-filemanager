@@ -450,7 +450,7 @@ pub struct Hosts {
 
 impl Hosts {
     /// Reads `hosts.toml` from `dir`; a missing file is an empty list, a broken one is moved aside (`backup_corrupt`) and
-    /// read as empty so a later save cannot destroy it.
+    /// read as empty so a later save cannot destroy it. For looking a server up; the list that is changed and saved: [`open`](Self::open).
     pub fn load(dir: &Path) -> Hosts {
         let path = dir.join(FILE_NAME);
         match crate::read_config(&path) {
@@ -463,9 +463,19 @@ impl Hosts {
         }
     }
 
+    /// The list the app keeps, changes and saves: one that cannot be read now is never written over, and comes back at the next
+    /// start (see [`crate::kept`]).
+    pub fn open(dir: &Path) -> Hosts {
+        let merge = |old: &mut Hosts, new: Hosts| {
+            old.merge(new.hosts);
+        };
+        crate::kept::open(&dir.join(FILE_NAME), |t| toml::from_str(t).map_err(|e| e.to_string()), merge, |all| all.save(dir))
+    }
+
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
         let text = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
         std::fs::create_dir_all(dir)?;
+        crate::kept::before_write(&dir.join(FILE_NAME))?;
         let path = dir.join(FILE_NAME);
         let tmp = dir.join(format!("{FILE_NAME}.tmp"));
         std::fs::write(&tmp, text)?;

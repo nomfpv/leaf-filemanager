@@ -127,6 +127,7 @@ mod terminal;
 mod test_paths;
 mod titlebar_prefs;
 mod undo;
+mod unread_lists;
 mod preview;
 mod preview_trace;
 mod program_launch;

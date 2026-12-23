@@ -5657,6 +5657,7 @@ version = "0.10.0"
 dependencies = [
  "log",
  "md-5 0.10.6",
+ "rf-core",
  "serde",
  "serde_json",
  "sha2 0.10.9",

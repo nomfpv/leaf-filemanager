@@ -214,22 +214,28 @@ impl TagStore {
         })
     }
 
+    /// The tags the app keeps, changes and saves: a file that cannot be read now is never written over, and its tags come back at
+    /// the next start (see [`crate::kept`]).
     pub fn load(path: &Path) -> Self {
-        let text = match crate::read_config(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
-            Err(_) => {
-                crate::backup_corrupt(path);
-                return Self::default();
+        crate::kept::open(path, |t| serde_json::from_str(t).map_err(|e| e.to_string()), Self::merge, |all| all.save(path))
+    }
+
+    /// Adds the tagged items of `new`, and its tags where this list has none of that name.
+    fn merge(&mut self, new: Self) {
+        let first = Self::default().defs;
+        for d in &new.defs {
+            let used = new.items.values().any(|v| v.tags.contains(&d.id));
+            // (a tag every new list begins with, and that nothing has: the user may have deleted it from this one)
+            if !used && first.contains(d) {
+                continue;
             }
-        };
-        match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
-            Ok(store) => store,
-            Err(_) => {
-                // Unreadable: keep it aside instead of letting the next save overwrite the
-                // user's tags with an empty store.
-                crate::backup_corrupt(path);
-                Self::default()
+            let same = self.defs.iter().find(|o| o.name.to_lowercase() == d.name.to_lowercase()).map(|o| o.id);
+            let id = same.unwrap_or_else(|| self.add(&d.name, d.color));
+            for (k, v) in new.items.iter().filter(|(_, v)| v.tags.contains(&d.id)) {
+                let item = self.items.entry(k.clone()).or_insert_with(|| Tagged { path: v.path.clone(), tags: Vec::new() });
+                if !item.tags.contains(&id) {
+                    item.tags.push(id);
+                }
             }
         }
     }
@@ -244,6 +250,7 @@ impl TagStore {
         let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), *n));
         // never replace the real file with an empty one if serialization fails
         let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        crate::kept::before_write(path)?;
         std::fs::write(&tmp, bytes)?;
         std::fs::rename(tmp, path)
     }
@@ -358,6 +365,33 @@ mod tests {
         for (k, v) in &before {
             assert_eq!(s.items.get(k), Some(v));
         }
+    }
+
+    #[test]
+    fn tags_that_were_set_aside_and_newer_ones_become_one_list() {
+        let (a, b, c) = (p("/w/a"), p("/w/b"), p("/w/c"));
+        let mut old = TagStore::default();
+        old.remove(7);
+        let work = old.add("Work", 1);
+        old.toggle(&[a.clone(), b.clone()], work);
+        // the session without the old list: the number of "Work" is given to another tag
+        let mut new = TagStore::default();
+        let trip = new.add("Trip", 2);
+        assert_eq!(trip, work);
+        new.toggle(&[a.clone(), c.clone()], trip);
+        new.toggle(&[c.clone()], 1);
+        let mut again = old.clone();
+        again.merge(new.clone());
+        let trip = again.defs.iter().find(|d| d.name == "Trip").unwrap().id;
+        assert_ne!(trip, work);
+        assert_eq!(again.tags_of(&a), [work, trip]);
+        assert_eq!(again.tags_of(&b), [work]);
+        assert_eq!(again.tags_of(&c), [1, trip]);
+        assert!(again.def(7).is_none(), "a deleted tag does not come back unused");
+        // once more changes nothing
+        let once = again.clone();
+        again.merge(new);
+        assert_eq!((again.defs, again.items), (once.defs, once.items));
     }
 
     #[test]

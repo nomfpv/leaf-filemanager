@@ -19,12 +19,17 @@ use crate::theme::Palette;
 struct Store(Hosts);
 impl Global for Store {}
 
-/// The saved hosts (read from the config folder at the first use).
-pub fn all(cx: &mut App) -> Vec<Host> {
+/// Reads the saved hosts, once.
+pub fn ensure(cx: &mut App) {
     if !cx.has_global::<Store>() {
-        let hosts = crate::settings::app_dir().map(|d| Hosts::load(&d)).unwrap_or_default();
+        let hosts = crate::settings::app_dir().map(|d| Hosts::open(&d)).unwrap_or_default();
         cx.set_global(Store(hosts));
     }
+}
+
+/// The saved hosts (read from the config folder at the first use).
+pub fn all(cx: &mut App) -> Vec<Host> {
+    ensure(cx);
     let mut hosts = cx.global::<Store>().0.hosts.clone();
     // the remotes rclone knows (when it is installed): listed beside the saved hosts, never written to hosts.toml
     for r in leaf_remote::rclone::remotes_cached() {

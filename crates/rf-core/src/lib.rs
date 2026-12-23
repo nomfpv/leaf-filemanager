@@ -12,6 +12,7 @@ pub mod format;
 pub mod history;
 pub mod hotkey;
 pub mod iconpack;
+pub mod kept;
 pub mod navtree;
 pub mod openrules;
 pub mod organize;

@@ -97,9 +97,27 @@ struct Store {
     places: Vec<PastPlace>,
 }
 
+impl Store {
+    /// Adds the jobs and places of `new`, a later list (a job's key is its own: see `seed_keys`).
+    fn merge(&mut self, new: Store) {
+        for a in new.active {
+            if !self.active.iter().any(|o| o.key == a.key) {
+                self.active.push(a);
+            }
+        }
+        // (newest first)
+        let old = std::mem::replace(&mut self.places, new.places);
+        for p in old {
+            if !self.places.iter().any(|n| n.path == p.path) {
+                self.places.push(p);
+            }
+        }
+    }
+}
+
 const PLACES: usize = 200;
 
-static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(store_path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()));
+static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(store_path().map(|p| leaf_download::store::open_list(&p, Store::merge)).unwrap_or_default()));
 static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
 static LIVE: AtomicU64 = AtomicU64::new(0);
 /// The running jobs' pause flags, by key.
@@ -197,7 +215,7 @@ pub fn start_again(from: &str, dest: PathBuf, cx: &mut App) -> bool {
 pub fn seed_keys() {
     let copies = copies_dir().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten();
     let copied = copies.filter_map(|e| e.path().file_stem()?.to_str()?.parse::<u64>().ok());
-    let next = store().active.iter().map(|a| a.key).chain(copied).max().map_or(1, |k| k + 1);
+    let next = store().active.iter().map(|a| a.key).chain(copied).max().map_or(1, |k| k + 1).max(leaf_download::store::first_key(store_path().as_deref()));
     NEXT_KEY.fetch_max(next, Ordering::Relaxed);
     prune_copies();
 }
@@ -205,6 +223,10 @@ pub fn seed_keys() {
 /// Removes the copies of .torrent files that neither a saved job nor an entry of the Downloads page names.
 fn prune_copies() {
     let Some(dir) = copies_dir() else { return };
+    // (a list that could not be read, now or earlier, may name them)
+    if store_path().is_none_or(|p| rf_core::kept::was_unread(&p) || rf_core::kept::has_set_aside(&p)) {
+        return;
+    }
     let named: Vec<PathBuf> = store().active.iter().filter_map(|a| a.file.clone()).chain(crate::xfer_history::recent().into_iter().map(|r| PathBuf::from(r.from))).collect();
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let p = e.path();

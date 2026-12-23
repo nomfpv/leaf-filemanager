@@ -104,20 +104,39 @@ fn write_pending() {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        write_whole(&path, &bytes);
+        if let Err(e) = write_whole(&path, &bytes) {
+            log::warn!("{} could not be saved: {e}", path.display());
+        }
         w = WRITER.lock().unwrap_or_else(|e| e.into_inner());
         w.writing = false;
         WRITTEN.notify_all();
     }
 }
 
-fn write_whole(path: &Path, bytes: &[u8]) {
+fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // (a list that could not be read at the start is moved aside first, or nothing is written)
+    rf_core::kept::before_write(path)?;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, path).is_err() {
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
-    }
+    })
+}
+
+/// Reads one of the saved lists; what an earlier start could not read is put back with `merge` (see [`rf_core::kept`]). Before the
+/// first [`save_soon`] of that file.
+pub fn open_list<T: Default + Serialize + serde::de::DeserializeOwned>(path: &Path, merge: impl Fn(&mut T, T)) -> T {
+    let parse = |t: &str| serde_json::from_str(t).map_err(|e| e.to_string());
+    rf_core::kept::open(path, parse, merge, |all| write_whole(path, &serde_json::to_vec_pretty(all).map_err(std::io::Error::other)?))
+}
+
+/// The number new jobs of the list at `path` count on from when that list could not be read: far above those of the jobs in it, so
+/// that no new job takes over the files of one of them.
+pub fn first_key(path: Option<&Path>) -> u64 {
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_secs());
+    if path.is_some_and(rf_core::kept::was_unread) { now() } else { 1 }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -129,14 +148,30 @@ pub struct Store {
 }
 
 impl Store {
-    /// The file's content; an empty list when there is none or it cannot be read.
+    /// The file's content; an empty list when there is none or it cannot be read (it is not written over then).
     pub fn load(path: &Path) -> Store {
-        std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        open_list(path, Self::merge)
+    }
+
+    /// Adds the entries of `new`, a later list.
+    fn merge(&mut self, new: Store) {
+        for s in new.active {
+            if !self.active.iter().any(|o| o.key == s.key) {
+                self.active.push(s);
+            }
+        }
+        let old = std::mem::replace(&mut self.history, new.history);
+        for h in old {
+            if !self.history.contains(&h) {
+                self.history.push(h);
+            }
+        }
+        self.history.truncate(HISTORY);
     }
 
     pub fn save(&self, path: &Path) {
         if let Ok(bytes) = serde_json::to_vec_pretty(self) {
-            write_whole(path, &bytes);
+            let _ = write_whole(path, &bytes);
         }
     }
 

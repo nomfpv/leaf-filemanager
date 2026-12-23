@@ -189,6 +189,30 @@ fn cancel_stops_and_removes_the_partial_file() {
 }
 
 #[test]
+fn a_damaged_queue_is_kept_and_a_set_aside_one_comes_back() {
+    let dir = tmp("kept-queue");
+    let file = dir.join("downloads.json");
+    let job = |key: u64| store::Saved { key, url: format!("http://h/{key}"), dest: dir.clone(), sha256: None, verify: false, paused: false, held: false, browser: false, sort: false, subfolder: None, vpn: None };
+    let past = |when: u64| store::Past { url: format!("http://h/{when}"), dest: dir.clone(), ok: true, when, vpn: None, sha256: None, verify: false };
+    let with = |keys: &[u64], times: &[u64]| store::Store { active: keys.iter().map(|k| job(*k)).collect(), history: times.iter().map(|t| past(*t)).collect() };
+    // the list an earlier start could not read, and the one written since
+    std::fs::write(dir.join("downloads.json.unread-5"), serde_json::to_vec(&with(&[1, 2], &[20, 10])).unwrap()).unwrap();
+    with(&[900], &[30]).save(&file);
+    let back = store::Store::load(&file);
+    assert_eq!(back, with(&[1, 2, 900], &[30, 20, 10]), "newest finished first");
+    assert_eq!(store::Store::load(&file), back, "written back");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(store::first_key(Some(&file)), 1);
+    // damaged: moved aside, and new jobs keep away from the numbers in it
+    std::fs::write(&file, b"{ \"active\": [").unwrap();
+    assert_eq!(store::Store::load(&file), store::Store::default());
+    assert!(store::first_key(Some(&file)) > 1_000_000);
+    with(&[3], &[]).save(&file);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "the damaged one is still there");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_saved_queue_comes_back_and_resumes_byte_identical() {
     let body = data(6 << 20);
     let srv = serve(body.clone());

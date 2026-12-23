@@ -419,7 +419,7 @@ pub fn restore_all(cx: &mut App) {
         return;
     }
     // (the keys of all three queues, also of a module that is off: its saved jobs stay)
-    let next = store().active.iter().map(|s| s.key + 1).max().unwrap_or(1);
+    let next = store().active.iter().map(|s| s.key + 1).max().unwrap_or(1).max(dl::store::first_key(store_path().as_deref()));
     NEXT_KEY.fetch_max(next, Ordering::Relaxed);
     crate::usenet::seed_keys();
     crate::torrent::seed_keys();
@@ -436,6 +436,7 @@ pub fn restore_all(cx: &mut App) {
     if crate::modules::enabled(cx, crate::modules::Module::Torrent) {
         crate::torrent::init(cx);
     }
+    crate::unread_lists::tell(cx);
 }
 
 /// The downloads that were not finished when leaf was last closed, started again: each resumes from its part file, the paused ones
