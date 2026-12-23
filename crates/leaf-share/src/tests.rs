@@ -294,3 +294,11 @@ fn in_a_read_only_share_the_friends_own_work_is_kept_beside_the_received_files()
     assert_eq!(names_in(&p.gf).len(), 4, "{:?}", names_in(&p.gf));
     assert_eq!(names_in(&p.hf), ["a.txt"]);
 }
+
+#[test]
+fn a_long_name_keeps_the_mark_that_leaves_the_copy_alone() {
+    let long = format!("{}.jpeg", "x".repeat(200));
+    let n = crate::sync::own_name(&long, "2026-12-23", 2, false);
+    assert!(n.ends_with(" (not sent 2026-12-23 2).jpeg") && n.encode_utf16().count() <= 120, "{n}");
+    assert_eq!(crate::sync::own_name("v1.2", "2026-12-23", 1, true), "v1.2 (not sent 2026-12-23)");
+}

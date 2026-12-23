@@ -83,7 +83,7 @@ pub(crate) fn sync_share(inner: &Arc<Inner>, id: &str, link: Arc<dyn Link>) {
         } else {
             leaf_sync::plan_scheduled_keeping(&job, &LocalFs, &remote, &state_dir, &cancelled)
         };
-        let mut plan = match planned {
+        let plan = match planned {
             Ok((mut p, own)) => {
                 put_aside(&mut p, &own, &remote);
                 p
@@ -164,14 +164,26 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// `report.docx` -> `report (not sent 2026-11-21).docx` (a number after the date when that is taken).
-pub fn own_name(name: &str, date: &str, n: u32) -> String {
+/// `report.docx` -> `report (not sent 2026-11-21).docx` (a number after the date when that is taken; a folder's name is kept
+/// whole). A long name is cut before the mark, never in it: the mark is what keeps the copy out of the share ([`excludes`]).
+pub fn own_name(name: &str, date: &str, n: u32, folder: bool) -> String {
     let (stem, ext) = match name.rfind('.') {
-        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        Some(i) if i > 0 && !folder && name.len() - i <= 16 => (&name[..i], &name[i..]),
         _ => (name, ""),
     };
     let tail = if n > 1 { format!(" {n}") } else { String::new() };
-    names::safe_local_name(&format!("{stem} (not sent {date}{tail}){ext}"))
+    let mark = format!(" (not sent {date}{tail}){ext}");
+    // (`safe_local_name` cuts over 120 UTF-16 units, and may put a `_` in front)
+    let mut room = 119usize.saturating_sub(mark.encode_utf16().count());
+    let stem: String = stem
+        .chars()
+        .take_while(|c| {
+            let fits = c.len_utf16() <= room;
+            room = room.saturating_sub(c.len_utf16());
+            fits
+        })
+        .collect();
+    names::safe_local_name(&format!("{stem}{mark}"))
 }
 
 /// Gives the friend's own files of a one-way share a name of their own, beside what is received. What cannot be renamed is not
@@ -180,13 +192,13 @@ fn put_aside(plan: &mut Plan, own: &[usize], remote: &RemoteFs) {
     let date = today();
     for &i in own {
         let row = &plan.rows[i];
-        let replaced = row.action == Action::ToRight;
+        let (replaced, folder) = (row.action == Action::ToRight, row.is_dir());
         let rp = row.right_rel.split('/').try_fold(plan.right_root.clone(), |p, part| names::vchild(&p, part));
         let name = row.right_rel.rsplit('/').next().unwrap_or(&row.right_rel).to_string();
         let done = rp.ok().and_then(|rp| {
             let parent = rp.parent()?;
             for n in 1..100 {
-                let to = names::vchild(&parent, &own_name(&name, &date, n)).ok()?;
+                let to = names::vchild(&parent, &own_name(&name, &date, n, folder)).ok()?;
                 match remote.rename(&rp, &to, false) {
                     Ok(()) => return Some(()),
                     Err(FsError::Exists) => continue,
