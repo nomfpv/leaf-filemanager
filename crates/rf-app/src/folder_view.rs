@@ -627,6 +627,8 @@ pub struct FolderView {
     /// there or the deadline passes (the watcher can lag behind the copy).
     /// (names to select, until when, what was selected when last looked: a selection made since is the user's and ends it)
     reselect_many: Option<(Vec<String>, Instant, Vec<Arc<str>>)>,
+    /// The names waited for in `reselect_many` are of new items: a filter that hides one goes.
+    reveal_many: bool,
     /// Begin inline rename on the next render (needs a Window).
     pending_rename: bool,
     /// A recent item of the Home page pressed with the left button, and where: moved far enough, it is dragged out (`drag_paths_out`).
@@ -937,6 +939,7 @@ impl FolderView {
             renamed: None,
             rename_after_load: false,
             reselect_many: check_select(),
+            reveal_many: false,
             pending_rename: false,
             home_press: None,
             home_edit: false,
@@ -2667,6 +2670,20 @@ impl FolderView {
             && seen == self.selected_names()
         {
             let want: HashSet<&str> = names.iter().map(String::as_str).collect();
+            // as for one new item (below): the name filter and the type bar go when they leave one of them out
+            if self.reveal_many && self.entries.iter().any(|e| want.contains(&*e.name) && hidden_by_filter(&self.filter, e)) {
+                self.filter.query.clear();
+                self.filter.kind = None;
+                self.kind_at = None;
+                self.rebuild_visible(cx);
+                cx.notify();
+                self.reselect_many = Some((names, until, self.selected_names()));
+                // (a long list is filtered off this thread, which asks again when it has)
+                if !self.jobs.busy() {
+                    self.apply_reselect(cx);
+                }
+                return;
+            }
             let folder = self.reselect_folder();
             let only_in = folder.as_ref().map(Option::as_deref);
             let found: Vec<usize> = self.visible.iter().enumerate().filter(|&(_, &i)| want.contains(&*self.entries[i as usize].name) && meant(&self.parents, i, only_in)).map(|(vi, _)| vi).collect();
@@ -4981,8 +4998,15 @@ impl FolderView {
         if names.is_empty() {
             return;
         }
+        self.reveal_many = false;
         self.reselect_many = Some((names, Instant::now() + std::time::Duration::from_secs(6), self.selected_names()));
         self.soft_reload(cx);
+    }
+
+    /// [`Self::select_when_listed`] for items just made: they are shown even where the filter would hide them.
+    pub(crate) fn select_new_when_listed(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
+        self.select_when_listed(names, cx);
+        self.reveal_many = true;
     }
 
     /// The Recycle Bin page of this view while it shows one (the scripted test driver restores through it).

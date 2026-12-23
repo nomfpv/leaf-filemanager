@@ -809,7 +809,7 @@ pub(crate) fn archive_changed(cx: &mut App, archive: PathBuf, dir: String, added
                     None if !added.is_empty() && rf_core::pathkey::same_path(&path, &shown_dir) => {
                         // (the wait ends when the selection changes: the old name must not be in it when its row goes)
                         v.deselect_names(&left);
-                        v.select_when_listed(added.clone(), cx)
+                        v.select_new_when_listed(added.clone(), cx)
                     }
                     None => v.soft_reload(cx),
                 });
