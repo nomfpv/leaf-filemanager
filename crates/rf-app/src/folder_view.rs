@@ -4171,6 +4171,9 @@ impl FolderView {
         let (x0, x1) = (f32::from(m.start.x.min(cur.x)), f32::from(m.start.x.max(cur.x)));
         let (y0, y1) = (f32::from(m.start.y.min(cur.y)), f32::from(m.start.y.max(cur.y)));
         let mut sel = m.base.clone();
+        // the rows the box is on, top to bottom; and whether it was pulled towards the first of them
+        let mut hit: Vec<usize> = Vec::new();
+        let (up, left) = (cur.y < m.start.y, cur.x < m.start.x);
         let n = self.visible.len();
         if n > 0 && (y1 - y0 > 2.0 || x1 - x0 > 2.0) {
             match self.view_mode {
@@ -4190,9 +4193,7 @@ impl FolderView {
                             } else {
                                 r
                             };
-                            if let Some(&ei) = self.visible.get(vi) {
-                                sel.insert(ei);
-                            }
+                            hit.push(vi);
                         }
                     }
                 }
@@ -4213,9 +4214,7 @@ impl FolderView {
                         for u in u0..=u1 {
                             if let Some(GridUnit::Tiles { start, len, .. }) = units.0.get(u) {
                                 for c in c0..=c1.min(len - 1) {
-                                    if let Some(&ei) = self.visible.get(start + c) {
-                                        sel.insert(ei);
-                                    }
+                                    hit.push(start + c);
                                 }
                             }
                         }
@@ -4228,7 +4227,7 @@ impl FolderView {
                             for c in c0..=c1 {
                                 let vi = r * cols + c;
                                 if vi < n {
-                                    sel.insert(self.visible[vi]);
+                                    hit.push(vi);
                                 }
                             }
                         }
@@ -4236,7 +4235,16 @@ impl FolderView {
                 }
             }
         }
+        hit.retain(|&vi| vi < n);
+        sel.extend(hit.iter().map(|&vi| self.visible[vi]));
         self.selected = sel;
+        // the arrows and Shift+click go on from the box, as in Explorer: the anchor on the item where it began, the cursor on
+        // the one it was pulled to (a slice of a grouped Grid's row names its tiles again, hence min and max)
+        if let (Some(&first), Some(&last)) = (hit.iter().min(), hit.iter().max()) {
+            let cols = if self.view_mode == ViewMode::Grid { self.grid_cols.max(1) } else { 1 };
+            let backwards = if self.view_mode == ViewMode::Grid && first / cols == last / cols { left } else { up };
+            (self.anchor, self.cursor) = if backwards { (Some(last), Some(first)) } else { (Some(first), Some(last)) };
+        }
         cx.notify();
     }
 
