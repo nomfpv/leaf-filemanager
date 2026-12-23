@@ -425,9 +425,15 @@ fn leave(s: &ShareInfo, window: &mut Window, cx: &mut App) {
         refresh(cx);
         Ok(())
     });
+    // (the goodbye only goes over a connection that is up; it is not kept for later)
+    let told = if s.connected {
+        t!("The other PC is told.")
+    } else {
+        t!("The other PC is not connected and will not be told: stop sharing on it too.")
+    };
     crate::prompt::show(
         t!("Stop sharing this folder?"),
-        Some(format!("{}\n\n{}", s.folder.display(), t!("The files stay on both PCs; they are just not kept the same any more. The other PC is told."))),
+        Some(format!("{}\n\n{} {told}", s.folder.display(), t!("The files stay on both PCs; they are just not kept the same any more."))),
         None,
         vec![go, Button::cancel()],
         window,
