@@ -2325,6 +2325,7 @@ pub fn render_flyout(ops: &Entity<Ops>, p: &Palette, top: Pixels, cx: &App) -> O
                             ),
                     )
                     .children(update)
+                    .children(crate::admin::status_row(p))
                     .child(body),
             )
             .into_any_element(),
