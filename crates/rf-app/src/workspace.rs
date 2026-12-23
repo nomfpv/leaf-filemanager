@@ -1752,6 +1752,15 @@ impl Workspace {
         }
     }
 
+    /// A tab asked for with a middle or Ctrl click: it comes to the front only with "Always switch to the newly opened tab" on.
+    fn open_tab_aside(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
+        let keep = self.active;
+        self.open_tab(loc, window, cx);
+        if !cx.global::<crate::settings::Settings>().focus_new_tab {
+            self.activate(keep, window, cx);
+        }
+    }
+
     /// Files are being dragged; `over` tells whether the pointer is on tab `i`. Held on an
     /// inactive tab for a moment, that tab comes forward so the files can be dropped into it.
     fn drag_over_tab(&mut self, i: usize, over: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -5239,9 +5248,7 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                    let keep = this.active;
-                    this.open_tab(target2.clone(), window, cx);
-                    this.activate(keep, window, cx);
+                    this.open_tab_aside(target2.clone(), window, cx);
                 }),
             )
             .when_some(drop_dir, |d, dir| {
