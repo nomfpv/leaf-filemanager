@@ -278,6 +278,21 @@ impl Drop for PropsView {
     }
 }
 
+/// The rename of the name box: never onto an item that has the name (`std::fs::rename` replaces one). `Ok(false)`: the system's
+/// own question was answered with no.
+fn rename_to(from: &Path, name: &str) -> Result<bool, String> {
+    let taken = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => t!("An item with this name already exists").to_string(),
+        _ => e.to_string(),
+    };
+    // (letter case only: the same item where case is not told apart, which the list's rename knows how to do)
+    if name.eq_ignore_ascii_case(&file_name(from)) {
+        return leaf_sys::fileops::rename(from, name).map_err(|e| format!("{e:#}"));
+    }
+    leaf_sys::fileops::rename_no_replace(from, &from.with_file_name(name)).map_err(taken)?;
+    Ok(true)
+}
+
 fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned())
 }
@@ -930,13 +945,11 @@ impl PropsView {
             let mut renamed = None;
             if let Some(n) = new_name {
                 let from = paths[0].clone();
-                let to = from.with_file_name(&n);
-                if to.exists() && !n.eq_ignore_ascii_case(&file_name(&from)) {
-                    return Err(t!("An item with this name already exists").to_string());
+                if rename_to(&from, &n)? {
+                    let to = from.with_file_name(&n);
+                    renamed = Some((from, to.clone()));
+                    paths[0] = to;
                 }
-                std::fs::rename(&from, &to).map_err(|e| e.to_string())?;
-                renamed = Some((from, to.clone()));
-                paths[0] = to;
             }
             Ok::<_, String>((paths, renamed))
         });
@@ -2366,4 +2379,23 @@ struct PermView {
     can: bool,
     is_link: bool,
     acl: Option<String>,
+}
+
+#[cfg(test)]
+mod rename_to_tests {
+    use super::rename_to;
+
+    #[test]
+    fn a_rename_never_replaces() {
+        let dir = std::env::temp_dir().join(format!("leaf-props-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"a").unwrap();
+        std::fs::write(dir.join("b.txt"), b"b").unwrap();
+        assert!(rename_to(&dir.join("a.txt"), "b.txt").is_err());
+        assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"b");
+        assert_eq!(rename_to(&dir.join("a.txt"), "c.txt"), Ok(true));
+        assert_eq!(std::fs::read(dir.join("c.txt")).unwrap(), b"a");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
