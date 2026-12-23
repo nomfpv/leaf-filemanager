@@ -169,6 +169,22 @@ impl Plan {
         }
     }
 
+    /// The caller renamed what the right side had at row `i` out of the job's way (a one-way share): the record forgets it and is
+    /// saved at once, so that a run that fails after this never leaves it to be read as "removed on the right" once changes go
+    /// both ways, nor the right side as one that lost its files.
+    pub fn moved_aside(&mut self, i: usize, state_dir: &Path) {
+        let Some(row) = self.rows.get(i) else { return };
+        let (key, files) = (row.key.clone(), if row.is_dir() { row.files } else { 1 });
+        let under = format!("{key}/");
+        let recorded = self.state.entries.iter().filter(|(k, s)| !s.dir && (**k == key || k.starts_with(&under))).count() as u64;
+        self.state.forget(&key);
+        self.state.right_files = self.state.right_files.saturating_sub(recorded);
+        self.right_files = self.right_files.saturating_sub(files);
+        if let Err(e) = self.state.save(state_dir, &self.job.id) {
+            log::warn!("sync: the state of job {} could not be saved: {e}", self.job.id);
+        }
+    }
+
     /// Nothing to do.
     pub fn is_empty(&self) -> bool {
         self.rows.iter().all(|r| matches!(r.action, Action::Skip))

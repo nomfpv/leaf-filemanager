@@ -85,7 +85,7 @@ pub(crate) fn sync_share(inner: &Arc<Inner>, id: &str, link: Arc<dyn Link>) {
         };
         let plan = match planned {
             Ok((mut p, own)) => {
-                put_aside(&mut p, &own, &remote);
+                put_aside(&mut p, &own, &remote, &state_dir);
                 p
             }
             Err(e) if is_refusal(&e) => {
@@ -188,7 +188,7 @@ pub fn own_name(name: &str, date: &str, n: u32, folder: bool) -> String {
 
 /// Gives the friend's own files of a one-way share a name of their own, beside what is received. What cannot be renamed is not
 /// replaced or removed either.
-fn put_aside(plan: &mut Plan, own: &[usize], remote: &RemoteFs) {
+fn put_aside(plan: &mut Plan, own: &[usize], remote: &RemoteFs, state_dir: &Path) {
     let date = today();
     for &i in own {
         let row = &plan.rows[i];
@@ -210,6 +210,9 @@ fn put_aside(plan: &mut Plan, own: &[usize], remote: &RemoteFs) {
             }
             None
         });
+        if done.is_some() {
+            plan.moved_aside(i, state_dir);
+        }
         let row = &mut plan.rows[i];
         match done {
             // the received file now takes a free name

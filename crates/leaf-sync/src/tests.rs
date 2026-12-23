@@ -386,3 +386,34 @@ fn an_emptied_side_is_refused_unless_run_anyway_and_that_plan_names_what_goes() 
     let (empty, other, n) = p.anyway_removal().expect("named");
     assert!(empty.ends_with("/left") && other.ends_with("/right") && n == 2, "{empty} {other} {n}");
 }
+
+#[test]
+fn a_copy_that_fails_after_the_friends_file_was_put_aside_never_reads_as_a_removal() {
+    let state = temp("aside");
+    let d = temp("aside-files");
+    let (l, r) = (d.join("l"), d.join("r"));
+    std::fs::create_dir_all(&l).unwrap();
+    std::fs::create_dir_all(&r).unwrap();
+    std::fs::write(l.join("a.txt"), "one").unwrap();
+    let mut job = Job::new("s", &LocalFs::address(&l).to_string(), &LocalFs::address(&r).to_string());
+    job.exclude.push("* (not sent ????-??-??*)*".into());
+    let no = || false;
+    let p = plan(&job, &LocalFs, &LocalFs, &state, &no).unwrap();
+    go(&p, &LocalFs, &LocalFs, &state, &no_trash);
+    std::fs::write(r.join("a.txt"), "the friend's edit").unwrap();
+    let (mut p, own) = crate::plan_scheduled_keeping(&job, &LocalFs, &LocalFs, &state, &no).unwrap();
+    assert_eq!(own.len(), 1);
+    std::fs::rename(r.join("a.txt"), r.join("a (not sent 2026-12-23).txt")).unwrap();
+    p.moved_aside(own[0], &state);
+    p.rows[own[0]].right = None;
+    // the copy fails: the original changed since the plan
+    std::fs::write(l.join("a.txt"), "changed meanwhile").unwrap();
+    assert_eq!(go(&p, &LocalFs, &LocalFs, &state, &no_trash).failed.len(), 1);
+    // still one way: the right side is not taken for emptied
+    crate::plan_scheduled_keeping(&job, &LocalFs, &LocalFs, &state, &no).unwrap();
+    // and with changes going both ways, the left file is copied, never removed
+    job.mode = Mode::TwoWay;
+    let p = plan(&job, &LocalFs, &LocalFs, &state, &no).unwrap();
+    assert_eq!(p.counts().delete_left, 0);
+    assert!(p.rows.iter().any(|x| x.rel == "a.txt" && x.action == Action::ToRight));
+}
