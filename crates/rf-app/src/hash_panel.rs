@@ -43,17 +43,28 @@ enum Ev {
 
 /// A hash on its way into the SHA-256 compare field.
 enum Offer {
-    /// From the `.sha256` file beside the file: only offered.
-    Sidecar(String),
+    /// From the `.sha256` file beside the file (`None` when there is no sidecar): only offered.
+    Sidecar(Option<String>),
     /// From the server the user just asked.
     Server(String),
 }
 
-/// What goes into a compare field that holds `typed`: a hash the user put there is never replaced by the sidecar.
-fn filled(fill: Offer, typed: &str) -> Option<String> {
+/// What goes into a compare field that holds `typed` (with `from_sidecar` being what the `.sha256` file last put there).
+/// Returns `(next_field_value, next_from_sidecar)`: a value still equal to `from_sidecar` counts as empty so a renewed or
+/// removed sidecar updates it, while anything the user typed or pasted stays.
+fn filled(fill: Offer, typed: &str, from_sidecar: Option<&str>) -> (Option<String>, Option<String>) {
     match fill {
-        Offer::Server(h) => Some(h),
-        Offer::Sidecar(h) => typed.trim().is_empty().then_some(h),
+        Offer::Server(h) => (Some(h), None),
+        Offer::Sidecar(side) => {
+            let is_auto = from_sidecar.is_some_and(|s| typed == s);
+            if !typed.trim().is_empty() && !is_auto {
+                return (None, None);
+            }
+            match side {
+                Some(h) => (Some(h.clone()), Some(h)),
+                None => (is_auto.then(String::new), None),
+            }
+        }
     }
 }
 
@@ -76,6 +87,8 @@ pub struct HashPanel {
     copied: Option<usize>,
     /// Put into the compare field of SHA-256 once.
     fill: Option<Offer>,
+    /// The value the `.sha256` file last put into the SHA-256 compare field.
+    from_sidecar: Option<String>,
     host_input: Option<Entity<InputState>>,
     host: HostCheck,
     /// What saving the `.sha256` file said.
@@ -104,6 +117,7 @@ impl HashPanel {
             compare: Vec::new(),
             copied: None,
             fill: None,
+            from_sidecar: None,
             host_input: None,
             host: HostCheck::Idle,
             saved: None,
@@ -129,6 +143,7 @@ impl HashPanel {
         if path != self.path {
             self.compare.clear();
             self._subs.clear();
+            self.from_sidecar = None;
         }
         self.path = path.clone();
         self.phase = Phase::Running;
@@ -185,9 +200,9 @@ impl HashPanel {
                                 }
                                 Ev::Done(r, cancelled, side) => {
                                     finished = true;
-                                    v.fill = v.fill.take().or(side.map(Offer::Sidecar));
                                     match r {
                                         Ok(h) => {
+                                            v.fill = v.fill.take().or(Some(Offer::Sidecar(side)));
                                             v.done = h.size;
                                             v.total = h.size;
                                             v.hashes = Some(h);
@@ -428,8 +443,15 @@ impl Render for HashPanel {
         };
 
         // a hash from the `.sha256` file or from the server goes into the SHA-256 compare field (once)
-        if let Some(h) = self.fill.take().and_then(|f| filled(f, &self.compare[2].read(cx).value())) {
-            self.compare[2].update(cx, |s, cx| s.set_value(h, window, cx));
+        if let Some(offer) = self.fill.take() {
+            let (next, remembered) = {
+                let cur = self.compare[2].read(cx).value();
+                filled(offer, &cur, self.from_sidecar.as_deref())
+            };
+            self.from_sidecar = remembered;
+            if let Some(h) = next {
+                self.compare[2].update(cx, |s, cx| s.set_value(h, window, cx));
+            }
         }
         let values = self.values();
         let mut rows = v_flex().gap_2();
@@ -541,8 +563,21 @@ mod fill_tests {
 
     #[test]
     fn a_pasted_hash_is_not_replaced_by_the_sha256_file() {
-        assert_eq!(filled(Offer::Sidecar("aa".into()), "bb"), None);
-        assert_eq!(filled(Offer::Sidecar("aa".into()), "  "), Some("aa".into()));
-        assert_eq!(filled(Offer::Server("aa".into()), "bb"), Some("aa".into()));
+        assert_eq!(filled(Offer::Sidecar(Some("aa".into())), "bb", None), (None, None));
+        assert_eq!(filled(Offer::Sidecar(Some("aa".into())), "  ", None), (Some("aa".into()), Some("aa".into())));
+        assert_eq!(filled(Offer::Server("aa".into()), "bb", Some("bb")), (Some("aa".into()), None));
+    }
+
+    #[test]
+    fn a_renewed_or_removed_sidecar_replaces_only_its_own_value() {
+        // old sidecar value still in the field: replaced by the renewed sidecar
+        assert_eq!(filled(Offer::Sidecar(Some("bb".into())), "aa", Some("aa")), (Some("bb".into()), Some("bb".into())));
+        // old sidecar value still in the field, sidecar gone: field cleared
+        assert_eq!(filled(Offer::Sidecar(None), "aa", Some("aa")), (Some(String::new()), None));
+        // empty field with no sidecar: nothing to write
+        assert_eq!(filled(Offer::Sidecar(None), "", None), (None, None));
+        // user replaced the sidecar value with their own: kept on both renewal and removal
+        assert_eq!(filled(Offer::Sidecar(Some("bb".into())), "cc", Some("aa")), (None, None));
+        assert_eq!(filled(Offer::Sidecar(None), "cc", Some("aa")), (None, None));
     }
 }
