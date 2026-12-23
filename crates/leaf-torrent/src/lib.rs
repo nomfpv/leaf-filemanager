@@ -74,11 +74,12 @@ pub fn decide(route: Route, tunnel: Tunnel, kill: bool) -> Go {
 static VPN_ONLY: AtomicBool = AtomicBool::new(true);
 static THROUGH_VPN: AtomicBool = AtomicBool::new(false);
 
-/// Takes the settings' route: running torrents follow it at once (the engine is stopped and started again on the new
-/// route; nothing is sent in between).
+/// Takes the settings' route: running torrents follow it at once (an engine on a route the rule no longer allows is
+/// stopped, a new one is made on the new route; nothing is sent in between).
 pub fn set_route(route: Route) {
     VPN_ONLY.store(route.vpn_only, Ordering::Release);
     THROUGH_VPN.store(route.through_vpn, Ordering::Release);
+    engine::route_changed();
 }
 
 static NO_UPLOAD: AtomicBool = AtomicBool::new(true);
@@ -126,8 +127,19 @@ pub struct Spec {
     /// The job has never written anything: what is already at the result's name is somebody else's and is left alone. `false`
     /// with no `at`: a job saved without its place, which goes on at the torrent's own name.
     pub fresh: bool,
-    /// Where this torrent (the same info hash) was put before: added again, it goes on there.
-    pub known: Vec<PathBuf>,
+    /// Where this torrent (the same info hash) was put before: added again, it goes on there, when the files there are
+    /// still as leaf left them.
+    pub known: Vec<Known>,
+}
+
+/// One file of a result as leaf left it: its path inside the torrent, its length and its time of change.
+pub type Stamp = (PathBuf, u64, u64);
+
+/// A place of an earlier run ([`Host::placed`]) and what was there when it ended ([`Host::left`]).
+#[derive(Clone, Debug)]
+pub struct Known {
+    pub path: PathBuf,
+    pub files: Vec<Stamp>,
 }
 
 /// The job's switches, read while it runs.
@@ -173,6 +185,8 @@ pub trait Host: Sync {
     }
     /// The file or folder the result goes to, told before anything is written there.
     fn placed(&self, _result: &Path) {}
+    /// A run stopped writing to the result (complete or not): the files that are there now.
+    fn left(&self, _result: &Path, _files: Vec<Stamp>) {}
 }
 
 #[derive(Debug)]

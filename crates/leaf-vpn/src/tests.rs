@@ -19,7 +19,9 @@ fn kill_switch_refuses_a_direct_connection_while_the_tunnel_is_down() {
 
     // and the real call, with no runtime given at all: the refusal comes before any socket is opened (the address is a
     // documentation one the test never reaches)
+    let before = generation();
     set_kill_switch(true);
+    assert!(generation() > before, "running transfers look at the route again");
     let e = dial_blocking("203.0.113.7", 443, Duration::from_secs(1)).unwrap_err();
     assert!(is_blocked(&e), "{e}");
     let wrapped: Box<dyn std::error::Error> = Box::new(e);

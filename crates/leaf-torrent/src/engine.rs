@@ -12,7 +12,7 @@ use std::time::Duration;
 use librqbit::{AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, DhtSessionConfig, ListenerOptions, PeerConnectionOptions, Session, SessionOptions, TorrentStatsState};
 
 use crate::source::{Parsed, magnet_with, safe_name, torrent_with, trackers_for};
-use crate::{Control, Done, Error, Go, Host, Progress, Spec, Step};
+use crate::{Control, Done, Error, Go, Host, Known, Progress, Spec, Stamp, Step};
 
 /// Connections the SOCKS entrance keeps at once (each holds a socket and its buffers in the tunnel's stack).
 const TUNNEL_CONNECTIONS: usize = 400;
@@ -134,6 +134,22 @@ async fn session_for(tunnel: bool, limit: u64) -> Result<(Arc<Session>, u64), Er
     Ok(out)
 }
 
+/// Stops an engine that has the PC's own network while the rule does not say so. A torrent's session would otherwise keep
+/// its DHT, listener and peers: while it waits for the VPN, while a magnet link's list is asked, or with the files question open.
+async fn stop_direct() {
+    let mut g = ENGINE.lock().await;
+    if let Some(old) = g.take_if(|l| !l.tunnel && crate::go_now() != Go::Direct) {
+        stop(old).await;
+    }
+}
+
+/// The route setting changed: at once, not at a job's next look.
+pub(crate) fn route_changed() {
+    if JOBS.load(Ordering::Acquire) > 0 {
+        runtime().spawn(stop_direct());
+    }
+}
+
 /// A setting the session is made with changed: the jobs put their torrents into a new one.
 pub(crate) fn restart() {
     GENERATION.fetch_add(1, Ordering::AcqRel);
@@ -154,11 +170,47 @@ impl Drop for Place {
     }
 }
 
+/// The length and time of change of a plain file.
+fn stamp(p: &Path) -> Option<(u64, u64)> {
+    let m = std::fs::symlink_metadata(p).ok().filter(|m| m.is_file())?;
+    let changed = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((m.len(), changed.as_nanos() as u64))
+}
+
+/// The folder the torrent's `files` are in when its result is at `result` (a single file is the result itself).
+fn root_of<'a>(result: &'a Path, files: &[PathBuf]) -> &'a Path {
+    match files {
+        [only] => result.ancestors().nth(only.components().count()).unwrap_or(result),
+        _ => result,
+    }
+}
+
+fn stamps(result: &Path, files: &[PathBuf]) -> Vec<Stamp> {
+    let root = root_of(result, files);
+    files.iter().filter_map(|f| stamp(&root.join(f)).map(|(len, changed)| (f.clone(), len, changed))).collect()
+}
+
+/// Whether every file of the torrent that is at an earlier place is one leaf left there, unchanged since. A file that is not
+/// (somebody's own of that name) would be written into.
+fn still_ours(past: &Known, files: &[PathBuf]) -> bool {
+    let root = root_of(&past.path, files);
+    if std::fs::symlink_metadata(root).is_ok_and(|m| !m.is_dir()) {
+        return false;
+    }
+    files.iter().all(|f| {
+        let p = root.join(f);
+        match std::fs::symlink_metadata(&p) {
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            Ok(_) => stamp(&p).is_some_and(|(len, changed)| past.files.iter().any(|s| s.0 == *f && s.1 == len && s.2 == changed)),
+        }
+    })
+}
+
 /// Where a torrent's result goes. `only`: the single file's path inside its folder (none: several files, a folder of the
-/// torrent's `name`). A job that goes on keeps its place. A new one takes the place this torrent had before, else its own
-/// name, and when something is there, a free one: the engine writes into whatever it finds, so an existing file or folder is
+/// torrent's `name`). A job that goes on keeps its place. A new one takes the place this torrent had before (when what is
+/// there is still leaf's own, see [`still_ours`]; `files`: the torrent's), else its own name, and when something is there, a free one: the engine writes into whatever it finds, so an existing file or folder is
 /// never handed to it. A single file cannot be renamed, so it goes into a folder of a free name.
-fn place_of(spec: &Spec, name: &str, only: Option<&Path>) -> Place {
+fn place_of(spec: &Spec, name: &str, only: Option<&Path>, files: &[PathBuf]) -> Place {
     let mut held = CLAIMED.lock().unwrap_or_else(|e| e.into_inner());
     let natural = spec.dest.join(only.unwrap_or(Path::new(name)));
     let taken = |p: &Path, held: &[PathBuf]| held.iter().any(|h| h == p) || std::fs::symlink_metadata(p).is_ok();
@@ -166,8 +218,8 @@ fn place_of(spec: &Spec, name: &str, only: Option<&Path>) -> Place {
         at.clone()
     } else if !spec.fresh {
         natural
-    } else if let Some(k) = spec.known.iter().find(|k| k.starts_with(&spec.dest) && !held.contains(k)) {
-        k.clone()
+    } else if let Some(k) = spec.known.iter().find(|k| k.path.starts_with(&spec.dest) && !held.contains(&k.path) && still_ours(k, files)) {
+        k.path.clone()
     } else if !taken(&natural, &held) {
         natural
     } else {
@@ -227,8 +279,8 @@ fn stop_reason(ctl: &Control, tunnel: bool, generation: u64) -> Option<Result<Ro
         return Some(Ok(Round::Again));
     }
     match crate::go_now() {
-        // (the route this session was made for is away for now: nothing can be sent, the torrent waits in place)
-        Go::Wait => None,
+        // (the tunnel this session was made for is away for now: nothing can be sent, the torrent waits in place)
+        Go::Wait if tunnel => None,
         Go::Tunnel if tunnel => None,
         Go::Direct if !tunnel => None,
         _ => Some(Ok(Round::Again)),
@@ -239,6 +291,8 @@ async fn job(spec: &Spec, parsed: &Parsed, ctl: &Control, host: &dyn Host) -> Re
     // (asked once, also when the route changes and the torrent is put into the engine again)
     let mut chosen: Option<Vec<usize>> = spec.only.clone();
     let mut place: Option<Place> = None;
+    // (the torrent's files, once they are known)
+    let mut inside: Vec<PathBuf> = Vec::new();
     let mut seen = Progress { step: Step::WaitingForVpn, name: parsed.name.clone(), done_bytes: 0, total_bytes: 0, peers: 0, tunnel: true };
     loop {
         let tunnel = loop {
@@ -252,15 +306,29 @@ async fn job(spec: &Spec, parsed: &Parsed, ctl: &Control, host: &dyn Host) -> Re
                     seen.step = Step::WaitingForVpn;
                     seen.peers = 0;
                     host.progress(&seen);
+                    stop_direct().await;
                     tokio::time::sleep(TICK).await;
                 }
             }
         };
         seen.tunnel = tunnel;
         let (session, generation) = session_for(tunnel, ctl.limit.load(Ordering::Relaxed)).await?;
-        match round(&session, generation, tunnel, spec, parsed, ctl, host, &mut seen, &mut chosen, &mut place).await? {
-            Round::Done(d) => return Ok(d),
-            Round::Again => continue,
+        // (the rule may have changed while the session was made)
+        if let Some(out) = stop_reason(ctl, tunnel, generation) {
+            out?;
+            continue;
+        }
+        let out = round(&session, generation, tunnel, spec, parsed, ctl, host, &mut seen, &mut chosen, &mut place, &mut inside).await;
+        // (what is there now is this torrent's, as it is: added again, only files still so are written into)
+        if let Some(p) = &place {
+            host.left(&p.0, stamps(&p.0, &inside));
+        }
+        match out {
+            Ok(Round::Done(d)) => return Ok(d),
+            Ok(Round::Again) => {}
+            // (the session was stopped under it: not the torrent's failure)
+            Err(Error::Engine(e)) if GENERATION.load(Ordering::Acquire) != generation => log::info!("torrent: stopped under a job: {e}"),
+            Err(e) => return Err(e),
         }
     }
 }
@@ -275,7 +343,7 @@ fn add_of(tunnel: bool, parsed: &Parsed, info: Option<&[u8]>) -> AddTorrent<'sta
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn round(session: &Arc<Session>, generation: u64, tunnel: bool, spec: &Spec, parsed: &Parsed, ctl: &Control, host: &dyn Host, seen: &mut Progress, chosen: &mut Option<Vec<usize>>, place: &mut Option<Place>) -> Result<Round, Error> {
+async fn round(session: &Arc<Session>, generation: u64, tunnel: bool, spec: &Spec, parsed: &Parsed, ctl: &Control, host: &dyn Host, seen: &mut Progress, chosen: &mut Option<Vec<usize>>, place: &mut Option<Place>, inside: &mut Vec<PathBuf>) -> Result<Round, Error> {
     let engine_err = |e: anyhow::Error| Error::Engine(format!("{e:#}"));
     // 1. what the torrent holds (a magnet link: asked from the first peers, which can take a while)
     seen.step = if parsed.info.is_some() { Step::Checking } else { Step::Metadata };
@@ -338,7 +406,8 @@ async fn round(session: &Arc<Session>, generation: u64, tunnel: bool, spec: &Spe
         [(only, _)] => Some(only.as_path()),
         _ => None,
     };
-    let result = place.get_or_insert_with(|| place_of(spec, &name, single)).0.clone();
+    *inside = files.iter().map(|f| f.0.clone()).collect();
+    let result = place.get_or_insert_with(|| place_of(spec, &name, single, inside)).0.clone();
     let folder = match single {
         Some(f) => result.ancestors().nth(f.components().count()).unwrap_or(&spec.dest).to_path_buf(),
         None => result.clone(),
@@ -422,13 +491,17 @@ mod tests {
     use super::*;
     use crate::{Route, Source};
 
-    struct Quiet(AtomicBool);
+    #[derive(Default)]
+    struct Quiet(AtomicBool, std::sync::Mutex<Vec<Stamp>>);
 
     impl Host for Quiet {
         fn progress(&self, p: &Progress) {
             if p.step == Step::WaitingForVpn {
                 self.0.store(true, Ordering::Relaxed);
             }
+        }
+        fn left(&self, _result: &Path, files: Vec<Stamp>) {
+            *self.1.lock().unwrap() = files;
         }
     }
 
@@ -471,7 +544,7 @@ mod tests {
         let again = torrent.clone();
         let spec = Spec { source: Source::File(torrent), dest: dest.clone(), only: None, at: None, fresh: true, known: Vec::new() };
         let ctl = Control::default();
-        let host = Quiet(AtomicBool::new(false));
+        let host = Quiet::default();
         // the rule is on and there is no VPN: nothing starts; turning the rule off lets it go
         assert!(crate::route().vpn_only);
         let done = std::thread::scope(|sc| {
@@ -496,9 +569,34 @@ mod tests {
         assert_eq!(other.path, dest.join("data").join("data.bin"));
         assert_eq!(std::fs::read(dest.join("data.bin")).unwrap(), b"mine");
         assert_eq!(std::fs::read(&other.path).unwrap(), data);
-        // added again with leaf's record of it: it goes on at that place
-        let known = Spec { known: vec![other.path.clone()], ..spec };
-        assert_eq!(place_of(&known, "data.bin", Some(Path::new("data.bin"))).0, other.path);
+        // added again with leaf's record of it: it goes on at that place, as long as the file there is the one leaf left
+        let files = [PathBuf::from("data.bin")];
+        let left = host.1.lock().unwrap().clone();
+        let known = Spec { known: vec![Known { path: other.path.clone(), files: left }], ..spec };
+        let again = || place_of(&known, "data.bin", Some(&files[0]), &files).0.clone();
+        assert_eq!(again(), other.path);
+        std::fs::write(&other.path, b"my own file now").unwrap();
+        assert_eq!(again(), dest.join("data (2)").join("data.bin"));
+
+        // the rule is turned on under a torrent that runs on this PC's own network (paused, so it stays): its engine stops
+        std::thread::sleep(Duration::from_millis(2500));
+        crate::set_route(Route { vpn_only: false, through_vpn: false });
+        let spec = Spec { dest: dir.join("third"), known: Vec::new(), ..known };
+        std::fs::create_dir_all(&spec.dest).unwrap();
+        let (ctl, host) = (Control::default(), Quiet::default());
+        ctl.paused.store(true, Ordering::Relaxed);
+        std::thread::scope(|sc| {
+            let job = sc.spawn(|| run(&spec, &ctl, &host));
+            std::thread::sleep(Duration::from_millis(1500));
+            assert!(runtime().block_on(async { ENGINE.lock().await.as_ref().is_some_and(|l| !l.tunnel) }), "it runs directly");
+            crate::set_route(Route { vpn_only: true, through_vpn: false });
+            std::thread::sleep(Duration::from_millis(2000));
+            let stopped = runtime().block_on(async { ENGINE.lock().await.is_none() });
+            ctl.cancel.store(true, Ordering::Relaxed);
+            assert!(matches!(job.join().unwrap(), Err(Error::Cancelled)));
+            assert!(stopped, "no engine runs outside the tunnel");
+            assert!(host.0.load(Ordering::Relaxed), "it says that it waits for the VPN");
+        });
         // the last job went: the engine stops
         std::thread::sleep(Duration::from_millis(2500));
         assert!(runtime().block_on(async { ENGINE.lock().await.is_none() }));

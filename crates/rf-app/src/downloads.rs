@@ -272,9 +272,11 @@ pub fn proxy_secret_id(user: &str, host: &str, port: u16) -> leaf_remote::Secret
     leaf_remote::SecretId::password("proxy", user, host, port)
 }
 
-/// The categories a request is sorted by: the settings' list when sorting is on and the request is for the download folder.
-fn categories_for(req: &Request, s: &Settings) -> Vec<(String, Vec<String>)> {
-    if req.sort && s.download_sort { s.download_categories.iter().map(|c| (c.folder.clone(), c.exts.clone())).collect() } else { Vec::new() }
+/// The categories a request is sorted by: the settings' list when sorting is on and the request is for the download folder,
+/// however it was added.
+pub fn categories_for(req: &Request, s: &Settings) -> Vec<(String, Vec<String>)> {
+    let key = rf_core::pathkey::path_key_trimmed;
+    if s.download_sort && (req.sort || key(&req.dest) == key(&default_folder(s))) { s.download_categories.iter().map(|c| (c.folder.clone(), c.exts.clone())).collect() } else { Vec::new() }
 }
 
 /// What a download is asked for.
@@ -288,6 +290,8 @@ pub struct Request {
     pub verify: bool,
     /// Starts paused (a download that was paused when leaf was closed).
     pub paused: bool,
+    /// Starts held by the Downloads page's "Pause all" (it was when leaf was closed).
+    held: bool,
     /// The key of the saved list entry (a restored download keeps it).
     key: Option<u64>,
     /// The browser's request headers for this download (see `capture`): memory only, never in the saved list.
@@ -295,8 +299,8 @@ pub struct Request {
     /// It came from the browser with the browser's sign-in (Cookie / Authorization): after a restart those are gone and it has to
     /// be started from the browser again.
     pub browser: bool,
-    /// The folder is the download folder: the settings' categories sort the file into a subfolder ("Download here…" and a folder
-    /// given on the command line never do).
+    /// The folder was chosen as the download folder (the browser, the command line without a folder): the settings' categories
+    /// sort the file into a subfolder. A `dest` that is the download folder is sorted without this too ([`categories_for`]).
     pub sort: bool,
     /// The subfolder an earlier run chose (kept in the saved list): reused when the download is taken up again.
     subfolder: Option<String>,
@@ -306,7 +310,7 @@ pub struct Request {
 
 impl Request {
     pub fn new(url: String, dest: PathBuf) -> Self {
-        Self { url: url.trim().to_string(), dest, sha256: None, verify: false, paused: false, key: None, headers: dl::Headers::default(), browser: false, sort: false, subfolder: None, vpn: None }
+        Self { url: url.trim().to_string(), dest, sha256: None, verify: false, paused: false, held: false, key: None, headers: dl::Headers::default(), browser: false, sort: false, subfolder: None, vpn: None }
     }
 }
 
@@ -355,6 +359,7 @@ pub fn persist_soon() {
     for s in &mut st.active {
         if let Some(l) = live.iter().find(|l| l.key == s.key) {
             s.paused = l.paused.load(Ordering::Relaxed) && !l.by_schedule && !crate::status_center::held_by_all(&l.paused);
+            s.held = crate::status_center::held_by_page(&l.paused);
         }
     }
     if let Some(path) = store_path()
@@ -442,7 +447,7 @@ fn restore(cx: &mut App) {
             continue;
         }
         NEXT_KEY.fetch_max(s.key + 1, Ordering::Relaxed);
-        let req = Request { key: Some(s.key), sha256: s.sha256, verify: s.verify, paused: s.paused, browser: s.browser, sort: s.sort, subfolder: s.subfolder, vpn: s.vpn, ..Request::new(s.url, s.dest) };
+        let req = Request { key: Some(s.key), sha256: s.sha256, verify: s.verify, paused: s.paused, held: s.held, browser: s.browser, sort: s.sort, subfolder: s.subfolder, vpn: s.vpn, ..Request::new(s.url, s.dest) };
         start_with(cx, req, None);
     }
 }
@@ -470,7 +475,7 @@ pub fn start_with(cx: &mut App, req: Request, after: Option<Box<dyn FnOnce(Vec<P
         let mut st = store();
         st.forget(key);
         // (the headers are not saved: `browser` says the download needs the browser again after a restart)
-        st.active.push(Saved { key, url: req.url.clone(), dest: req.dest.clone(), sha256: req.sha256.clone(), verify: req.verify, paused: req.paused, browser: req.browser, sort: req.sort, subfolder: req.subfolder.clone(), vpn: req.vpn });
+        st.active.push(Saved { key, url: req.url.clone(), dest: req.dest.clone(), sha256: req.sha256.clone(), verify: req.verify, paused: req.paused, held: req.held, browser: req.browser, sort: req.sort, subfolder: req.subfolder.clone(), vpn: req.vpn });
     }
     persist_soon();
     let title = format!("{} {} → {}", t!("Downloading"), dl::file_name(None, &req.url), rf_core::history::display_name(&req.dest));
@@ -484,9 +489,8 @@ pub fn start_with(cx: &mut App, req: Request, after: Option<Box<dyn FnOnce(Vec<P
         let req = req.clone();
         Box::new(move |ok, cx| {
             let id = id_cell.get();
-            let v = std::mem::take(&mut *arrived.lock().unwrap_or_else(|e| e.into_inner()));
-            let was_failed = failed.load(Ordering::Relaxed);
-            // the saved list: it is no longer waiting; the last 50 that ended are kept
+            let v = arrived_now(&arrived);
+            // the saved list: it is no longer waiting; the last that ended are kept (`dl::store::HISTORY`)
             LIVE.lock().unwrap_or_else(|e| e.into_inner()).retain(|l| l.key != key);
             {
                 let mut st = store();
@@ -509,13 +513,13 @@ pub fn start_with(cx: &mut App, req: Request, after: Option<Box<dyn FnOnce(Vec<P
                 if let Some(after) = after {
                     after(v, cx);
                 }
-            } else if was_failed {
-                // a failed download keeps its partial file: Retry carries on from it
+            } else {
+                // a failed download keeps its partial file and Retry carries on from it; a cancelled one starts over
                 let retry: crate::status_center::ResultAction = (
                     t!("Retry").to_string(),
                     std::rc::Rc::new(move |cx: &mut App| {
                         crate::status_center::remove(cx, id);
-                        start_with(cx, Request { paused: false, key: None, ..req.clone() }, None);
+                        start_with(cx, Request { paused: false, held: false, key: None, ..req.clone() }, None);
                     }),
                 );
                 crate::status_center::set_result(cx, id, None, Some(retry));
@@ -527,7 +531,6 @@ pub fn start_with(cx: &mut App, req: Request, after: Option<Box<dyn FnOnce(Vec<P
     LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(live);
     let id = crate::status_center::start_with_id(cx, title, move |tr| work(&tr, &work_req, key, settings, through_vpn, (&limit, &got), &fail_flag), Some(on_done));
     id_cell.set(id);
-    crate::status_center::set_pausable(cx, id);
     crate::status_center::set_transfer(
         cx,
         id,
@@ -540,6 +543,21 @@ pub fn start_with(cx: &mut App, req: Request, after: Option<Box<dyn FnOnce(Vec<P
             saved: Some(saved_of(&arrived_note)),
         },
     );
+    if let Some(flag) = crate::status_center::pause_flag(cx, id) {
+        // (the saved list reads this flag from now on, not only once the thread runs; a user's pause is set before "Pause all"
+        // looks, or it would count as held by it)
+        if let Some(l) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|l| l.key == key) {
+            l.paused = flag.clone();
+        }
+        if req.paused {
+            flag.store(true, Ordering::Relaxed);
+        }
+        crate::status_center::set_pausable(cx, id);
+        if req.held {
+            crate::status_center::hold_again(cx, id);
+        }
+        persist_soon();
+    }
     if id != 0 {
         let limit_now = LIVE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|l| l.key == key).map(|l| (l.limit.clone(), own_limit));
         if let Some((limit, own)) = limit_now {
@@ -554,6 +572,12 @@ pub fn start_with(cx: &mut App, req: Request, after: Option<Box<dyn FnOnce(Vec<P
 pub fn saved_of(arrived: &Arc<Mutex<Vec<PathBuf>>>) -> crate::xfer_history::Saved {
     let arrived = arrived.clone();
     Arc::new(move || arrived.lock().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
+/// What has arrived, for `on_done`. A copy: the list stays, since the Downloads page reads it ([`saved_of`]) for as long as it
+/// lists the job.
+pub fn arrived_now(arrived: &Mutex<Vec<PathBuf>>) -> Vec<PathBuf> {
+    arrived.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Keeps an ended download (a video too) for "Retry" on the Downloads page.
@@ -637,7 +661,7 @@ fn work(tr: &Tracker, req: &Request, key: u64, (segments, _, parallel, categorie
     if let Some(l) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|l| l.key == key) {
         l.paused = tr.paused.clone();
     }
-    if req.paused {
+    if req.paused || req.held {
         // came back paused: it holds no place in the line until it is resumed
         tr.paused.store(true, Ordering::Relaxed);
         (tr.on_progress)(0, 0, Some(t!("Paused").to_string()));
@@ -1015,4 +1039,32 @@ fn show_password(title: String, host: String, user: String, plain_basic: bool, k
         Ok(())
     });
     prompt::show_secret_with(title, Some(format!("{host}\n{user}\n\n{line}")), t!("Password").to_string(), checks, vec![go, cancel], window, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    // (not `super::*`: the toolkit's own `test` attribute would come with it)
+    use super::{Request, arrived_now, categories_for, saved_of};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_finished_job_still_knows_its_file() {
+        let file = PathBuf::from("report.pdf");
+        let arrived = Arc::new(Mutex::new(vec![file.clone()]));
+        let saved = saved_of(&arrived);
+        // what `on_done` takes for itself, then what the Downloads page asks afterwards
+        assert_eq!(arrived_now(&arrived), vec![file.clone()]);
+        assert_eq!(saved(), vec![file]);
+    }
+
+    #[test]
+    fn the_download_folder_is_sorted_however_a_download_was_added() {
+        let folder = std::env::temp_dir().join("leaf-sorted-downloads");
+        let s = crate::settings::Settings { download_folder: folder.to_string_lossy().into_owned(), download_sort: true, ..Default::default() };
+        // (the page's "Add" makes a request without the `sort` mark)
+        let into = |dest: PathBuf| categories_for(&Request::new("https://example.com/a.mp4".into(), dest), &s);
+        assert!(!into(folder.clone()).is_empty());
+        assert!(into(folder.join("elsewhere")).is_empty());
+    }
 }

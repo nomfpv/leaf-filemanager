@@ -26,6 +26,9 @@ pub struct Saved {
     /// It was paused (it comes back paused; the others come back waiting for their turn).
     #[serde(default)]
     pub paused: bool,
+    /// The Downloads page's "Pause all" held it: it comes back held, and "Resume all" lets it go.
+    #[serde(default)]
+    pub held: bool,
     /// It came from the browser with the browser's sign-in (Cookie / Authorization). Those are never written here: after a
     /// restart it has to be started from the browser again.
     #[serde(default)]

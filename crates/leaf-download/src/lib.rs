@@ -564,6 +564,12 @@ fn run(agent: &ureq::Agent, url: &str, dir: &Path, opts: &Options, ctl: &Control
             discard(&part);
             Err(Error::Changed)
         }
+        Err(e @ Error::Checksum { .. }) => {
+            // the part stays to be looked at, but nothing of it counts as fetched: a state of no pieces still says whose it
+            // is, so "Retry" takes the same name and downloads from the start
+            write_state(&part, &State { url: url.to_string(), len: 0, etag: None, last_modified: None, segs: Vec::new() });
+            Err(e)
+        }
         Err(e) => Err(e),
     }
 }

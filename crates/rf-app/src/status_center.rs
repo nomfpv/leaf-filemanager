@@ -82,15 +82,84 @@ pub struct OpState {
 struct AllPause {
     since: Instant,
     held: Vec<u64>,
+    /// New downloads are held too, and for whom.
+    downloads: Option<Holder>,
+    /// New copies, moves and other jobs are held too.
+    others: bool,
+}
+
+/// Which "Pause all" holds a job: the status bar's (every job; a restart starts without it) or the Downloads page's (downloads
+/// only; still held after a restart).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holder {
+    Bar,
+    Page,
+}
+
+impl AllPause {
+    /// For whom a job that starts now is held; `None`: it runs.
+    fn holds_new(&self, download: bool) -> Option<Holder> {
+        if download { self.downloads } else { self.others.then_some(Holder::Bar) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Mark {
+    paused: bool,
+    /// `None` on a paused job: the user paused it, or the schedule did.
+    held: Option<Holder>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Press {
+    PauseAll(Holder),
+    ResumeAll(Holder),
+    /// The job's own pause button.
+    ByHand,
+}
+
+/// What a press does to one job that can wait (`download`: one the Downloads page lists).
+fn pressed(m: Mark, press: Press, download: bool) -> Mark {
+    match press {
+        Press::PauseAll(Holder::Page) if !download => m,
+        Press::PauseAll(by) if !m.paused => Mark { paused: true, held: Some(by) },
+        // (the page takes over what the bar holds, so that it stays held after a restart)
+        Press::PauseAll(Holder::Page) if m.held == Some(Holder::Bar) => Mark { held: Some(Holder::Page), ..m },
+        Press::ResumeAll(by) if m.held.is_some() && (by == Holder::Bar || download) => Mark { paused: false, held: None },
+        Press::PauseAll(_) | Press::ResumeAll(_) => m,
+        Press::ByHand => Mark { paused: !m.paused, held: None },
+    }
 }
 
 /// The pause flags "Pause all" set: the saved download and Usenet lists do not write them as a pause of the user's (a restart
 /// starts without it).
-static HELD_FLAGS: std::sync::Mutex<Vec<Arc<AtomicBool>>> = std::sync::Mutex::new(Vec::new());
+static HELD_FLAGS: std::sync::Mutex<Vec<(Arc<AtomicBool>, Holder)>> = std::sync::Mutex::new(Vec::new());
+
+fn held_flags() -> std::sync::MutexGuard<'static, Vec<(Arc<AtomicBool>, Holder)>> {
+    HELD_FLAGS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn holder_of(flag: &Arc<AtomicBool>) -> Option<Holder> {
+    held_flags().iter().find(|(f, _)| Arc::ptr_eq(f, flag)).map(|(_, by)| *by)
+}
+
+/// Writes who holds the flag (`None`: nobody).
+fn set_holder(flag: &Arc<AtomicBool>, by: Option<Holder>) {
+    let mut flags = held_flags();
+    flags.retain(|(f, _)| !Arc::ptr_eq(f, flag));
+    if let Some(by) = by {
+        flags.push((flag.clone(), by));
+    }
+}
 
 /// Whether "Pause all" (not the user's own pause button) holds this pause flag.
 pub fn held_by_all(flag: &Arc<AtomicBool>) -> bool {
-    HELD_FLAGS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|f| Arc::ptr_eq(f, flag))
+    holder_of(flag).is_some()
+}
+
+/// Whether the Downloads page's "Pause all" holds this pause flag: the saved queues keep that over a restart.
+pub fn held_by_page(flag: &Arc<AtomicBool>) -> bool {
+    holder_of(flag) == Some(Holder::Page)
 }
 
 /// What the status bar's switch and its list say about "Pause all".
@@ -356,36 +425,74 @@ impl Ops {
         self.all_paused.is_some() || self.ops.iter().any(|o| o.phase == OpPhase::Running && !o.paused.load(Ordering::Relaxed))
     }
 
-    /// "Pause all": every running job that can wait is held (the ones already paused by the user are left as they are).
-    fn all_paused_on(&mut self) {
-        if self.all_paused.is_some() {
-            return;
-        }
-        let mut held = Vec::new();
-        for op in self.ops.iter_mut().filter(|o| o.phase == OpPhase::Running && o.pausable) {
-            if !op.paused.load(Ordering::Relaxed) {
-                op.paused.store(true, Ordering::Relaxed);
-                op.stats.pause();
-                held.push(op.id);
-                HELD_FLAGS.lock().unwrap_or_else(|e| e.into_inner()).push(op.paused.clone());
+    /// "Pause all" / "Resume all" of the status bar or the Downloads page: [`pressed`] on every running job that can wait.
+    fn press_all(&mut self, press: Press) {
+        match press {
+            Press::PauseAll(by) => {
+                let all = self.all_paused.get_or_insert_with(|| AllPause { since: Instant::now(), held: Vec::new(), downloads: None, others: false });
+                if by == Holder::Bar {
+                    all.others = true;
+                    all.downloads.get_or_insert(by);
+                } else {
+                    all.downloads = Some(by);
+                }
             }
+            Press::ResumeAll(Holder::Page) => {
+                if let Some(all) = &mut self.all_paused {
+                    all.downloads = None;
+                }
+            }
+            Press::ResumeAll(Holder::Bar) | Press::ByHand => {}
         }
-        self.all_paused = Some(AllPause { since: Instant::now(), held });
-    }
-
-    /// "Resume all": the jobs it held go on; the others were not its to touch.
-    fn all_paused_off(&mut self) {
-        let Some(all) = self.all_paused.take() else { return };
-        for id in all.held {
-            if let Some(op) = self.ops.iter_mut().find(|o| o.id == id) {
-                if op.paused.load(Ordering::Relaxed) {
-                    op.paused.store(false, Ordering::Relaxed);
+        let Some(all) = &mut self.all_paused else { return };
+        for op in self.ops.iter_mut().filter(|o| o.phase == OpPhase::Running && o.pausable) {
+            let before = Mark { paused: op.paused.load(Ordering::Relaxed), held: holder_of(&op.paused) };
+            let after = pressed(before, press, op.dl.is_some());
+            if after.paused != before.paused {
+                op.paused.store(after.paused, Ordering::Relaxed);
+                if after.paused {
+                    op.stats.pause();
+                } else {
                     let t = op.secs();
                     op.stats.resume(t);
                 }
             }
+            if after.held != before.held {
+                set_holder(&op.paused, after.held);
+                all.held.retain(|h| *h != op.id);
+                if after.held.is_some() {
+                    all.held.push(op.id);
+                }
+            }
         }
-        HELD_FLAGS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        match press {
+            Press::ResumeAll(Holder::Bar) => {
+                self.all_paused = None;
+                held_flags().clear();
+            }
+            // the page's "Resume all" leaves the switch on only while it still holds something else
+            Press::ResumeAll(Holder::Page) if !self.holds_any() || self.all_paused.as_ref().is_some_and(|a| !a.others) => self.all_paused = None,
+            _ => {}
+        }
+    }
+
+    /// Some running job is held by a "Pause all".
+    fn holds_any(&self) -> bool {
+        self.all_paused.as_ref().is_some_and(|a| self.ops.iter().any(|o| o.phase == OpPhase::Running && a.held.contains(&o.id)))
+    }
+
+    /// The hold of downloads that came back after a restart (it holds no new job) ends with the last of them.
+    fn settle(&mut self) {
+        if self.all_paused.as_ref().is_some_and(|a| !a.others && a.downloads.is_none()) && !self.holds_any() {
+            self.all_paused = None;
+        }
+    }
+
+    /// Whose "Pause all" holds downloads now: the bar's when it holds any of them, else the page's; `None`: none is held.
+    pub fn downloads_held(&self) -> Option<Holder> {
+        let all = self.all_paused.as_ref()?;
+        let held = |by: Holder| self.ops.iter().any(|o| o.phase == OpPhase::Running && o.dl.is_some() && all.held.contains(&o.id) && holder_of(&o.paused) == Some(by));
+        [Holder::Bar, Holder::Page].into_iter().find(|by| held(*by))
     }
 
     /// What the switch shows; `None` while it is off.
@@ -397,7 +504,7 @@ impl Ops {
             .filter(|o| o.phase == OpPhase::Running && all.held.contains(&o.id))
             .map(|o| (o.title.clone(), o.secs() as f32))
             .collect();
-        let cannot = self.ops.iter().filter(|o| o.phase == OpPhase::Running && !o.pausable).map(|o| o.title.clone()).collect();
+        let cannot = self.ops.iter().filter(|o| o.phase == OpPhase::Running && !o.pausable && (all.others || o.dl.is_some())).map(|o| o.title.clone()).collect();
         Some(PauseAllView { secs: all.since.elapsed().as_secs_f32(), held, cannot })
     }
 
@@ -406,6 +513,7 @@ impl Ops {
     /// it leaves nothing behind.
     fn ended_one(&mut self) {
         crate::recycle_view::bin_changed();
+        self.settle();
         if self.running() > 0 {
             return;
         }
@@ -494,13 +602,14 @@ impl Ops {
 
     fn pause_toggled(&mut self, id: u64) {
         if let Some(op) = self.ops.iter_mut().find(|o| o.id == id) {
-            let now_paused = !op.paused.load(Ordering::Relaxed);
+            let before = Mark { paused: op.paused.load(Ordering::Relaxed), held: holder_of(&op.paused) };
+            let now_paused = pressed(before, Press::ByHand, op.dl.is_some()).paused;
             op.paused.store(now_paused, Ordering::Relaxed);
             // the user's own click takes the job out of what "Pause all" holds
             if let Some(all) = &mut self.all_paused {
                 all.held.retain(|h| *h != id);
             }
-            HELD_FLAGS.lock().unwrap_or_else(|e| e.into_inner()).retain(|f| !Arc::ptr_eq(f, &op.paused));
+            set_holder(&op.paused, None);
             if now_paused {
                 op.stats.pause();
             } else {
@@ -508,6 +617,7 @@ impl Ops {
                 op.stats.resume(t);
             }
         }
+        self.settle();
     }
 
     /// Stops operation `id`. Gives back the reply of the question it was waiting on, if any
@@ -549,7 +659,7 @@ impl Ops {
     pub(crate) fn toggle_pause(&mut self, id: u64, cx: &mut Context<Self>) {
         self.pause_toggled(id);
         // (a download that was paused comes back paused after a restart)
-        crate::downloads::persist_soon();
+        persist_marks();
         cx.notify();
     }
 
@@ -1329,41 +1439,78 @@ fn offer_admin(cx: &mut App, id: u64, retry: impl Fn(&mut App) + 'static) {
 }
 
 /// The job's engine waits while its pause flag is set, so "Pause all" can hold it. While "Pause all" is on, a job that starts
-/// and can wait is held at once.
+/// and can wait is held at once. A download is marked with [`set_transfer`] first: the page's "Pause all" holds only those.
 pub fn set_pausable(cx: &mut App, id: u64) {
     let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
     entity.update(cx, |ops, cx| {
-        let on = ops.all_paused.is_some();
         if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id) {
             op.pausable = true;
-            if on && !op.paused.load(Ordering::Relaxed) {
+            let download = op.dl.is_some();
+            if let Some(all) = &mut ops.all_paused
+                && let Some(by) = all.holds_new(download)
+                && !op.paused.load(Ordering::Relaxed)
+            {
                 op.paused.store(true, Ordering::Relaxed);
                 op.stats.pause();
-                HELD_FLAGS.lock().unwrap_or_else(|e| e.into_inner()).push(op.paused.clone());
-                if let Some(all) = &mut ops.all_paused {
-                    all.held.push(id);
-                }
+                set_holder(&op.paused, Some(by));
+                all.held.push(id);
             }
         }
         cx.notify();
     });
 }
 
-/// "Pause all" / "Resume all": the command and the status bar's switch.
-pub fn set_pause_all(cx: &mut App, on: bool) {
+/// The pause flag of a job, for the saved queue that keeps it.
+pub fn pause_flag(cx: &App, id: u64) -> Option<Arc<AtomicBool>> {
+    let entity = cx.try_global::<OpsGlobal>().map(|g| g.0.clone())?;
+    entity.read(cx).ops.iter().find(|o| o.id == id).map(|o| o.paused.clone())
+}
+
+/// A download the page's "Pause all" held when leaf was closed is held again, for "Resume all" to let go. New jobs are not
+/// held by this.
+pub fn hold_again(cx: &mut App, id: u64) {
     let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
     entity.update(cx, |ops, cx| {
-        if on {
-            ops.all_paused_on();
-        } else {
-            ops.all_paused_off();
+        if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id) {
+            if !op.paused.swap(true, Ordering::Relaxed) {
+                op.stats.pause();
+            }
+            set_holder(&op.paused, Some(Holder::Page));
+            let all = ops.all_paused.get_or_insert_with(|| AllPause { since: Instant::now(), held: Vec::new(), downloads: None, others: false });
+            if !all.held.contains(&id) {
+                all.held.push(id);
+            }
         }
-        // (the saved download list does not keep this as a pause of the user's)
-        crate::downloads::persist_soon();
         cx.notify();
     });
+}
+
+/// Writes the pause marks into the saved queues.
+fn persist_marks() {
+    crate::downloads::persist_soon();
+    crate::usenet::persist();
+    crate::torrent::persist();
+}
+
+/// "Pause all" / "Resume all": the command and the status bar's switch.
+pub fn set_pause_all(cx: &mut App, on: bool) {
+    press(cx, if on { Press::PauseAll(Holder::Bar) } else { Press::ResumeAll(Holder::Bar) });
+}
+
+/// "Pause all" / "Resume all" of the Downloads page: downloads only, never a copy, a move or another job.
+pub fn set_pause_downloads(cx: &mut App, on: bool) {
+    press(cx, if on { Press::PauseAll(Holder::Page) } else { Press::ResumeAll(Holder::Page) });
+}
+
+fn press(cx: &mut App, press: Press) {
+    let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
+    let hold_new = entity.update(cx, |ops, cx| {
+        ops.press_all(press);
+        cx.notify();
+        ops.all_paused.as_ref().is_some_and(|a| a.downloads.is_some())
+    });
     // the Usenet queue holds its waiting jobs back too, as its own "Pause all" does (only when the user had not paused it already)
-    if on {
+    if hold_new {
         if !leaf_nzb::queue::all_paused() {
             crate::usenet::pause_all(true);
             USENET_BY_ALL.store(true, Ordering::Relaxed);
@@ -1371,6 +1518,7 @@ pub fn set_pause_all(cx: &mut App, on: bool) {
     } else if USENET_BY_ALL.swap(false, Ordering::Relaxed) {
         crate::usenet::pause_all(false);
     }
+    persist_marks();
 }
 
 static USENET_BY_ALL: AtomicBool = AtomicBool::new(false);
@@ -2615,13 +2763,45 @@ fn fmt_duration_with(secs: f32, (sec, min, hour): (&str, &str, &str)) -> String 
 
 #[cfg(test)]
 mod tests {
-    use super::{OpPhase, OpState, Ops, Ordering, Question, fmt_duration_with};
+    use super::{Holder, Mark, OpPhase, OpState, Ops, Ordering, Press, Question, fmt_duration_with, pressed};
     use rf_core::transfer::{self as xfer, Stage};
     use leaf_sys::fastcopy::Resolve;
     use std::time::{Duration, Instant};
 
     fn op(id: u64, title: &str, phase: OpPhase, done: u32, total: u32) -> OpState {
         OpState { total, done, phase, ..OpState::new(id, title.into(), Default::default(), Default::default(), Default::default()) }
+    }
+
+    #[test]
+    fn page_and_bar_pause_all_hold_and_let_go_only_what_is_theirs() {
+        use Holder::{Bar, Page};
+        use Press::{ByHand, PauseAll, ResumeAll};
+        let after = |m: Mark, presses: &[Press], download: bool| presses.iter().fold(m, |m, p| pressed(m, *p, download));
+        let runs = Mark { paused: false, held: None };
+        // paused by the user's own button, or by the schedule
+        let other = Mark { paused: true, held: None };
+        let by = |by| Mark { paused: true, held: Some(by) };
+
+        // the page holds downloads only
+        assert_eq!(after(runs, &[PauseAll(Page)], true), by(Page));
+        assert_eq!(after(runs, &[PauseAll(Page)], false), runs);
+        // each "Resume all" lets go what either holds; the page's never a copy
+        for (pause, resume) in [(Page, Page), (Page, Bar), (Bar, Page), (Bar, Bar)] {
+            assert_eq!(after(runs, &[PauseAll(pause), ResumeAll(resume)], true), runs, "{pause:?} {resume:?}");
+        }
+        assert_eq!(after(runs, &[PauseAll(Bar), ResumeAll(Page)], false), by(Bar));
+        assert_eq!(after(runs, &[PauseAll(Bar), ResumeAll(Bar)], false), runs);
+        // the page takes over the bar's hold of a download (kept over a restart), never the other way round
+        assert_eq!(after(runs, &[PauseAll(Bar), PauseAll(Page)], true), by(Page));
+        assert_eq!(after(runs, &[PauseAll(Page), PauseAll(Bar)], true), by(Page));
+        assert_eq!(after(runs, &[PauseAll(Bar), PauseAll(Page)], false), by(Bar));
+        // what the user or the schedule paused stays theirs
+        for presses in [[PauseAll(Page), ResumeAll(Page)], [PauseAll(Bar), ResumeAll(Bar)], [PauseAll(Bar), ResumeAll(Page)]] {
+            assert_eq!(after(other, &presses, true), other, "{presses:?}");
+        }
+        // the job's own button takes it out of the hold
+        assert_eq!(after(runs, &[PauseAll(Page), ByHand], true), runs);
+        assert_eq!(after(runs, &[PauseAll(Bar), ByHand, ByHand, ResumeAll(Bar)], true), other);
     }
 
     #[test]

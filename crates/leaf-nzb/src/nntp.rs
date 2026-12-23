@@ -145,6 +145,8 @@ pub struct Client {
     io: BufReader<Stream>,
     /// Bytes read since the last [`Client::take_read`].
     read: u64,
+    /// Set by [`Client::abandon`].
+    abandoned: bool,
 }
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -171,7 +173,7 @@ impl Client {
         } else {
             Stream::Plain(conn)
         };
-        let mut c = Client { io: BufReader::with_capacity(256 << 10, stream), read: 0 };
+        let mut c = Client { io: BufReader::with_capacity(256 << 10, stream), read: 0, abandoned: false };
         let (code, text) = c.status().map_err(|e| match e {
             Error::Io(e) if e.get_ref().is_some_and(|i| i.is::<rustls::Error>()) => Error::Tls(e.to_string()),
             other => other,
@@ -242,6 +244,11 @@ impl Client {
         std::mem::take(&mut self.read)
     }
 
+    /// Called while [`Client::bodies`] gives an answer: the answers still to come are not read, and it ends with an error.
+    pub fn abandon(&mut self) {
+        self.abandoned = true;
+    }
+
     /// Asks for the bodies of `reqs` (message id, the article's size as the NZB says) all at once and gives the answers in
     /// the same order (`each` is called as each arrives). Nothing is sent when one id is not valid.
     pub fn bodies(&mut self, reqs: &[(&str, u64)], mut each: impl FnMut(usize, Body, &mut Self)) -> Result<(), Error> {
@@ -272,6 +279,9 @@ impl Client {
                 m => m,
             };
             each(i, body, self);
+            if self.abandoned {
+                return Err(Error::Protocol("left for a route change".into()));
+            }
         }
         Ok(())
     }
