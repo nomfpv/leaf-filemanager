@@ -200,8 +200,9 @@ impl leaf_nzb::dial::RouteSource for LiveRoute {
     }
 }
 
-fn dialer(s: &Settings) -> leaf_nzb::dial::RouteDialer<VpnNet, LiveRoute> {
-    set_route(s);
+/// Takes the route as it is at each dial. It never writes it: a job's copy of the settings is as old as the job, and the
+/// rule that counts is the one set now.
+fn dialer() -> leaf_nzb::dial::RouteDialer<VpnNet, LiveRoute> {
     leaf_nzb::dial::RouteDialer { net: VpnNet, route: LiveRoute }
 }
 
@@ -450,6 +451,7 @@ fn restore(cx: &mut App) {
 
 fn run_job(job: SavedJob, cx: &mut App) {
     crate::download_schedule::note_started();
+    set_route(cx.global::<Settings>());
     let s = cx.global::<Settings>().clone();
     let key = job.key;
     let live = Live { key, title: job.title.clone(), paused: Arc::default(), limit: Arc::new(AtomicU64::new(u64::from(s.download_speed_limit) << 20)), by_schedule: false, priority: job.priority };
@@ -779,7 +781,7 @@ fn work(tr: &Tracker, job: &SavedJob, s: &Settings, limit: &Arc<AtomicU64>, fold
     let ctl = leaf_nzb::engine::Control { cancel: tr.cancel.clone(), paused: tr.paused.clone(), limit: limit.clone() };
     let link = Link { tr, step: Mutex::new(Step::Download), label: Mutex::new(String::new()), total: AtomicU64::new(spec.nzb.bytes()) };
     (tr.on_progress)(0, 0, Some(t!("Connecting").to_string()));
-    let d = dialer(s);
+    let d = dialer();
     match leaf_nzb::run(&spec, &servers, &d, &ctl, &link) {
         Ok(done) => {
             match done.folder {
@@ -1006,13 +1008,13 @@ fn test_key(s: &UsenetServer) -> String {
 
 /// The Test button: connects (by the same route as the downloads: the VPN rule holds) and signs in.
 fn test_server(server: UsenetServer, cx: &mut App) {
-    let s = cx.global::<Settings>().clone();
+    set_route(cx.global::<Settings>());
     let key = test_key(&server);
     TESTS.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), t!("Testing…").to_string());
     cx.refresh_windows();
     let task = cx.background_spawn(async move {
         let engine = engine_server(&server);
-        match leaf_nzb::nntp::test(&engine, &dialer(&s)) {
+        match leaf_nzb::nntp::test(&engine, &dialer()) {
             Ok(()) => t!("Connected and signed in.").to_string(),
             Err(leaf_nzb::nntp::Error::Wait(_)) => t!("Not tested: Usenet waits for the VPN, which is not connected.").to_string(),
             Err(leaf_nzb::nntp::Error::Auth(_)) => t!("The server refused the user name or password.").to_string(),
