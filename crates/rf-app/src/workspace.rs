@@ -2300,11 +2300,12 @@ impl Workspace {
             return;
         }
         let br = cx.new(|cx| BulkRename::new(paths, window, cx));
-        self._bulk_sub = Some(cx.subscribe_in(&br, window, |this, _, ev: &BulkRenameEvent, window, cx| match ev {
+        self._bulk_sub = Some(cx.subscribe_in(&br, window, |this, br, ev: &BulkRenameEvent, window, cx| match ev {
             BulkRenameEvent::Close => {
+                let renamed = br.read(cx).renamed();
                 this.bulk = None;
                 this._bulk_sub = None;
-                this.with_tab(cx, |v, cx| v.soft_reload(cx));
+                this.with_tab(cx, |v, cx| v.select_renamed(renamed, cx));
                 this.focus_active(window, cx);
                 cx.notify();
             }
@@ -5985,6 +5986,9 @@ impl Workspace {
                         .child(format!("{} {}", ignored, t!("ignored items hidden")))
                         .on_click(|_, _, cx| crate::settings::update(cx, |s| s.hide_ignored = false)),
                 );
+            }
+            if let Some(text) = tab.done_note() {
+                left = left.child(dot()).child(text.to_string());
             }
             if let Some(free) = free {
                 left = left.child(dot()).child(div().text_color(p.text_tertiary).child(free));

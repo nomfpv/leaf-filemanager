@@ -301,6 +301,8 @@ struct Cols {
 
 /// The width of the permissions column.
 const PERMS_COL_W: f32 = 170.;
+/// How long the status bar says what was just done.
+const NOTE_FOR: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// The Name column's index for the column drag (the other columns are 0..11, see `col_widths`).
 const NAME_COL: usize = 11;
@@ -646,6 +648,8 @@ pub struct FolderView {
     held: HeldChanges,
     /// Why the last re-read of the folder failed; the list shown is the one from before it.
     reread_error: Option<String>,
+    /// A line for the status bar about what was just done ("20 items renamed"), and since when.
+    done_note: Option<(String, Instant)>,
     /// When Space opened Quick Look (a long press closes it again on release).
     space_hold: Option<Instant>,
     /// When the current soft reload (watcher) started (for the live trace).
@@ -936,6 +940,7 @@ impl FolderView {
             soft_pending: None,
             held: HeldChanges::default(),
             reread_error: None,
+            done_note: None,
             space_hold: None,
             soft_started: Instant::now(),
             _watch: None,
@@ -4985,6 +4990,33 @@ impl FolderView {
             _ => return None,
         };
         (!text.is_empty()).then_some(text)
+    }
+
+    /// The line of what was just done, while it is shown.
+    pub(crate) fn done_note(&self) -> Option<&str> {
+        self.done_note.as_ref().filter(|(_, at)| at.elapsed() < NOTE_FOR).map(|(text, _)| text.as_str())
+    }
+
+    /// A bulk rename is over: the renamed items (`names`: their new names) are selected and counted.
+    pub(crate) fn select_renamed(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
+        if names.is_empty() {
+            self.soft_reload(cx);
+            return;
+        }
+        self.done_note = Some((format!("{} {}", crate::i18n::items(names.len()), crate::t!("renamed")), Instant::now()));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTE_FOR).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+        cx.notify();
+        // (search results and libraries patch their rows, which stay selected by themselves)
+        if self.is_search() {
+            return;
+        }
+        // the old names leave the list: the new ones are waited for with nothing selected
+        self.selected.clear();
+        self.select_when_listed(names, cx);
     }
 
     pub(crate) fn set_reselect(&mut self, name: String) {
