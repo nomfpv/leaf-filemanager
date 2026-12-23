@@ -745,6 +745,23 @@ pub(crate) fn server_changed(cx: &mut App, changes: Vec<(rf_core::vpath::VPath, 
     });
 }
 
+/// Selects what a transfer put into the server folder `dir`, in every pane that shows it.
+pub(crate) fn select_on_server(cx: &mut App, dir: rf_core::vpath::VPath, names: Vec<String>) {
+    if names.is_empty() || dir.scheme() == "file" {
+        return;
+    }
+    let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
+    for (_, ws) in list {
+        let Some(ws) = ws.upgrade() else { continue };
+        let views: Vec<_> = ws.read(cx).tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
+        for v in views {
+            if matches!(v.read(cx).location(), Location::Remote(d) if *d == dir) {
+                v.update(cx, |v, cx| v.select_when_listed(names.clone(), cx));
+            }
+        }
+    }
+}
+
 /// Selects what was just made (they share one folder) in the newest window showing that folder, as soon as it is listed.
 pub(crate) fn select_made(files: &[PathBuf], cx: &mut App) {
     let Some(dir) = files.first().and_then(|f| f.parent()) else { return };

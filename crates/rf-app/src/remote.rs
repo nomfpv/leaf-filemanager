@@ -1103,6 +1103,8 @@ fn send(cx: &mut App, paths: Vec<PathBuf>, dest: VPath, mv: bool, after: Option<
 struct MoveOutcome {
     /// What changed on servers (`None`: gone from there), for the panes that show it.
     changes: Vec<(VPath, Option<VPath>)>,
+    /// The names the items have in the target folder, to be selected there.
+    arrived: Vec<String>,
     /// This PC's files and folders that arrived whole: to the Trash.
     trash: Vec<PathBuf>,
 }
@@ -1132,6 +1134,7 @@ pub fn transfer(cx: &mut App, items: Vec<(VPath, bool)>, dest: VPath, mv: bool, 
     let check = offer.clone();
     let outcome: Arc<Mutex<MoveOutcome>> = Arc::default();
     let moved = outcome.clone();
+    let into = dest.clone();
     let done: crate::status_center::OnDone = Box::new(move |ok, cx| {
         let outcome = std::mem::take(&mut *moved.lock().unwrap_or_else(|e| e.into_inner()));
         if !outcome.changes.is_empty() {
@@ -1144,6 +1147,7 @@ pub fn transfer(cx: &mut App, items: Vec<(VPath, bool)>, dest: VPath, mv: bool, 
         if let Some(after) = after {
             after(ok, cx);
         }
+        crate::workspace::select_on_server(cx, into, outcome.arrived);
         let verify = check.lock().unwrap_or_else(|e| e.into_inner()).take();
         if ok && let Some((local, remote)) = verify {
             offer_verify(local, remote, cx);
@@ -1155,7 +1159,7 @@ pub fn transfer(cx: &mut App, items: Vec<(VPath, bool)>, dest: VPath, mv: bool, 
         items[0].0.to_string(),
         dest.to_string(),
     );
-    let what_done = if mv { t!("Move") } else if items[0].0.scheme() == "file" { t!("Upload") } else { t!("Copy") };
+    let what_done = if mv { t!("Move to or from a server") } else if items[0].0.scheme() == "file" { t!("Upload to a server") } else { t!("Copy from or on a server") };
     let work = move |tr: Arc<leaf_sys::fileops::Tracker>| {
         let began = AtomicBool::new(false);
         let r = transfer_work(&tr, &items, &dest, mv, &offer, &outcome, &began);
@@ -1261,7 +1265,9 @@ fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
                 match to_fs.rename(v, &target, answer == Some(Resolve::Replace)) {
                     Ok(()) => {
                         began.store(true, Ordering::Relaxed);
-                        outcome.lock().unwrap_or_else(|e| e.into_inner()).changes.push((v.clone(), Some(target)));
+                        let mut out = outcome.lock().unwrap_or_else(|e| e.into_inner());
+                        out.arrived.push(target.name().to_string());
+                        out.changes.push((v.clone(), Some(target)));
                         continue;
                     }
                     // two shares of one server: copied, checked, removed. Never for a change of letter case, which a
@@ -1284,6 +1290,7 @@ fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
             began.store(true, Ordering::Relaxed);
             match leaf_remote::copy_on_server(v, &target, answer == Some(Resolve::Replace), &cancelled, &paused, &mut on_progress) {
                 Ok(()) => {
+                    outcome.lock().unwrap_or_else(|e| e.into_inner()).arrived.push(target.name().to_string());
                     base_bytes = base_bytes.saturating_add(bytes);
                     base_files += files;
                     tr.bytes.set(base_bytes, total_bytes.max(1));
@@ -1312,6 +1319,7 @@ fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
                 base_bytes = base_bytes.saturating_add(rep.bytes);
                 base_files += rep.files;
                 left_out += rep.refused.len() + rep.skipped.len();
+                outcome.lock().unwrap_or_else(|e| e.into_inner()).arrived.push(target.name().to_string());
                 if items.len() == 1 && !is_dir && v.scheme() == "file" && dest.scheme() == "sftp" && rep.bytes >= VERIFY_MIN {
                     *offer.lock().unwrap_or_else(|e| e.into_inner()) = Some((LocalFs::native(v), target.clone()));
                 }
@@ -1322,6 +1330,7 @@ fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
     }
     if !by_copy.is_empty() {
         began.store(true, Ordering::Relaxed);
+        outcome.lock().unwrap_or_else(|e| e.into_inner()).arrived.extend(by_copy.iter().map(|m| m.to.name().to_string()));
         return move_by_copy(tr, &*from_fs, &*to_fs, &by_copy, items, outcome);
     }
     if left_out > 0 {
@@ -1537,7 +1546,7 @@ pub fn duplicate(cx: &mut App, items: Vec<(VPath, bool)>, view: WeakEntity<crate
                     Err(e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
                 }
             }
-            crate::undo::more::push_final(t!("Copy"));
+            crate::undo::more::push_final(t!("Duplicate on a server"));
             Ok(true)
         },
         Some(done),
@@ -1733,7 +1742,7 @@ fn delete_now(items: Vec<(VPath, bool)>, view: WeakEntity<crate::folder_view::Fo
             let r = all();
             // (nothing brings it back: Ctrl+Z must not reach past this to something older)
             if began {
-                crate::undo::more::push_final(t!("Delete"));
+                crate::undo::more::push_final(t!("Delete on a server"));
             }
             r
         },
