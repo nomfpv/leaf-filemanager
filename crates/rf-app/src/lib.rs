@@ -79,6 +79,7 @@ mod icons;
 mod keymap_editor;
 mod last_window;
 mod logfile;
+mod logos;
 mod layouts;
 pub mod look;
 mod host_icons;

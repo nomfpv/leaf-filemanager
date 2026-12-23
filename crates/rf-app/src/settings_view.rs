@@ -1250,20 +1250,23 @@ fn theme_card(p: &Palette, s: &Settings) -> AnyElement {
 /// Settings > Appearance > Icons: the built-in line icons, the system's own, or an installed icon pack; and the folder packs go in.
 fn icons_card(p: &Palette, s: &Settings) -> AnyElement {
     const SYSTEM: &str = "@system";
+    const REAL: &str = "@real";
     let packs = crate::icon_pack::installed();
     let current: String = if s.system_icons {
         SYSTEM.into()
     } else if packs.iter().any(|(id, _)| *id == s.icon_pack) {
         s.icon_pack.clone()
+    } else if s.real_icons {
+        REAL.into()
     } else {
         String::new()
     };
-    let mut options: Vec<(String, String)> = vec![(String::new(), t!("Line icons (built in)").to_string()), (SYSTEM.into(), t!("Icons from the system").to_string())];
+    let mut options: Vec<(String, String)> = vec![(REAL.into(), t!("Real icons (logos and colours)").to_string()), (String::new(), t!("Line icons (built in)").to_string()), (SYSTEM.into(), t!("Icons from the system").to_string())];
     options.extend(packs);
     let label = options.iter().find(|(id, _)| *id == current).map(|(_, l)| l.clone()).unwrap_or_default();
     let dir = crate::icon_pack::icons_dir();
     let shown = dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
-    let desc = format!("Line icons are quiet shapes in the theme's colours. Icons from the system are Windows' own. An icon pack is a folder in {shown} (see docs/icon-packs.md); what it has no picture for keeps the line icon.");
+    let desc = format!("Real icons are programs' and systems' own logos and coloured pictures. Line icons are quiet shapes in the theme's colours. Icons from the system are Windows' own. An icon pack is a folder in {shown} (see docs/icon-packs.md); what it has no picture for keeps the real or the line icon.");
     let pick = select_box("icon-source", p, label, move |_| {
         options
             .iter()
@@ -1273,7 +1276,10 @@ fn icons_card(p: &Palette, s: &Settings) -> AnyElement {
                     crate::icon_pack::forget();
                     settings::update(cx, |s| {
                         s.system_icons = id == SYSTEM;
-                        s.icon_pack = if id == SYSTEM { String::new() } else { id.clone() };
+                        if id == REAL || id.is_empty() {
+                            s.real_icons = id == REAL;
+                        }
+                        s.icon_pack = if id == SYSTEM || id == REAL { String::new() } else { id.clone() };
                     });
                     cx.refresh_windows();
                 })

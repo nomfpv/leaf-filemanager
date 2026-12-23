@@ -48,7 +48,10 @@ pub fn pinned(v: &mut FolderView, w: &WidgetCx, cx: &mut Context<FolderView>) ->
         let path = f.path.clone();
         grid = grid.child(
             card(("pin", i).into(), p)
-                .child(Icon::new(f.icon).size(px(28.)).text_color(p.accent))
+                .child(match crate::logos::place(&f.path, &f.title, f.icon != L::Folder, 28., p.text, &v.images, cx) {
+                    Some(im) => crate::logos::element(im, 28.),
+                    None => Icon::new(f.icon).size(px(28.)).text_color(p.accent).into_any_element(),
+                })
                 .child(div().text_sm().overflow_hidden().text_ellipsis().whitespace_nowrap().child(crate::i18n::td(&f.title)))
                 .on_mouse_down(MouseButton::Right, menu_of(f.path.clone(), true, cx))
                 .on_click(cx.listener(move |this, _, _, cx| this.navigate(Location::Path(path.clone()), cx))),
@@ -225,33 +228,31 @@ fn media_of(root: &std::path::Path, local: bool, cx: &mut Context<FolderView>) -
     if !local {
         return None;
     }
-    let known = {
+    spins(root, cx).map(|hdd| if hdd { "HDD" } else { "SSD" })
+}
+
+/// Whether the drive at `root` is a hard disk (`false`: an SSD). `None`: not asked yet (it is now, off the UI thread, and the windows
+/// are drawn again with the answer), or the system does not say.
+pub fn spins(root: &std::path::Path, cx: &mut App) -> Option<bool> {
+    {
         let mut g = MEDIA.lock().ok()?;
         let m = g.get_or_insert_with(Default::default);
-        match m.get(root) {
-            Some(r) => Some(*r),
-            None => {
-                m.insert(root.to_path_buf(), None);
-                None
-            }
+        if let Some(r) = m.get(root) {
+            return *r;
         }
-    };
-    match known {
-        Some(r) => r.map(|hdd| if hdd { "HDD" } else { "SSD" }),
-        None => {
-            let root = root.to_path_buf();
-            cx.spawn(async move |this, cx| {
-                let r2 = root.clone();
-                let r = cx.background_executor().spawn(async move { leaf_sys::drives::seek_penalty(&r2) }).await;
-                if let Ok(mut g) = MEDIA.lock() {
-                    g.get_or_insert_with(Default::default).insert(root, r);
-                }
-                let _ = this.update(cx, |_, cx| cx.notify());
-            })
-            .detach();
-            None
-        }
+        m.insert(root.to_path_buf(), None);
     }
+    let root = root.to_path_buf();
+    cx.spawn(async move |cx| {
+        let r2 = root.clone();
+        let r = cx.background_executor().spawn(async move { leaf_sys::drives::seek_penalty(&r2) }).await;
+        if let Ok(mut g) = MEDIA.lock() {
+            g.get_or_insert_with(Default::default).insert(root, r);
+        }
+        cx.update(|cx| cx.refresh_windows());
+    })
+    .detach();
+    None
 }
 
 /// Read and write throughput per local drive root, from two readings of the disk counters (`leaf_sys::drives::disk_counters`).
@@ -339,7 +340,10 @@ pub fn drives(v: &mut FolderView, w: &WidgetCx, cx: &mut Context<FolderView>) ->
                     h_flex()
                         .gap_3()
                         .items_center()
-                        .child(Icon::new(places::drive_icon(&d)).size(px(28.)).text_color(p.text_secondary))
+                        .child(match crate::logos::drive(d.kind, &d.root, 28., p.text, cx) {
+                            Some(im) => crate::logos::element(im, 28.),
+                            None => Icon::new(places::drive_icon(&d)).size(px(28.)).text_color(p.text_secondary).into_any_element(),
+                        })
                         .child(
                             v_flex()
                                 .flex_1()
@@ -533,7 +537,7 @@ pub fn recent(v: &mut FolderView, w: &WidgetCx, cx: &mut Context<FolderView>) ->
                 .text_sm()
                 .hover(|s| s.bg(p.hover))
                 .cursor_pointer()
-                .child(Icon::new(icons::icon_for(cat)).size(px(16.)).text_color(theme::kind_color(cat, p.dark)))
+                .child(crate::logos::item(&r.name, r.is_dir, cat, 16., p, cx))
                 .map(|d| {
                     if roomy {
                         d.child(name.w(px(260.)).flex_shrink_0())

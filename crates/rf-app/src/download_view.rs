@@ -884,10 +884,9 @@ fn chip(id: &'static str, label: String, on: bool, p: &Palette) -> Stateful<Div>
         .child(label)
 }
 
-fn icon_for(r: &Row) -> (L, crate::icons::Category) {
+fn category_of(r: &Row) -> crate::icons::Category {
     let ext = r.name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
-    let cat = if r.via == Via::Usenet { crate::icons::Category::Folder } else { crate::icons::category_for_ext(&ext) };
-    (crate::icons::icon_for(cat), cat)
+    if r.via == Via::Usenet { crate::icons::Category::Folder } else { crate::icons::category_for_ext(&ext) }
 }
 
 fn speed_word(r: &Row) -> String {
@@ -1115,7 +1114,7 @@ impl Render for DownloadView {
                             let r = &this.rows[i];
                             let sel = this.selected.contains(&r.key);
                             let key = r.key.clone();
-                            let (icon, cat) = icon_for(r);
+                            let cat = category_of(r);
                             let state_color = match &r.st {
                                 St::Failed(_) => p.danger,
                                 St::Done => p.text_secondary,
@@ -1175,7 +1174,7 @@ impl Render for DownloadView {
                                 .text_sm()
                                 .when(sel, |d| d.bg(p.selection))
                                 .when(!sel, |d| d.hover(|s| s.bg(p.hover)))
-                                .child(Icon::new(icon).size(px(16.)).flex_shrink_0().text_color(theme::kind_color(cat, p.dark)))
+                                .child(crate::logos::item(&r.name, matches!(cat, crate::icons::Category::Folder), cat, 16., &p, cx))
                                 .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(r.name.clone()))
                                 .children(cells)
                                 .on_mouse_down(

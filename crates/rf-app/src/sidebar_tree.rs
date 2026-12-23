@@ -700,13 +700,26 @@ impl SidebarTree {
         let cursor = info.cursor && focused;
         let (expanded, can_expand, root, hidden, slow) = (info.expanded, info.can_expand, info.root, info.hidden, info.slow);
         // a customised folder (not a root) shows the icon Windows gives it, as the file list does (issue 65)
-        let own_icon = (info.own_icon && root.is_none())
+        let real = crate::logos::on(cx);
+        let own_icon = (info.own_icon && root.is_none() && !real)
             .then(|| {
                 let (dir, name) = (info.path.parent()?.to_path_buf(), info.path.file_name()?.to_string_lossy().into_owned());
                 let e = rf_core::Entry::new(&name, rf_core::EntryKind::Dir, 0, 0, 0, 0x10 | 0x1);
                 self.images.update(cx, |c, cx| c.icon(&dir, &e, cx))
             })
             .flatten();
+        // real icons: the drive's own picture, a folder's logo
+        let own_icon = own_icon.or_else(|| {
+            let kind = match root {
+                Some(RootKind::Removable) => leaf_sys::DriveKind::Removable,
+                Some(RootKind::Network) => leaf_sys::DriveKind::Network,
+                Some(RootKind::Optical) => leaf_sys::DriveKind::Optical,
+                Some(RootKind::Fixed) => leaf_sys::DriveKind::Fixed,
+                Some(RootKind::Profile) => return crate::logos::symbol("users", 16., p.text, cx),
+                None => return crate::logos::place(info.path, "", info.own_icon, 16., p.text, &self.images, cx),
+            };
+            crate::logos::drive(kind, info.path, 16., p.text, cx)
+        });
         let tag_dot = info.path.parent().and_then(|_| crate::tags::first_color(info.path, cx));
         let icon_color = match root {
             Some(RootKind::Profile) => p.accent,
@@ -779,7 +792,7 @@ impl SidebarTree {
                     .size(px(16.))
                     .flex_shrink_0()
                     .child(match own_icon {
-                        Some(picture) => img(picture).size(px(16.)).into_any_element(),
+                        Some(picture) => img(picture).size(px(16.)).when(hidden, |d| d.opacity(0.55)).into_any_element(),
                         None => Icon::new(Self::row_icon(root, expanded)).size(px(16.)).text_color(icon_color).into_any_element(),
                     })
                     .when_some(tag_dot, |d, c| d.child(crate::tags::corner_dot(c, p.card_bg))),
@@ -1003,6 +1016,11 @@ impl Workspace {
             Location::Path(p) => Some(p.clone()),
             _ => None,
         };
+        let folded = self.section_folded("folders", cx);
+        let head = self.section_head("folders", t!("Folders"), 0, p, cx);
+        if folded {
+            return col.track_scroll(&self.side_tree.scroll).child(head);
+        }
         // Over glass the selected row of the sidebar is a lens. No other row has it this frame (they were built first or are known
         // not to be selected): the tree's selected row takes it, and the window is told that the lens is in use.
         let lens = (self.sidebar_lens && !shown_elsewhere && !self.sidebar_lens_claimed.get() && view.read(cx).has_selected_row()).then(|| {
@@ -1012,7 +1030,7 @@ impl Workspace {
         view.update(cx, |t, cx| t.sync(path.as_deref(), shown_elsewhere, lens, cx));
         col.track_scroll(&self.side_tree.scroll).child(
             v_flex()
-                .child(div().px_2().pt_3().pb_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text_tertiary).child(t!("Folders")))
+                .child(head)
                 .child(view),
         )
     }

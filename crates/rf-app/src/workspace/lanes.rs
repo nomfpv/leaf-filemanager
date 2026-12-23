@@ -170,7 +170,7 @@ impl Workspace {
     }
 
     /// The Lanes section of the sidebar: one row per lane with its colour, branch, progress and agent state.
-    pub(super) fn lanes_sidebar(&mut self, mut col: Stateful<Div>, head: Div, cur: &Location, p: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(super) fn lanes_sidebar(&mut self, mut col: Stateful<Div>, head: Stateful<Div>, cur: &Location, p: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let lanes = crate::lanes::list(cx);
         if lanes.is_empty() {
             return col;
@@ -194,6 +194,9 @@ impl Workspace {
                     })),
             ),
         );
+        if self.section_folded("lanes", cx) {
+            return col;
+        }
         for (i, l) in lanes.iter().enumerate() {
             let agent = crate::agents::tab_state(cx, &l.path);
             let mut parts: Vec<String> = Vec::new();

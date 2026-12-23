@@ -300,7 +300,7 @@ impl Preview {
                     .gap_3()
                     .items_center()
                     .justify_center()
-                    .child(Icon::new(icons::icon_for(cat)).size(px(160.)).text_color(theme::kind_color(cat, p.dark)))
+                    .child(crate::logos::item(&e.name, e.is_dir(), cat, 160., &p, cx))
                     .children(Self::heif_note(&e, &p))
                     .into_any_element(),
             }
@@ -1179,7 +1179,7 @@ impl Render for Preview {
                 None => v_flex()
                     .gap_2()
                     .items_center()
-                    .child(Icon::new(icons::icon_for(cat)).size(px(96.)).text_color(theme::kind_color(cat, p.dark)))
+                    .child(crate::logos::item(&e.name, e.is_dir(), cat, 96., &p, cx))
                     .children(Self::heif_note(&e, &p))
                     .into_any_element(),
             };

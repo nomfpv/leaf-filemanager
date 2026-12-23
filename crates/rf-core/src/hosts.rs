@@ -54,6 +54,9 @@ pub struct Host {
     /// The icon picked for it by hand (an id of the app's icon list); none: found from its name and kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// The heading it stands under in the sidebar (Home, Work...); none: above the groups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     /// What was picked by hand for its bookmarks, by path. (Tables: the last field of the file's entry.)
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub looks: std::collections::BTreeMap<String, Look>,
@@ -232,7 +235,7 @@ fn default_scheme() -> String {
 
 impl Host {
     pub fn new(name: &str, host: &str) -> Host {
-        Host { name: name.into(), scheme: default_scheme(), host: host.into(), port: None, user: None, start_path: None, key_file: None, jump: None, bookmarks: Vec::new(), no_trash: false, kind: HostKind::Server, vpn: false, access: FileAccess::Auto, unfolded: false, icon: None, looks: Default::default() }
+        Host { name: name.into(), scheme: default_scheme(), host: host.into(), port: None, user: None, start_path: None, key_file: None, jump: None, bookmarks: Vec::new(), no_trash: false, kind: HostKind::Server, vpn: false, access: FileAccess::Auto, unfolded: false, icon: None, group: None, looks: Default::default() }
     }
 
     /// Whether a remote place is on this host (same scheme, server, user and port).

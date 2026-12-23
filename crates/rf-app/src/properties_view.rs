@@ -2158,14 +2158,17 @@ impl Render for PropsView {
 
         // header: big icon / thumbnail + name
         let icon: AnyElement = match (self.entry(), &self.drive) {
-            (_, Some(_)) => Icon::new(L::HardDrive).size(px(40.)).text_color(p.text_secondary).into_any_element(),
+            (_, Some(d)) => match crate::logos::drive(d.kind, &d.root, 40., p.text, cx) {
+                Some(im) => crate::logos::element(im, 40.),
+                None => Icon::new(L::HardDrive).size(px(40.)).text_color(p.text_secondary).into_any_element(),
+            },
             (Some(e), None) => {
                 let dir = self.paths[0].parent().map(Path::to_path_buf).unwrap_or_default();
                 match self.images.update(cx, |c, cx| c.thumbnail(&dir, &e, 96, cx)) {
                     Some(im) => img(im).size(px(48.)).object_fit(ObjectFit::Contain).into_any_element(),
                     None => {
                         let cat = crate::icons::category(&e);
-                        Icon::new(crate::icons::icon_for(cat)).size(px(40.)).text_color(theme::kind_color(cat, p.dark)).into_any_element()
+                        crate::logos::item(&e.name, e.is_dir(), cat, 40., &p, cx)
                     }
                 }
             }

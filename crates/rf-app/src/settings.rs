@@ -559,6 +559,8 @@ pub struct Settings {
     pub sidebar_width: f32,
     /// Sidebar sections the user turned off ("drives", "cloud", "libraries", "network", "tags").
     pub sidebar_hidden: Vec<String>,
+    /// Sidebar sections folded away under their heading (`places`, `hosts`...); `drives=open`: the drives stay open in a short window too.
+    pub sidebar_folded: Vec<String>,
     /// Before the Home page had widgets: its sections that were hidden ("quick", "drives", "devices", "tags", "network", "recent").
     /// Read once into `home_layout` and emptied (`home::migrate`).
     pub home_hidden: Vec<String>,
@@ -631,6 +633,9 @@ pub struct Settings {
     /// The one-time move from the old download defaults (6 and 8) to the new ones (16 and 32) has been made.
     pub download_defaults_raised: bool,
     pub show_extensions: bool,
+    /// Programs' and systems' own logos and coloured pictures for folders, files and places (`logos`), while neither `system_icons` nor
+    /// an icon pack is chosen. Off: line icons.
+    pub real_icons: bool,
     /// File icons from Windows (the colourful system icons, a program's own picture). Off (the default, the mockups' look): quiet line
     /// icons in the theme's kind colours.
     pub system_icons: bool,
@@ -1024,6 +1029,7 @@ impl Default for Settings {
             sidebar_rail: false,
             sidebar_width: 236.,
             sidebar_hidden: Vec::new(),
+            sidebar_folded: Vec::new(),
             home_hidden: Vec::new(),
             home_layout: None,
             recent_cleared_ms: 0,
@@ -1055,6 +1061,7 @@ impl Default for Settings {
             backdrop_theme_offered: false,
             download_defaults_raised: false,
             show_extensions: true,
+            real_icons: true,
             system_icons: false,
             icon_pack: String::new(),
             whats_new_seen: String::new(),

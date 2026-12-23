@@ -13,6 +13,7 @@ mod transfers;
 mod widgets;
 
 pub use dev::Data;
+pub use widgets::spins;
 pub(crate) use transfers::page_section as transfers_page_section;
 
 use gpui_kit::assets::IconName as L;

@@ -1149,7 +1149,13 @@ impl FolderView {
             let selected = self.selected.contains(&ei);
             let cat = icons::category(e);
             let packed = pack.as_ref().and_then(|pk| self.images.update(cx, |c, cx| c.pack_icon(pk, e, 32, tint_bytes(theme::kind_color(cat, p.dark)), cx)));
-            let shell_icon = packed.or_else(|| self.parent_of(ei).map(|d| d.to_path_buf()).and_then(|d| self.images.update(cx, |c, cx| c.icon(&d, e, cx))));
+            let shell_icon = packed.or_else(|| {
+                let dir = self.parent_of(ei).map(|d| d.to_path_buf());
+                if crate::logos::on(cx) {
+                    return crate::logos::picture(dir.as_deref(), e, 16., p.text, &self.images, cx);
+                }
+                dir.and_then(|d| self.images.update(cx, |c, cx| c.icon(&d, e, cx)))
+            });
             let overlay = self.overlay_of(ei, px(16.), cx);
             let e = &self.entries[ei as usize];
             let is_dir = e.is_dir();
@@ -3349,6 +3355,7 @@ impl FolderView {
         let secret_marks = cx.global::<crate::settings::Settings>().secret_marks;
         let git_marks = cx.global::<crate::settings::Settings>().git_marks;
         let system_icons = cx.global::<crate::settings::Settings>().system_icons;
+        let real = crate::logos::on(cx);
         let pack = chosen_pack(cx.global::<crate::settings::Settings>());
         let any_cut = crate::cut_marks::any();
         let renamed = self.renamed.clone();
@@ -3405,7 +3412,8 @@ impl FolderView {
                 let thumbs_on = cx.global::<crate::settings::Settings>().show_thumbnails;
                 let is_thumb = icons::has_thumbnail(e);
                 // (without Windows' icons only real pictures are asked for: the rest wear the line icon)
-                let ask = system_icons || (thumbs_on && is_thumb);
+                // (with real icons a program's own picture is asked for in the tile's size)
+                let ask = system_icons || (thumbs_on && is_thumb) || (real && !e.is_dir() && crate::logos::has_own_picture(&e.ext));
                 let thumb = ask.then(|| self.parent_of(ei).map(|d| d.to_path_buf())).flatten().and_then(|d| {
                     self.images.update(cx, |c, cx| if thumbs_on { c.thumbnail(&d, e, thumb_px, cx) } else { c.icon(&d, e, cx) })
                 });
@@ -3413,6 +3421,13 @@ impl FolderView {
                 let packed = pack.as_ref().filter(|_| thumb.is_none()).and_then(|pk| {
                     let px = ((f32::from(visual_px) * if style == GridStyle::Tiles { 0.45 } else { 0.6 }) * 2.).round().clamp(16., 256.) as u32;
                     self.images.update(cx, |c, cx| c.pack_icon(pk, e, px, tint_bytes(theme::kind_color(cat, p.dark)), cx))
+                });
+                let packed = packed.or_else(|| {
+                    if !real || thumb.is_some() {
+                        return None;
+                    }
+                    let side = f32::from(visual_px) * if style == GridStyle::Tiles { 0.45 } else { 0.6 };
+                    crate::logos::picture(self.parent_of(ei).map(|d| d.to_path_buf()).as_deref(), e, side.round(), p.text, &self.images, cx)
                 });
                 let is_cut = any_cut && self.path_of(ei).is_some_and(|p| crate::cut_marks::contains(&p));
                 let tiles = style == GridStyle::Tiles;
@@ -5420,7 +5435,7 @@ impl FolderView {
                         .opacity(0.4)
                         .text_size(px(p.fs))
                         .text_color(p.text_secondary)
-                        .child(Icon::new(icons::icon_for(cat)).size(px(16.)).flex_shrink_0().text_color(theme::kind_color(cat, p.dark)))
+                        .child(crate::logos::item(&g.name, g.is_dir(), cat, 16., &p, cx))
                         .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(g.name.to_string()))
                         .into_any_element(),
                 );
@@ -5473,6 +5488,7 @@ impl FolderView {
                     .flatten()
                     .and_then(|d| self.images.update(cx, |c, cx| c.icon(&d, e, cx)))
             });
+            let shell_icon = shell_icon.or_else(|| crate::logos::picture(self.parent_of(ei).map(|d| d.to_path_buf()).as_deref(), e, 16., p.text, &self.images, cx));
             // (display only: an extension's picture instead of the icon)
             let shell_icon = if crate::ext::has_icon_hook() { self.path_of(ei).and_then(|p| crate::ext::icon_override(&p)).or(shell_icon) } else { shell_icon };
             // (display only: an extension may tint, overlay or replace the line icon; one flag per row while none is registered)
@@ -6482,7 +6498,7 @@ fn static_column(
         Some(list) => {
             let n = list.len();
             let pal = *p;
-            uniform_list(id.clone(), n, move |range: std::ops::Range<usize>, _, _| {
+            uniform_list(id.clone(), n, move |range: std::ops::Range<usize>, _, cx| {
                 range
                     .map(|i| {
                         let e = &list[i];
@@ -6510,7 +6526,7 @@ fn static_column(
                             .text_sm()
                             .when(on, |d| d.bg(pal.hover).font_weight(FontWeight::MEDIUM))
                             .when(!on, |d| d.hover(|s| s.bg(pal.hover)).text_color(pal.text_secondary))
-                            .child(Icon::new(icons::icon_for(cat)).size(px(16.)).text_color(theme::kind_color(cat, pal.dark)))
+                            .child(crate::logos::item(&e.name, is_dir, cat, 16., &pal, cx))
                             .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(crate::rtl::display_text(&e.name)))
                             .when(is_dir, |d| d.child(Icon::new(L::ChevronRight).size(px(12.)).text_color(pal.text_tertiary)))
                             // the press is the row's: the list's background under the columns took it as a click on nothing and

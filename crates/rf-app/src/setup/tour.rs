@@ -61,7 +61,7 @@ pub static STEPS: &[Step] = &[
         essential: true,
         scene: Scene::Browser,
         items: &[
-            item(Page::Appearance, "Icons", &["system_icons", "icon_pack"], Spot::Icons, "The pictures before the names change for folders and files."),
+            item(Page::Appearance, "Icons", &["real_icons", "system_icons", "icon_pack"], Spot::Icons, "The pictures before the names change for folders and files."),
             item(Page::Files, "Show thumbnails", &["show_thumbnails"], Spot::Icons, "The photo files show their picture or a plain file icon."),
             item(Page::Files, "Show other programs' icon overlays", &["show_overlays"], Spot::Icons, "A small sync mark appears in the corner of some icons."),
         ],
@@ -873,6 +873,7 @@ mod tests {
         ("preview_width", "no control in Settings"),
         ("preview_height", "no control in Settings"),
         ("home_hidden", "state: read once into home_layout"),
+        ("sidebar_folded", "state: a click on a heading of the sidebar"),
         ("recent_cleared_ms", "state: when Home's recent items were cleared"),
         ("search_history", "state"),
         ("restore_session", "no control in Settings"),

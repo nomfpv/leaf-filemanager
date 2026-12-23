@@ -99,7 +99,7 @@ impl Preview {
                 None => v_flex()
                     .gap_1()
                     .items_center()
-                    .child(Icon::new(icons::icon_for(cat)).size(px((vh * 0.5).clamp(32., 72.))).text_color(theme::kind_color(cat, p.dark)))
+                    .child(crate::logos::item(&e.name, e.is_dir(), cat, (vh * 0.5).clamp(32., 72.).round(), &p, cx))
                     .children(Self::heif_note(&e, &p).filter(|_| vh >= 110.))
                     .into_any_element(),
             };

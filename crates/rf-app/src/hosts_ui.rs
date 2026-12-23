@@ -136,6 +136,55 @@ pub fn set_icon(name: &str, path: Option<&str>, icon: Option<String>, cx: &mut A
     }
 }
 
+/// The hosts' groups, in the order they first come in the list.
+pub fn groups(hosts: &[Host]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for g in hosts.iter().filter_map(|h| h.group.as_ref()) {
+        if !out.contains(g) {
+            out.push(g.clone());
+        }
+    }
+    out
+}
+
+pub fn set_group(name: &str, group: Option<String>, cx: &mut App) {
+    let name = name.to_string();
+    change(cx, move |hs| {
+        if let Some(h) = hs.hosts.iter_mut().find(|h| h.name == name) {
+            h.group = group;
+        }
+    });
+}
+
+/// "New group": asks for its name and puts the host in it.
+pub fn new_group(name: String, window: &mut Window, cx: &mut App) {
+    use crate::prompt::{Button, Kind};
+    let save = Button::new(t!("Save"), Kind::Primary, move |text, _, cx| {
+        let text = text.unwrap_or_default().trim().to_string();
+        if !text.is_empty() {
+            set_group(&name, Some(text), cx);
+        }
+        Ok(())
+    });
+    crate::prompt::show(t!("New group"), None, Some((String::new(), t!("Home, work, friends").to_string())), vec![save, Button::cancel()], window, cx);
+}
+
+/// The saved host a place is on.
+pub fn host_of(place: &Location, cx: &mut App) -> Option<Host> {
+    if !matches!(place, Location::Remote(_) | Location::Path(_)) {
+        return None;
+    }
+    let unc = place.path().is_some_and(|p| p.to_string_lossy().starts_with(r"\\"));
+    if !unc && !matches!(place, Location::Remote(_)) {
+        return None;
+    }
+    all(cx).into_iter().find(|h| match place {
+        Location::Remote(v) => h.is_server_of(v),
+        Location::Path(p) => matches!(location(h), Some(Location::Path(root)) if p.starts_with(&root)),
+        _ => false,
+    })
+}
+
 fn set_look(name: String, path: String, f: impl FnOnce(&mut rf_core::hosts::Look), cx: &mut App) {
     change(cx, move |hs| {
         if let Some(h) = hs.hosts.iter_mut().find(|h| h.name == name) {
@@ -250,6 +299,7 @@ pub fn edit_dialog(old: Option<Host>, window: &mut Window, cx: &mut App) {
                         h.bookmarks = std::mem::take(&mut hs.hosts[i].bookmarks); // (the line has no bookmarks)
                         h.unfolded = hs.hosts[i].unfolded;
                         h.icon = hs.hosts[i].icon.take();
+                        h.group = hs.hosts[i].group.take();
                         h.looks = std::mem::take(&mut hs.hosts[i].looks);
                         hs.hosts[i] = h;
                     }
@@ -342,7 +392,7 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         if let Some(k) = &h.key_file {
             desc.push_str(&format!("  ·  {} {k}", t!("key")));
         }
-        let icon = host_icon(&h, 20., p);
+        let icon = host_icon(&h, 20., p, crate::logos::on(cx));
         v.push(shell(p).child(card_body_with(p, icon, h.name.clone().into(), Some(desc.into()), Some(controls))).into_any_element());
     }
     v.extend(saved_section(p, cx));
@@ -621,7 +671,7 @@ pub fn widget(_: &mut crate::folder_view::FolderView, w: &crate::home::WidgetCx,
                     h_flex()
                         .gap_3()
                         .items_center()
-                        .child(host_icon(&h, 28., p))
+                        .child(host_icon(&h, 28., p, crate::logos::on(cx)))
                         .child(
                             v_flex()
                                 .flex_1()
@@ -672,8 +722,8 @@ mod vpn_probe_tests {
 }
 
 /// A host's icon: its system's own mark, else its kind's device.
-fn host_icon(h: &Host, size: f32, p: &Palette) -> AnyElement {
-    crate::host_icons::mark_element(crate::host_icons::of_host(h), size, p.text_secondary, p.accent)
+fn host_icon(h: &Host, size: f32, p: &Palette, real: bool) -> AnyElement {
+    crate::host_icons::mark_element(crate::host_icons::of_host(h), size, p.text_secondary, p.accent, real)
 }
 
 /// Check scripts (`demo home`): two made-up hosts in the list (in memory only, never saved) with their tiles' answers already in, so

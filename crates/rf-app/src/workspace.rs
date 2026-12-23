@@ -167,6 +167,8 @@ pub struct Workspace {
     sidebar_lens_claimed: std::cell::Cell<bool>,
     /// Set just before `sidebar_item` for a saved host: the device icon to draw instead of the plain row icon (taken by that call).
     sidebar_mark: std::cell::Cell<Option<crate::host_icons::Mark>>,
+    /// The same for a row with a picture (a drive, a pinned folder, a cloud).
+    sidebar_picture: std::cell::RefCell<Option<std::sync::Arc<RenderImage>>>,
     /// Set by `render` around the call that builds the tab strip: the selected tab and the "+" button are glass lenses (the engine draws
     /// them behind the scene) instead of the Fluent fill.
     tab_lens: bool,
@@ -234,8 +236,6 @@ pub struct Workspace {
     viewport_w: f32,
     /// Window height from the last frame (the sidebar folds its drives when the tags would not fit).
     viewport_h: f32,
-    /// The sidebar's Drives section opened or folded by a click on its heading; None: folded only when the sidebar is too short.
-    drives_open: Option<bool>,
     /// The git worktree panel's state (`worktrees.rs`).
     wt: worktrees::WtState,
     /// The address box's width for the path as last laid out (logical px; 0 before the first layout): what the breadcrumb folds its
@@ -840,6 +840,20 @@ pub(crate) fn tab_terminal_dir(loc: &Location) -> Option<PathBuf> {
         .then(|| p.clone())
 }
 
+/// Folds a section of the sidebar or opens it; remembered (`Settings::sidebar_folded`).
+fn set_section_folded(key: &str, fold: bool, cx: &mut App) {
+    let open = format!("{key}=open");
+    let key = key.to_string();
+    crate::settings::update(cx, |s| {
+        s.sidebar_folded.retain(|k| *k != key && *k != open);
+        if fold {
+            s.sidebar_folded.push(key);
+        } else if key == "drives" {
+            s.sidebar_folded.push(open);
+        }
+    });
+}
+
 impl Workspace {
     pub fn new(
         start: Option<Location>,
@@ -1074,6 +1088,7 @@ impl Workspace {
             sidebar_lens: false,
             sidebar_lens_claimed: std::cell::Cell::new(false),
             sidebar_mark: std::cell::Cell::new(None),
+            sidebar_picture: Default::default(),
             tab_lens: false,
             tab_lens_claimed: false,
             plus_lens_claimed: false,
@@ -1114,7 +1129,6 @@ impl Workspace {
             side_tree: Default::default(),
             viewport_w: 1300.,
             viewport_h: 800.,
-            drives_open: None,
             wt: Default::default(),
             crumb_room: Default::default(),
             last_session: Vec::new(),
@@ -2731,6 +2745,11 @@ impl Workspace {
         let roomy = fit_names || tab_w >= 110.;
         let mut tab_claimed = false;
         for (i, tab) in self.tabs.iter().enumerate() {
+            let (loc, line) = {
+                let v = tab.view().read(cx);
+                (v.location().clone(), v.tab_icon())
+            };
+            let picture = self.location_picture(&loc, line, 16., p, cx);
             let v = tab.view().read(cx);
             let name = v.title(cx);
             // (display only: an extension's text for the folder's name; the tab still opens the real folder)
@@ -2808,7 +2827,7 @@ impl Workspace {
                     // Index: the tab's number (Ctrl+1..9) in a small box in place of its icon, the box in the accent on the tab in front
                     .when(!(p.numbered_tabs && i < 9) && !busy, |d| {
                         // (16 px, the mockups' tab icon)
-                        d.child(Icon::new(icon).size(px(16.)).flex_shrink_0().text_color(if active { p.accent } else { p.text_secondary }))
+                        d.child(picture.unwrap_or_else(|| Icon::new(icon).size(px(16.)).flex_shrink_0().text_color(if active { p.accent } else { p.text_secondary }).into_any_element()))
                     })
                     .when(!(p.numbered_tabs && i < 9) && busy, |d| {
                         d.child(
@@ -3197,7 +3216,23 @@ impl Workspace {
             let p = Palette::for_window(window);
             let name = h.name.clone();
             items.push(Item::Separator);
-            items.push(crate::host_icons::pick_menu(h.icon.as_deref(), &p, std::rc::Rc::new(move |id: Option<String>, cx: &mut App| crate::hosts_ui::set_icon(&name, None, id, cx))));
+            items.push(crate::host_icons::pick_menu(h.icon.as_deref(), &p, std::rc::Rc::new(move |id: Option<String>, cx: &mut App| crate::hosts_ui::set_icon(&name, None, id, cx)), cx));
+            let mut groups = vec![Item::action(t!("No group"), MenuIcon::None, {
+                let name = h.name.clone();
+                move |_: &mut Window, cx: &mut App| crate::hosts_ui::set_group(&name, None, cx)
+            })
+            .checked(h.group.is_none())];
+            for g in crate::hosts_ui::groups(&crate::hosts_ui::all(cx)) {
+                let (name, to) = (h.name.clone(), g.clone());
+                let here = h.group.as_ref() == Some(&g);
+                groups.push(Item::action(g, MenuIcon::None, move |_: &mut Window, cx: &mut App| crate::hosts_ui::set_group(&name, Some(to.clone()), cx)).checked(here));
+            }
+            groups.push(Item::Separator);
+            groups.push(Item::action(t!("New group"), MenuIcon::Lucide(L::Plus), {
+                let name = h.name.clone();
+                move |w: &mut Window, cx: &mut App| crate::hosts_ui::new_group(name.clone(), w, cx)
+            }));
+            items.push(Item::sub(t!("Group"), MenuIcon::Lucide(L::Folder), groups));
             items.push(Item::action(t!("Edit host"), MenuIcon::Lucide(L::Pencil), move |w: &mut Window, cx: &mut App| crate::hosts_ui::edit_dialog(Some(h.clone()), w, cx)));
         }
         crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
@@ -3227,7 +3262,7 @@ impl Workspace {
             }),
             Item::action(t!("Copy address"), MenuIcon::Lucide(L::ClipboardCopy), move |_: &mut Window, cx: &mut App| cx.write_to_clipboard(ClipboardItem::new_string(address.clone()))),
             Item::Separator,
-            crate::host_icons::pick_menu(icon.as_deref(), &p, set),
+            crate::host_icons::pick_menu(icon.as_deref(), &p, set, cx),
             Item::action(t!("Rename in the sidebar"), MenuIcon::Lucide(L::Pencil), move |w: &mut Window, cx: &mut App| {
                 crate::hosts_ui::rename_bookmark(rename_host.clone(), rename_path.clone(), label.clone(), w, cx)
             }),
@@ -4504,7 +4539,7 @@ impl Workspace {
             .py_0p5()
             .rounded(theme::RADIUS_SM)
             .hover(|s| s.bg(p.hover))
-            .child(Icon::new(L::House).size(px(14.)).text_color(p.text_secondary))
+            .child(crate::logos::symbol("house", 16., p.text, cx).map_or_else(|| Icon::new(L::House).size(px(14.)).text_color(p.text_secondary).into_any_element(), |im| crate::logos::element(im, 16.)))
             .on_click(cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();
                 this.navigate(Location::Home, window, cx);
@@ -4554,6 +4589,10 @@ impl Workspace {
             }
             prev_dir = target.path().map(Path::to_path_buf);
             let last = i + 1 == n;
+            // the drive's or the server's picture before the first name, the open folder's logo before the last
+            let first = i == 0 && (drive_root || matches!(target, Location::Remote(_)));
+            let logo = last && target.path().is_some_and(|p| p.file_name().is_some_and(|f| crate::logos::for_item(&f.to_string_lossy(), true).is_some()));
+            let picture = if first || logo { self.location_picture(&target, if first && drive_root { L::HardDrive } else { L::Folder }, 16., p, cx) } else { None };
             row = row.child(
                 h_flex()
                     .id(("crumb", i))
@@ -4563,7 +4602,8 @@ impl Workspace {
                     .py_0p5()
                     .rounded(theme::RADIUS_SM)
                     .whitespace_nowrap()
-                    .when(drive_root && i == 0, |d| d.child(Icon::new(L::HardDrive).size(px(16.)).text_color(p.text_secondary)))
+                    .when(drive_root && i == 0 && picture.is_none(), |d| d.child(Icon::new(L::HardDrive).size(px(16.)).text_color(p.text_secondary)))
+                    .children(picture)
                     // (the mockups' current folder: 600)
                     .when(last, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .when(!last, |d| d.text_color(p.text_secondary))
@@ -4587,6 +4627,69 @@ impl Workspace {
         row.group("crumbs")
     }
 
+    /// Whether a section of the sidebar is folded away under its heading (never on the rail, which has no headings).
+    fn section_folded(&self, key: &str, cx: &App) -> bool {
+        !self.sidebar_rail && cx.global::<crate::settings::Settings>().sidebar_folded.iter().any(|k| k == key)
+    }
+
+    /// A section's heading: a click folds its rows away or brings them back; folded it says how many there are (0: not said).
+    fn section_head(&self, key: &'static str, title: &'static str, n: usize, p: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let id = SharedString::from(format!("sb-section-{key}"));
+        if self.sidebar_rail {
+            return div().id(id).mx_2().my_2().h(px(1.)).bg(p.divider);
+        }
+        let folded = self.section_folded(key, cx);
+        div()
+            .id(id)
+            .h(px(28.))
+            .flex_shrink_0()
+            .mt(px(12.))
+            .px_2()
+            .gap_1()
+            .flex()
+            .items_center()
+            .text_size(px(p.fs_xs))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(p.text_tertiary)
+            .cursor_pointer()
+            .hover(|s| s.text_color(p.text_secondary))
+            .child(title)
+            .when(p.section_rule, |d| d.gap_2().child(div().flex_1().h(px(1.)).bg(p.border)))
+            .child(Icon::new(if folded { L::ChevronRight } else { L::ChevronDown }).size(px(12.)).flex_shrink_0())
+            .when(folded && n > 0, |d| d.child(div().text_color(p.text_tertiary).child(n.to_string())))
+            .on_click(move |_, _, cx| set_section_folded(key, !folded, cx))
+    }
+
+    /// The picture of an open place (its tab): the server it is on, the drive, the folder's own. `None`: real icons are off.
+    fn location_picture(&self, loc: &Location, line: L, size: f32, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::host_icons::{Mark, mark_element, of_bookmark, of_host};
+        if !crate::logos::on(cx) {
+            return None;
+        }
+        let mark = |m: Mark| Some(mark_element(m, size, p.text_secondary, p.accent, true));
+        if let Some(h) = crate::hosts_ui::host_of(loc, cx) {
+            // (a folder that has a picture of its own shows it, any other the server's)
+            let path = match loc {
+                Location::Remote(v) => v.path().to_string(),
+                _ => String::new(),
+            };
+            return mark(Some(of_bookmark(&h, &path)).filter(|m| *m != Mark::Line(L::Folder)).unwrap_or_else(|| of_host(&h)));
+        }
+        if let Location::Path(path) = loc
+            && matches!(line, L::Folder | L::HardDrive)
+        {
+            let places = self.places.read(cx);
+            let kind = places.drives.iter().find(|d| d.root == *path).map(|d| d.kind);
+            let known = places.pinned.iter().any(|f| f.path == *path && f.icon != L::Folder);
+            let im = match kind {
+                Some(kind) => crate::logos::drive(kind, path, size, p.text, cx),
+                None => crate::logos::place(path, "", known, size, p.text, &self.images, cx),
+            };
+            return im.map(|im| crate::logos::element(im, size));
+        }
+        crate::host_icons::coloured(line).and_then(|ix| mark(Mark::Logo(ix)))
+    }
+
     fn sidebar_item(
         &self,
         id: ElementId,
@@ -4601,7 +4704,9 @@ impl Workspace {
     ) -> Stateful<Div> {
         // (the mockups: quiet icons, the current place's in the accent; a tag keeps its colour, as a dot)
         let wt_id = id.clone();
-        let mark = self.sidebar_mark.take();
+        let real = crate::logos::on(cx);
+        let mark = self.sidebar_mark.take().or_else(|| if real { crate::host_icons::coloured(icon).map(crate::host_icons::Mark::Logo) } else { None });
+        let picture = self.sidebar_picture.take();
         let tag = matches!(icon, L::Tag);
         let icon_color = if active && !tag { p.accent } else if icon_color == p.accent || icon_color == p.text_secondary { p.text_tertiary } else { icon_color };
         let target2 = target.clone();
@@ -4675,9 +4780,10 @@ impl Workspace {
                     .when(!tag, |d| {
                         // a saved host or a folder on it: its own mark
                         let size = if rail { 18. } else { 16. };
-                        match mark {
-                            Some(m) => d.child(crate::host_icons::mark_element(m, size, icon_color, p.accent)),
-                            None => d.child(Icon::new(icon).size(px(size)).text_color(icon_color)),
+                        match (picture, mark) {
+                            (Some(im), _) => d.child(crate::logos::element(im, size)),
+                            (None, Some(m)) => d.child(crate::host_icons::mark_element(m, size, icon_color, p.accent, real)),
+                            (None, None) => d.child(Icon::new(icon).size(px(size)).text_color(icon_color)),
                         }
                     })
                     .when_some(tag_dot, |d, c| d.child(crate::tags::corner_dot(c, p.card_bg)))
@@ -4790,6 +4896,8 @@ impl Workspace {
                 // Index: the label ruled off to the edge
                 .when(p.section_rule, |d| d.gap_2().child(div().flex_1().h(px(1.)).bg(p.border)))
         };
+        // (the pictures of the rows are asked for at the size of the wider one, the rail's)
+        const PIC: f32 = 18.;
         // the "drop here to pin" row lives as long as a file drag does
         if !cx.has_active_drag() {
             self.sidebar_ext_drag = false;
@@ -4814,21 +4922,15 @@ impl Workspace {
             div()
                 .id("sb-pin-header")
                 .rounded(theme::RADIUS_SM)
-                .child(header(t!("Places")).mt_0())
+                .child(self.section_head("places", t!("Places"), pinned_n, p, cx).mt_0())
                 .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
                 .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.pin_dropped(paths, cx))),
         );
-        col = col.child(self.sidebar_item(
-            "sb-home".into(),
-            L::House,
-            p.accent,
-            t!("Home").into(),
-            Location::Home,
-            cur == Location::Home,
-            None,
-            p,
-            cx,
-        ));
+        let places_folded = self.section_folded("places", cx);
+        let pinned = if places_folded { Vec::new() } else { pinned };
+        if !places_folded {
+            col = col.child(self.sidebar_item("sb-home".into(), L::House, p.accent, t!("Home").into(), Location::Home, cur == Location::Home, None, p, cx));
+        }
         let accent = p.accent;
         // the open folder is already a selected row of the sidebar (a pinned folder or a drive): the tree draws no second selection
         let mut shown_elsewhere = pinned.iter().any(|f| cur == Location::Path(f.path.clone()));
@@ -4844,6 +4946,7 @@ impl Workspace {
             let title = crate::i18n::td(&f.title);
             let drag = PinDrag { ix: i, path: f.path.clone(), title: title.clone().into() };
             let target_path = f.path.clone();
+            *self.sidebar_picture.borrow_mut() = crate::logos::place(&f.path, &f.title, f.icon != L::Folder, PIC, p.text, &self.images, cx);
             let item = self.sidebar_item(("sb-pin", i).into(), f.icon, p.accent, title, loc, active, None, p, cx);
             // drag a pin onto another to reorder
             col = col.child(
@@ -4880,23 +4983,15 @@ impl Workspace {
             );
         }
         // the Recycle Bin with how many items it holds, at the row's right (the mockups' Trash)
-        let binned = self.recycle_items(cx);
-        let bin = self.sidebar_item(
-            "sb-recycle".into(),
-            L::Trash,
-            p.text_secondary,
-            t!("Trash").into(),
-            Location::RecycleBin,
-            cur == Location::RecycleBin,
-            None,
-            p,
-            cx,
-        );
-        col = col.child(bin.when(!rail, |d| {
-            d.children(binned.map(|n| div().flex_shrink_0().text_size(px(p.fs_xs)).text_color(p.text_tertiary).child(n.to_string())))
-        }));
+        if !places_folded {
+            let binned = self.recycle_items(cx);
+            let bin = self.sidebar_item("sb-recycle".into(), L::Trash, p.text_secondary, t!("Trash").into(), Location::RecycleBin, cur == Location::RecycleBin, None, p, cx);
+            col = col.child(bin.when(!rail, |d| {
+                d.children(binned.map(|n| div().flex_shrink_0().text_size(px(p.fs_xs)).text_color(p.text_tertiary).child(n.to_string())))
+            }));
+        }
         // the download manager's list: named so that it is not taken for the Downloads folder, with an icon of its own
-        if crate::modules::enabled(cx, crate::modules::Module::Downloads) {
+        if !places_folded && crate::modules::enabled(cx, crate::modules::Module::Downloads) {
             col = col.child(self.sidebar_item("sb-downloads".into(), L::ListChecks, p.text_secondary, t!("Download list").into(), Location::Downloads, cur == Location::Downloads, None, p, cx));
         }
         // the folder tree stands right under the pinned folders, above the drives and the tags (where the user asked for it: the
@@ -4909,7 +5004,8 @@ impl Workspace {
         col = self.append_tree(col, &cur, shown_elsewhere, rail, p, cx);
         // The drives fold under their heading when the sidebar is too short for the sections under them (at 800 px the tags were cut
         // off): a click on the heading opens or folds them for good
-        let drives_folded = !rail && self.drives_open.map(|o| !o).unwrap_or_else(|| {
+        let drives_set = if self.section_folded("drives", cx) { Some(true) } else { self.section_folded("drives=open", cx).then_some(false) };
+        let drives_folded = !rail && drives_set.unwrap_or_else(|| {
             let n_tags = if shown("tags") { cx.global::<crate::tags::Tags>().0.defs.len() } else { 0 };
             let n_cloud = if shown("cloud") { self.places.read(cx).cloud.len() } else { 0 };
             let drive_h = p.sidebar_row + 7. + if self.sidebar_w >= DRIVE_SPACE_MIN_W { p.fs_xs + 5. } else { 0. };
@@ -4929,10 +5025,7 @@ impl Workspace {
                     .hover(|s| s.text_color(p.text_secondary))
                     .child(Icon::new(if drives_folded { L::ChevronRight } else { L::ChevronDown }).size(px(12.)).flex_shrink_0())
                     .when(drives_folded, |d| d.child(div().text_color(p.text_tertiary).child(n.to_string())))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.drives_open = Some(drives_folded);
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(move |_, _, _, cx| set_section_folded("drives", !drives_folded, cx))),
             );
         }
         let drives = if drives_folded { Vec::new() } else { drives };
@@ -4960,6 +5053,7 @@ impl Workspace {
                     }))
                     .into_any_element()
             });
+            *self.sidebar_picture.borrow_mut() = crate::logos::drive(d.kind, &d.root, PIC, p.text, cx);
             col = col.child(self.sidebar_item(
                 ("sb-drive", i).into(),
                 places::drive_icon(&d),
@@ -4976,7 +5070,8 @@ impl Workspace {
         // the folder tree, so they are listed with the tree on too
         let devices = if shown("drives") { self.places.read(cx).devices.clone() } else { Vec::new() };
         if !devices.is_empty() {
-            col = col.child(header(t!("Devices")));
+            col = col.child(self.section_head("devices", t!("Devices"), devices.len(), p, cx));
+            let devices = if self.section_folded("devices", cx) { Vec::new() } else { devices };
             for (i, d) in devices.into_iter().enumerate() {
                 let loc = Location::Shell { parsing: d.parsing.clone(), name: d.name.clone() };
                 let active = cur == loc;
@@ -4986,9 +5081,12 @@ impl Workspace {
         col = self.wt_sidebar(col, &cur, rail, p, cx);
         let cloud = visible_places(self.places.read(cx).cloud.clone(), &cx.global::<crate::settings::Settings>().hidden_places);
         if !cloud.is_empty() && shown("cloud") {
-            col = col.child(header(t!("Cloud and Linux")));
+            col = col.child(self.section_head("cloud", t!("Cloud and Linux"), cloud.len(), p, cx));
+            let cloud = if self.section_folded("cloud", cx) { Vec::new() } else { cloud };
             for (i, c) in cloud.into_iter().enumerate() {
                 let loc = Location::Path(c.path.clone());
+                // (its logo by its name; one leaf has none for: the cloud)
+                *self.sidebar_picture.borrow_mut() = crate::logos::for_folder(&c.title).filter(|_| crate::logos::on(cx)).and_then(|ix| crate::logos::image(ix, PIC, p.text)).or_else(|| crate::logos::symbol(if c.icon == L::Folder { "linux" } else { "cloud" }, PIC, p.text, cx));
                 let active = cur == loc;
                 col = col.child(self.sidebar_item(("sb-cloud", i).into(), c.icon, p.accent, crate::i18n::td(&c.title), loc, active, None, p, cx));
             }
@@ -4996,7 +5094,8 @@ impl Workspace {
         let libraries = self.places.read(cx).libraries.clone();
         // Libraries duplicate the pinned folders: off unless turned on in Settings
         if !libraries.is_empty() && cx.global::<crate::settings::Settings>().show_libraries {
-            col = col.child(header(t!("Libraries")));
+            col = col.child(self.section_head("libraries", t!("Libraries"), libraries.len(), p, cx));
+            let libraries = if self.section_folded("libraries", cx) { Vec::new() } else { libraries };
             for (i, l) in libraries.into_iter().enumerate() {
                 let loc = Location::Library { file: l.file.clone(), name: l.name.clone() };
                 let active = cur == loc;
@@ -5009,7 +5108,9 @@ impl Workspace {
         let servers: Vec<(String, PathBuf)> = servers.unwrap_or_default().into_iter().filter(|(_, u)| !network.iter().any(|(_, t)| t == u)).collect();
         let nothing_found = leaf_sys::network::DISCOVERS && network.is_empty() && servers.is_empty() && self.places.read(cx).servers.is_some();
         if (!network.is_empty() || !servers.is_empty() || nothing_found) && shown("network") {
-            col = col.child(header(t!("Network")));
+            col = col.child(self.section_head("network", t!("Network"), network.len() + servers.len(), p, cx));
+            let folded = self.section_folded("network", cx);
+            let (network, servers) = if folded { (Vec::new(), Vec::new()) } else { (network, servers) };
             for (i, (name, target)) in network.into_iter().enumerate() {
                 let loc = crate::remote::network_place(target);
                 let active = cur == loc;
@@ -5020,7 +5121,7 @@ impl Workspace {
                 let active = cur == loc;
                 col = col.child(self.sidebar_item(("sb-net-srv", i).into(), L::Server, p.text_secondary, name, loc, active, None, p, cx));
             }
-            if nothing_found && !rail {
+            if nothing_found && !rail && !folded {
                 col = col.child(div().px_2().h(px(24.)).flex().items_center().text_size(px(p.fs_xs)).text_color(p.text_tertiary).child(t!("No servers found on the network")));
             }
         }
@@ -5041,10 +5142,21 @@ impl Workspace {
                     cx.stop_propagation();
                     crate::hosts_ui::edit_dialog(None, window, cx);
                 }));
-            col = col.child(header(t!("Hosts")).when(!rail, |d| d.when(!p.section_rule, |d| d.child(div().flex_1())).child(add)));
+            col = col.child(self.section_head("hosts", t!("Hosts"), hosts.len(), p, cx).when(!rail, |d| d.when(!p.section_rule, |d| d.child(div().flex_1())).child(add)));
         }
+        let mut hosts = if self.section_folded("hosts", cx) { Vec::new() } else { hosts };
+        // (those without a group first, then group by group)
+        let groups = crate::hosts_ui::groups(&hosts);
+        hosts.sort_by_key(|h| h.group.as_ref().and_then(|g| groups.iter().position(|x| x == g)).map_or(0, |ix| ix + 1));
+        let mut group: Option<String> = None;
         for (i, h) in hosts.into_iter().enumerate() {
             let Some(loc) = crate::hosts_ui::location(&h) else { continue };
+            if h.group != group {
+                group = h.group.clone();
+                col = col.children(group.clone().filter(|_| !rail).map(|g| {
+                    div().flex_shrink_0().px_2().mt(px(if i == 0 { 0. } else { 6. })).h(px(20.)).flex().items_center().text_size(px(p.fs_xs)).text_color(p.text_tertiary).child(g)
+                }));
+            }
             let holds = |l: &Location| match (&cur, l) {
                 (Location::Remote(a), Location::Remote(b)) => a.starts_with(b),
                 // (Windows: a folder of an `smb://` host is a UNC path)
@@ -5126,8 +5238,9 @@ impl Workspace {
         // a red and blue flash when a folder is opened with the app closed). They wait for the places.
         let tag_defs = if shown("tags") && places_loaded { cx.global::<crate::tags::Tags>().0.defs.clone() } else { Vec::new() };
         if !tag_defs.is_empty() {
-            col = col.child(header(t!("Tags")));
+            col = col.child(self.section_head("tags", t!("Tags"), tag_defs.len(), p, cx));
         }
+        let tag_defs = if self.section_folded("tags", cx) { Vec::new() } else { tag_defs };
         for d in tag_defs {
             let loc = Location::Tag(d.id);
             let active = cur == loc;
@@ -5148,7 +5261,8 @@ impl Workspace {
         }
         // the lanes (F1), under the tags as in the mockup; behind the agent layer's switch
         if !demo && !rail {
-            col = self.lanes_sidebar(col, header(t!("Lanes")), &cur, p, cx);
+            let head = self.section_head("lanes", t!("Lanes"), crate::lanes::list(cx).len(), p, cx);
+            col = self.lanes_sidebar(col, head, &cur, p, cx);
         }
         // (LEAF_MOCKUP_DEMO: the mockup's lanes, under the tags)
         if demo {
@@ -5894,7 +6008,11 @@ fn pane_header(view: &Entity<FolderView>, marked: bool, dual: bool, p: &Palette,
             .text_size(px(p.fs_small))
             .text_color(p.text_secondary)
             .when(p.pane_marker == "band", |d| d.border_b_1().border_color(p.divider))
-            .child(Icon::new(L::Folder).size(px(16.)).flex_shrink_0().text_color(p.text_tertiary))
+            .child(if crate::logos::on(cx) && matches!(loc, Location::Path(_) | Location::Remote(_)) {
+                crate::logos::item(&loc.title(), true, crate::icons::Category::Folder, 16., p, cx)
+            } else {
+                Icon::new(L::Folder).size(px(16.)).flex_shrink_0().text_color(p.text_tertiary).into_any_element()
+            })
             .child(
                 div()
                     .min_w_0()
