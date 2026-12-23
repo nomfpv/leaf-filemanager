@@ -264,7 +264,13 @@ impl Render for BinSettingsDialog {
                             .when(!confirm, |d| d.border_1().border_color(p.text_secondary))
                             .when(confirm, |d| d.child(Icon::new(L::Check).size(px(12.)).text_color(p.accent_text))),
                     )
-                    .child(div().flex_1().child(if locked { t!("Display delete confirmation (set by a policy)") } else { t!("Display delete confirmation") }))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(if locked { t!("Windows asks before deleting (set by a policy)") } else { t!("Windows asks before deleting (Explorer)") })
+                            .child(div().text_xs().text_color(p.text_secondary).child(t!("leaf has its own question: Settings > Files and folders, \"Confirm before deleting\"."))),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !locked && let Some(e) = this.edit.as_mut() {
                             e.confirm_delete = !e.confirm_delete;
