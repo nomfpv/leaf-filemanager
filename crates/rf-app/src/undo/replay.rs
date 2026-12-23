@@ -237,6 +237,13 @@ pub(super) fn redelete(pairs: Pairs, marks: Marks, cx: &mut App) {
     crate::status_center::delete_replay(cx, paths, replay);
 }
 
+/// Whether the drive whose bin held `bin` is connected: an item that is only away with its drive is tried again later.
+fn drive_there(bin: &Path) -> bool {
+    // (Windows: the drive or share itself. Linux keeps no such name: the folder of the bin the item was in)
+    let at = if cfg!(windows) { bin.ancestors().last() } else { bin.parent() };
+    at.is_some_and(Path::is_dir)
+}
+
 /// Undo of a delete: the very items come back from the bin.
 pub(super) fn unrecycle(pairs: Pairs, marks: Marks, cx: &mut App) {
     let title = format!("{} {}", t!("Restoring from Trash:"), crate::i18n::items(pairs.len()));
@@ -249,11 +256,16 @@ pub(super) fn unrecycle(pairs: Pairs, marks: Marks, cx: &mut App) {
             }
         };
         let mut said = Said::default();
-        let (mut items, mut found) = (Vec::new(), Vec::new());
+        let (mut items, mut found, mut stayed) = (Vec::new(), Vec::new(), Vec::new());
         for (orig, bin) in pairs {
             let key = bin.to_string_lossy().into_owned();
             let Some(item) = listed.iter().find(|it| leaf_sys::recycle::same_key(&key, &it.parsing_path)) else {
-                said.other(&orig, t!("items were not found in the Trash"));
+                if drive_there(&bin) {
+                    said.other(&orig, t!("items were not found in the Trash"));
+                } else {
+                    said.other(&orig, t!("its drive is not connected; connect it and undo again"));
+                    stayed.push((orig, bin));
+                }
                 continue;
             };
             // (a trash that gives a name out again must not hand back another item)
@@ -265,11 +277,14 @@ pub(super) fn unrecycle(pairs: Pairs, marks: Marks, cx: &mut App) {
             found.push((orig, bin));
         }
         if items.is_empty() {
+            if !stayed.is_empty() {
+                keep(true, UndoOp::Recycled { pairs: stayed, marks });
+            }
             return said.end();
         }
         let (back, r) = leaf_sys::recycle::restore_reporting(&items);
         // Redo deletes only what came back (never the item that held a restored one's name)
-        let (mut done, mut stayed) = (Vec::new(), Vec::new());
+        let mut done = Vec::new();
         for ((orig, bin), item) in found.into_iter().zip(&items) {
             if back.contains(&Path::new(&item.original_location).join(&item.name)) {
                 done.push((orig, bin));
@@ -570,7 +585,7 @@ pub(super) fn recopy(pairs: Pairs, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     // (not `use super::*`: the toolkit's glob brings an attribute named `test` that shadows the real one)
-    use super::{Marks, Now, PathBuf, Step, Transfer, UndoOp, land, mark_whole, now, pick_unchanged, rename_exact, restored, swapped, transferred};
+    use super::{Marks, Now, PathBuf, Step, Transfer, UndoOp, drive_there, land, mark_whole, now, pick_unchanged, rename_exact, restored, swapped, transferred};
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rf-undo-replay-{name}-{}", std::process::id()));
@@ -621,6 +636,17 @@ mod tests {
         let (go, _, said) = pick_unchanged(&all, &marks, mark_whole, true);
         assert!(go.is_empty());
         assert_eq!(said.changed, ["tree"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_drive_that_is_not_there_is_told_from_an_emptied_bin() {
+        let dir = temp("drive");
+        assert!(drive_there(&dir.join("x").join("emptied")));
+        #[cfg(windows)]
+        assert!(!drive_there(std::path::Path::new(r"\\leaf-test.invalid\share\$Recycle.Bin\S-1\$R1")));
+        #[cfg(not(windows))]
+        assert!(!drive_there(&dir.join("unplugged").join("files").join("a")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
