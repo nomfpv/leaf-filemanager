@@ -541,26 +541,36 @@ fn ask(q: Question, cx: &mut App) {
 }
 
 fn answer(q: &Question, yes: bool, cx: &mut App) {
+    if yes && !matches!(q, Question::Pair { .. }) {
+        return take_into(q, inbox_of(cx.global::<Settings>()), cx);
+    }
     forget_question(&q.key(), cx);
     if let Question::Ls(r) = q {
-        if yes {
-            ls_accept(r, inbox_of(cx.global::<Settings>()), cx);
-        } else if let Some(ls) = cx.global::<NearbyService>().ls.clone() {
+        if let Some(ls) = cx.global::<NearbyService>().ls.clone() {
             ls.decline(r.id);
         }
         return;
     }
     let Some(n) = cx.global::<NearbyService>().nearby.clone() else { return };
     match q {
-        Question::Offer(o) if yes => {
-            let dest = inbox_of(cx.global::<Settings>());
+        Question::Offer(o) => n.reject(o.id),
+        Question::Pair { peer, .. } => n.confirm_pairing(peer.clone(), yes),
+        Question::Ls(_) => {}
+    }
+}
+
+/// Takes what a device offers (either engine) into `dest`.
+fn take_into(q: &Question, dest: PathBuf, cx: &mut App) {
+    forget_question(&q.key(), cx);
+    match q {
+        Question::Ls(r) => ls_accept(r, dest, cx),
+        Question::Offer(o) => {
+            let Some(n) = cx.global::<NearbyService>().nearby.clone() else { return };
             n.accept(o.id, dest.to_string_lossy().into_owned());
             cx.global_mut::<NearbyService>().incoming.insert(o.transfer, o.from_name.clone());
             track(cx, o.transfer, format!("{}: {}", t!("Receiving with Nearby"), o.from_name), Some(dest));
         }
-        Question::Offer(o) => n.reject(o.id),
-        Question::Pair { peer, .. } => n.confirm_pairing(peer.clone(), yes),
-        Question::Ls(_) => {}
+        Question::Pair { .. } => {}
     }
 }
 
@@ -612,8 +622,8 @@ fn ls_accept(r: &LsRequest, dest: PathBuf, cx: &mut App) {
     track(cx, r.transfer, title, Some(dest));
 }
 
-/// "Choose folder…" on a LocalSend request: the files go where the user points (the question stays when the choice is cancelled).
-fn choose_folder(r: LsRequest, cx: &mut App) {
+/// "Choose folder…" on an offer of files: they go where the user points (the question stays when the choice is cancelled).
+fn choose_folder(q: Question, cx: &mut App) {
     let (tx, rx) = futures::channel::oneshot::channel::<Option<PathBuf>>();
     let title = t!("Choose the folder for received files");
     leaf_sys::sta::run(move |owner| {
@@ -622,8 +632,13 @@ fn choose_folder(r: LsRequest, cx: &mut App) {
     cx.spawn(async move |cx| {
         if let Ok(Some(path)) = rx.await {
             let _ = cx.update(|cx| {
-                forget_question(&Question::Ls(r.clone()).key(), cx);
-                ls_accept(&r, path, cx);
+                // (given up while the folder was chosen: nothing would ever arrive, and its card would wait for ever)
+                if cx.global::<NearbyService>().questions.iter().any(|x| x.key() == q.key()) {
+                    take_into(&q, path, cx);
+                } else {
+                    let msg = t!("The other device stopped waiting. Send the files again.");
+                    crate::status_center::start_with_id(cx, t!("Receiving with Nearby").to_string(), move |_| Err(anyhow::anyhow!(msg)), None);
+                }
             });
         }
     })
@@ -880,10 +895,7 @@ impl Render for QuestionView {
         let Some(q) = questions.first().cloned() else { return div().into_any_element() };
         let waiting = questions.len() - 1;
         let (title, lines, code, no, yes) = texts(&q);
-        let choose = match &q {
-            Question::Ls(r) => Some(r.clone()),
-            _ => None,
-        };
+        let choose = (!matches!(q, Question::Pair { .. })).then(|| q.clone());
         let (qn, qy) = (q.clone(), q);
         // over glass a wash, or the plain fill until the glass runs (never a see-through window with nothing behind it)
         let fill = self.glass.as_ref().map(|g| crate::glass_watch::panel_fill(p.dark, g.fallback())).or_else(|| crate::theme::popup_fill(&p));
@@ -908,7 +920,7 @@ impl Render for QuestionView {
                     .gap_2()
                     .justify_end()
                     .child(crate::settings_view::button("nearby-no", &p, no, move |_, cx| answer(&qn, false, cx)))
-                    .children(choose.map(|r| crate::settings_view::button("nearby-choose", &p, t!("Choose folder…"), move |_, cx| choose_folder(r.clone(), cx))))
+                    .children(choose.map(|c| crate::settings_view::button("nearby-choose", &p, t!("Choose folder…"), move |_, cx| choose_folder(c.clone(), cx))))
                     .child(primary("nearby-yes", &p, yes, move |_, cx| answer(&qy, true, cx))),
             );
         // the window is as tall as what it says, growing upwards (its bottom stays above the taskbar)
