@@ -2033,6 +2033,15 @@ pub fn revert_with_trash(
 }
 
 pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, record: bool) {
+    delete_job(cx, paths, permanent, record, None)
+}
+
+/// [`delete`], with `after` told how it went (the list selects the next row).
+pub fn delete_then(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, after: OnDone) {
+    delete_job(cx, paths, permanent, true, Some(after))
+}
+
+fn delete_job(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, record: bool, after: Option<OnDone>) {
     let title = if permanent {
         format!("{} {}", t!("Permanently deleting:"), crate::i18n::items(paths.len()))
     } else {
@@ -2062,6 +2071,9 @@ pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, 
         (names, sizes, paths.len())
     });
     let on_done: Option<OnDone> = Some(Box::new(move |ok, cx: &mut App| {
+        if let Some(after) = after {
+            after(ok, cx);
+        }
         // a pinned folder that was deleted leaves the sidebar, only now: a failed or cancelled delete keeps it
         crate::places::pins_follow_deleted(cx, &asked);
         if ok && permanent {

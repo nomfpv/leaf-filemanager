@@ -28,6 +28,7 @@ use crate::places::{self, Places};
 use crate::theme::{self, Palette};
 
 /// Details columns that are as wide as what they show.
+pub(crate) mod after_delete;
 mod auto_cols;
 /// Columns for any Windows property (the "Diğer sütunlar…" columns).
 pub(crate) mod prop_cols;
@@ -609,6 +610,8 @@ pub struct FolderView {
     reselect_many: Option<(Vec<String>, Instant, Vec<Arc<str>>)>,
     /// Begin inline rename on the next render (needs a Window).
     pending_rename: bool,
+    /// A delete under way, for the row to select once its items are out of the list (see `after_delete`).
+    after_delete: Option<after_delete::Pending>,
     /// A recent item of the Home page pressed with the left button, and where: moved far enough, it is dragged out (`drag_paths_out`).
     pub(crate) home_press: Option<(PathBuf, Point<Pixels>)>,
     /// The Home page is in Customize mode (its widgets show size, move and remove buttons).
@@ -931,6 +934,7 @@ impl FolderView {
             soft_pending: None,
             held: HeldChanges::default(),
             reread_error: None,
+            after_delete: None,
             space_hold: None,
             soft_started: Instant::now(),
             _watch: None,
@@ -1909,6 +1913,7 @@ impl FolderView {
             self.selected.clear();
             self.cursor = None;
             self.anchor = None;
+            self.after_delete = None;
             // (a rubber band or a press under way holds indices and places of the listing that is going)
             self.marquee = None;
             self.drag_origin = None;
@@ -2669,6 +2674,7 @@ impl FolderView {
                 self.reselect = Some(name);
             }
         }
+        self.after_delete_apply(cx);
         // in the columns layout a folder is entered on its first item, as in yazi (issue 51: "When entering a folder, you first have
         // to press down on the arrow keys to focus on the top entry"): Right goes on into it at once
         if self.view_mode == ViewMode::Columns && self.cursor.is_none() && self.reselect.is_none() && !self.loading && !self.visible.is_empty() {

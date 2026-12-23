@@ -1758,8 +1758,10 @@ fn delete_now(items: Vec<(VPath, bool)>, view: WeakEntity<crate::folder_view::Fo
     let title = format!("{} {what} ({})", t!("Deleting"), items[0].0.host());
     let gone: Arc<Mutex<Vec<(VPath, Option<VPath>)>>> = Arc::default();
     let went = gone.clone();
-    let done: crate::status_center::OnDone = Box::new(move |_, cx| {
+    let serial = expect_gone(&view, &items, cx);
+    let done: crate::status_center::OnDone = Box::new(move |ok, cx| {
         let changes = std::mem::take(&mut *gone.lock().unwrap_or_else(|e| e.into_inner()));
+        let _ = view.update(cx, |v, _| v.delete_ended(serial, ok));
         settled(&view, changes, cx);
     });
     crate::status_center::start_with(
@@ -1801,6 +1803,17 @@ fn in_some_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App) + 'static)
     crate::ask_window::front(cx, f);
 }
 
+/// Tells the list which items are being deleted, so that it selects the next row. Deferred: the list itself may be asking.
+fn expect_gone(view: &WeakEntity<crate::folder_view::FolderView>, items: &[(VPath, bool)], cx: &mut App) -> u64 {
+    use crate::folder_view::after_delete::{Gone, next_serial};
+    let serial = next_serial();
+    let (view, gone) = (view.clone(), items.iter().map(|(v, _)| Gone::Server(v.clone())).collect());
+    cx.defer(move |cx| {
+        let _ = view.update(cx, |v, _| v.expect_deleted(serial, gone));
+    });
+    serial
+}
+
 /// Moves `items` into leaf's trash on their server as a Status Center job; what went is one undo step (Ctrl+Z). Items the
 /// server would not move there are asked about afterwards ("Delete permanently?"), never deleted without that answer.
 fn trash_now(items: Vec<(VPath, bool)>, view: WeakEntity<crate::folder_view::FolderView>, cx: &mut App) {
@@ -1814,7 +1827,8 @@ fn trash_now(items: Vec<(VPath, bool)>, view: WeakEntity<crate::folder_view::Fol
     type Outcome = (Option<VPath>, Vec<Trashed>, Vec<(VPath, bool)>, Option<String>);
     let out: Arc<Mutex<Outcome>> = Arc::new(Mutex::new((None, Vec::new(), Vec::new(), None)));
     let work_out = out.clone();
-    let done: crate::status_center::OnDone = Box::new(move |_, cx| {
+    let serial = expect_gone(&view, &items, cx);
+    let done: crate::status_center::OnDone = Box::new(move |ok, cx| {
         let (home, moved, left, why) = std::mem::take(&mut *out.lock().unwrap_or_else(|e| e.into_inner()));
         let gone: Vec<(VPath, Option<VPath>)> = moved.iter().map(|t| (t.original.clone(), None)).collect();
         if let Some(home) = home
@@ -1822,6 +1836,8 @@ fn trash_now(items: Vec<(VPath, bool)>, view: WeakEntity<crate::folder_view::Fol
         {
             crate::undo::push(crate::undo::UndoOp::RemoteTrashed { home, items: moved });
         }
+        // (items left behind are asked about next, and `delete_now` waits for them anew)
+        let _ = view.update(cx, |v, _| v.delete_ended(serial, ok && left.is_empty()));
         settled(&view, gone, cx);
         if !left.is_empty() {
             in_some_window(cx, |window, cx| ask_permanent(left, why, view, window, cx));

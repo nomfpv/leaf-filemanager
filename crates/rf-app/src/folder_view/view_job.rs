@@ -318,6 +318,7 @@ impl FolderView {
         if new.sorted.is_none() {
             self.sortx_before_swap();
         }
+        self.after_delete_check();
         let remap = new.remap;
         let to_new = |i: u32| remap.get(i as usize).copied().filter(|&j| j != GONE);
         let old_cursor = self.cursor;

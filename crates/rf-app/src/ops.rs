@@ -711,9 +711,10 @@ impl FolderView {
             DeletePref::Never => false,
         };
         if !ask {
-            crate::status_center::delete(cx, paths, permanent);
+            self.start_delete(paths, permanent, cx);
             return;
         }
+        let view = cx.entity().downgrade();
         let what = if paths.len() == 1 {
             format!("\"{}\"", rf_core::history::display_name(&paths[0]))
         } else {
@@ -730,7 +731,10 @@ impl FolderView {
             None,
             vec![
                 crate::prompt::Button::new(t!("Delete"), if permanent { crate::prompt::Kind::Danger } else { crate::prompt::Kind::Primary }, move |_, _, cx| {
-                    crate::status_center::delete(cx, paths.clone(), permanent);
+                    // (the tab may be gone by now: the delete still happens)
+                    if view.update(cx, |v, cx| v.start_delete(paths.clone(), permanent, cx)).is_err() {
+                        crate::status_center::delete(cx, paths.clone(), permanent);
+                    }
                     Ok(())
                 }),
                 crate::prompt::Button::cancel(),
