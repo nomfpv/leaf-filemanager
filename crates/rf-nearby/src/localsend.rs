@@ -893,7 +893,12 @@ async fn serve(inner: Arc<Inner>, tcp: TcpStream, ip: IpAddr) -> anyhow::Result<
                         Err(_) => (400, message("Invalid body"), true),
                     }
                 } else {
-                    let (status, body) = prepare(&inner, &q, &json).await;
+                    // the answer may be minutes away: a sender that hangs up meanwhile takes the question with it
+                    let (status, body) = tokio::select! {
+                        biased;
+                        answer = prepare(&inner, &q, &json) => answer,
+                        () = hung_up(&mut s) => return Ok(()),
+                    };
                     (status, body, true)
                 }
             }
@@ -914,6 +919,14 @@ async fn serve(inner: Arc<Inner>, tcp: TcpStream, ip: IpAddr) -> anyhow::Result<
         }
     }
     Ok(())
+}
+
+/// Resolves when the other side closed the connection. A sender waiting for its answer sends nothing else; one that does is
+/// left to its answer.
+async fn hung_up<R: AsyncBufRead + Unpin>(s: &mut R) {
+    if s.fill_buf().await.is_ok_and(|more| !more.is_empty()) {
+        std::future::pending::<()>().await;
+    }
 }
 
 #[derive(Deserialize)]
@@ -977,14 +990,25 @@ async fn prepare(inner: &Arc<Inner>, q: &HashMap<String, String>, json: &[u8]) -
         }
         pending.insert(rid, tx);
     }
-    // (however this ends: answered, timed out or the sender gone, the app is told so it can close the question)
-    struct Ended<'a>(&'a Inner, u64);
+    // (however this ends: answered, timed out or the sender gone, nothing stays open and the app is told so it can close the
+    // question)
+    struct Ended<'a> {
+        inner: &'a Inner,
+        rid: u64,
+        tid: u64,
+        settled: bool,
+    }
     impl Drop for Ended<'_> {
         fn drop(&mut self) {
-            self.0.listener.request_ended(self.1);
+            let unanswered = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.rid).is_some();
+            self.inner.listener.request_ended(self.rid);
+            // (answered in the very moment the sender hung up: the app has made its card when it accepted)
+            if !unanswered && !self.settled {
+                self.inner.listener.finished(self.tid, LsResult { error: Some("The sender stopped".into()), ..Default::default() });
+            }
         }
     }
-    let _ended = Ended(inner, rid);
+    let mut ended = Ended { inner, rid, tid, settled: false };
     let total: u64 = entries.iter().map(|(_, f)| f.size).sum();
     inner.listener.request(LsRequest {
         id: rid,
@@ -995,6 +1019,7 @@ async fn prepare(inner: &Arc<Inner>, q: &HashMap<String, String>, json: &[u8]) -
         total_bytes: total,
     });
     let answer = tokio::time::timeout(DECISION, rx).await;
+    ended.settled = true;
     inner.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&rid);
     let Ok(Ok(Some(dest))) = answer else { return (403, message("File request declined by recipient")) };
     if let Err(e) = std::fs::create_dir_all(&dest) {
@@ -1547,6 +1572,12 @@ mod tests {
             }
         };
         assert!(ended.cancelled && !ended.ok);
+        // and the receiving PC is free for the next one at once
+        let start = Instant::now();
+        while !b.inner.pending.lock().unwrap().is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(10), "the question stayed open");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         b.stop();
     }
 }
