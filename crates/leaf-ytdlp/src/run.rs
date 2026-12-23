@@ -38,6 +38,8 @@ pub enum Line {
     Title(String),
     File(String),
     Error(String),
+    /// A live stream that was left out (through the VPN only).
+    Live,
     Other,
 }
 
@@ -58,6 +60,9 @@ pub fn parse_line(line: &str) -> Line {
         let mut f = rest.split('|');
         let name = f.next().unwrap_or("").to_string();
         return if f.next() == Some("finished") { Line::Other } else { Line::Processing(name) };
+    }
+    if let Some(v) = line.strip_prefix("LEAFLIVE|") {
+        return if v == "True" { Line::Live } else { Line::Other };
     }
     if let Some(t) = line.strip_prefix("LEAFTITLE|") {
         return Line::Title(t.to_string());
@@ -89,6 +94,8 @@ pub struct RunEnd {
     /// yt-dlp's error lines (the last few).
     pub errors: Vec<String>,
     pub items: Vec<(String, PathBuf)>,
+    /// A live stream was left out.
+    pub live: bool,
 }
 
 /// Stops the process and everything it started (ffmpeg).
@@ -170,6 +177,7 @@ pub fn run(exe: &Path, args: &[OsString], ctl: &RunCtl, on: &mut dyn FnMut(Event
                             }
                         }
                     }
+                    Line::Live => end.live = true,
                     Line::Other => {}
                 },
                 Err(RecvTimeoutError::Timeout) => {}

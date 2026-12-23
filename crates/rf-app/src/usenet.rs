@@ -151,7 +151,7 @@ impl leaf_nzb::dial::Net for VpnNet {
     fn tunnel(&self) -> leaf_nzb::dial::Tunnel {
         if leaf_vpn::tunnel().is_some() {
             leaf_nzb::dial::Tunnel::Up
-        } else if matches!(leaf_vpn::state(), leaf_vpn::State::Connecting { .. }) {
+        } else if leaf_vpn::connecting() {
             leaf_nzb::dial::Tunnel::Connecting
         } else {
             leaf_nzb::dial::Tunnel::Down

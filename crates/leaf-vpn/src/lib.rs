@@ -159,6 +159,16 @@ pub fn tunnel() -> Option<Arc<Tunnel>> {
     manager().tunnel.clone().filter(|t| t.is_alive())
 }
 
+/// The VPN is wanted and on its way: connecting, or on with a tunnel that just died (seen within a second). What is set to
+/// use it waits meanwhile and never goes direct.
+pub fn connecting() -> bool {
+    tunnel().is_none() && on_its_way(&state())
+}
+
+fn on_its_way(state: &State) -> bool {
+    matches!(state, State::Connecting { .. } | State::On { .. })
+}
+
 pub fn is_on() -> bool {
     tunnel().is_some() && matches!(state(), State::On { .. })
 }
@@ -387,7 +397,7 @@ pub enum Route {
 
 pub fn route(host: &str) -> Route {
     let up = tunnel().is_some();
-    route_with(host, up, kill_switch(), !up && matches!(state(), State::Connecting { .. }))
+    route_with(host, up, kill_switch(), !up && on_its_way(&state()))
 }
 
 /// `connecting`: the user asked for the VPN and it is on its way (at start, a new place, a reconnect): what is set to use it
@@ -475,7 +485,7 @@ pub async fn dial(host: &str, port: u16, timeout: Duration) -> io::Result<Stream
         Route::Direct => direct(host, port, timeout).await.map(Stream::Direct),
         Route::Tunnel => {
             let Some(t) = tunnel() else {
-                return if kill_switch() { Err(blocked()) } else { direct(host, port, timeout).await.map(Stream::Direct) };
+                return if kill_switch() || connecting() { Err(blocked()) } else { direct(host, port, timeout).await.map(Stream::Direct) };
             };
             let name = host.trim_start_matches('[').trim_end_matches(']');
             let ips = match route::inet_aton(name) {

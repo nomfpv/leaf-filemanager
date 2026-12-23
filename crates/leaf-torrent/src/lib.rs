@@ -101,7 +101,7 @@ pub fn route() -> Route {
 fn tunnel_now() -> Tunnel {
     if leaf_vpn::tunnel().is_some() {
         Tunnel::Up
-    } else if matches!(leaf_vpn::state(), leaf_vpn::State::Connecting { .. }) {
+    } else if leaf_vpn::connecting() {
         Tunnel::Connecting
     } else {
         Tunnel::Down
