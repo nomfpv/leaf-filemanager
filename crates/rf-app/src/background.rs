@@ -65,6 +65,46 @@ pub fn sync_tray(on: bool) {
     crate::look::ipc::send(crate::look::ipc::Msg::Reload, false);
 }
 
+/// The icon's tip while leaf works with no window: the first job, and how many more run.
+pub fn working_tip(titles: &[String]) -> Option<String> {
+    let first = titles.first()?;
+    Some(match titles.len() {
+        1 => format!("leaf: {first}"),
+        n => format!("leaf (+{}): {first}", n - 1),
+    })
+}
+
+/// The icon's tip while leaf stays only to show the sleep or shut down notice.
+pub fn notice_tip() -> String {
+    t!("leaf: waiting to say that the downloads are done").to_string()
+}
+
+/// leaf has no window but still works: the icon is there until the work is done, whatever the background setting says.
+pub fn show_working(tip: &str) {
+    if !side_process() {
+        leaf_sys::tray::show(leaf_sys::tray::Labels { tooltip: tip.into(), ..labels() });
+    }
+}
+
+/// Said once when the last window closes on running work; also where there is no notification area.
+pub fn say_working(job: &str) {
+    if !side_process() {
+        leaf_sys::tray::notify(t!("leaf is still working"), &format!("{job}\n{}", t!("leaf finishes this, then ends.")));
+    }
+}
+
+/// The work is over, or a window is back: the icon as the background setting has it.
+pub fn end_working() {
+    if side_process() {
+        return;
+    }
+    if TRAY_ON.load(Ordering::Relaxed) {
+        leaf_sys::tray::show(labels());
+    } else {
+        leaf_sys::tray::hide();
+    }
+}
+
 /// Routes tray clicks to the app (call once at startup).
 pub fn init(cx: &mut App) {
     let (tx, mut rx) = futures::channel::mpsc::unbounded::<leaf_sys::tray::TrayEvent>();

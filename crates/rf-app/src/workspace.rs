@@ -643,29 +643,36 @@ pub fn parse_launch(msg: &str) -> (Location, Option<String>) {
     if m.is_empty() { (Location::Home, None) } else { (Location::Path(PathBuf::from(m)), None) }
 }
 
-/// leaf-look asked for the next or the previous item (an arrow key in its window): the list of the newest window moves its
+/// The window whose list the preview shows (the one it was opened from, or that it follows since), and the one in front last.
+static LOOK_FROM: std::sync::Mutex<Option<EntityId>> = std::sync::Mutex::new(None);
+static FRONT: std::sync::Mutex<Option<EntityId>> = std::sync::Mutex::new(None);
+
+/// Which window an arrow key of the preview steps: `from`, else `front`, else the newest of `open`.
+fn step_pick<T: Copy + PartialEq>(open: &[T], from: Option<T>, front: Option<T>) -> Option<T> {
+    [from, front].into_iter().flatten().find(|w| open.contains(w)).or_else(|| open.last().copied())
+}
+
+/// leaf-look asked for the next or the previous item (an arrow key in its window): the list of the window it was opened from moves its
 /// selection by one and leaf-look is sent the item now selected. Only while leaf-look was opened from our list.
 fn step_quick_look(forward: bool, cx: &mut App) {
     if !crate::folder_view::QUICK_LOOK_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
-    for (handle, ws) in list.into_iter().rev() {
-        let Some(ws) = ws.upgrade() else { continue };
-        let done = handle
-            .update(cx, |_, _, cx| {
-                let view = ws.read(cx).active_tab().clone();
-                view.update(cx, |v, cx| v.step_selection(forward, cx));
-                view.read(cx).preview_target()
-            })
-            .ok();
-        if let Some(target) = done {
-            if let Some((path, e)) = target {
-                *LOOK_FOLLOWED.lock().unwrap() = Some(path.clone());
-                crate::archive_view::look_send(path, e.size, true);
-            }
-            return;
-        }
+    let windows = cx.windows();
+    let open: Vec<_> = list.into_iter().filter(|(h, ws)| ws.upgrade().is_some() && windows.iter().any(|w| w.window_id() == h.window_id())).collect();
+    let ids: Vec<EntityId> = open.iter().map(|(_, ws)| ws.entity_id()).collect();
+    let pick = step_pick(&ids, *LOOK_FROM.lock().unwrap(), *FRONT.lock().unwrap());
+    let Some((handle, ws)) = open.into_iter().find(|(_, ws)| Some(ws.entity_id()) == pick) else { return };
+    let Some(ws) = ws.upgrade() else { return };
+    let target = handle.update(cx, |_, _, cx| {
+        let view = ws.read(cx).active_tab().clone();
+        view.update(cx, |v, cx| v.step_selection(forward, cx));
+        view.read(cx).preview_target()
+    });
+    if let Ok(Some((path, e))) = target {
+        *LOOK_FOLLOWED.lock().unwrap() = Some(path.clone());
+        crate::archive_view::look_send(path, e.size, true);
     }
 }
 
@@ -1290,6 +1297,7 @@ impl Workspace {
             let focused = window.is_window_active();
             if focused {
                 window_used(window.window_handle().window_id(), cx);
+                *FRONT.lock().unwrap() = Some(cx.entity_id());
                 crate::agents::came_to_front(cx);
             }
             crate::ext::emit(cx, || crate::ext::Event::WindowFocus { focused });
@@ -2249,6 +2257,7 @@ impl Workspace {
             && let Some((v, size)) = self.active_tab().read(cx).remote_look_target()
         {
             if crate::remote::look(v, size, cx) {
+                *LOOK_FROM.lock().unwrap() = Some(cx.entity_id());
                 crate::folder_view::QUICK_LOOK_OPEN.store(true, Ordering::Relaxed);
             }
             cx.notify();
@@ -2276,6 +2285,7 @@ impl Workspace {
             }
             (false, Some((path, size))) => {
                 *LOOK_FOLLOWED.lock().unwrap() = Some(path.clone());
+                *LOOK_FROM.lock().unwrap() = Some(cx.entity_id());
                 // an item inside an archive is extracted first
                 crate::archive_view::look_send(path, size, false);
                 crate::folder_view::QUICK_LOOK_OPEN.store(true, Ordering::Relaxed);
@@ -3662,6 +3672,41 @@ impl Workspace {
     fn sidebar_menu(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let shift = leaf_sys::input::shift_down();
         self.sidebar_menu_at(path, shift, window.mouse_position(), window, cx);
+    }
+
+    /// Right-click on the sidebar's Trash.
+    fn bin_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::fluent_menu::{Item, Menu, MenuIcon};
+        let (open, tab) = (cx.entity().downgrade(), cx.entity().downgrade());
+        let mut items = vec![
+            Item::action(t!("Open").to_string(), MenuIcon::Lucide(L::SquareArrowOutUpRight), move |w, cx| {
+                let _ = open.update(cx, |ws, cx| ws.navigate(Location::RecycleBin, w, cx));
+            }),
+            Item::action(t!("Open in new tab").to_string(), MenuIcon::Lucide(L::SquarePlus), move |w, cx| {
+                let _ = tab.update(cx, |ws, cx| {
+                    let keep = ws.active;
+                    ws.open_tab(Location::RecycleBin, w, cx);
+                    if !cx.global::<crate::settings::Settings>().focus_new_tab {
+                        ws.activate(keep, w, cx);
+                    }
+                });
+            }),
+            Item::Separator,
+            // (grey when it is known to be empty)
+            Item::action(t!("Empty Trash").to_string(), MenuIcon::Lucide(L::Trash), crate::recycle_view::empty_from_sidebar).enabled(self.recycle_count != Some(0)),
+        ];
+        // only Windows' bin has settings of its own
+        if cfg!(windows) {
+            let me = cx.entity().downgrade();
+            items.push(Item::action(t!("Trash settings…").to_string(), MenuIcon::Lucide(L::Settings), move |w, cx| {
+                let _ = me.update(cx, |ws, cx| {
+                    crate::recycle_view::want_settings();
+                    ws.navigate(Location::RecycleBin, w, cx);
+                    cx.refresh_windows();
+                });
+            }));
+        }
+        crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
     }
 
     /// The sidebar's folder menu at `at`; `classic`: Windows' own menu (extended verbs) instead of ours.
@@ -5269,6 +5314,15 @@ impl Workspace {
                         } else {
                             this.sidebar_menu(path.clone(), window, cx);
                         }
+                    }),
+                )
+            })
+            .when(matches!(target3, Location::RecycleBin), |d| {
+                d.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.bin_menu(window, cx);
                     }),
                 )
             })
@@ -7278,6 +7332,7 @@ impl Render for Workspace {
                 let mut last = LOOK_FOLLOWED.lock().unwrap();
                 if last.as_ref() != Some(&path) {
                     *last = Some(path.clone());
+                    *LOOK_FROM.lock().unwrap() = Some(cx.entity_id());
                     crate::archive_view::look_send(path, e.size, true);
                 }
             }
@@ -7937,6 +7992,17 @@ mod tests {
     use crate::workspace::tab_terminal_dir;
     use rf_core::Location;
     use std::path::PathBuf;
+
+    #[test]
+    fn the_preview_steps_the_window_it_was_opened_from() {
+        // windows in the order they were opened
+        let open = [1, 2, 3];
+        assert_eq!(super::step_pick(&open, Some(1), Some(2)), Some(1));
+        // that one is gone: the front one
+        assert_eq!(super::step_pick(&open, Some(9), Some(2)), Some(2));
+        assert_eq!(super::step_pick(&open, None, None), Some(3));
+        assert_eq!(super::step_pick::<i32>(&[], Some(1), None), None);
+    }
 
     #[test]
     fn crumbs() {

@@ -397,6 +397,7 @@ pub static MENU_ONLY: &[MenuPlace] = &[
     // ---- the Recycle Bin page (a row, or the page itself)
     place(K::BinRestore, "Restore", L::Undo2, T::RECYCLE_ITEM, S::Open, 10),
     place(K::BinDelete, "Delete permanently", L::TrashOff, T::RECYCLE_ITEM, S::Open, 20).hint("Shift+Del"),
+    place(K::Properties, "Details", L::Info, T::RECYCLE_ITEM, S::Organize, 5).hint("Alt+Enter"),
     place(K::BinSettings, "Trash settings…", L::Settings, T::RECYCLE_ITEM, S::Organize, 10),
     // ---- a folder or drive of the sidebar (no switch of Settings reaches this menu except Tags)
     place(K::Open, "Open", L::SquareArrowOutUpRight, T::SIDEBAR, S::Open, 10),

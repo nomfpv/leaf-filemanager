@@ -7,6 +7,9 @@
 
 use crate::t;
 use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName as L;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -14,6 +17,7 @@ use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rf_core::format;
+use leaf_sys::foldersize::{SizeBatch, SizeState};
 use leaf_sys::recycle::RecycleItem;
 
 use crate::actions::{ClearSelection, DeleteItems, DeletePermanently, ExtendNext, ExtendPrev, InvertSelection, OpenSelected, Properties, SelectAll, SelectFirst, SelectLast, SelectNext, SelectPrev, ShowContextMenu};
@@ -32,8 +36,32 @@ enum Col {
     Size,
 }
 
+/// The folder sizes being measured; stopped when dropped (the list was read again, or the page closed).
+struct Measure {
+    batch: Arc<SizeBatch>,
+    _task: Task<()>,
+}
+
+impl Drop for Measure {
+    fn drop(&mut self) {
+        self.batch.cancel();
+    }
+}
+
+/// The sizes of the rows added up; `None` while a folder among them has not been measured.
+fn total_size<'a>(mut rows: impl Iterator<Item = &'a RecycleItem>, unmeasured: &HashSet<String>) -> Option<u64> {
+    rows.try_fold(0u64, |sum, it| (!unmeasured.contains(&it.parsing_path)).then(|| sum + it.size))
+}
+
+fn size_words(bytes: Option<u64>) -> String {
+    bytes.map_or_else(|| "—".to_string(), format::size)
+}
+
 pub struct RecycleView {
     items: Vec<RecycleItem>,
+    /// Folders (by `parsing_path`) whose size is not known: the system's listing does not have it (Linux).
+    unmeasured: HashSet<String>,
+    measuring: Option<Measure>,
     /// The rows shown: indices into `items`, filtered and in sort order.
     order: Vec<usize>,
     /// Indices into `items`.
@@ -94,6 +122,8 @@ impl RecycleView {
         let _images_sub = cx.observe(&images, |_, _, cx| cx.notify());
         let mut this = Self {
             items: Vec::new(),
+            unmeasured: HashSet::new(),
+            measuring: None,
             order: Vec::new(),
             selected: HashSet::new(),
             anchor: None,
@@ -153,6 +183,7 @@ impl RecycleView {
                 v.selected = (0..v.items.len()).filter(|&i| selected.contains(&v.items[i].parsing_path)).collect();
                 v.cursor = cursor.and_then(|c| v.items.iter().position(|it| it.parsing_path == c));
                 v.anchor = v.cursor;
+                v.measure(cx);
                 v.rearrange(cx);
                 v.loading = false;
                 v.busy = false;
@@ -160,6 +191,41 @@ impl RecycleView {
             });
         }));
         cx.notify();
+    }
+
+    /// Measures the folders' sizes off the UI thread, where the listing has none (Windows' has them).
+    fn measure(&mut self, cx: &mut Context<Self>) {
+        self.measuring = None;
+        let keys: Vec<String> = self.items.iter().filter(|i| !cfg!(windows) && i.is_dir).map(|i| i.parsing_path.clone()).collect();
+        self.unmeasured = keys.iter().cloned().collect();
+        if keys.is_empty() {
+            return;
+        }
+        let batch = SizeBatch::start(keys.iter().map(PathBuf::from).collect());
+        let watched = batch.clone();
+        let task = cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(200)).await;
+            // (asked before the look at the results, so the last one is not missed)
+            let finished = watched.finished();
+            let there = this.update(cx, |v, cx| {
+                for (n, key) in keys.iter().enumerate() {
+                    let SizeState::Done(size) = watched.state(n) else { continue };
+                    if v.unmeasured.remove(key)
+                        && let Some(it) = v.items.iter_mut().find(|it| &it.parsing_path == key)
+                    {
+                        it.size = size.bytes;
+                    }
+                }
+                if v.sort.0 == Col::Size {
+                    v.rearrange(cx);
+                }
+                cx.notify();
+            });
+            if finished || there.is_err() {
+                break;
+            }
+        });
+        self.measuring = Some(Measure { batch, _task: task });
     }
 
     fn rearrange(&mut self, cx: &App) {
@@ -224,6 +290,7 @@ impl RecycleView {
     fn details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rows = rf_core::recycle_bin::command_targets(&self.order, &self.selected);
         let Some(it) = rows.first().and_then(|&i| self.items.get(i)) else { return };
+        let size = total_size(std::iter::once(it), &self.unmeasured);
         let text = format!(
             "{}: {}\n{}: {}\n{}: {}",
             t!("Original location"),
@@ -231,7 +298,7 @@ impl RecycleView {
             t!("Date deleted"),
             format::datetime(it.deleted_ms),
             t!("Size"),
-            format::size(it.size)
+            size_words(size)
         );
         crate::prompt::notice(it.name.clone(), text, window, cx);
     }
@@ -244,6 +311,10 @@ impl RecycleView {
     }
 
     pub(crate) fn restore_selected(&mut self, cx: &mut Context<Self>) {
+        // (a second click while the first restore runs would find the items gone and report a failure)
+        if self.busy || self.settings.is_some() {
+            return;
+        }
         // (only rows that are shown: the same rule as the deletion's)
         let items: Vec<RecycleItem> = rf_core::recycle_bin::command_targets(&self.order, &self.selected).into_iter().filter_map(|i| self.items.get(i).cloned()).collect();
         if !items.is_empty() {
@@ -262,6 +333,9 @@ impl RecycleView {
     }
 
     fn empty_bin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.settings.is_some() {
+            return;
+        }
         self.status = None;
         // Windows asks the user itself (confirm = true)
         #[cfg(windows)]
@@ -273,17 +347,10 @@ impl RecycleView {
         #[cfg(not(windows))]
         {
             let me = cx.entity().downgrade();
-            crate::prompt::show(
-                t!("Empty Trash"),
-                Some(t!("Every item in the Trash will be deleted for good. This cannot be undone.").to_string()),
-                None,
-                vec![
-                    crate::prompt::Button::new(t!("Empty Trash"), crate::prompt::Kind::Danger, move |_, _, cx| {
-                        let _ = me.update(cx, |v, cx| v.run(cx, || emptied(leaf_sys::recycle::empty(false))));
-                        Ok(())
-                    }),
-                    crate::prompt::Button::cancel(),
-                ],
+            confirm_empty(
+                move |cx| {
+                    let _ = me.update(cx, |v, cx| v.run(cx, || emptied(leaf_sys::recycle::empty(false))));
+                },
                 window,
                 cx,
             );
@@ -310,7 +377,11 @@ impl RecycleView {
         if rows.is_empty() {
             return;
         }
-        let facts = rf_core::recycle_bin::delete_facts(rows.iter().map(|&i| (self.items[i].is_dir, self.items[i].size)));
+        let mut facts = rf_core::recycle_bin::delete_facts(rows.iter().map(|&i| (self.items[i].is_dir, self.items[i].size)));
+        // (no size is said rather than one that leaves a folder out)
+        if total_size(rows.iter().map(|&i| &self.items[i]), &self.unmeasured).is_none() {
+            facts.bytes = 0;
+        }
         let name = (rows.len() == 1).then(|| self.items[rows[0]].name.clone());
         let keys: Vec<String> = rows.iter().map(|&i| rf_core::recycle_bin::key_of(&self.items[i].parsing_path)).collect();
         let me = cx.entity().downgrade();
@@ -393,6 +464,8 @@ impl RecycleView {
         let ctx = MenuContext { target: Target::RecycleItem, ..Default::default() };
         let items = plan(&ctx)
             .into_iter()
+            // (only Windows' bin has settings of its own)
+            .filter(|e| cfg!(windows) || !matches!(e, Entry::Row(p) if matches!(p.slot, Slot::BinSettings)))
             .map(|e| match e {
                 Entry::Separator => Item::Separator,
                 // (no row of this menu is in a group)
@@ -408,6 +481,10 @@ impl RecycleView {
                             let _ = me.update(cx, |v, cx| v.delete_selected(window, cx));
                         })
                         .enabled(has_sel),
+                        Slot::Properties => Item::action(label, ic, move |window, cx| {
+                            let _ = me.update(cx, |v, cx| v.details(window, cx));
+                        })
+                        .enabled(has_sel),
                         _ => Item::action(label, ic, move |window, cx| {
                             let _ = me.update(cx, |v, cx| v.open_settings(window, cx));
                         }),
@@ -418,6 +495,61 @@ impl RecycleView {
             .collect();
         fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
     }
+}
+
+/// Our question before emptying, for a system that has no dialog of its own; `go` runs on a yes.
+#[cfg(not(windows))]
+fn confirm_empty(go: impl Fn(&mut App) + 'static, window: &mut Window, cx: &mut App) {
+    crate::prompt::show(
+        t!("Empty Trash"),
+        Some(t!("Every item in the Trash will be deleted for good. This cannot be undone.").to_string()),
+        None,
+        vec![
+            crate::prompt::Button::new(t!("Empty Trash"), crate::prompt::Kind::Danger, move |_, _, cx| {
+                go(cx);
+                Ok(())
+            }),
+            crate::prompt::Button::cancel(),
+        ],
+        window,
+        cx,
+    );
+}
+
+/// "Empty Trash" away from the page (the sidebar's menu): asks, then empties off the UI thread; a failure is said in `window`.
+pub(crate) fn empty_from_sidebar(window: &mut Window, cx: &mut App) {
+    let at = window.window_handle();
+    // (Windows asks the user itself)
+    #[cfg(windows)]
+    empty_in_background(true, at, cx);
+    #[cfg(not(windows))]
+    confirm_empty(move |cx| empty_in_background(false, at, cx), window, cx);
+}
+
+fn empty_in_background(confirm: bool, at: AnyWindowHandle, cx: &mut App) {
+    let work = cx.background_spawn(async move {
+        leaf_sys::shell::ensure_com();
+        emptied(leaf_sys::recycle::empty(confirm))
+    });
+    cx.spawn(async move |cx| {
+        let done = work.await;
+        cx.update(|cx| {
+            bin_changed();
+            cx.refresh_windows();
+            if let Err(e) = done {
+                log::warn!("recycle: {e:#}");
+                let _ = at.update(cx, |_, window, cx| crate::prompt::notice(t!("Empty Trash"), format!("{e:#}"), window, cx));
+            }
+        });
+    })
+    .detach();
+}
+
+/// The sidebar's "Trash settings…": the Trash page that draws next opens its dialog.
+static SETTINGS_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn want_settings() {
+    SETTINGS_WANTED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Which columns a page of this width has room for: the width of the location column (`None` = left out) and whether the
@@ -478,7 +610,7 @@ fn bin_icon(images: &Entity<ImageCache>, it: &RecycleItem, cx: &mut Context<Recy
 impl Render for RecycleView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
-        let total: u64 = self.items.iter().map(|i| i.size).sum();
+        let total = size_words(total_size(self.items.iter(), &self.unmeasured));
         let has_sel = !self.selected.is_empty();
         let search = match &self.search {
             Some(s) => s.clone(),
@@ -560,9 +692,9 @@ impl Render for RecycleView {
                     .min_w(px(140.))
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t!("Trash")))
                     .child(div().text_xs().text_color(p.text_secondary).child(if filtered {
-                        format!("{} / {} · {}", self.order.len(), crate::i18n::items(self.items.len()), format::size(total))
+                        format!("{} / {} · {}", self.order.len(), crate::i18n::items(self.items.len()), total)
                     } else {
-                        format!("{} · {}", crate::i18n::items(self.items.len()), format::size(total))
+                        format!("{} · {}", crate::i18n::items(self.items.len()), total)
                     }))
                     .children(self.status.as_ref().map(|(s, problem)| {
                         div().text_xs().text_color(if *problem { p.danger } else { p.text_secondary }).child(s.clone())
@@ -592,9 +724,9 @@ impl Render for RecycleView {
                 button("rb-empty", L::Trash, t!("Empty Trash"), !self.items.is_empty() && !self.busy, compact, &p)
                     .on_click(cx.listener(|this, _, window, cx| this.empty_bin(window, cx))),
             )
-            .child(
-                button("rb-settings", L::Settings, t!("Settings"), true, compact, &p).on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
-            );
+            .children(cfg!(windows).then(|| {
+                button("rb-settings", L::Settings, t!("Settings"), true, compact, &p).on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)))
+            }));
 
         let body: AnyElement = if self.loading && self.items.is_empty() {
             div().p_6().text_sm().text_color(p.text_secondary).child(t!("Loading…")).into_any_element()
@@ -657,7 +789,7 @@ impl Render for RecycleView {
                                         .flex()
                                         .justify_end()
                                         .text_color(p.text_secondary)
-                                        .child(format::size(it.size)),
+                                        .child(size_words(total_size(std::iter::once(it), &this.unmeasured))),
                                 )
                                 .on_mouse_down(
                                     MouseButton::Right,
@@ -693,6 +825,10 @@ impl Render for RecycleView {
             // once, when the view first shows: the keys of this page are its own
             self.took_focus = true;
             window.focus(&self.focus, cx);
+        }
+        // (after the page took the keyboard: the dialog then has it)
+        if SETTINGS_WANTED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.open_settings(window, cx);
         }
         // deleted or restored somewhere else (Undo, the other pane): read again
         if !self.loading && !self.busy && self.seen != bin_epoch() {
@@ -745,7 +881,7 @@ impl Render for RecycleView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Col, arrange};
+    use super::{Col, arrange, total_size};
     use leaf_sys::recycle::RecycleItem;
 
     fn item(name: &str, from: &str, deleted_ms: i64, size: u64) -> RecycleItem {
@@ -765,6 +901,18 @@ mod tests {
         z.name = "folders".into();
         z.is_dir = true;
         assert!(matches!(row_icon(&z), L::Folder));
+    }
+
+    #[test]
+    fn a_folder_not_measured_yet_leaves_the_total_unsaid() {
+        let mut folder = item("fotos", "/home/a", 1, 0);
+        folder.is_dir = true;
+        folder.parsing_path = "/t/files/fotos".into();
+        let items = [folder, item("a.txt", "/home/a", 1, 7)];
+        let waiting = std::iter::once(items[0].parsing_path.clone()).collect();
+        assert_eq!(total_size(items.iter(), &waiting), None);
+        assert_eq!(total_size(items.iter().skip(1), &waiting), Some(7));
+        assert_eq!(total_size(items.iter(), &Default::default()), Some(7));
     }
 
     #[test]

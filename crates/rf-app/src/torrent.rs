@@ -326,6 +326,7 @@ fn run_job(job: SavedJob, cx: &mut App) {
         crate::vpn::connect_for_job(cx);
     }
     LIVE.fetch_add(1, Ordering::Relaxed);
+    crate::download_schedule::note_started();
     let key = job.key;
     let title = format!("{} {}", t!("Torrent:"), job.title);
     let done_path: Arc<Mutex<Option<PathBuf>>> = Arc::default();
@@ -344,6 +345,8 @@ fn run_job(job: SavedJob, cx: &mut App) {
             store().active.retain(|a| a.key != key);
             persist();
             if ok {
+                // (complete is done: nothing is seeded afterwards, so it no longer counts as live either)
+                crate::download_schedule::note_finished();
                 forget_copy(&job);
                 let name = path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| job.title.clone());
                 crate::status_center::set_result(cx, id, Some(format!("{} {name}", t!("Downloaded"))), None);

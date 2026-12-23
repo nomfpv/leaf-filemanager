@@ -33,6 +33,13 @@ pub fn app_in_front() -> bool {
     }
 }
 
+/// Whether Windows says a program has the screen to itself (a full-screen game or video, presentation mode): a window of ours is
+/// not seen then. A locked or idle PC is not meant by this.
+pub fn covered_by_full_screen() -> bool {
+    use windows::Win32::UI::Shell::{QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+    unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| matches!(s, QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE))
+}
+
 /// Window rectangle in physical pixels `[left, top, right, bottom]`, and whether it is maximized.
 pub fn rect(hwnd: isize) -> Option<([i32; 4], bool)> {
     use windows::Win32::Foundation::RECT;

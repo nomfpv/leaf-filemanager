@@ -849,15 +849,23 @@ fn live_window(p: &Palette, window: &mut Window, cx: &mut App) -> Div {
     frame(p, content)
 }
 
+/// Whether every setting of the guide is still as leaf comes.
+fn all_default(cx: &mut App) -> bool {
+    let look = look_now(cx);
+    let (keys, look_keys) = all_keys();
+    !differs(cx.global::<Settings>(), &Settings::default(), &keys) && !differs_look(&look, &LookSettings::default(), &look_keys)
+}
+
 fn start_page(p: &Palette, window: &mut Window, cx: &mut App) -> AnyElement {
     let preview = live_window(p, window, cx);
     let changed = changed_since_start(cx);
+    let untouched = all_default(cx);
     let st = cx.global::<Setup>();
     let s = cx.global::<Settings>();
     let (all, short) = (visible(s, false, &st.empty).len(), visible(s, true, &st.empty).len());
     let (saved, saved_essentials) = parse_step(&s.setup_step);
-    // (someone who has leaf set up already loses nothing by skipping)
-    let skip_label = if st.from.setup_done { t!("Skip") } else { t!("Skip, use the defaults") };
+    // (someone who has leaf set up already loses nothing by skipping; "use the defaults" only while that is what skipping leaves)
+    let skip_label = if st.from.setup_done || !untouched { t!("Skip") } else { t!("Skip, use the defaults") };
     let count = |n: usize| t!("{n} steps").replace("{n}", &n.to_string());
     let way = |id: &'static str, icon: L, title: &'static str, desc: String, essentials: bool| {
         div()
@@ -1237,8 +1245,8 @@ fn end_page(p: &Palette, window: &mut Window, cx: &mut App) -> AnyElement {
     body.push(link("setup-palette", L::Command, "The command palette", "Ctrl+Shift+P finds every command by name.", |cx| to_main(Box::new(crate::actions::ToggleCommandPalette), cx)));
     body.push(link("setup-guide", L::BookOpen, "The guide", "Short steps for things you may want to do. F1 opens it any time.", |cx| to_settings(Page::Guide, cx)));
     body.push(link("setup-can-do", L::Search, "What leaf can do", "Every command with its shortcut.", |cx| to_settings(Page::Features, cx)));
-    // (the real card of Settings > Advanced, with its own file dialog)
-    body.extend(settings_view::pick(Page::Advanced, &[t!("Export settings")], p, &s, cx).into_iter().flatten());
+    // (the real cards of Settings > Advanced, with their own file dialogs)
+    body.extend(settings_view::pick(Page::Advanced, &[t!("Export settings"), t!("Import settings")], p, &s, cx).into_iter().flatten());
 
     let list = div().id("tour-end").size_full().overflow_y_scroll().track_scroll(&scroll).pr_1().child(v_flex().w_full().gap_2().pb_3().children(body));
     let size = window.viewport_size();

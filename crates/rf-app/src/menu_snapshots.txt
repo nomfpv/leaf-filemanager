@@ -313,6 +313,7 @@ Show more options > | Ellipsis
 Restore | Undo2
 Delete permanently | TrashOff | Shift+Del
 -
+Details | Info | Alt+Enter
 Trash settings… | Settings
 
 ## sidebar folder, pinned, tags defined
