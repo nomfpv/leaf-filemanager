@@ -1084,7 +1084,7 @@ impl FolderView {
     }
 
     /// The classic Explorer context menu (Shift+right-click) for the selection or background.
-    pub fn show_native_menu(&mut self, background: bool, cx: &mut Context<Self>) {
+    pub fn show_native_menu(&mut self, background: bool, window: &mut Window, cx: &mut Context<Self>) {
         let items = if background { Vec::new() } else { self.selection_paths() };
         let background = background || items.is_empty();
         // (a tag's files have no folder of their own: the items' folder stands in; with no items there is nothing to show)
@@ -1146,7 +1146,7 @@ impl FolderView {
         let target_dir = if single_dir { items[0].clone() } else { dir.clone() };
         let tag_items = items.clone();
         let paste_dir_ui = dir.clone();
-        let (tx, rx) = oneshot::channel::<(MenuOutcome, Option<(Vec<PathBuf>, Transfer)>, u32)>();
+        let (tx, rx) = oneshot::channel::<MenuOutcome>();
         // Read Shift here: the shell thread has its own input state.
         let extended = leaf_sys::input::shift_down();
         leaf_sys::sta::run(move |owner| {
@@ -1160,24 +1160,13 @@ impl FolderView {
                 log::warn!("context menu: {e:#}");
                 MenuOutcome::Dismissed
             });
-            // Read the clipboard right here on the shell thread; the UI starts the transfer.
-            let clip = if r == MenuOutcome::Custom(MENU_PASTE) {
-                leaf_sys::clipboard::get_files(owner).ok().flatten()
-            } else {
-                None
-            };
-            let _ = tx.send((r, clip, leaf_sys::clipboard::sequence()));
+            let _ = tx.send(r);
         });
-        cx.spawn(async move |this, cx| {
-            let (outcome, clip, seq) = rx.await.unwrap_or((MenuOutcome::Dismissed, None, 0));
-            let _ = this.update(cx, |v, cx| match outcome {
-                MenuOutcome::Custom(MENU_PASTE) => {
-                    if let Some((paths, kind)) = clip {
-                        paste_files(cx, kind, paths, paste_dir_ui.clone(), seq, |_, _| {});
-                    } else if leaf_sys::vfiles::clipboard_has() {
-                        crate::status_center::paste_virtual(cx, paste_dir_ui.clone(), |_, _| {});
-                    }
-                }
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = rx.await.unwrap_or(MenuOutcome::Dismissed);
+            let _ = this.update_in(cx, |v, window, cx| match outcome {
+                // (the same paste as Ctrl+V: what arrives is selected and the cut marks go)
+                MenuOutcome::Custom(MENU_PASTE) => v.paste_to(paste_dir_ui.clone(), window, cx),
                 MenuOutcome::Rename => {
                     v.request_rename();
                     cx.notify();

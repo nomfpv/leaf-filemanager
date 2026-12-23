@@ -483,7 +483,7 @@ impl FolderView {
         let shift = leaf_sys::input::shift_down() && self.menu_at.is_none();
         if shift {
             // power users: the full classic Explorer menu (extended verbs)
-            self.show_native_menu(background, cx);
+            self.show_native_menu(background, window, cx);
             return;
         }
         let items = if background { Vec::new() } else { self.selection_paths() };
