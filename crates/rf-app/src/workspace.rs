@@ -3521,7 +3521,6 @@ impl Workspace {
         self.places.update(cx, |p, cx| p.refresh(cx));
     }
 
-    /// Right-click on a mounted share in the sidebar's Network list: open it, copy its address, disconnect.
     /// Open, or open in a new tab: for a place with no folder behind it (a phone, a camera).
     fn place_menu(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
         use crate::fluent_menu::{Item, Menu, MenuIcon};
@@ -3541,6 +3540,7 @@ impl Workspace {
         crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
     }
 
+    /// Right-click on a mounted share in the sidebar's Network list: open it, copy its address, disconnect.
     fn net_menu(&mut self, v: rf_core::vpath::VPath, window: &mut Window, cx: &mut Context<Self>) {
         use crate::fluent_menu::{Item, Menu, MenuIcon};
         let me = cx.entity().downgrade();
