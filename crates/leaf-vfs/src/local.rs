@@ -88,26 +88,7 @@ impl Fs for LocalFs {
     }
 
     fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn WriteSink>, FsError> {
-        let path = LocalFs::native(p);
-        if path.is_dir() {
-            return Err(FsError::Exists);
-        }
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true);
-        match o.mode {
-            WriteMode::CreateNew => opts.create_new(true),
-            WriteMode::Replace => opts.create(true).truncate(true),
-            WriteMode::At(_) => &mut opts,
-        };
-        let mut f = opts.open(&path)?;
-        if let WriteMode::At(off) = o.mode {
-            if off > f.metadata()?.len() {
-                return Err(FsError::Other("the offset is past the end of the file".into()));
-            }
-            f.set_len(off)?;
-            f.seek(SeekFrom::Start(off))?;
-        }
-        Ok(Box::new(LocalSink(std::io::BufWriter::with_capacity(256 * 1024, f))))
+        self.open_write_with(p, o, false)
     }
 
     fn mkdir(&self, p: &VPath) -> Result<(), FsError> {
@@ -202,7 +183,35 @@ fn list_err(e: leaf_sys::ListError) -> FsError {
     }
 }
 
-struct LocalSink(std::io::BufWriter<fs::File>);
+impl LocalFs {
+    /// `open_write`; with `sync`, `finish` also waits until the bytes are stored and reports what failed then. For a folder that
+    /// is a mounted server (NFS, gvfs, kio-fuse): the system may send a file only after the last write, and that error would
+    /// be lost when the file closes.
+    pub fn open_write_with(&self, p: &VPath, o: WriteOpts, sync: bool) -> Result<Box<dyn WriteSink>, FsError> {
+        let path = LocalFs::native(p);
+        if path.is_dir() {
+            return Err(FsError::Exists);
+        }
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true);
+        match o.mode {
+            WriteMode::CreateNew => opts.create_new(true),
+            WriteMode::Replace => opts.create(true).truncate(true),
+            WriteMode::At(_) => &mut opts,
+        };
+        let mut f = opts.open(&path)?;
+        if let WriteMode::At(off) = o.mode {
+            if off > f.metadata()?.len() {
+                return Err(FsError::Other("the offset is past the end of the file".into()));
+            }
+            f.set_len(off)?;
+            f.seek(SeekFrom::Start(off))?;
+        }
+        Ok(Box::new(LocalSink(std::io::BufWriter::with_capacity(256 * 1024, f), sync)))
+    }
+}
+
+struct LocalSink(std::io::BufWriter<fs::File>, bool);
 
 impl Write for LocalSink {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -216,6 +225,9 @@ impl Write for LocalSink {
 impl WriteSink for LocalSink {
     fn finish(mut self: Box<Self>) -> Result<(), FsError> {
         self.0.flush()?;
+        if self.1 {
+            self.0.get_ref().sync_all()?;
+        }
         Ok(())
     }
 }

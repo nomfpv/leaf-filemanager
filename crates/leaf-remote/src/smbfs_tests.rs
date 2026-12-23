@@ -314,3 +314,29 @@ fn smb_live_server() {
     fs.remove(&root, true).unwrap();
     assert_eq!(fs.stat(&root), Err(FsError::NotFound));
 }
+
+/// What a recursive remove does with symbolic links: `LEAF_SMB_DISK` is the folder on this disk behind `LEAF_SMB_TEST`.
+#[test]
+#[ignore = "needs a real Samba server and its folder"]
+fn smb_live_links_are_not_followed_by_remove() {
+    let Some(disk) = std::env::var_os("LEAF_SMB_DISK").map(PathBuf::from) else { return };
+    let var = |n: &str| std::env::var(n).unwrap_or_default();
+    let base = VPath::parse(&var("LEAF_SMB_TEST")).unwrap();
+    let (fs, _) = client(&var("LEAF_SMB_USER"), &var("LEAF_SMB_PASS"), Arc::default());
+    let name = format!("leaf-links-{}", std::process::id());
+    let root = disk.join(&name);
+    std::fs::create_dir_all(root.join("tree/sub")).unwrap();
+    std::fs::create_dir_all(root.join("precious")).unwrap();
+    std::fs::write(root.join("precious/keep.txt"), b"keep").unwrap();
+    std::fs::write(root.join("tree/sub/a.txt"), b"a").unwrap();
+    assert!(disk_link(&root.join("tree/link"), &root.join("precious")));
+    assert!(disk_link(&root.join("tree/sub/up"), &root.join("tree")));
+    let at = base.join(&name);
+    fs.list(&at.join("tree"), 64, &|| false, &mut |b| b.iter().for_each(|e| println!("listed: {} link={} dir={}", e.name, e.link, e.is_dir()))).unwrap();
+    println!("stat of the link: {:?}", fs.stat(&at.join("tree/link")));
+    println!("remove: {:?}", fs.remove(&at.join("tree"), true));
+    let kept = root.join("precious/keep.txt").exists();
+    println!("tree still there: {}", root.join("tree").exists());
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(kept, "the target of the link lost its files");
+}

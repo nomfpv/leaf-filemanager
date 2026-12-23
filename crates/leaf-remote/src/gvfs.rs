@@ -228,7 +228,7 @@ impl Fs for GvfsFs {
     }
 
     fn open_write(&self, p: &VPath, o: WriteOpts) -> Result<Box<dyn WriteSink>, FsError> {
-        LocalFs.open_write(&self.local(p)?, o)
+        LocalFs.open_write_with(&self.local(p)?, o, true)
     }
 
     fn mkdir(&self, p: &VPath) -> Result<(), FsError> {
