@@ -468,3 +468,16 @@ fn a_share_the_friend_left_takes_a_new_friend_and_loses_no_file_to_it() {
     assert_eq!(names_in(&p.hf), ["a.txt", "b.txt"]);
     assert!(p.host.list().iter().all(|s| !matches!(s.state, State::Paused { .. })));
 }
+
+#[test]
+fn the_mark_is_hidden_and_can_be_written_again() {
+    let dir = tempfile::tempdir().unwrap();
+    crate::folder::write_mark(dir.path(), "first");
+    crate::folder::write_mark(dir.path(), "second");
+    assert_eq!(read(dir.path().join(MARK)), "second");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        assert_ne!(std::fs::metadata(dir.path().join(MARK)).unwrap().file_attributes() & 0x2, 0);
+    }
+}

@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -41,7 +41,17 @@ pub(crate) fn write_mark(folder: &Path, share: &str) {
     if fs::symlink_metadata(&p).is_ok_and(|m| is_link(&m)) {
         return;
     }
-    if let Err(e) = fs::write(&p, share) {
+    let mut open = fs::OpenOptions::new();
+    open.write(true).create(true).truncate(true);
+    // hidden, as the dot makes it on Linux. (Asked for at every write: Windows refuses to make a hidden file anew for a
+    // caller that does not say it is hidden.)
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        open.attributes(FILE_ATTRIBUTE_HIDDEN);
+    }
+    if let Err(e) = open.open(&p).and_then(|mut f| f.write_all(share.as_bytes())) {
         log::info!("share: {} could not be marked: {e}", folder.display());
     }
 }
