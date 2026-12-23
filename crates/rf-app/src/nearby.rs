@@ -41,7 +41,8 @@ enum Ev {
     /// One LocalSend file is in place.
     Received(u64, String),
     Code(String, String),
-    Paired(String),
+    /// A pairing ended: with whom, and whether both now trust each other.
+    Paired(String, bool),
     Visibility(Visibility),
     Status(NetStatus),
     /// A click on one of our toasts: its argument (`nearby:yes:<key>`, `nearby:no:<key>`, `nearby:show:<key>`, `nearby:open:<path>`).
@@ -108,8 +109,8 @@ impl NearbyListener for Listener {
     fn pairing_code(&self, peer: String, code: String) {
         let _ = self.0.unbounded_send(Ev::Code(peer, code));
     }
-    fn paired(&self, peer: String, _ok: bool) {
-        let _ = self.0.unbounded_send(Ev::Paired(peer));
+    fn paired(&self, peer: String, ok: bool) {
+        let _ = self.0.unbounded_send(Ev::Paired(peer, ok));
     }
     fn speed_measured(&self, peer: String, result: SpeedResult) {
         let _ = self.0.unbounded_send(Ev::Speed(peer, result));
@@ -182,6 +183,8 @@ pub struct NearbyService {
     events: Option<mpsc::UnboundedSender<Ev>>,
     /// Settings > Nearby is on screen: see [`page_seen`].
     viewing: Option<Viewing>,
+    /// The pairings this side said no to: their end is not news.
+    declined: std::collections::HashSet<String>,
     /// The speed tests running now (by device), and the last result with each device in this run.
     measuring: std::collections::HashSet<String>,
     speeds: HashMap<String, SpeedResult>,
@@ -429,7 +432,13 @@ fn on_event(ev: Ev, cx: &mut App) {
             let name = f.peers.iter().find(|p| p.id == peer).map(|p| p.name.clone()).unwrap_or_else(|| peer.clone());
             ask(Question::Pair { peer, name, code }, cx);
         }
-        Ev::Paired(peer) => {
+        Ev::Paired(peer, ok) => {
+            let f = cx.global_mut::<NearbyService>();
+            if !f.declined.remove(&peer) && !ok {
+                let name = f.peers.iter().find(|p| p.id == peer).map(|p| p.name.clone()).unwrap_or_else(|| peer.clone());
+                let msg = t!("Not paired: the other device could not be reached, said no or did not answer.");
+                crate::status_center::start_with_id(cx, format!("{}: {name}", t!("Pair")), move |_| Err(anyhow::anyhow!(msg)), None);
+            }
             forget_question(&Question::Pair { peer, name: String::new(), code: String::new() }.key(), cx);
             cx.refresh_windows();
         }
@@ -564,7 +573,12 @@ fn answer(q: &Question, yes: bool, cx: &mut App) {
     let Some(n) = cx.global::<NearbyService>().nearby.clone() else { return };
     match q {
         Question::Offer(o) => n.reject(o.id),
-        Question::Pair { peer, .. } => n.confirm_pairing(peer.clone(), yes),
+        Question::Pair { peer, .. } => {
+            if !yes {
+                cx.global_mut::<NearbyService>().declined.insert(peer.clone());
+            }
+            n.confirm_pairing(peer.clone(), yes);
+        }
         Question::Ls(_) => {}
     }
 }
