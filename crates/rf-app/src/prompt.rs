@@ -1,6 +1,6 @@
 //! A small Fluent dialog (title, message, optional text box, buttons) drawn by the app, so
-//! questions look like the rest of leaf instead of a Win32 message box. One at a time;
-//! the workspace of its window paints it on top.
+//! questions look like the rest of leaf instead of a Win32 message box. One at a time in a
+//! window; the workspace of that window paints it on top.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -83,7 +83,9 @@ pub struct DialogView {
     _user_sub: Option<Subscription>,
 }
 
-struct Host(Option<(AnyWindowHandle, Entity<DialogView>, Option<FocusHandle>)>);
+/// Each window's dialog, and what had the keyboard before it.
+#[derive(Default)]
+struct Host(std::collections::HashMap<WindowId, (Entity<DialogView>, Option<FocusHandle>)>);
 impl Global for Host {}
 
 /// Shows a dialog. `input = Some(initial)` adds a text box (Enter = first Primary button).
@@ -138,7 +140,7 @@ pub fn show_with_checks_head(
     cx: &mut App,
 ) {
     show_inner(title, message, None, false, Vec::new(), checks, buttons, window, cx);
-    if let Some((_, view, _)) = cx.try_global::<Host>().and_then(|h| h.0.clone()) {
+    if let Some(view) = current(window, cx) {
         view.update(cx, |v, cx| {
             v.head = Some((head.0.into(), head.1.into()));
             cx.notify();
@@ -314,7 +316,12 @@ fn show_inner(
         Some(i) => i.update(cx, |s, cx| s.focus(window, cx)),
         None => window.focus(&view.read(cx).focus.clone(), cx),
     }
-    cx.set_global(Host(Some((window.window_handle(), view, restore))));
+    let me = window.window_handle().window_id();
+    let open = cx.windows();
+    let host = &mut cx.default_global::<Host>().0;
+    // (a window closed with its dialog up: the dialog goes now, and with it what waits for its answer)
+    host.retain(|id, _| *id == me || open.iter().any(|w| w.window_id() == *id));
+    host.insert(me, (view, restore));
     window.refresh();
 }
 
@@ -327,13 +334,14 @@ fn window_hwnd(window: &Window) -> Option<isize> {
 }
 
 pub fn current(window: &Window, cx: &App) -> Option<Entity<DialogView>> {
-    let (handle, view, _) = cx.try_global::<Host>()?.0.as_ref()?;
-    (*handle == window.window_handle()).then(|| view.clone())
+    cx.try_global::<Host>()?.0.get(&window.window_handle().window_id()).map(|(view, _)| view.clone())
 }
 
 pub fn close(window: &mut Window, cx: &mut App) {
-    let Some(Some((_, _, restore))) = cx.try_global::<Host>().map(|h| h.0.clone()) else { return };
-    cx.set_global(Host(None));
+    if current(window, cx).is_none() {
+        return;
+    }
+    let Some((_, restore)) = cx.default_global::<Host>().0.remove(&window.window_handle().window_id()) else { return };
     if let Some(f) = restore {
         window.focus(&f, cx);
     }
@@ -351,8 +359,18 @@ impl DialogView {
             *cell.borrow_mut() = i.read(cx).value().to_string();
         }
         let (run, value) = (b.run.clone(), self.value(cx));
+        let id = window.window_handle().window_id();
+        let restore = cx.try_global::<Host>().and_then(|h| h.0.get(&id)).and_then(|h| h.1.clone());
         match run(value, window, cx) {
-            Ok(()) => close(window, cx),
+            Ok(()) => {
+                // a button may have opened the next dialog: only this one closes. The next one gives the keyboard back to
+                // where this one would have.
+                let me = cx.entity();
+                match cx.default_global::<Host>().0.get_mut(&id) {
+                    Some(next) if next.0 != me => next.1 = restore,
+                    _ => close(window, cx),
+                }
+            }
             Err(e) => {
                 self.error = Some(e.into());
                 cx.notify();
