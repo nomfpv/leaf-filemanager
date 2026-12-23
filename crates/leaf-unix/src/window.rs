@@ -29,6 +29,11 @@ pub fn app_in_front() -> bool {
     false
 }
 
+/// Whether a program has the screen to itself: a client cannot ask that about other programs here, so "no".
+pub fn covered_by_full_screen() -> bool {
+    false
+}
+
 /// The window's rectangle and whether it is maximized: no handle, nothing to read (the app asks the toolkit).
 pub fn rect(_hwnd: isize) -> Option<([i32; 4], bool)> {
     None

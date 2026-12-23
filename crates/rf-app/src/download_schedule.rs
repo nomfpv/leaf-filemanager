@@ -185,67 +185,74 @@ fn notice_due(counting: bool, timer: bool, marked: bool, when: WhenDone) -> bool
     counting || (timer && marked && matches!(when, WhenDone::Sleep | WhenDone::Shutdown))
 }
 
+/// Why the countdown stands still: nobody can see the notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unseen {
+    FullScreen,
+    Minimized,
+}
+
+/// `None`: the notice can be seen, this tick counts. `full_screen`: a program has the screen to itself (leaf itself does not count).
+fn unseen(full_screen: bool, leaf_in_front: bool, minimized: bool) -> Option<Unseen> {
+    if full_screen && !leaf_in_front {
+        Some(Unseen::FullScreen)
+    } else if minimized {
+        Some(Unseen::Minimized)
+    } else {
+        None
+    }
+}
+
 /// The notice: a dialog that counts down and can be cancelled (or left with Esc, which cancels too); then the PC does it. It is shown
 /// when no other dialog is open (it waits its turn), and only its own dialog counts: if something else takes the place on screen, the
-/// PC is left as it is. With no window open, one is opened for it.
+/// PC is left as it is. With no window open, one is opened for it. The time runs only while the notice can be seen, and the focus is
+/// not taken from a full-screen program.
 fn countdown(action: leaf_sys::power::Action, cx: &mut App) {
     if COUNTING.swap(true, Ordering::Relaxed) {
         return;
     }
-    // (a main window only: a menu or the preview draws no dialog)
-    let main = crate::workspace::main_windows(cx);
-    let active = cx.active_window().map(|w| w.window_id());
-    let w = main.iter().find(|w| Some(w.window_id()) == active).or_else(|| main.first()).copied().or_else(|| {
-        crate::open_main_window(None, None, None, cx);
-        crate::workspace::main_windows(cx).into_iter().next()
-    });
-    let Some(w) = w else {
-        log::warn!("downloads done: no window to ask in, the PC is left as it is");
-        COUNTING.store(false, Ordering::Relaxed);
-        return;
-    };
     let sleep = action == leaf_sys::power::Action::Sleep;
+    leaf_sys::tray::notify(
+        if sleep { t!("Sleep") } else { t!("Shut down") },
+        if sleep { t!("The downloads are done. This PC goes to sleep in 60 seconds") } else { t!("The downloads are done. This PC shuts down in 60 seconds") },
+    );
     let state = Rc::new(Cell::new(0u8));
     let seen = Rc::new(Cell::new(0u64));
+    let why = Rc::new(Cell::new(None::<Unseen>));
+    let was_quitting = crate::background::quitting();
     cx.spawn(async move |cx| {
-        let mut shown: Option<Entity<prompt::DialogView>> = None;
+        let mut shown: Option<(AnyWindowHandle, Entity<prompt::DialogView>)> = None;
+        let mut raised = false;
         loop {
             cx.background_executor().timer(TICK).await;
-            let Some(own) = shown.clone() else {
-                // waits until no dialog is open in the window, then shows its own
-                let r = w.update(cx, |_, window, cx| {
-                    if prompt::current(window, cx).is_some() {
-                        return None;
-                    }
-                    let ticks = seen.clone();
-                    let live: Rc<dyn Fn() -> String> = Rc::new(move || {
-                        let left = NOTICE_TICKS.saturating_sub(ticks.get()).div_ceil(2);
-                        format!("{} {left} {}", if sleep { t!("The downloads are done. This PC goes to sleep in") } else { t!("The downloads are done. This PC shuts down in") }, t!("seconds."))
-                    });
-                    let (now, stop) = (state.clone(), state.clone());
-                    let buttons = vec![
-                        Button::new(if sleep { t!("Sleep now") } else { t!("Shut down now") }, Kind::Primary, move |_, _, _| {
-                            now.set(1);
-                            Ok(())
-                        }),
-                        Button::new(t!("Cancel"), Kind::Normal, move |_, _, _| {
-                            stop.set(2);
-                            Ok(())
-                        }),
-                    ];
-                    prompt::show_live(if sleep { t!("Sleep") } else { t!("Shut down") }, live, Vec::new(), buttons, window, cx);
-                    // (a minimized or covered window would count down unseen)
-                    window.activate_window();
-                    prompt::current(window, cx)
-                });
-                match r {
+            let Some((w, own)) = shown.clone() else {
+                // ("Exit" while the notice waits for a full-screen program to end: nothing is left to cancel it in)
+                if !was_quitting && crate::background::quitting() {
+                    break;
+                }
+                match cx.update(|cx| put_up(sleep, &state, &seen, &why, cx)) {
                     Ok(d) => shown = d,
-                    Err(_) => break,
+                    Err(()) => {
+                        log::warn!("downloads done: no window to ask in, the PC is left as it is");
+                        break;
+                    }
                 }
                 continue;
             };
-            let Ok(own_open) = w.update(cx, |_, window, cx| prompt::current(window, cx).is_some_and(|c| c == own)) else { break };
-            seen.set(seen.get() + 1);
+            let looked = w.update(cx, |_, window, cx| {
+                let hidden = unseen(leaf_sys::window::covered_by_full_screen(), leaf_sys::window::app_in_front(), leaf_sys::window::is_minimized(crate::platform::hwnd_of(window)));
+                // brought forward once, as soon as that takes the focus from no full-screen program
+                if !raised && hidden != Some(Unseen::FullScreen) {
+                    window.activate_window();
+                    raised = true;
+                }
+                (prompt::current(window, cx).is_some_and(|c| c == own), hidden)
+            });
+            let Ok((own_open, hidden)) = looked else { break };
+            why.set(hidden);
+            if hidden.is_none() {
+                seen.set(seen.get() + 1);
+            }
             match step(state.get(), own_open, seen.get() >= NOTICE_TICKS) {
                 Step::Go => {
                     let _ = w.update(cx, |_, window, cx| {
@@ -269,9 +276,67 @@ fn countdown(action: leaf_sys::power::Action, cx: &mut App) {
     .detach();
 }
 
+/// Shows the notice in a main window. `Ok(None)`: not yet (another dialog is open, or a window would have to be opened over a
+/// full-screen program); `Err`: no window can be made.
+#[allow(clippy::type_complexity)]
+fn put_up(sleep: bool, state: &Rc<Cell<u8>>, seen: &Rc<Cell<u64>>, why: &Rc<Cell<Option<Unseen>>>, cx: &mut App) -> Result<Option<(AnyWindowHandle, Entity<prompt::DialogView>)>, ()> {
+    // (a main window only: a menu or the preview draws no dialog)
+    let main = crate::workspace::main_windows(cx);
+    let active = cx.active_window().map(|w| w.window_id());
+    let w = match main.iter().find(|w| Some(w.window_id()) == active).or_else(|| main.first()) {
+        Some(w) => *w,
+        None => {
+            // (a new window takes the focus)
+            if leaf_sys::window::covered_by_full_screen() {
+                return Ok(None);
+            }
+            crate::open_main_window(None, None, None, cx);
+            crate::workspace::main_windows(cx).into_iter().next().ok_or(())?
+        }
+    };
+    let (state, seen, why) = (state.clone(), seen.clone(), why.clone());
+    let own = w.update(cx, |_, window, cx| {
+        if prompt::current(window, cx).is_some() {
+            return None;
+        }
+        let live: Rc<dyn Fn() -> String> = Rc::new(move || {
+            let left = NOTICE_TICKS.saturating_sub(seen.get()).div_ceil(2);
+            let text = format!("{} {left} {}", if sleep { t!("The downloads are done. This PC goes to sleep in") } else { t!("The downloads are done. This PC shuts down in") }, t!("seconds."));
+            match why.get() {
+                Some(Unseen::FullScreen) => format!("{text}\n{}", t!("The time waits while another program fills the screen.")),
+                Some(Unseen::Minimized) => format!("{text}\n{}", t!("The time waits while this window is minimized.")),
+                None => text,
+            }
+        });
+        let (now, stop) = (state.clone(), state.clone());
+        let buttons = vec![
+            Button::new(if sleep { t!("Sleep now") } else { t!("Shut down now") }, Kind::Primary, move |_, _, _| {
+                now.set(1);
+                Ok(())
+            }),
+            Button::new(t!("Cancel"), Kind::Normal, move |_, _, _| {
+                stop.set(2);
+                Ok(())
+            }),
+        ];
+        prompt::show_live(if sleep { t!("Sleep") } else { t!("Shut down") }, live, Vec::new(), buttons, window, cx);
+        prompt::current(window, cx)
+    });
+    Ok(own.ok().flatten().map(|own| (w, own)))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Step, WhenDone, notice_due, step};
+    use super::{Step, Unseen, WhenDone, notice_due, step, unseen};
+
+    #[test]
+    fn the_time_runs_only_while_the_notice_can_be_seen() {
+        assert_eq!(unseen(false, false, false), None);
+        assert_eq!(unseen(true, false, false), Some(Unseen::FullScreen));
+        // leaf itself in full screen shows its own notice
+        assert_eq!(unseen(true, true, false), None);
+        assert_eq!(unseen(false, false, true), Some(Unseen::Minimized));
+    }
 
     #[test]
     fn leaf_waits_for_a_notice_that_is_still_to_come() {
