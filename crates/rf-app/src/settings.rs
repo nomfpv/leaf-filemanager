@@ -260,7 +260,7 @@ pub struct MenuPrefs {
     pub terminal: bool,
     /// Explorer's "Send to" (the SendTo folder's entries and the drives) in the first menu. Issue 117.
     pub send_to: bool,
-    /// Shell extensions under "Show more options" (off = listed at the bottom of the menu).
+    /// Shell extensions under "Show more options" (off = up to 8 at the bottom of the menu, the rest under it).
     pub shell_submenu: bool,
     /// The quick actions (cut, copy, paste...) at the top of the menu as a row of icons (true) or as ordinary entries with a label.
     pub quick_row: bool,

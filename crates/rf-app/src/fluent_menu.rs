@@ -184,8 +184,6 @@ const HOVER_DELAY: Duration = Duration::from_millis(220);
 pub struct MenuView {
     quick: Vec<Quick>,
     root: Rc<Vec<Item>>,
-    /// Bumped by `set_root` (the root popup must be rebuilt).
-    root_gen: u64,
     pos: Point<Pixels>,
     /// `open[d]` = index of the open submenu row in level `d`.
     open: Vec<usize>,
@@ -201,7 +199,14 @@ pub struct MenuView {
     liquid: bool,
     /// The highlight capsule of each level (keyed by the path of open submenus that leads to it), drawn at every paint of that level.
     glides: RefCell<BTreeMap<Vec<usize>, Glide>>,
+    /// Where each shown level was put (keyed like `glides`): it stays there, however much arrives in it later.
+    placed: RefCell<Placed>,
+    /// The scroll position of each level's list.
+    scrolls: RefCell<BTreeMap<Vec<usize>, ScrollHandle>>,
 }
+
+/// The top-left corner of each level on screen, keyed by the path of open submenus that leads to it.
+type Placed = BTreeMap<Vec<usize>, Point<Pixels>>;
 
 /// Popup mode: each level is a borderless Acrylic window (the material of Windows 11 menus),
 /// positioned in screen space so menus are not clipped by the app window.
@@ -217,10 +222,10 @@ struct PopupState {
     wins: Wins,
 }
 
-/// Identifies what a level window shows; a different key means the window is rebuilt.
-#[derive(Clone, PartialEq)]
+/// Identifies what a level window shows and where. Another path or place means another window; another size is set on the same
+/// one (no flicker when entries arrive).
+#[derive(Clone)]
 struct LevelKey {
-    root_gen: u64,
     path: Vec<usize>,
     bounds: Bounds<Pixels>,
 }
@@ -267,8 +272,7 @@ fn show_ex(menu: Menu, pos: Point<Pixels>, liquid: Option<bool>, window: &mut Wi
     }
     let view = cx.new(|cx| MenuView {
         quick: menu.quick,
-        root: Rc::new(menu.items),
-        root_gen: 0,
+        root: Rc::new(tidy(menu.items)),
         pos,
         open: Vec::new(),
         hl: None,
@@ -278,6 +282,8 @@ fn show_ex(menu: Menu, pos: Point<Pixels>, liquid: Option<bool>, window: &mut Wi
         popup: None,
         liquid: liquid.unwrap_or_else(|| crate::glass::liquid(crate::look::window::hwnd_of(window))),
         glides: RefCell::new(BTreeMap::new()),
+        placed: RefCell::new(BTreeMap::new()),
+        scrolls: RefCell::new(BTreeMap::new()),
     });
 
     // Acrylic popups (Windows 11); elsewhere, with RF_INWINDOW_MENU=1 or after a failure the menu is drawn inside the window
@@ -423,7 +429,7 @@ fn sync_popups(view: &Entity<MenuView>, cx: &mut App) -> bool {
         let wanted: Vec<LevelKey> = rects
             .iter()
             .enumerate()
-            .map(|(lv, r)| LevelKey { root_gen: m.root_gen, path: m.open[..lv].to_vec(), bounds: *r })
+            .map(|(lv, r)| LevelKey { path: m.open[..lv].to_vec(), bounds: *r })
             .collect();
         let have: Vec<(AnyWindowHandle, LevelKey)> = pp.wins.borrow().clone();
         (wanted, have, matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark), m.liquid, display)
@@ -433,8 +439,17 @@ fn sync_popups(view: &Entity<MenuView>, cx: &mut App) -> bool {
         crate::settings::ThemePref::Dark | crate::settings::ThemePref::Black => true,
         crate::settings::ThemePref::System => dark,
     };
-    let keep = have.iter().zip(&wanted).take_while(|(h, w)| h.1 == **w).count();
-    let mut wins: Vec<(AnyWindowHandle, LevelKey)> = have[..keep].to_vec();
+    let keep = have.iter().zip(&wanted).take_while(|(h, w)| h.1.path == w.path && h.1.bounds.origin == w.bounds.origin).count();
+    let mut wins: Vec<(AnyWindowHandle, LevelKey)> = Vec::new();
+    for ((handle, had), want) in have.iter().zip(&wanted).take(keep) {
+        if had.bounds.size != want.bounds.size {
+            let (handle, size) = (*handle, want.bounds.size);
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, _| window.resize(size));
+            });
+        }
+        wins.push((*handle, want.clone()));
+    }
     // open the new ones first (so focus moves to a menu window, never to nothing), then drop
     // the stale ones
     for (lv, key) in wanted.iter().enumerate().skip(keep) {
@@ -633,36 +648,182 @@ fn level_height(items: &[Item], quick: bool, m: &Metrics) -> f32 {
     m.pad_y * 2. + if quick { QUICK_H } else { 0. } + items.iter().map(|i| i.height(m)).sum::<f32>()
 }
 
+/// No separator at the start or the end, never two in a row.
+fn tidy(items: Vec<Item>) -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::with_capacity(items.len());
+    for it in items {
+        if matches!(it, Item::Separator) && matches!(out.last(), None | Some(Item::Separator)) {
+            continue;
+        }
+        out.push(it);
+    }
+    if matches!(out.last(), Some(Item::Separator)) {
+        out.pop();
+    }
+    out
+}
+
+fn is_pending_row(item: &Item, key: &str) -> bool {
+    matches!(item, Item::Sub { items: Sub::Pending { key: k, .. }, .. } if *k == key)
+}
+
+/// Takes the row of the lazy submenu `key` out of `items`.
+pub fn take_pending_row(items: &mut Vec<Item>, key: &str) -> Option<Item> {
+    let at = items.iter().position(|i| is_pending_row(i, key))?;
+    Some(items.remove(at))
+}
+
+/// The "Show more options" row, filled in later.
+pub fn more_row() -> Item {
+    Item::Sub { label: crate::t!("Show more options").into(), icon: MenuIcon::Lucide(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None }
+}
+
+/// At most `max` of `items` as they are, the others in "Show more options" under them.
+pub fn capped(items: &[Item], max: usize) -> Vec<Item> {
+    let entries: Vec<usize> = items.iter().enumerate().filter(|(_, i)| !matches!(i, Item::Separator)).map(|(ix, _)| ix).collect();
+    let Some(&cut) = entries.get(max) else { return items.to_vec() };
+    let mut out = tidy(items[..cut].to_vec());
+    out.push(Item::sub(crate::t!("Show more options"), MenuIcon::Lucide(L::Ellipsis), tidy(items[cut..].to_vec())));
+    out
+}
+
+/// `root` with the late items of the lazy submenu `key` in it, and the first row that may differ from before. They stand in the
+/// place of its row; without one they go to the end after a separator. A submenu that could not be loaded keeps (or gets) its row,
+/// which says so.
+fn inlined(root: &[Item], key: &'static str, late: Option<&Pending>) -> (Vec<Item>, usize) {
+    let row = root.iter().position(|i| is_pending_row(i, key));
+    let at = row.unwrap_or(root.len());
+    let mut out = root[..at].to_vec();
+    match late {
+        Some(Pending::Ready(items)) => {
+            if row.is_none() {
+                out.push(Item::Separator);
+            }
+            out.extend(items.iter().cloned());
+        }
+        Some(Pending::Failed) if row.is_none() => {
+            out.push(Item::Separator);
+            out.push(more_row());
+        }
+        _ => return (root.to_vec(), root.len()),
+    }
+    out.extend(root.iter().skip(at + 1).cloned());
+    (tidy(out), at)
+}
+
+/// What `place_levels` needs to know of the menu beside the rows.
+struct Shape<'a> {
+    open: &'a [usize],
+    /// The top level has the row of icon buttons.
+    quick: bool,
+    m: Metrics,
+    /// How far each level's list is scrolled (zero or negative).
+    scrolled: &'a [f32],
+    /// How many levels (from the top one) keep the place they get now.
+    stay: usize,
+}
+
+/// Rects of the levels inside `area`. Fixed width + known row heights mean positions are computed, not measured, so cascading
+/// submenus flip left / move up before the first frame. A level that is in `placed` keeps its top-left corner: what arrives later
+/// makes it grow downwards into the free room, then scroll, so no row on screen moves.
+fn place_levels(levels: &[Rc<Vec<Item>>], shape: &Shape, area: Bounds<Pixels>, anchor: Point<Pixels>, placed: &mut Placed) -> Vec<Bounds<Pixels>> {
+    let m = &shape.m;
+    let (ax, ay) = (f32::from(area.origin.x), f32::from(area.origin.y));
+    let (right, bottom) = (ax + f32::from(area.size.width), ay + f32::from(area.size.height));
+    let max_h = (bottom - ay - 2. * EDGE).max(m.row_h);
+    let mut out: Vec<Bounds<Pixels>> = Vec::new();
+    for (lv, items) in levels.iter().enumerate() {
+        let quick = lv == 0 && shape.quick;
+        let h = level_height(items, quick, m).min(max_h);
+        let path = shape.open.get(..lv).unwrap_or(shape.open).to_vec();
+        let (x, y) = match (placed.get(&path), out.last()) {
+            (Some(at), _) => (f32::from(at.x), f32::from(at.y)),
+            (None, None) => {
+                let (px_, py_) = (f32::from(anchor.x), f32::from(anchor.y));
+                let mut x = if px_ + W > right - EDGE { px_ - W } else { px_ };
+                x = x.clamp(ax + EDGE, (right - EDGE - W).max(ax + EDGE));
+                let mut y = if py_ + h > bottom - EDGE { py_ - h } else { py_ };
+                if y < ay + EDGE {
+                    y = (bottom - EDGE - h).max(ay + EDGE);
+                }
+                (x, y)
+            }
+            (None, Some(prev)) => {
+                let (px0, py0) = (f32::from(prev.origin.x), f32::from(prev.origin.y));
+                let parent = &levels[lv - 1];
+                let ix = shape.open[lv - 1];
+                let parent_quick = lv == 1 && shape.quick;
+                let above: f32 = parent[..ix].iter().map(|i| i.height(m)).sum();
+                let row_y = py0 + m.pad_y + if parent_quick { QUICK_H } else { 0. } + above + shape.scrolled.get(lv - 1).copied().unwrap_or(0.);
+                let mut x = px0 + W - 2.;
+                if x + W > right - EDGE {
+                    x = px0 - W + 2.;
+                }
+                x = x.max(ax + EDGE);
+                let mut y = row_y - m.pad_y;
+                if y + h > bottom - EDGE {
+                    y = (bottom - EDGE - h).max(ay + EDGE);
+                }
+                (x, y)
+            }
+        };
+        if lv < shape.stay {
+            placed.insert(path, point(px(x), px(y)));
+        }
+        let h = h.min(bottom - EDGE - y).max(m.row_h);
+        out.push(Bounds::new(point(px(x), px(y)), size(px(W), px(h))));
+    }
+    out
+}
+
+/// The mark at an edge of a list where more rows are: a small chevron on a pill, over the rows.
+fn scroll_cue(up: bool, p: &Palette) -> Div {
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .when(up, |d| d.top_0())
+        .when(!up, |d| d.bottom_0())
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .w(px(44.))
+                .h(px(14.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(p.card_bg)
+                .border_1()
+                .border_color(p.border)
+                .child(Icon::new(if up { L::ChevronUp } else { L::ChevronDown }).size(px(12.)).text_color(p.text_secondary)),
+        )
+}
+
 impl MenuView {
     /// Replaces the top-level items (a drop-down whose content arrives late).
     pub fn set_root(&mut self, items: Vec<Item>, cx: &mut Context<Self>) {
         self.root = Rc::new(items);
-        self.root_gen += 1;
         self.open.clear();
         self.hl = None;
         self.glides.borrow_mut().clear();
         cx.notify();
     }
 
-    /// Replaces the lazy submenu `key` in the top level by its (loaded) items.
+    /// Puts the (loaded) items of the lazy submenu `key` into the top level: in the place of its row, or at the end when the menu
+    /// has no such row. The open submenu and the highlight stay when the rows before them are unchanged.
     pub fn inline_pending(&mut self, key: &'static str, cx: &mut Context<Self>) {
-        let Some(Pending::Ready(items)) = self.pending.get(key) else { return };
-        let items = items.clone();
-        let mut root: Vec<Item> = Vec::with_capacity(self.root.len() + items.len());
-        for it in self.root.iter() {
-            match it {
-                Item::Sub { items: Sub::Pending { key: k, .. }, .. } if *k == key => root.extend(items.iter().cloned()),
-                other => root.push(other.clone()),
-            }
-        }
-        // no separator at the end
-        while matches!(root.last(), Some(Item::Separator)) {
-            root.pop();
-        }
+        let (root, at) = inlined(&self.root, key, self.pending.get(key));
         self.root = Rc::new(root);
-        self.root_gen += 1;
-        self.open.clear();
-        self.glides.borrow_mut().clear();
+        if self.open.first().is_some_and(|&ix| ix >= at) {
+            self.open.clear();
+            self.glides.borrow_mut().clear();
+        }
+        // (a highlight in a submenu goes with its submenu)
+        if self.hl.is_some_and(|(lv, ix)| if lv == 0 { ix >= at } else { self.open.is_empty() }) {
+            self.hl = None;
+        }
         cx.notify();
     }
 
@@ -952,51 +1113,22 @@ fn row_content(label: SharedString, icon: MenuIcon, hint: Option<SharedString>, 
 
 impl MenuView {
     /// Rects of every visible level inside `area`, for a menu opened at `anchor` (same space:
-    /// window-local for the in-window menu, screen for popups). Fixed width + known row heights
-    /// mean positions are computed, not measured, so cascading submenus flip left / move up
-    /// before the first frame.
+    /// window-local for the in-window menu, screen for popups).
     fn layout(&self, area: Bounds<Pixels>, anchor: Point<Pixels>) -> Vec<Bounds<Pixels>> {
         let levels = self.levels();
-        let m = liquid::metrics(self.liquid);
-        let (ax, ay) = (f32::from(area.origin.x), f32::from(area.origin.y));
-        let (right, bottom) = (ax + f32::from(area.size.width), ay + f32::from(area.size.height));
-        let max_h = (bottom - ay - 2. * EDGE).max(m.row_h);
-        let mut out: Vec<Bounds<Pixels>> = Vec::new();
-        for (lv, items) in levels.iter().enumerate() {
-            let quick = lv == 0 && !self.quick.is_empty();
-            let h = level_height(items, quick, &m).min(max_h);
-            let (x, y) = match out.last() {
-                None => {
-                    let (px_, py_) = (f32::from(anchor.x), f32::from(anchor.y));
-                    let mut x = if px_ + W > right - EDGE { px_ - W } else { px_ };
-                    x = x.clamp(ax + EDGE, (right - EDGE - W).max(ax + EDGE));
-                    let mut y = if py_ + h > bottom - EDGE { py_ - h } else { py_ };
-                    if y < ay + EDGE {
-                        y = (bottom - EDGE - h).max(ay + EDGE);
-                    }
-                    (x, y)
-                }
-                Some(prev) => {
-                    let (px0, py0) = (f32::from(prev.origin.x), f32::from(prev.origin.y));
-                    let parent = &levels[lv - 1];
-                    let ix = self.open[lv - 1];
-                    let parent_quick = lv == 1 && !self.quick.is_empty();
-                    let row_y = py0 + m.pad_y + if parent_quick { QUICK_H } else { 0. } + parent[..ix].iter().map(|i| i.height(&m)).sum::<f32>();
-                    let mut x = px0 + W - 2.;
-                    if x + W > right - EDGE {
-                        x = px0 - W + 2.;
-                    }
-                    x = x.max(ax + EDGE);
-                    let mut y = row_y - m.pad_y;
-                    if y + h > bottom - EDGE {
-                        y = (bottom - EDGE - h).max(ay + EDGE);
-                    }
-                    (x, y)
-                }
-            };
-            out.push(Bounds::new(point(px(x), px(y)), size(px(W), px(h))));
-        }
-        out
+        // a level that was closed is placed (and scrolled) anew the next time
+        self.placed.borrow_mut().retain(|path, _| self.open.starts_with(path));
+        self.scrolls.borrow_mut().retain(|path, _| self.open.starts_with(path));
+        let scrolled: Vec<f32> = (0..levels.len())
+            .map(|lv| self.open.get(..lv).and_then(|p| self.scrolls.borrow().get(p).map(|s| f32::from(s.offset().y))).unwrap_or(0.))
+            .collect();
+        // a submenu that only says "Loading…" is not where its items have to stay
+        let loading = self.open.len().checked_sub(1).is_some_and(|d| {
+            matches!(levels.get(d).and_then(|l| l.get(self.open[d])), Some(Item::Sub { items: Sub::Pending { key, fallback: None }, .. }) if !self.pending.contains_key(key))
+        });
+        let stay = levels.len() - usize::from(loading && levels.len() == self.open.len() + 1);
+        let shape = Shape { open: &self.open, quick: !self.quick.is_empty(), m: liquid::metrics(self.liquid), scrolled: &scrolled, stay };
+        place_levels(&levels, &shape, area, anchor, &mut self.placed.borrow_mut())
     }
 
     /// Content of one level (quick row + rows), scrolling when taller than `max_h`.
@@ -1006,7 +1138,12 @@ impl MenuView {
         let full = level_height(items, quick, &m);
         let scroll = max_h.is_some_and(|mh| full > mh + 0.5);
         let list_max = max_h.unwrap_or(full) - 2. * m.pad_y - if quick { QUICK_H } else { 0. };
-        let mut list = v_flex().id(("menu-list", lv)).relative().when(scroll, |d| d.max_h(px(list_max)).overflow_y_scroll());
+        let handle = self.scrolls.borrow_mut().entry(self.open.get(..lv).unwrap_or(&self.open).to_vec()).or_default().clone();
+        // (the offset is zero or negative)
+        let offset = f32::from(handle.offset().y);
+        let more_above = scroll && offset < -0.5;
+        let more_below = scroll && full - 2. * m.pad_y - if quick { QUICK_H } else { 0. } + offset > list_max + 0.5;
+        let mut list = v_flex().id(("menu-list", lv)).relative().when(scroll, |d| d.max_h(px(list_max)).overflow_y_scroll().track_scroll(&handle));
         // the leading tick column: only in the liquid look, only when some row of this level is ticked
         let column = liquid::has_tick_column(self.liquid, items.iter().any(|i| matches!(i, Item::Action { checked: true, .. })));
         if self.liquid {
@@ -1023,7 +1160,7 @@ impl MenuView {
             .px(px(m.pad_x))
             .py(px(m.pad_y))
             .when(quick, |d| d.child(self.render_quick(p, cx)))
-            .child(list)
+            .child(div().relative().child(list).when(more_above, |d| d.child(scroll_cue(true, p))).when(more_below, |d| d.child(scroll_cue(false, p))))
             .into_any_element()
     }
 }
@@ -1092,13 +1229,79 @@ impl Render for MenuView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Capsule, Item, MenuIcon, capsule_target, level_height};
+    use super::{Capsule, EDGE, Item, MenuIcon, Pending, Placed, QUICK_H, Shape, capped, capsule_target, inlined, level_height, more_row, place_levels};
+    use gpui_kit::{Bounds, point, px, size};
+    use std::rc::Rc;
     use crate::liquid::metrics;
 
     fn rows(n: usize, seps: usize) -> Vec<Item> {
         let mut v: Vec<Item> = (0..n).map(|i| Item::action(format!("row {i}"), MenuIcon::None, |_, _| {})).collect();
         v.extend((0..seps).map(|_| Item::Separator));
         v
+    }
+
+    fn label(i: &Item) -> String {
+        match i {
+            Item::Separator => "-".into(),
+            Item::Action { label, .. } | Item::Sub { label, .. } => label.to_string(),
+        }
+    }
+
+    #[test]
+    fn late_entries_move_no_row_that_is_on_screen() {
+        let m = metrics(false);
+        let area = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.)));
+        let late = Pending::Ready(Rc::new(rows(20, 0)));
+        for y in [20., 500., 1070.] {
+            // with the placeholder row in the menu (a phone's folder) and without one (the file list)
+            for placeholder in [true, false] {
+                let mut before = rows(10, 0);
+                before.push(Item::Separator);
+                before.push(if placeholder { more_row() } else { Item::action("last", MenuIcon::None, |_, _| {}) });
+                let shape = Shape { open: &[], quick: true, m, scrolled: &[0.], stay: 1 };
+                let mut placed = Placed::new();
+                let at = point(px(400.), px(y));
+                let first = place_levels(&[Rc::new(before.clone())], &shape, area, at, &mut placed)[0];
+                let (after, changed) = inlined(&before, "more", Some(&late));
+                assert_eq!(changed, if placeholder { 11 } else { 12 });
+                let then = place_levels(&[Rc::new(after.clone())], &shape, area, at, &mut placed)[0];
+                assert_eq!(then.origin, first.origin, "opened at {y}");
+                // the rows before what arrived are the same ones, so they are where they were
+                let kept = changed.min(before.len());
+                assert_eq!(after[..kept].iter().map(label).collect::<Vec<_>>(), before[..kept].iter().map(label).collect::<Vec<_>>());
+                assert!(then.size.height >= first.size.height, "it grows downwards");
+                assert!(f32::from(then.origin.y + then.size.height) <= 1080. - EDGE, "and stays on the screen (then it scrolls)");
+                assert!(f32::from(first.size.height) > 10. * m.row_h + QUICK_H);
+            }
+        }
+    }
+
+    #[test]
+    fn a_submenu_of_a_scrolled_list_opens_beside_its_row() {
+        let m = metrics(false);
+        let area = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.)));
+        let root = Rc::new(rows(20, 0));
+        let sub = Rc::new(rows(2, 0));
+        let shape = Shape { open: &[10], quick: false, m, scrolled: &[-64., 0.], stay: 2 };
+        let r = place_levels(&[root, sub], &shape, area, point(px(100.), px(100.)), &mut Placed::new());
+        assert_eq!(f32::from(r[1].origin.y), 100. + 10. * m.row_h - 64.);
+    }
+
+    #[test]
+    fn eight_entries_stand_in_the_menu_the_rest_under_show_more_options() {
+        let names = |v: &[Item]| v.iter().map(label).collect::<Vec<_>>();
+        // eight and a separator: all of them, no submenu row
+        let mut eight = rows(8, 0);
+        eight.insert(3, Item::Separator);
+        assert_eq!(names(&capped(&eight, 8)), names(&eight));
+        let mut many = rows(11, 0);
+        many.insert(8, Item::Separator);
+        let got = capped(&many, 8);
+        assert_eq!(got.len(), 9);
+        assert_eq!(names(&got[..8]), names(&many[..8]));
+        let Item::Sub { label, items: super::Sub::Items(rest), .. } = &got[8] else { panic!("the ninth row is the submenu") };
+        assert_eq!(label.to_string(), "Show more options");
+        assert_eq!(names(rest), ["row 8", "row 9", "row 10"]);
     }
 
     #[test]

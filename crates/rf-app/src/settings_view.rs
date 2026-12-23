@@ -1107,7 +1107,7 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         p,
         L::Ellipsis,
         t!("Move shell extensions to a submenu"),
-        Some(t!("When off, items from other apps are listed at the end of the menu.")),
+        Some(t!("When off, up to 8 items from other apps are listed at the end of the menu.")),
         sw("shell-sub", p, s.menu.shell_submenu, |s, v| s.menu.shell_submenu = v),
     ));
 

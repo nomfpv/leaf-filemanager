@@ -44,6 +44,9 @@ const HIDDEN_VERBS: &[&str] = &[
     "{9f156763-7844-4dc4-b2b1-901f640f5155}",
 ];
 
+/// How many of Windows' entries stand in the menu itself when they are not kept in a submenu.
+const INLINE_MAX: usize = 8;
+
 type Me = WeakEntity<FolderView>;
 
 /// A menu action that runs on the folder view.
@@ -328,7 +331,7 @@ fn build_item(p: &MenuPlace, b: &Build) -> Item {
             Item::action(label, ic, act(me, move |_, _, cx| cx.emit(FolderEvent::ToOtherPane(Transfer::Move, items.clone()))))
         }
         Slot::YourActions => b.own.clone().expect("a row for the user's actions is shown only when there are some"),
-        Slot::More => Item::Sub { label: label.into(), icon: ic, items: Sub::Pending { key: "more", fallback: None }, click: None },
+        Slot::More => fluent_menu::more_row(),
         // the rows of the Recycle Bin page and of the sidebar are made where those menus are (`recycle_view.rs`, `workspace.rs`)
         Slot::BinRestore | Slot::BinDelete | Slot::BinSettings | Slot::Properties | Slot::HidePlace | Slot::HideDrive => {
             unreachable!("no file list menu shows {:?}", p.slot)
@@ -509,6 +512,15 @@ impl FolderView {
             let ctx = crate::ext::CmdCtx { dir: Some(dir.clone()), selection: items.clone() };
             crate::ext::extend_menu(&mut menu, crate::ext::target_of(background, &items), &ctx);
         }
+        // "Show more options" is the last row, so what arrives later moves nothing. With the shell's items listed in the menu
+        // itself (Settings) there is no such row: they are added at the end when they are there.
+        let inline = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
+        if let Some(more) = fluent_menu::take_pending_row(&mut menu.items, "more")
+            && !inline
+        {
+            menu.items.push(Item::Separator);
+            menu.items.push(more);
+        }
         let at = self.menu_point(window);
         let menu_view = fluent_menu::show(menu, at, window, cx);
 
@@ -565,8 +577,10 @@ impl FolderView {
                     }
                 };
                 let open_with = with_own_programs(&me, own, open_with);
-                let more = with_packaged(packaged, more);
-                let inline = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
+                let more = match with_packaged(packaged, more) {
+                    Pending::Ready(all) if inline => Pending::Ready(Rc::new(fluent_menu::capped(&all, INLINE_MAX))),
+                    other => other,
+                };
                 if let Some(m) = menu_weak.upgrade() {
                     m.update(cx, |m, cx| {
                         m.set_pending("more", more, cx);
@@ -1609,11 +1623,12 @@ impl FolderView {
         if !background {
             menu.quick.push(Quick::new(L::Copy, t!("Copy  (Ctrl+C)"), true, act(&me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))));
         }
-        menu.items.push(Item::Sub { label: t!("Show more options").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None });
         if background {
+            menu.items.push(Item::action(t!("Refresh"), icon(L::RotateCw), act(&me, |v, _, cx| v.refresh(cx))).keys_of("Refresh"));
             menu.items.push(Item::Separator);
-            menu.items.push(Item::action(t!("Refresh"), icon(L::RotateCw), act(&me, |v, _, cx| v.refresh(cx))).hint("Ctrl+R"));
         }
+        // (last: what arrives takes its place, and no row above it moves)
+        menu.items.push(fluent_menu::more_row());
         let at = self.menu_point(window);
         let menu_view = fluent_menu::show(menu, at, window, cx);
         let target = match items.as_slice() {
