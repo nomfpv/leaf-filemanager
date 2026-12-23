@@ -3372,6 +3372,9 @@ pub(crate) fn default_fm_refused() -> bool {
 
 /// The words that say why a build-folder copy cannot be made the default file manager (Settings > Advanced and the setup say them).
 pub(crate) fn default_fm_refusal() -> &'static str {
+    if !cfg!(windows) {
+        return t!("This copy of leaf runs from a build folder (target). The desktop entry would name that file, and a rebuild that fails or a clean would leave no program to open folders. Turn this on from an installed leaf.");
+    }
     t!("This copy of leaf runs from a build folder (target) and leaf-open.exe is not next to it. Every rebuild replaces leaf and a clean removes it, which would leave Windows with no program to open folders. Build leaf-open too (it is built with leaf), or turn this on from an installed leaf.")
 }
 
