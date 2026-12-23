@@ -620,7 +620,7 @@ fn start_job(agent: &str, root: Arc<Root>, plan: Plan, reply: Reply, cx: &mut Ap
                 let r = leaf_sys::fileops::delete_tracked(&ps, false, t.clone());
                 let pairs = t.results.lock().unwrap().clone();
                 if !pairs.is_empty() {
-                    crate::undo::push_by_agent(&who, crate::undo::UndoOp::Recycled { pairs: pairs.clone() });
+                    crate::undo::push_by_agent(&who, crate::undo::recycled(pairs.clone()));
                 }
                 if !r? {
                     anyhow::bail!("{}", t!("Cancelled"));
@@ -724,7 +724,7 @@ fn transfer(tag: &str, who: String, root: Arc<Root>, moving: bool, sources: Vec<
             *t.results.lock().unwrap() = pairs.clone();
             if !pairs.is_empty() {
                 *marker.lock().unwrap() = pairs.first().map(|(_, made)| made.clone());
-                crate::undo::push_by_agent(&who, crate::undo::UndoOp::Transferred { kind, pairs: pairs.clone() });
+                crate::undo::push_by_agent(&who, crate::undo::transferred(kind, pairs.clone()));
             }
             if kind == Transfer::Move {
                 *moved_out.lock().unwrap() = crate::tags::settled(pairs);

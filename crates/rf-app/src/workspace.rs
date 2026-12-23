@@ -4025,7 +4025,20 @@ impl Workspace {
                         Ok(None) => {
                             let _ = window.update(cx, |_, window, cx| crate::prompt::notice(t!("Rename"), t!("An item with this name already exists. Try another name.").to_string(), window, cx));
                         }
-                        Err(e) => log::warn!("rename: {e:#}"),
+                        Err(e) => {
+                            log::warn!("rename: {e:#}");
+                            let why = crate::shellless::op_failure_text(&e);
+                            let _ = window.update(cx, |_, window, cx| {
+                                // refused with "access denied": offered again as administrator, as in the list
+                                if crate::admin::denied(&e) {
+                                    let what = format!("\"{}\" → \"{name}\"\n{}", rf_core::history::display_name(&from), t!("Access was denied."));
+                                    let (from, name) = (from.clone(), name.clone());
+                                    crate::admin::offer(t!("Rename").to_string(), what, move |cx| crate::admin::retry_rename(cx, from.clone(), name.clone()), window, cx)
+                                } else {
+                                    crate::prompt::notice(t!("Rename"), crate::ops::rename_failure_text(&from, &name, &why), window, cx)
+                                }
+                            });
+                        }
                     })
                     .detach();
                     Ok(())

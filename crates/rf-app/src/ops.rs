@@ -107,8 +107,9 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
 }
 
 /// Undo of a flatten: the folders come back, every file goes back to where it was. A file
-/// that is gone, or whose old place is taken by a new one, is left alone (and reported).
-pub(crate) fn unflatten(rec: &Flattened) -> anyhow::Result<bool> {
+/// that is gone, or whose old place is taken by a new one, is left alone (and reported). `done` gets the (old, new) pairs that
+/// were really renamed.
+pub(crate) fn unflatten(rec: &Flattened, done: &mut Vec<(PathBuf, PathBuf)>) -> anyhow::Result<bool> {
     // shallowest first (create_dir_all would manage anyway; this keeps it obvious)
     let mut dirs = rec.removed.clone();
     dirs.sort_by_key(|d| d.components().count());
@@ -126,6 +127,8 @@ pub(crate) fn unflatten(rec: &Flattened) -> anyhow::Result<bool> {
         }
         if std::fs::rename(new, old).is_err() {
             failed += 1;
+        } else {
+            done.push((old.clone(), new.clone()));
         }
     }
     anyhow::ensure!(failed == 0, "{failed} {}", t!("files could not be moved back"));
@@ -133,11 +136,13 @@ pub(crate) fn unflatten(rec: &Flattened) -> anyhow::Result<bool> {
 }
 
 /// Redo of a flatten: the same moves again, then the same folders removed (if still empty).
-pub(crate) fn reflatten(rec: &Flattened) -> anyhow::Result<bool> {
+pub(crate) fn reflatten(rec: &Flattened, done: &mut Vec<(PathBuf, PathBuf)>) -> anyhow::Result<bool> {
     let mut failed = 0usize;
     for (old, new) in &rec.moves {
         if new.exists() || !old.exists() || std::fs::rename(old, new).is_err() {
             failed += 1;
+        } else {
+            done.push((old.clone(), new.clone()));
         }
     }
     let mut dirs = rec.removed.clone();
@@ -159,6 +164,15 @@ fn path_text(mut selected: Vec<String>, folder: Option<String>, quoted: bool) ->
         selected.iter_mut().for_each(|s| *s = format!("\"{s}\""));
     }
     (!selected.is_empty()).then(|| selected.join("\r\n"))
+}
+
+/// What a rename that failed says, in the list and in the sidebar.
+pub(crate) fn rename_failure_text(from: &std::path::Path, to: &str, why: &str) -> String {
+    format!(
+        "\"{}\" {} \"{to}\".\n\n{why}",
+        rf_core::history::display_name(from),
+        crate::t!("could not be renamed to")
+    )
 }
 
 /// The paths grouped by the folder each lies in (a drive's root has none and is left out).
@@ -840,7 +854,13 @@ impl FolderView {
                         });
                     }
                 }
-                Err(e) => log::warn!("new item: {e:#}"),
+                Err(e) => {
+                    log::warn!("new item: {e:#}");
+                    let title = if folder { t!("New folder") } else { t!("New text document") };
+                    let lead = if folder { t!("A new folder could not be made here.") } else { t!("A new text document could not be made here.") };
+                    let what = format!("{lead}\n{}\n\n{}", retry_dir.display(), crate::shellless::op_failure_text(&e));
+                    let _ = cx.update(|cx| crate::ask_window::front(cx, move |window, cx| crate::prompt::notice(title, what, window, cx)));
+                }
             }
         })
         .detach();
@@ -1064,12 +1084,15 @@ impl FolderView {
                             });
                         }
                         other => {
-                            let failed = matches!(other, Ok(Err(_)));
                             let n2c = n2_for_notice;
                             let denied = matches!(&other, Ok(Err(e)) if crate::admin::denied(e));
-                            if let Ok(Err(e)) = other {
-                                log::warn!("rename: {e:#}");
-                            }
+                            let why = match other {
+                                Ok(Err(e)) => {
+                                    log::warn!("rename: {e:#}");
+                                    Some(crate::shellless::op_failure_text(&e))
+                                }
+                                _ => None,
+                            };
                             // nothing to wait for
                             let _ = this.update(cx, |v, cx| v.rename_failed(cx));
                             // refused with "access denied": offered again as administrator (only on that click)
@@ -1082,14 +1105,16 @@ impl FolderView {
                                 });
                                 return;
                             }
-                            // the system refused: if a program has the file open, say which (looked up here, off the UI thread)
-                            if failed {
+                            // the system refused: why, and which program has the file open (looked up here, off the UI thread)
+                            if let Some(why) = why {
                                 let held = from.clone();
                                 let found = cx.background_spawn(async move { leaf_sys::locks::who_locks(&[held]) }).await;
+                                let mut msg = rename_failure_text(&from, &n2c, &why);
                                 if !found.is_empty() {
-                                    let msg = format!("{}\n\n{}", n2c, crate::status_center::in_use_line(&found));
-                                    let _ = handle.update(cx, |_, window, cx| crate::prompt::notice(crate::t!("Rename"), msg, window, cx));
+                                    msg.push('\n');
+                                    msg.push_str(&crate::status_center::in_use_line(&found));
                                 }
+                                let _ = handle.update(cx, |_, window, cx| crate::prompt::notice(crate::t!("Rename"), msg, window, cx));
                             }
                         }
                     }
@@ -1630,15 +1655,15 @@ mod tests {
         assert_eq!(rec.moves.len(), 3);
         assert_eq!(rec.removed.len(), 4); // Gün1, Gün1/derin, Gün2, bos
 
-        assert!(unflatten(&rec).unwrap());
+        assert!(unflatten(&rec, &mut Vec::new()).unwrap());
         assert_eq!(listing(&root), before); // folders (also the empty one) and files back
 
-        assert!(reflatten(&rec).unwrap());
+        assert!(reflatten(&rec, &mut Vec::new()).unwrap());
         assert_eq!(listing(&root), flat);
 
         // a file deleted after flattening: the rest still goes back, the miss is reported
         std::fs::remove_file(root.join("b.mp4")).unwrap();
-        assert!(unflatten(&rec).is_err());
+        assert!(unflatten(&rec, &mut Vec::new()).is_err());
         assert!(root.join("Gün1/derin/a.mp4").exists() && root.join("Gün1/a.mp4").exists());
         let _ = std::fs::remove_dir_all(&root);
     }

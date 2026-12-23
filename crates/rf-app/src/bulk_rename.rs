@@ -550,7 +550,7 @@ impl BulkRename {
     }
 
     /// Runs the batch in the Status Center, like undo / redo. What has to happen afterwards
-    /// (the undo entry, tags following their files, failures being reported) runs in its
+    /// (tags following their files, failures being reported; the undo entry is made by the job itself) runs in its
     /// `on_done`, so it does not depend on this dialog still being there. Closing the dialog is
     /// not offered while the batch runs.
     pub(crate) fn apply(&mut self, cx: &mut Context<Self>) {
@@ -583,6 +583,12 @@ impl BulkRename {
                     }
                     Err(e) => Some(e.clone()),
                 };
+                // recorded here, on the job's thread: the record reads every renamed item
+                if let Ok(out) = &r
+                    && !out.done.is_empty()
+                {
+                    crate::undo::push(crate::undo::UndoOp::BulkRenamed { pairs: out.done.clone() });
+                }
                 *slot.lock().unwrap() = Some(r);
                 match failure {
                     None => Ok(!cancelled),
@@ -595,7 +601,6 @@ impl BulkRename {
                     if !out.done.is_empty() {
                         // (the tags of the renamed files follow them, all at once: names may have swapped places)
                         crate::tags::follow(cx, &out.done);
-                        crate::undo::push(crate::undo::UndoOp::BulkRenamed { pairs: out.done.clone() });
                     }
                     if out.cancelled {
                         let done_title = format!("{} {}", t!("Bulk rename:"), crate::organizer::plural(out.done.len(), t!("1 item renamed"), t!("{n} items renamed")));

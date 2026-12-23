@@ -331,6 +331,12 @@ fn fs_path(item: Ref<IShellItem>) -> Option<PathBuf> {
     }
 }
 
+fn wait_while_paused(tracker: &Tracker) {
+    while tracker.paused.load(Ordering::Relaxed) && !tracker.cancel.load(Ordering::Relaxed) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 #[implement(IFileOperationProgressSink)]
 struct Sink {
     tracker: Arc<Tracker>,
@@ -344,6 +350,8 @@ struct Sink {
 impl Sink {
     fn check(&self) -> windows_core::Result<()> {
         self.life.signal();
+        // "Pause": the engine calls here on the thread it works on, so it stands while this waits (a cancel ends the wait)
+        wait_while_paused(&self.tracker);
         if self.tracker.cancel.load(Ordering::Relaxed) { Err(E_ABORT.into()) } else { Ok(()) }
     }
     fn record(&self, hr: HRESULT, src: Ref<IShellItem>, created: Ref<IShellItem>) {

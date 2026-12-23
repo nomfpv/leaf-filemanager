@@ -101,7 +101,7 @@ pub fn delete_without_shell(paths: &[PathBuf], tracker: Arc<Tracker>, threads: u
 /// destination, then `dirs` (parents before children in the list) deepest first, and only when
 /// empty. Something added to the source meanwhile is never touched; its folder then stays.
 /// No shell fallback. `true` when everything listed is gone.
-pub fn remove_verified(files: &[PathBuf], dirs: &[PathBuf]) -> bool {
+pub fn remove_verified(files: &[PathBuf], dirs: &[PathBuf], still: &(dyn Fn(&Path) -> bool + Sync)) -> bool {
     let next = AtomicUsize::new(0);
     let failed = AtomicUsize::new(0);
     let threads = threads_for(dirs.first().map(std::slice::from_ref).unwrap_or(files)).min(files.len().max(1));
@@ -109,7 +109,11 @@ pub fn remove_verified(files: &[PathBuf], dirs: &[PathBuf]) -> bool {
         for _ in 0..threads {
             s.spawn(|| {
                 while let Some(f) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    if let Err(e) = remove_file(f) {
+                    // (asked right before it goes: one written to since it was compared stays)
+                    if !still(f) {
+                        log::info!("move: source {} kept (changed since it was compared)", f.display());
+                        failed.fetch_add(1, Ordering::Relaxed);
+                    } else if let Err(e) = remove_file(f) {
                         log::info!("move: source {} kept ({e})", f.display());
                         failed.fetch_add(1, Ordering::Relaxed);
                     }

@@ -18,6 +18,34 @@ pub enum Verify {
     Full,
 }
 
+/// Originals of a finished move that could not be removed: the copies are complete, but the move is not done.
+#[derive(Clone, Debug, Default)]
+pub struct Stayed {
+    /// (original, its copy)
+    pub files: Vec<(PathBuf, PathBuf)>,
+    /// The source folders the move was to remove, parents first.
+    pub dirs: Vec<PathBuf>,
+    /// The journal of a resumed move that has nothing else left to do: it goes once nothing stays.
+    pub journal: Option<PathBuf>,
+}
+
+impl std::fmt::Display for Stayed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (n, one, many, first) = match self.files.first() {
+            Some((src, _)) => (self.files.len(), "original", "originals", src),
+            None => match self.dirs.first() {
+                Some(d) => (self.dirs.len(), "source folder", "source folders", d),
+                None => return f.write_str("The originals could not be removed"),
+            },
+        };
+        let what = if n == 1 { one } else { many };
+        let at = first.parent().unwrap_or(first);
+        write!(f, "{n} {what} could not be removed and stayed in {}. The copies are complete: close what is using them, then try again", at.display())
+    }
+}
+
+impl std::error::Error for Stayed {}
+
 /// A name that already exists at the destination.
 #[derive(Clone, Debug)]
 pub struct Conflict {
