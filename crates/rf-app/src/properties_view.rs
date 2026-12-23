@@ -413,7 +413,12 @@ impl PropsView {
                     }
                     if let Some(d) = &v.drive {
                         v.label_loaded = d.label.clone();
-                        v.label_input = Some(mk_input(&d.label, window, cx));
+                        // (leaf cannot set a label elsewhere, and a mount point cannot be renamed)
+                        if cfg!(windows) {
+                            v.label_input = Some(mk_input(&d.label, window, cx));
+                        } else {
+                            v.name = None;
+                        }
                     }
                     if let Some(d) = l.link {
                         let mk = |s: &str, window: &mut Window, cx: &mut Context<Self>| {
@@ -437,7 +442,8 @@ impl PropsView {
                         let mut acc = [None; 6];
                         merge_attrs(&mut acc, i.attrs, true);
                         v.attrs = attrs_from(acc);
-                        if v.drive.is_none() {
+                        // (a root is never counted unasked: that is the whole disk)
+                        if v.drive.is_none() && !is_root(&path) {
                             v.start_details(i.is_dir, cx);
                         }
                     }
@@ -1912,9 +1918,12 @@ fn load_one(p: &Path) -> Loaded {
         l.desc = leaf_sys::props::editable(p);
     }
     l.caps = leaf_sys::fileinfo::volume_caps(p);
-    if is_dir && is_root(p) {
+    if is_dir && cfg!(windows) && is_root(p) {
         let letter = p.to_string_lossy().chars().next().unwrap_or('C').to_ascii_uppercase();
         l.drive = leaf_sys::drives::list_drives().into_iter().find(|d| d.letter.is_some_and(|l| l.to_ascii_uppercase() == letter));
+    } else if is_dir && !cfg!(windows) {
+        // no letters: a volume is the folder it is mounted at, and only that folder (not one inside it)
+        l.drive = leaf_sys::drives::list_drives().into_iter().find(|d| d.root == p);
     }
     if is_dir {
         l.share = leaf_sys::fileinfo::share_of(p);
