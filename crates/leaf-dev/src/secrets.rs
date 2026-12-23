@@ -89,22 +89,63 @@ fn rules() -> &'static [Rule] {
     })
 }
 
+/// `name = value` where the name holds a word for a secret, also inside a longer name (`DB_PASSWORD`, `clientSecret`,
+/// `AWS_SECRET_ACCESS_KEY`). `rest` is what follows the word; `qv` is a quoted value, `uv` a bare one.
 fn assign_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        Regex::new(r#"(?i)\b(?:password|passwd|pwd|secret|api_?key|secret_?key|access_?token|auth_?token)["']?\s*[:=]\s*["']?([^\s"'`,;]{6,})"#).expect("assign pattern")
+        Regex::new(concat!(
+            r#"(?i)[A-Za-z0-9_.-]*?(?:password|passwd|pwd|secret(?:[_-]?access)?(?:[_-]?key)?|token|api[_-]?key|private[_-]?key|access[_-]?key)"#,
+            r#"(?P<rest>(?:[_.0-9-][A-Za-z0-9_.-]*)?)["']?"#,
+            r#"(?:\s*:\s*&?(?:'static\s+)?(?:str|string)\s*=\s*|\s*(?::=|=>|[:=])\s*)"#,
+            r#"(?:["'`](?P<qv>[^\s"'`]{6,})|(?P<uv>[^\s"'`,;]{6,}))"#,
+        ))
+        .expect("assign pattern")
     })
 }
 
-fn placeholder(v: &str) -> bool {
-    let l = v.to_ascii_lowercase();
-    if v.contains(['<', '>', '{', '}', '$', '%', '(', ')', '[', ']']) || v.starts_with("...") {
+/// The last word of a name that says it holds something about a secret, not the secret.
+fn about_a_secret(rest: &str) -> bool {
+    let last = rest.rsplit(['_', '-', '.']).next().unwrap_or("").to_ascii_lowercase();
+    matches!(
+        last.as_str(),
+        "url" | "uri" | "path" | "file" | "dir" | "name" | "type" | "field" | "len" | "length" | "min" | "max" | "count" | "id" | "regex" | "pattern" | "env" | "var" | "header" | "prompt" | "label" | "hint" | "policy" | "expiry" | "ttl" | "timeout" | "endpoint" | "input"
+    )
+}
+
+/// A bare (unquoted) value that is program text: a call, a path to a member, a type or a variable. A word of letters alone
+/// is a value only in a settings line (`NAME=word`, `name: word`).
+fn code(v: &str, line: &str) -> bool {
+    if v.contains(['(', ')', '[', ']', '<', '>', '{', '}']) || v.contains("::") || v.contains("->") || v.starts_with(['&', '*', '/', '~', '.']) {
         return true;
     }
-    const WORDS: [&str; 14] = [
-        "xxx", "changeme", "change_me", "example", "your", "placeholder", "password", "secret", "dummy", "sample", "none", "null", "redacted", "todo",
-    ];
-    if WORDS.iter().any(|w| l.contains(w)) || matches!(l.as_str(), "true" | "false" | "undefined") {
+    let ident = |s: &str| s.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') && s.chars().all(|c| c.is_alphanumeric() || c == '_');
+    if v.contains('.') && v.trim_end_matches('?').split('.').all(ident) {
+        return true;
+    }
+    if !v.chars().all(|c| c.is_alphabetic() || c == '_') {
+        return false;
+    }
+    static SETTING: OnceLock<Regex> = OnceLock::new();
+    let setting = SETTING.get_or_init(|| Regex::new(r"^\s*(?:(?:export\s+)?[A-Z][A-Z0-9_]*=\S+|[\w.-]+:\s+\S+)\s*$").expect("setting pattern"));
+    !setting.is_match(line) || line.trim_end().ends_with([';', ',']) || matches!(v.to_ascii_lowercase().as_str(), "string" | "number" | "boolean")
+}
+
+/// A stand-in, not a secret: `changeme`, `${X}`, `<your key>`, `********`.
+fn placeholder(v: &str) -> bool {
+    let l = v.to_ascii_lowercase();
+    if v.starts_with(['$', '<', '{', '[']) || v.starts_with("...") || v.contains("${") || v.contains("{{") {
+        return true;
+    }
+    if v.len() > 2 && v.starts_with('%') && v.ends_with('%') {
+        return true;
+    }
+    const PARTS: [&str; 8] = ["xxx", "changeme", "change_me", "change-me", "example", "placeholder", "redacted", "dummy"];
+    if PARTS.iter().any(|w| l.contains(w)) || l.starts_with("your") || l.starts_with("sample") || matches!(l.as_str(), "true" | "false" | "undefined" | "none" | "null" | "todo") {
+        return true;
+    }
+    // (`client_secret`, `my-password`: a name, not a value; with a digit it may well be one)
+    if (l.contains("password") || l.contains("secret")) && !l.chars().any(|c| c.is_ascii_digit()) {
         return true;
     }
     if v.chars().all(|c| c == '*' || c == '.' || c == '#' || c == '-' || c == '_') {
@@ -112,6 +153,21 @@ fn placeholder(v: &str) -> bool {
     }
     let first = v.chars().next();
     v.chars().all(|c| Some(c) == first)
+}
+
+/// Where the first secret-looking value of an assignment in `line` is.
+fn assigned(line: &str) -> Option<(usize, usize)> {
+    assign_re().captures_iter(line).find_map(|c| {
+        if c.name("rest").is_some_and(|r| about_a_secret(r.as_str())) {
+            return None;
+        }
+        let v = match (c.name("qv"), c.name("uv")) {
+            (Some(q), _) => q,
+            (None, Some(u)) if !code(u.as_str(), line) => u,
+            _ => return None,
+        };
+        (!placeholder(v.as_str())).then(|| (v.start(), v.end()))
+    })
 }
 
 fn redact(line: &str, start: usize, end: usize) -> String {
@@ -148,12 +204,7 @@ pub fn scan(text: &str) -> Vec<Finding> {
             }
         }
         if hit.is_none() {
-            if let Some(c) = assign_re().captures(line) {
-                let v = c.get(1).unwrap();
-                if !placeholder(v.as_str()) {
-                    hit = Some((Kind::Assignment, redact(line, v.start(), v.end())));
-                }
-            }
+            hit = assigned(line).map(|(from, to)| (Kind::Assignment, redact(line, from, to)));
         }
         if let Some((kind, excerpt)) = hit {
             out.push(Finding { kind, line: i + 1, excerpt });
@@ -165,6 +216,43 @@ pub fn scan(text: &str) -> Vec<Finding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_words_inside_longer_names_warn() {
+        // values are built from parts so no literal looks like a real key
+        let v = format!("{}{}", "q7Zr", "x92Lm");
+        for line in [
+            format!("DB_PASSWORD={v}"),
+            format!("CLIENT_SECRET={v}"),
+            format!("AWS_SECRET_ACCESS_KEY={v}/Kd+{v}"),
+            format!("export STRIPE_API_KEY_LIVE={v}"),
+            format!("\"clientSecret\": \"{v}\","),
+            format!("private_key: {v}"),
+            format!("const APP_TOKEN: &str = \"{v}\";"),
+            "DB_PASSWORD=correcthorse".to_string(),
+            format!("db_password = \"pa$$({v}\""),
+        ] {
+            assert_eq!(scan(&line).len(), 1, "{line}");
+        }
+        for line in [
+            "DB_PASSWORD=changeme",
+            "CLIENT_SECRET=${CLIENT_SECRET}",
+            "AWS_SECRET_ACCESS_KEY=",
+            "API_TOKEN=%API_TOKEN%",
+            "client_secret = \"your-client-secret\"",
+            "let token = lexer.next_token();",
+            "db_password: String,",
+            "    password: string;",
+            "api_key = settings.api_key",
+            "self.auth_token = response_token",
+            "token_url = \"https://host.invalid/oauth\"",
+            "max_tokens = 100000",
+            "let tokenizer = Tokenizer::new();",
+            "// the password is checked by the server",
+        ] {
+            assert_eq!(scan(line), Vec::new(), "{line}");
+        }
+    }
 
     #[test]
     fn names_and_contents() {
