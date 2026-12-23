@@ -21,6 +21,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rf_core::rename_plan::{self, Move, MoveKind, NameRules, Row, Status};
 
@@ -50,6 +51,8 @@ pub struct Outcome {
     /// (original path, new path) of every item that has its new name.
     pub done: Vec<(PathBuf, PathBuf)>,
     pub failed: Vec<Failure>,
+    /// Stopped early because cancellation was requested (never inside a swap cycle).
+    pub cancelled: bool,
 }
 
 /// The rename every move uses: fails when the target exists (the existing safe rename of leaf).
@@ -147,13 +150,22 @@ pub fn report_journals(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// [`run`] with the journal around it. `Err`: the journal could not be written, nothing ran.
-fn run_journaled(rows: &[Row], moves: &[Move], rules: NameRules, salt: &str, journal: Option<&Path>, rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>) -> Result<Outcome, String> {
+/// [`run_cancellable`] with the journal around it. `Err`: the journal could not be written, nothing ran.
+fn run_journaled(
+    rows: &[Row],
+    moves: &[Move],
+    rules: NameRules,
+    salt: &str,
+    journal: Option<&Path>,
+    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+    cancel: &AtomicBool,
+    on_progress: &dyn Fn(usize, usize, &str),
+) -> Result<Outcome, String> {
     let written = match journal {
         Some(dir) if !moves.is_empty() => Some(write_journal(dir, salt, rows, moves).map_err(|e| format!("{} {e}", crate::t!("Nothing was renamed: the rename journal could not be written:")))?),
         _ => None,
     };
-    let out = run(rows, moves, rules, rename);
+    let out = run_cancellable(rows, moves, rules, rename, cancel, on_progress);
     // an item left under its temporary name (a rollback that failed): keep the journal, it is
     // the only record of what that item was called
     let stranded = out.failed.iter().any(|f| f.left_at.is_some());
@@ -168,7 +180,22 @@ fn run_journaled(rows: &[Row], moves: &[Move], rules: NameRules, salt: &str, jou
 }
 
 /// Runs `moves` (made by `order` from `rows`).
+#[cfg(test)]
 pub fn run(rows: &[Row], moves: &[Move], rules: NameRules, rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>) -> Outcome {
+    let never = AtomicBool::new(false);
+    run_cancellable(rows, moves, rules, rename, &never, &|_, _, _| {})
+}
+
+/// Runs `moves` (made by `order` from `rows`), stopping between moves (never inside a swap
+/// cycle) when `cancel` is set.
+pub fn run_cancellable(
+    rows: &[Row],
+    moves: &[Move],
+    rules: NameRules,
+    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+    cancel: &AtomicBool,
+    on_progress: &dyn Fn(usize, usize, &str),
+) -> Outcome {
     let key = |dir: &Path, n: &str| (dir.to_path_buf(), rules.key(n));
     // names that an item still holds because its own move failed or was not tried
     let mut blocked: HashSet<(PathBuf, String)> = HashSet::new();
@@ -180,7 +207,15 @@ pub fn run(rows: &[Row], moves: &[Move], rules: NameRules, rename: &mut dyn FnMu
         let r = &rows[row];
         failed.insert(row, Failure { path: r.dir.join(&r.old), to: r.new.clone(), reason, left_at });
     };
+    let total = moves.len();
+    let mut cancelled = false;
     for (mi, m) in moves.iter().enumerate() {
+        // Never stop while an item sits at a temporary name (inside a swap cycle).
+        if at_temp.is_empty() && cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        on_progress(mi, total, &m.from);
         let (from, to) = (m.dir.join(&m.from), m.dir.join(&m.to));
         match m.kind {
             MoveKind::Direct => {
@@ -244,7 +279,7 @@ pub fn run(rows: &[Row], moves: &[Move], rules: NameRules, rename: &mut dyn FnMu
             }
         }
     }
-    let mut out = Outcome::default();
+    let mut out = Outcome { cancelled, ..Outcome::default() };
     for (i, r) in rows.iter().enumerate() {
         if finished[i] {
             out.done.push((r.dir.join(&r.old), r.dir.join(&r.new)));
@@ -263,10 +298,28 @@ pub fn run(rows: &[Row], moves: &[Move], rules: NameRules, rename: &mut dyn FnMu
 /// A row that the preview showed as renamed but that is a problem now (another program took
 /// its new name meanwhile, say) is not renamed and is listed in [`Outcome::failed`] with the
 /// reason: it is never left out silently.
+#[cfg(test)]
 pub fn apply_batch(preview: &[Row], skip_problems: bool, journal: Option<&Path>, rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>) -> Result<Outcome, String> {
+    let never = AtomicBool::new(false);
+    apply_batch_cancellable(preview, skip_problems, journal, rename, &never, &|_, _, _| {})
+}
+
+/// [`apply_batch`] that stops between moves (never inside a swap cycle) when `cancel` is set,
+/// and reports progress via `on_progress`.
+pub fn apply_batch_cancellable(
+    preview: &[Row],
+    skip_problems: bool,
+    journal: Option<&Path>,
+    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+    cancel: &AtomicBool,
+    on_progress: &dyn Fn(usize, usize, &str),
+) -> Result<Outcome, String> {
     let rules = NameRules::native();
     // the folders as they are now: something may have changed since the preview
     let existing = listings(preview.iter().map(|r| r.dir.as_path()));
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(Outcome { cancelled: true, ..Outcome::default() });
+    }
     let mut rows = preview.to_vec();
     rename_plan::check(&mut rows, &existing, rules);
     if !rename_plan::Summary::of(&rows).can_run(skip_problems) {
@@ -274,7 +327,7 @@ pub fn apply_batch(preview: &[Row], skip_problems: bool, journal: Option<&Path>,
     }
     let salt = salt();
     let moves = rename_plan::order(&rows, &existing, rules, &salt);
-    let mut out = run_journaled(&rows, &moves, rules, &salt, journal, rename)?;
+    let mut out = run_journaled(&rows, &moves, rules, &salt, journal, rename, cancel, on_progress)?;
     for (before, now) in preview.iter().zip(&rows) {
         if before.status.runs()
             && let Status::Problem(p) = &now.status
@@ -300,11 +353,13 @@ pub fn run_pairs(pairs: &[(PathBuf, PathBuf)], journal: Option<&Path>, rename: &
     }
     let salt = salt();
     let moves = rename_plan::order(&rows, &existing, rules, &salt);
-    let mut out = match run_journaled(&rows, &moves, rules, &salt, journal, rename) {
+    let never = AtomicBool::new(false);
+    let mut out = match run_journaled(&rows, &moves, rules, &salt, journal, rename, &never, &|_, _, _| {}) {
         Ok(out) => out,
         Err(reason) => Outcome {
             done: Vec::new(),
             failed: rows.iter().filter(|r| r.status.runs()).map(|r| Failure { path: r.dir.join(&r.old), to: r.new.clone(), reason: reason.clone(), left_at: None }).collect(),
+            cancelled: false,
         },
     };
     for r in &rows {
@@ -713,5 +768,76 @@ mod tests {
         assert!(out.failed.iter().any(|f| f.reason.contains("not there")), "{:?}", out.failed);
         assert_eq!(std::fs::read(d.join("a")).unwrap(), b"a");
         assert_eq!(std::fs::read(d.join("z")).unwrap(), b"z");
+    }
+
+    #[test]
+    fn cancel_stops_between_moves_finishes_active_cycle_and_undo_is_exact() {
+        // 1. Cancel mid-batch on direct moves: stops early, journal removed, undo restores all.
+        let s = Sandbox::new("cancel-direct");
+        let jd = Sandbox::new("cancel-direct-j");
+        fill(&s, 10, 2);
+        let before = s.state();
+        let pairs: Vec<(String, String)> = (0..10).map(|i| (format!("f{i:03}.txt"), format!("g{i:03}.txt"))).collect();
+        let (preview, _) = rows_for(&s, &pairs);
+        let cancel = AtomicBool::new(false);
+        let mut calls = 0usize;
+        let mut step = |a: &Path, b: &Path| {
+            let r = native_rename(a, b);
+            calls += 1;
+            if calls == 3 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            r
+        };
+        let out = apply_batch_cancellable(&preview, false, Some(&jd.0), &mut step, &cancel, &|_, _, _| {}).unwrap();
+        assert!(out.cancelled);
+        assert!(out.failed.is_empty(), "{:?}", out.failed);
+        assert_eq!(out.done.len(), 3);
+        assert_eq!(std::fs::read_dir(&jd.0).unwrap().count(), 0, "journal removed cleanly after cancel");
+        assert_contents(&before, &s.state(), &moved_map(&out));
+        let back = run_pairs(&inverse(&out.done), None, &mut native_rename);
+        assert!(back.failed.is_empty(), "{:?}", back.failed);
+        assert_eq!(s.state(), before);
+
+        // 2. Cancel during a swap cycle: finishes the swap (no temporary name left) and stops before the next cycle.
+        let s2 = Sandbox::new("cancel-cycle");
+        let jd2 = Sandbox::new("cancel-cycle-j");
+        for (n, c) in [("a.txt", b"A" as &[u8]), ("b.txt", b"B"), ("c.txt", b"C"), ("d.txt", b"D")] {
+            s2.write(n, c);
+        }
+        let before2 = s2.state();
+        // Two independent swaps: (a <-> b) and (c <-> d).
+        let (preview2, _) = rows_for(
+            &s2,
+            &[
+                ("a.txt".into(), "b.txt".into()),
+                ("b.txt".into(), "a.txt".into()),
+                ("c.txt".into(), "d.txt".into()),
+                ("d.txt".into(), "c.txt".into()),
+            ],
+        );
+        let cancel2 = AtomicBool::new(false);
+        let mut calls2 = 0usize;
+        let mut step2 = |a: &Path, b: &Path| {
+            let r = native_rename(a, b);
+            calls2 += 1;
+            // Cancel right after the first ToTemp move of the first swap cycle.
+            if calls2 == 1 {
+                cancel2.store(true, Ordering::Relaxed);
+            }
+            r
+        };
+        let out2 = apply_batch_cancellable(&preview2, false, Some(&jd2.0), &mut step2, &cancel2, &|_, _, _| {}).unwrap();
+        assert!(out2.cancelled);
+        assert!(out2.failed.is_empty(), "{:?}", out2.failed);
+        assert_eq!(out2.done.len(), 2, "only the first swap cycle completed");
+        assert_eq!(std::fs::read_dir(&jd2.0).unwrap().count(), 0, "journal removed cleanly");
+        let after2 = s2.state();
+        assert!(!after2.keys().any(|k| k.contains(".~leaf-")), "no file left under a temporary name: {after2:?}");
+        assert_contents(&before2, &after2, &moved_map(&out2));
+        // Undo restores the exact original state.
+        let back2 = run_pairs(&inverse(&out2.done), None, &mut native_rename);
+        assert!(back2.failed.is_empty(), "{:?}", back2.failed);
+        assert_eq!(s2.state(), before2);
     }
 }

@@ -9,6 +9,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -142,36 +143,56 @@ struct Auto {
 }
 impl Global for Auto {}
 
+/// Generation of the latest `sync()` call. A background sync whose generation is behind
+/// this value is stale: the rules changed again while it was checking folders or opening watchers.
+static SYNC_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `Some(value)` only when `mine` is still the latest sync generation; otherwise drops
+/// `value` and returns `None`.
+fn take_if_current<T>(mine: u64, latest: u64, value: T) -> Option<T> {
+    (mine == latest).then_some(value)
+}
+
+struct SyncResult {
+    wants: Vec<Want>,
+    missing: Vec<(u32, String)>,
+    /// `None` when the set of watched folders did not change (existing watchers stay).
+    watches: Option<Vec<Watch>>,
+    unwatched: Vec<String>,
+}
+
 /// Brings the watchers in line with the rules. Cheap to call after every change of the rules:
-/// nothing is restarted unless the set of watched folders changed.
+/// folder checks and watcher setup run off the UI thread, and results superseded by a newer
+/// change are discarded.
 pub fn sync(cx: &mut App) {
     // helpers (dock, file dialogs) never watch; neither does a second copy running beside the real one
     // on the real rules (a test copy has a settings folder of its own: its rules are its own)
     if crate::background::side_process() || (std::env::var_os("LEAF_MULTI_INSTANCE").is_some() && std::env::var_os("LEAF_CONFIG_DIR").is_none()) {
         return;
     }
-    let (wants, missing) = wanted_and_missing(&super::state(cx).file, &super::protected(), &|p| p.is_dir());
-    // once per rule and session: the folder is gone, so nothing is watched and nothing would say so
-    static TOLD: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-    for (id, name) in missing {
-        if !TOLD.lock().unwrap().contains(&id) {
-            TOLD.lock().unwrap().push(id);
-            let msg = format!("«{name}»: {}", t!("The folder was not found or cannot be opened; the rule is not running by itself. Save the rule once the folder is back, or restart leaf."));
-            log::warn!("organizer: {msg}");
-            crate::status_center::start(cx, t!("File organizer").to_string(), move |_| anyhow::bail!("{msg}"));
+    let generation = SYNC_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let file = super::state(cx).file.clone();
+    // Fast path: master switch off or no enabled automatic rule -> no disk I/O, no background
+    // task, no global created; stop any existing watchers off the UI thread.
+    let has_candidates = file.auto_enabled && file.rules.iter().any(|r| r.enabled && r.auto && !r.needs_manual_run());
+    if !has_candidates {
+        if cx.has_global::<Auto>() {
+            let old = cx.update_global::<Auto, _>(|a, _| {
+                a.wants.clear();
+                a.pending.clear();
+                std::mem::take(&mut a.watches)
+            });
+            if !old.is_empty() {
+                cx.background_spawn(async move { drop(old); }).detach();
+            }
         }
-    }
-    if !cx.has_global::<Auto>() {
-        if wants.is_empty() {
-            return;
-        }
-        cx.set_global(Auto::default());
-    }
-    if cx.global::<Auto>().wants == wants {
         return;
     }
+    if !cx.has_global::<Auto>() {
+        cx.set_global(Auto::default());
+    }
     // the receiving task starts with the first watcher and stays (an idle await costs nothing)
-    if cx.global::<Auto>().tx.is_none() && !wants.is_empty() {
+    if cx.global::<Auto>().tx.is_none() {
         let (tx, mut rx) = unbounded::<Msg>();
         cx.global_mut::<Auto>().tx = Some(tx);
         cx.spawn(async move |cx| {
@@ -181,35 +202,80 @@ pub fn sync(cx: &mut App) {
         })
         .detach();
     }
-    let tx = cx.global::<Auto>().tx.clone();
-    let mut watches = Vec::new();
-    let mut unwatched: Vec<String> = Vec::new();
-    for w in &wants {
-        let Some(tx) = tx.clone() else { break };
-        let tx = Mutex::new(tx);
-        let (key, folder) = (w.key.clone(), w.folder.clone());
-        let send = move |paths: Vec<PathBuf>, rescan: bool| {
-            let _ = tx.lock().unwrap().unbounded_send(Msg { key: key.clone(), paths, rescan, attempt: 0 });
-        };
-        if w.tree {
-            match leaf_sys::tree_watch::watch_tree(&w.folder, SETTLE, move |c| send(c.paths, c.rescan)) {
-                Ok(t) => watches.push(Watch { _dir: None, _tree: Some(t) }),
-                Err(e) => unwatched.push(format!("{}: {e:#}", w.folder.display())),
-            }
-        } else {
-            match leaf_sys::watch::watch_dir_changes(&w.folder, SETTLE, move |c| send(c.names.iter().map(|n| folder.join(n)).collect(), c.rescan)) {
-                Ok(d) => watches.push(Watch { _dir: Some(d), _tree: None }),
-                Err(e) => unwatched.push(format!("{}: {e:#}", w.folder.display())),
+    let Some(tx) = cx.global::<Auto>().tx.clone() else { return };
+    let prev_wants = cx.global::<Auto>().wants.clone();
+    let protected = super::protected();
+
+    let work = cx.background_spawn(async move {
+        let (wants, missing) = wanted_and_missing(&file, &protected, &|p| p.is_dir());
+        take_if_current(generation, SYNC_GEN.load(Ordering::Acquire), ())?;
+        if wants == prev_wants {
+            return Some(SyncResult { wants, missing, watches: None, unwatched: Vec::new() });
+        }
+        let mut watches = Vec::new();
+        let mut unwatched: Vec<String> = Vec::new();
+        for w in &wants {
+            take_if_current(generation, SYNC_GEN.load(Ordering::Acquire), ())?;
+            let tx = Mutex::new(tx.clone());
+            let (key, folder) = (w.key.clone(), w.folder.clone());
+            let send = move |paths: Vec<PathBuf>, rescan: bool| {
+                let _ = tx.lock().unwrap().unbounded_send(Msg { key: key.clone(), paths, rescan, attempt: 0 });
+            };
+            if w.tree {
+                match leaf_sys::tree_watch::watch_tree(&w.folder, SETTLE, move |c| send(c.paths, c.rescan)) {
+                    Ok(t) => watches.push(Watch { _dir: None, _tree: Some(t) }),
+                    Err(e) => unwatched.push(format!("{}: {e:#}", w.folder.display())),
+                }
+            } else {
+                match leaf_sys::watch::watch_dir_changes(&w.folder, SETTLE, move |c| send(c.names.iter().map(|n| folder.join(n)).collect(), c.rescan)) {
+                    Ok(d) => watches.push(Watch { _dir: Some(d), _tree: None }),
+                    Err(e) => unwatched.push(format!("{}: {e:#}", w.folder.display())),
+                }
             }
         }
-    }
-    cx.update_global::<Auto, _>(|a, _| {
-        a.wants = wants;
-        a.watches = watches;
-        a.pending.retain(|k, _| a.wants.iter().any(|w| &w.key == k));
+        take_if_current(generation, SYNC_GEN.load(Ordering::Acquire), SyncResult { wants, missing, watches: Some(watches), unwatched })
     });
+
+    cx.spawn(async move |cx| {
+        let Some(res) = work.await else { return };
+        cx.update(|cx| apply_sync(generation, res, cx));
+    })
+    .detach();
+}
+
+fn apply_sync(generation: u64, mut res: SyncResult, cx: &mut App) {
+    let watches = res.watches.take();
+    let Some(res) = take_if_current(generation, SYNC_GEN.load(Ordering::Acquire), res) else {
+        // Discarded: drop any watchers off the UI thread.
+        if let Some(watches) = watches
+            && !watches.is_empty()
+        {
+            cx.background_spawn(async move { drop(watches); }).detach();
+        }
+        return;
+    };
+    // once per rule and session: the folder is gone, so nothing is watched and nothing would say so
+    static TOLD: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    for (id, name) in res.missing {
+        if !TOLD.lock().unwrap().contains(&id) {
+            TOLD.lock().unwrap().push(id);
+            let msg = format!("«{name}»: {}", t!("The folder was not found or cannot be opened; the rule is not running by itself. Save the rule once the folder is back, or restart leaf."));
+            log::warn!("organizer: {msg}");
+            crate::status_center::start(cx, t!("File organizer").to_string(), move |_| anyhow::bail!("{msg}"));
+        }
+    }
+    if let Some(watches) = watches {
+        let old = cx.update_global::<Auto, _>(|a, _| {
+            a.wants = res.wants;
+            a.pending.retain(|k, _| a.wants.iter().any(|w| &w.key == k));
+            std::mem::replace(&mut a.watches, watches)
+        });
+        if !old.is_empty() {
+            cx.background_spawn(async move { drop(old); }).detach();
+        }
+    }
     // (its rules look active in the list and would never run)
-    for u in unwatched {
+    for u in res.unwatched {
         let msg = format!("{} {u}", t!("This folder cannot be watched, so its rules do not run by themselves:"));
         log::warn!("organizer: {msg}");
         crate::status_center::start(cx, t!("File organizer").to_string(), move |_| anyhow::bail!("{msg}"));
@@ -346,7 +412,7 @@ fn retry_later(key: String, paths: Vec<PathBuf>, rescan: bool, after: Duration, 
 #[cfg(test)]
 mod tests {
     // (not `use super::*`: gpui's own `test` attribute would come with it)
-    use super::{Msg, Pending, wanted, wanted_and_missing};
+    use super::{Msg, Pending, take_if_current, wanted, wanted_and_missing};
     use crate::test_paths::{os, osp};
     use rf_core::organize::store::RulesFile;
     use rf_core::organize::{Action, Condition, ProtectedPaths, Rule};
@@ -478,5 +544,14 @@ mod tests {
         assert!(!p.rescan);
         p.merge(Msg { key: "k".into(), paths: vec![], rescan: true, attempt: 0 });
         assert!(p.rescan && !p.is_empty());
+    }
+
+    #[test]
+    fn stale_sync_result_is_discarded() {
+        // Older generation arrives after rules changed again -> discarded.
+        assert_eq!(take_if_current(1, 2, "old"), None);
+        assert_eq!(take_if_current(2, 5, "older"), None);
+        // Matching generation -> accepted.
+        assert_eq!(take_if_current(5, 5, "current"), Some("current"));
     }
 }
