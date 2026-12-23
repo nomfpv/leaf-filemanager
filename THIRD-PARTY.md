@@ -35,6 +35,7 @@ licence in the tree (file-level; the crates are used unmodified from crates.io).
 | Asset | Where | Licence / provenance |
 |---|---|---|
 | Lucide icons (about 1800 SVGs) | embedded by the `gpui-kit-assets` crate | ISC, Copyright (c) Lucide Icons and Contributors; the Feather-derived ones MIT, Copyright (c) 2013-present Cole Bemis. Full text in that crate's `LICENSE-LUCIDE`; the ISC text is reproduced below. |
+| Program and system marks (33 SVGs, `host-icons/brands`) | `crates/rf-app/assets/host-icons/brands` | Simple Icons 16.41.0, CC0-1.0 (`unraid.svg` is redrawn with fewer, bolder bars). The marks belong to their owners and only name the program or system a saved host or folder is for. |
 | Glass shader `glass.hlsl` | `crates/rf-win/src/glass` | Written for leaf after the numbers and formulas of tomacco/amazing-glass (MIT, Copyright (c) 2026 Ivan Tomac); the file says no code is copied. |
 | Browser extension `extension/src/background.js` | `extension/` (the leaf browser capture extension, shipped to the browser stores, not in the app) | Adapted from AB Download Manager browser integration (Apache-2.0, Copyright AmirHossein Abdolmotallebi); the licence text and a NOTICE of the changes are in `extension/LICENSE-APACHE-2.0` and `extension/NOTICE`. |
 | Fonts | none bundled | Segoe UI, Segoe UI Variable, Cascadia Mono and Consolas are used from the system. |

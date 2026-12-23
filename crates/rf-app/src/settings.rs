@@ -710,6 +710,8 @@ pub struct Settings {
     pub folders_first: bool,
     /// Files before folders (ignored while `folders_first` is on).
     pub files_first: bool,
+    /// Downloads folders are always listed newest first, folders among the files, whatever the other folders do.
+    pub downloads_newest: bool,
     pub columns: ColumnPrefs,
 
     // ---- Files & folders
@@ -1093,6 +1095,7 @@ impl Default for Settings {
             default_group: "none".into(),
             folders_first: true,
             files_first: false,
+            downloads_newest: true,
             columns: ColumnPrefs::default(),
             show_system_files: false,
             show_dot_files: true,

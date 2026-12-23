@@ -166,7 +166,7 @@ pub struct Workspace {
     /// without a claim takes the lens out.
     sidebar_lens_claimed: std::cell::Cell<bool>,
     /// Set just before `sidebar_item` for a saved host: the device icon to draw instead of the plain row icon (taken by that call).
-    sidebar_host_kind: std::cell::Cell<Option<rf_core::hosts::HostKind>>,
+    sidebar_mark: std::cell::Cell<Option<crate::host_icons::Mark>>,
     /// Set by `render` around the call that builds the tab strip: the selected tab and the "+" button are glass lenses (the engine draws
     /// them behind the scene) instead of the Fluent fill.
     tab_lens: bool,
@@ -1073,7 +1073,7 @@ impl Workspace {
             glass_gen: 0,
             sidebar_lens: false,
             sidebar_lens_claimed: std::cell::Cell::new(false),
-            sidebar_host_kind: std::cell::Cell::new(None),
+            sidebar_mark: std::cell::Cell::new(None),
             tab_lens: false,
             tab_lens_claimed: false,
             plus_lens_claimed: false,
@@ -3192,6 +3192,47 @@ impl Workspace {
             items.push(Item::action(t!("Forget saved password"), MenuIcon::Lucide(L::Lock), move |_: &mut Window, cx: &mut App| crate::hosts_ui::forget_for(&c, cx)));
             items.push(Item::action(t!("Empty server trash"), MenuIcon::Lucide(L::Trash), move |_: &mut Window, cx: &mut App| crate::remote::empty_trash(d.clone(), cx)));
         }
+        // its icon and its entry (a remote of rclone is no entry of leaf's own)
+        if let Some(h) = crate::hosts_ui::all(cx).into_iter().find(|h| h.scheme != "rclone" && (h.is_server_of(&v) || (h.scheme == "smb" && v.scheme() == "smb" && h.host.eq_ignore_ascii_case(v.host())))) {
+            let p = Palette::for_window(window);
+            let name = h.name.clone();
+            items.push(Item::Separator);
+            items.push(crate::host_icons::pick_menu(h.icon.as_deref(), &p, std::rc::Rc::new(move |id: Option<String>, cx: &mut App| crate::hosts_ui::set_icon(&name, None, id, cx))));
+            items.push(Item::action(t!("Edit host"), MenuIcon::Lucide(L::Pencil), move |w: &mut Window, cx: &mut App| crate::hosts_ui::edit_dialog(Some(h.clone()), w, cx)));
+        }
+        crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
+    }
+
+    /// Right-click on a folder bookmarked on a saved host.
+    #[allow(clippy::too_many_arguments)]
+    fn host_bookmark_menu(&mut self, host: String, path: String, label: String, icon: Option<String>, place: Location, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::fluent_menu::{Item, Menu, MenuIcon};
+        let me = cx.entity().downgrade();
+        let me2 = me.clone();
+        let (a, b) = (place.clone(), place.clone());
+        let address = match &place {
+            Location::Remote(v) => v.to_string(),
+            other => other.path().map(|p| p.display().to_string()).unwrap_or_default(),
+        };
+        let p = Palette::for_window(window);
+        let (icon_host, icon_path) = (host.clone(), path.clone());
+        let set = std::rc::Rc::new(move |id: Option<String>, cx: &mut App| crate::hosts_ui::set_icon(&icon_host, Some(&icon_path), id, cx));
+        let (rename_host, rename_path) = (host.clone(), path.clone());
+        let items = vec![
+            Item::action(t!("Open"), MenuIcon::Lucide(L::SquareArrowOutUpRight), move |w: &mut Window, cx: &mut App| {
+                let _ = me.update(cx, |ws, cx| ws.navigate(a.clone(), w, cx));
+            }),
+            Item::action(t!("Open in new tab"), MenuIcon::Lucide(L::SquarePlus), move |w: &mut Window, cx: &mut App| {
+                let _ = me2.update(cx, |ws, cx| ws.open_tab(b.clone(), w, cx));
+            }),
+            Item::action(t!("Copy address"), MenuIcon::Lucide(L::ClipboardCopy), move |_: &mut Window, cx: &mut App| cx.write_to_clipboard(ClipboardItem::new_string(address.clone()))),
+            Item::Separator,
+            crate::host_icons::pick_menu(icon.as_deref(), &p, set),
+            Item::action(t!("Rename in the sidebar"), MenuIcon::Lucide(L::Pencil), move |w: &mut Window, cx: &mut App| {
+                crate::hosts_ui::rename_bookmark(rename_host.clone(), rename_path.clone(), label.clone(), w, cx)
+            }),
+            Item::action(t!("Remove bookmark"), MenuIcon::Lucide(L::BookmarkX), move |_: &mut Window, cx: &mut App| crate::hosts_ui::remove_bookmark(&host, &path, cx)),
+        ];
         crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
     }
 
@@ -4560,7 +4601,7 @@ impl Workspace {
     ) -> Stateful<Div> {
         // (the mockups: quiet icons, the current place's in the accent; a tag keeps its colour, as a dot)
         let wt_id = id.clone();
-        let host_kind = self.sidebar_host_kind.take();
+        let mark = self.sidebar_mark.take();
         let tag = matches!(icon, L::Tag);
         let icon_color = if active && !tag { p.accent } else if icon_color == p.accent || icon_color == p.text_secondary { p.text_tertiary } else { icon_color };
         let target2 = target.clone();
@@ -4632,10 +4673,10 @@ impl Workspace {
                     // (Index: a plain square)
                     .when(tag && p.square_marks, |d| d.size(px(16.)).flex().items_center().justify_center().child(div().size(px(9.)).bg(icon_color)))
                     .when(!tag, |d| {
-                        // a saved host: its device icon
+                        // a saved host or a folder on it: its own mark
                         let size = if rail { 18. } else { 16. };
-                        match host_kind.and_then(|k| crate::host_icons::element(k, size, icon_color, p.accent)) {
-                            Some(el) => d.child(el),
+                        match mark {
+                            Some(m) => d.child(crate::host_icons::mark_element(m, size, icon_color, p.accent)),
                             None => d.child(Icon::new(icon).size(px(size)).text_color(icon_color)),
                         }
                     })
@@ -4986,20 +5027,84 @@ impl Workspace {
         // saved hosts (Settings > Hosts), only while there are any
         let hosts = if shown("hosts") && places_loaded && crate::modules::enabled(cx, crate::modules::Module::Servers) { crate::hosts_ui::all(cx) } else { Vec::new() };
         if !hosts.is_empty() {
-            col = col.child(header(t!("Hosts")));
+            let add = div()
+                .id("sb-host-add")
+                .size(px(20.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(theme::RADIUS_SM)
+                .hover(|s| s.bg(p.hover))
+                .child(Icon::new(L::Plus).size(px(14.)).text_color(p.text_tertiary))
+                .on_click(cx.listener(|_, _, window, cx| {
+                    cx.stop_propagation();
+                    crate::hosts_ui::edit_dialog(None, window, cx);
+                }));
+            col = col.child(header(t!("Hosts")).when(!rail, |d| d.when(!p.section_rule, |d| d.child(div().flex_1())).child(add)));
         }
         for (i, h) in hosts.into_iter().enumerate() {
             let Some(loc) = crate::hosts_ui::location(&h) else { continue };
-            let active = matches!((&cur, &loc), (Location::Remote(a), Location::Remote(b)) if a.starts_with(b));
-            self.sidebar_host_kind.set(Some(h.kind));
-            col = col.child(self.sidebar_item(("sb-host", i).into(), L::Server, p.text_secondary, h.name.clone(), loc, active, None, p, cx));
-            // the host's bookmarked folders under it
-            for (j, b) in h.bookmarks.iter().enumerate() {
-                let Some(loc) = crate::hosts_ui::bookmark_location(&h, b) else { continue };
-                let active = cur == loc;
-                let name = b.trim_end_matches('/').rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or(b.as_str()).to_string();
-                col = col.child(self.sidebar_item(("sb-host-bm", i * 1000 + j).into(), L::Bookmark, p.text_secondary, name, loc, active, None, p, cx));
+            let holds = |l: &Location| match (&cur, l) {
+                (Location::Remote(a), Location::Remote(b)) => a.starts_with(b),
+                // (Windows: a folder of an `smb://` host is a UNC path)
+                (Location::Path(a), Location::Path(b)) => a.starts_with(b),
+                _ => false,
+            };
+            // the folders bookmarked on it, one inside another as they are on the server; the rail has room for the hosts only
+            let rows: Vec<(rf_core::hosts::BookmarkRow, Location)> =
+                rf_core::hosts::bookmark_rows(&h.bookmarks).into_iter().filter_map(|r| crate::hosts_ui::bookmark_location(&h, &h.bookmarks[r.ix]).map(|l| (r, l))).collect();
+            let open = h.unfolded && !rail;
+            // one row is lit: the closest folder that holds the open one, the host itself where none does or its folders are folded away
+            let lit = rows.iter().enumerate().filter(|(_, (_, l))| holds(l)).max_by_key(|(_, (r, _))| r.depth).map(|(k, _)| k);
+            let active = if open { lit.is_none() && holds(&loc) } else { lit.is_some() || holds(&loc) };
+            self.sidebar_mark.set(Some(crate::host_icons::of_host(&h)));
+            let mut item = self.sidebar_item(("sb-host", i).into(), L::Server, p.text_secondary, h.name.clone(), loc, active, None, p, cx);
+            if !rail && !rows.is_empty() {
+                let name = h.name.clone();
+                item = item
+                    .when(!open, |d| d.child(div().flex_shrink_0().text_size(px(p.fs_xs)).text_color(p.text_tertiary).child(rows.len().to_string())))
+                    .child(
+                        div()
+                            .id(("sb-host-fold", i))
+                            .flex_shrink_0()
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(theme::RADIUS_SM)
+                            .hover(|s| s.bg(p.hover))
+                            .child(Icon::new(if open { L::ChevronDown } else { L::ChevronRight }).size(px(14.)).text_color(p.text_tertiary))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.stop_propagation();
+                                crate::hosts_ui::toggle_unfolded(&name, cx);
+                            })),
+                    );
             }
+            col = col.child(item);
+            if !open || rows.is_empty() {
+                continue;
+            }
+            // (a line down from the host's icon ties its folders to it)
+            let mut under = v_flex().flex_shrink_0().ml(px(15.)).pl(px(5.)).border_l_1().border_color(p.divider);
+            for (k, (r, loc)) in rows.into_iter().enumerate() {
+                let path = h.bookmarks[r.ix].clone();
+                let label = h.looks.get(&path).and_then(|l| l.label.clone()).unwrap_or(r.label);
+                let place = loc.clone();
+                self.sidebar_mark.set(Some(crate::host_icons::of_bookmark(&h, &path)));
+                let item = self.sidebar_item(("sb-host-bm", i * 1000 + r.ix).into(), L::Folder, p.text_secondary, label.clone(), loc, lit == Some(k), None, p, cx);
+                let name = h.name.clone();
+                let icon = h.looks.get(&path).and_then(|l| l.icon.clone());
+                // (over the row's own right-click: a UNC path's would be the plain folder menu)
+                let item = div().id(("sb-host-bm-menu", i * 1000 + r.ix)).child(item).capture_any_mouse_down(cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                    if e.button == MouseButton::Right {
+                        cx.stop_propagation();
+                        this.host_bookmark_menu(name.clone(), path.clone(), label.clone(), icon.clone(), place.clone(), window, cx);
+                    }
+                }));
+                under = under.child(div().flex_shrink_0().pl(px(14. * r.depth.min(4) as f32)).child(item));
+            }
+            col = col.child(under);
         }
         // LEAF_MOCKUP_DEMO: the mockup's two hosts (one offline), with their second line and state dot
         let demo = crate::mockup_demo::on() && !rail;

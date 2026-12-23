@@ -48,6 +48,24 @@ pub struct Host {
     /// or always one of the two.
     #[serde(default, skip_serializing_if = "FileAccess::is_default", deserialize_with = "FileAccess::lenient")]
     pub access: FileAccess,
+    /// Its bookmarked folders are shown under it in the sidebar (closed: the host's row alone, with how many there are).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unfolded: bool,
+    /// The icon picked for it by hand (an id of the app's icon list); none: found from its name and kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// What was picked by hand for its bookmarks, by path. (Tables: the last field of the file's entry.)
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub looks: std::collections::BTreeMap<String, Look>,
+}
+
+/// A bookmark's own icon and name in the sidebar (the folder on the server keeps its name).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Look {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// "File access" of an SFTP host (H1).
@@ -214,7 +232,7 @@ fn default_scheme() -> String {
 
 impl Host {
     pub fn new(name: &str, host: &str) -> Host {
-        Host { name: name.into(), scheme: default_scheme(), host: host.into(), port: None, user: None, start_path: None, key_file: None, jump: None, bookmarks: Vec::new(), no_trash: false, kind: HostKind::Server, vpn: false, access: FileAccess::Auto }
+        Host { name: name.into(), scheme: default_scheme(), host: host.into(), port: None, user: None, start_path: None, key_file: None, jump: None, bookmarks: Vec::new(), no_trash: false, kind: HostKind::Server, vpn: false, access: FileAccess::Auto, unfolded: false, icon: None, looks: Default::default() }
     }
 
     /// Whether a remote place is on this host (same scheme, server, user and port).
@@ -292,6 +310,71 @@ impl Host {
             }
         }
         Ok(h)
+    }
+}
+
+/// One bookmarked folder as the sidebar lists it under its host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookmarkRow {
+    /// Its place in [`Host::bookmarks`].
+    pub ix: usize,
+    /// How many of the host's other bookmarks it lies in.
+    pub depth: usize,
+    pub label: String,
+}
+
+/// The bookmarks as a tree: a folder inside another bookmarked one stands under it, whatever order they were added in; the rest keep
+/// their order. A name that says little by itself (`data`, `config`) carries its parent's (`npm / data`).
+pub fn bookmark_rows(bookmarks: &[String]) -> Vec<BookmarkRow> {
+    const VAGUE: [&str; 11] = ["data", "config", "conf", "files", "share", "src", "www", "html", "public", "storage", "app"];
+    fn clean(b: &str) -> &str {
+        b.trim_end_matches('/')
+    }
+    // (the closest bookmark that holds this one; the same folder written twice does not hold itself)
+    let parent = |i: usize| {
+        let b = clean(&bookmarks[i]);
+        (0..bookmarks.len()).filter(|&j| b.strip_prefix(clean(&bookmarks[j])).is_some_and(|rest| rest.starts_with('/'))).max_by_key(|&j| (clean(&bookmarks[j]).len(), std::cmp::Reverse(j)))
+    };
+    let parents: Vec<Option<usize>> = (0..bookmarks.len()).map(parent).collect();
+    fn walk(at: Option<usize>, depth: usize, bookmarks: &[String], parents: &[Option<usize>], out: &mut Vec<BookmarkRow>) {
+        for ix in (0..bookmarks.len()).filter(|&i| parents[i] == at) {
+            let path = clean(&bookmarks[ix]);
+            let mut names = path.rsplit('/').filter(|n| !n.is_empty());
+            let label = match (names.next(), names.next()) {
+                (None, _) => "/".to_string(),
+                (Some(n), Some(up)) if VAGUE.contains(&n.to_ascii_lowercase().as_str()) && at.is_none_or(|a| clean(&bookmarks[a]).rsplit('/').next() != Some(up)) => format!("{up} / {n}"),
+                (Some(n), _) => n.to_string(),
+            };
+            out.push(BookmarkRow { ix, depth, label });
+            walk(Some(ix), depth + 1, bookmarks, parents, out);
+        }
+    }
+    let mut out = Vec::with_capacity(bookmarks.len());
+    walk(None, 0, bookmarks, &parents, &mut out);
+    out
+}
+
+#[cfg(test)]
+mod bookmark_row_tests {
+    use super::{Host, Hosts, Look, bookmark_rows};
+
+    #[test]
+    fn picked_icons_and_names_are_kept_in_the_file() {
+        let mut h = Host::new("box", "192.0.2.4");
+        h.bookmarks = vec!["/srv/a b".into()];
+        (h.unfolded, h.icon) = (true, Some("nas".into()));
+        h.looks.insert("/srv/a b".into(), Look { icon: Some("film".into()), label: Some("Films".into()) });
+        let all = Hosts { hosts: vec![h, Host::new("plain", "192.0.2.5")] };
+        let text = toml::to_string_pretty(&all).unwrap();
+        assert_eq!(toml::from_str::<Hosts>(&text).unwrap(), all, "{text}");
+    }
+
+    #[test]
+    fn folders_stand_under_the_bookmark_that_holds_them() {
+        let b: Vec<String> = ["/mnt/disk/films", "/mnt/disk", "/mnt/disk2", "/mnt/disk/films/new/", "/opt/npm/data", "/boot/config", "/mnt/disk/data", "/", "/mnt/disk"].map(String::from).to_vec();
+        let rows: Vec<(usize, usize, String)> = bookmark_rows(&b).into_iter().map(|r| (r.ix, r.depth, r.label)).collect();
+        let want = [(7, 0, "/"), (1, 1, "disk"), (0, 2, "films"), (3, 3, "new"), (6, 2, "data"), (2, 1, "disk2"), (4, 1, "npm / data"), (5, 1, "boot / config"), (8, 1, "disk")];
+        assert_eq!(rows, want.map(|(i, d, l)| (i, d, l.to_string())));
     }
 }
 

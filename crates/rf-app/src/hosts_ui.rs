@@ -5,7 +5,7 @@
 //! The file never holds a password or another secret (see `rf_core::hosts`).
 
 use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rf_core::Location;
@@ -102,6 +102,64 @@ pub fn toggle_bookmark(v: &VPath, cx: &mut App) -> Option<bool> {
     done
 }
 
+/// The host's bookmarked folders in the sidebar: shown, or folded away.
+pub fn toggle_unfolded(name: &str, cx: &mut App) {
+    let name = name.to_string();
+    change(cx, move |hs| {
+        if let Some(h) = hs.hosts.iter_mut().find(|h| h.name == name) {
+            h.unfolded = !h.unfolded;
+        }
+    });
+}
+
+/// Takes a bookmark off the host (its folder on the server stays).
+pub fn remove_bookmark(name: &str, path: &str, cx: &mut App) {
+    let (name, path) = (name.to_string(), path.to_string());
+    change(cx, move |hs| {
+        if let Some(h) = hs.hosts.iter_mut().find(|h| h.name == name) {
+            h.bookmarks.retain(|b| *b != path);
+            h.looks.remove(&path);
+        }
+    });
+}
+
+/// The icon picked for a host, or (`path`) for one of its bookmarks; `None`: automatic again.
+pub fn set_icon(name: &str, path: Option<&str>, icon: Option<String>, cx: &mut App) {
+    let name = name.to_string();
+    match path.map(str::to_string) {
+        None => change(cx, move |hs| {
+            if let Some(h) = hs.hosts.iter_mut().find(|h| h.name == name) {
+                h.icon = icon;
+            }
+        }),
+        Some(path) => set_look(name, path, move |l| l.icon = icon, cx),
+    }
+}
+
+fn set_look(name: String, path: String, f: impl FnOnce(&mut rf_core::hosts::Look), cx: &mut App) {
+    change(cx, move |hs| {
+        if let Some(h) = hs.hosts.iter_mut().find(|h| h.name == name) {
+            let mut l = h.looks.remove(&path).unwrap_or_default();
+            f(&mut l);
+            if l != Default::default() {
+                h.looks.insert(path, l);
+            }
+        }
+    });
+}
+
+/// "Rename in the sidebar": the bookmark's own name; the folder on the server keeps its name. Left empty: the folder's name again.
+pub fn rename_bookmark(name: String, path: String, now: String, window: &mut Window, cx: &mut App) {
+    use crate::prompt::{Button, Kind};
+    let message = format!("{path}\n{}", t!("Only the name in the sidebar changes, not the folder on the server. Leave it empty for the folder's own name."));
+    let save = Button::new(t!("Save"), Kind::Primary, move |text, _, cx| {
+        let text = text.unwrap_or_default().trim().to_string();
+        set_look(name.clone(), path.clone(), |l| l.label = (!text.is_empty()).then_some(text), cx);
+        Ok(())
+    });
+    crate::prompt::show(t!("Rename in the sidebar"), Some(message), Some((now, String::new())), vec![save, Button::cancel()], window, cx);
+}
+
 /// The second line of a host's row: `user@host:port` and its start folder.
 pub fn subtitle(h: &Host) -> String {
     let mut s = h.address();
@@ -122,7 +180,7 @@ const DAV_EXAMPLE: &str = "cloud = davs://user@example.com/remote.php/dav/files/
 const SMB_EXAMPLE: &str = "files = smb://nas.local/photos";
 
 /// The add / edit dialog: one line (`Host::to_line`). `old`: the name of the host being edited.
-fn edit_dialog(old: Option<Host>, window: &mut Window, cx: &mut App) {
+pub fn edit_dialog(old: Option<Host>, window: &mut Window, cx: &mut App) {
     use crate::prompt::{Button, Kind};
     let initial = old.as_ref().map(Host::to_line).unwrap_or_default();
     let old_kind = old.as_ref().map(|h| h.kind);
@@ -190,6 +248,9 @@ fn edit_dialog(old: Option<Host>, window: &mut Window, cx: &mut App) {
                     Some(i) => {
                         let mut h = h;
                         h.bookmarks = std::mem::take(&mut hs.hosts[i].bookmarks); // (the line has no bookmarks)
+                        h.unfolded = hs.hosts[i].unfolded;
+                        h.icon = hs.hosts[i].icon.take();
+                        h.looks = std::mem::take(&mut hs.hosts[i].looks);
                         hs.hosts[i] = h;
                     }
                     None => hs.hosts.push(h),
@@ -281,7 +342,7 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         if let Some(k) = &h.key_file {
             desc.push_str(&format!("  ·  {} {k}", t!("key")));
         }
-        let icon = device_icon(h.kind, 20., p);
+        let icon = host_icon(&h, 20., p);
         v.push(shell(p).child(card_body_with(p, icon, h.name.clone().into(), Some(desc.into()), Some(controls))).into_any_element());
     }
     v.extend(saved_section(p, cx));
@@ -560,7 +621,7 @@ pub fn widget(_: &mut crate::folder_view::FolderView, w: &crate::home::WidgetCx,
                     h_flex()
                         .gap_3()
                         .items_center()
-                        .child(device_icon(h.kind, 28., p))
+                        .child(host_icon(&h, 28., p))
                         .child(
                             v_flex()
                                 .flex_1()
@@ -610,25 +671,29 @@ mod vpn_probe_tests {
     }
 }
 
-/// A host kind's device icon; the line server icon if the picture cannot be made.
-fn device_icon(kind: HostKind, size: f32, p: &Palette) -> AnyElement {
-    crate::host_icons::element(kind, size, p.text_secondary, p.accent)
-        .unwrap_or_else(|| Icon::new(L::Server).size(px(size)).text_color(p.text_secondary).into_any_element())
+/// A host's icon: its system's own mark, else its kind's device.
+fn host_icon(h: &Host, size: f32, p: &Palette) -> AnyElement {
+    crate::host_icons::mark_element(crate::host_icons::of_host(h), size, p.text_secondary, p.accent)
 }
 
 /// Check scripts (`demo home`): two made-up hosts in the list (in memory only, never saved) with their tiles' answers already in, so
 /// nothing is dialled.
 pub fn demo_hosts(cx: &mut App) {
     let _ = all(cx);
-    let mut nas = Host::new("Home NAS", "nas.example.com");
+    let mut nas = Host::new("Unraid", "nas.example.com");
+    nas.unfolded = true;
+    nas.bookmarks = ["/mnt/hdd_media", "/mnt/nvme_media", "/mnt/usb_data", "/mnt/hdd_media/jelly", "/mnt/hdd_media/jelly/filme", "/mnt/hdd_media/jelly/serien", "/mnt/hdd_media/downloads", "/mnt/usb_data/appdata", "/mnt/nvme_media/backup", "/opt/npm/data", "/boot/config"]
+        .map(String::from)
+        .to_vec();
     nas.kind = HostKind::Nas;
     nas.user = Some("user".into());
     let mut box_ = Host::new("Test box", "192.0.2.10");
     box_.user = Some("user".into());
+    box_.bookmarks = vec!["/srv/web".into(), "/var/log".into()];
     let hosts = vec![nas, box_];
     let now = Some(std::time::Instant::now());
     let mut probes = Probes::default();
-    probes.0.insert("Home NAS".into(), Probe { online: Some(true), ping_ms: Some(4), free: Some(1_800_000_000_000), at: now, ..Probe::default() });
+    probes.0.insert("Unraid".into(), Probe { online: Some(true), ping_ms: Some(4), free: Some(1_800_000_000_000), at: now, ..Probe::default() });
     probes.0.insert("Test box".into(), Probe { online: Some(false), at: now, ..Probe::default() });
     cx.set_global(probes);
     cx.global_mut::<Store>().0.hosts = hosts;

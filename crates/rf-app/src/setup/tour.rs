@@ -158,6 +158,7 @@ pub static STEPS: &[Step] = &[
             item(Page::Layout, "Sort", &["default_sort"], Spot::List, "The rows change places to follow the chosen column."),
             item(Page::Layout, "Descending order", &["default_sort_desc"], Spot::List, "The list turns upside down."),
             item(Page::Layout, "Folders first", &["folders_first"], Spot::List, "Folders gather at the top or mix with the files."),
+            item(Page::Layout, "Newest first in Downloads", &["downloads_newest"], Spot::List, "Your Downloads folder always starts with the newest file."),
             item(Page::Layout, "Group by", &["default_group"], Spot::List, "Headings split the list into blocks."),
         ],
     },

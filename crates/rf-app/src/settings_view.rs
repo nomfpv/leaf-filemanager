@@ -2243,6 +2243,13 @@ fn layout(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         card(p, L::FolderUp, t!("Folders first"), None, sw("dirs-first", p, s.folders_first, |s, v| s.folders_first = v)),
         card(
             p,
+            L::Download,
+            t!("Newest first in Downloads"),
+            Some(t!("Folders called Downloads always show the newest file at the top, with folders among the files. Your other folders keep their order.")),
+            sw("downloads-newest", p, s.downloads_newest, |s, v| s.downloads_newest = v),
+        ),
+        card(
+            p,
             L::ListTree,
             t!("Group by"),
             None,

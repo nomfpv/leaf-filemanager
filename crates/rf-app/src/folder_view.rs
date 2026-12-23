@@ -679,6 +679,9 @@ pub struct FolderView {
     layout_seeded: bool,
     /// The sort and grouping defaults of Settings as last seen: a change there reaches the folders already open.
     sort_defaults: SortDefaults,
+    /// While a Downloads folder is shown newest first (`Settings::downloads_newest`): the sort and grouping it stands in for. They are
+    /// back in the next folder, and only they are ever remembered.
+    newest_kept: Option<(SortSpec, GroupBy)>,
     /// Requested this frame; started together as one batch.
     size_queue: Vec<PathBuf>,
     size_batches: Vec<(Arc<leaf_sys::foldersize::SizeBatch>, Vec<PathBuf>)>,
@@ -912,6 +915,7 @@ impl FolderView {
             adaptive_pending: false,
             layout_seeded: false,
             sort_defaults: sort_defaults(&prefs),
+            newest_kept: None,
             size_queue: Default::default(),
             size_batches: Default::default(),
             size_polling: false,
@@ -2716,13 +2720,15 @@ impl FolderView {
         self.adaptive_pending = false;
         // "the same layout in all folders": one layout, kept for every new tab and the next start (Threads report: the size went back
         // to the second step after a restart; nothing was saved at all)
+        let mut l = self.layout_now();
+        if let Some((sort, group)) = self.newest_kept {
+            (l.sort, l.desc, l.dirs_first, l.files_first, l.group) = (sort.key, sort.dir == SortDir::Desc, sort.dirs_first, sort.files_first, group.index());
+        }
         if cx.global::<crate::settings::Settings>().sync_layout {
-            let l = self.layout_now();
             crate::layouts::set(std::path::Path::new(SHARED_LAYOUT), l, cx);
             return;
         }
         if let Location::Path(p) = self.location().clone() {
-            let l = self.layout_now();
             crate::layouts::set(&p, l, cx);
         }
     }
@@ -2731,12 +2737,49 @@ impl FolderView {
     /// adaptive choice once the listing is in). With "sync layout" on the tab keeps its own.
     fn apply_folder_layout(&mut self, cx: &mut Context<Self>) {
         let was_columns = self.view_mode == ViewMode::Columns;
+        self.newest_end();
         self.apply_folder_layout_inner(cx);
+        self.newest_begin(cx);
         // Columns is a way of walking the tree, not a look of one folder: it stays on from folder to folder (issue 51: going up to
         // a shallow folder switched back to the details layout, the folder's own remembered one, and the arrow keys stopped walking).
         // Another layout chosen from the menu leaves it, and the remembered layouts are used again from there.
         if was_columns {
             self.view_mode = ViewMode::Columns;
+        }
+    }
+
+    /// Whether the folder shown is a Downloads folder that is always listed newest first.
+    fn newest_rule(&self, cx: &App) -> bool {
+        let s = cx.global::<crate::settings::Settings>();
+        s.downloads_newest
+            && match self.location() {
+                Location::Path(p) => named_downloads(&p.to_string_lossy()) || known_kind(p) == Some(KnownKind::Downloads) || *p == crate::downloads::default_folder(s),
+                Location::Remote(v) => named_downloads(v.path()),
+                _ => false,
+            }
+    }
+
+    fn newest_begin(&mut self, cx: &mut Context<Self>) {
+        if !self.newest_rule(cx) {
+            return;
+        }
+        self.newest_kept = Some((self.sort, self.group));
+        self.props_drop_sort();
+        self.props_drop_group();
+        // (here the creation date is the day a file arrived, whatever date it carries itself; a server tells none, or one it made up)
+        let server = match self.location() {
+            Location::Path(p) => leaf_remote::smb::unc_share(p).is_some(),
+            l => matches!(l, Location::Remote(_)),
+        };
+        let (key, dates) = if server { (SortKey::Modified, GroupBy::Modified) } else { (SortKey::Created, GroupBy::Created) };
+        self.sort = SortSpec { key, dir: SortDir::Desc, dirs_first: false, files_first: false };
+        // (groups by date keep the newest on top; any other would not)
+        self.group = if matches!(self.group, GroupBy::Modified | GroupBy::Created) { dates } else { GroupBy::None };
+    }
+
+    fn newest_end(&mut self) {
+        if let Some((sort, group)) = self.newest_kept.take() {
+            (self.sort, self.group) = (sort, group);
         }
     }
 
@@ -2797,8 +2840,25 @@ impl FolderView {
     fn follow_sort_defaults(&mut self, cx: &mut Context<Self>) {
         let now = sort_defaults(cx.global::<crate::settings::Settings>());
         if now == self.sort_defaults {
+            // "Newest first in Downloads" was switched while such a folder is open
+            if self.newest_kept.is_some() != self.newest_rule(cx) {
+                self.newest_end();
+                self.newest_begin(cx);
+                self.collapsed.clear();
+                self.rebuild_visible(cx);
+            }
             return;
         }
+        // (a Downloads folder shown newest first takes the change for the folder after it)
+        self.newest_end();
+        self.follow_sort_defaults_inner(now, cx);
+        self.newest_begin(cx);
+        if self.newest_kept.is_some() {
+            self.rebuild_visible(cx);
+        }
+    }
+
+    fn follow_sort_defaults_inner(&mut self, now: SortDefaults, cx: &mut Context<Self>) {
         let was = std::mem::replace(&mut self.sort_defaults, now.clone());
         let synced = cx.global::<crate::settings::Settings>().sync_layout;
         if !synced && matches!(self.location(), Location::Path(p) if crate::layouts::get(p, cx).is_some()) {
@@ -2855,6 +2915,11 @@ type SortDefaults = ((bool, bool), (SortKey, bool), String);
 
 fn sort_defaults(s: &crate::settings::Settings) -> SortDefaults {
     ((s.folders_first, !s.folders_first && s.files_first), (s.default_sort, s.default_sort_desc), s.default_group.clone())
+}
+
+/// A folder called Downloads, on this PC or a server.
+fn named_downloads(path: &str) -> bool {
+    path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().is_some_and(|n| n.eq_ignore_ascii_case("downloads"))
 }
 
 /// Known folders with a layout of their own in adaptive mode.
