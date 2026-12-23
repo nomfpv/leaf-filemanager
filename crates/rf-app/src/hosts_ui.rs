@@ -53,6 +53,31 @@ fn change(cx: &mut App, f: impl FnOnce(&mut Hosts)) {
     cx.refresh_windows();
 }
 
+/// What goes with a saved server when it is removed from the list.
+fn removal_note(h: &Host) -> String {
+    let list = t!("The server is taken out of the list. Nothing on the server itself is deleted.");
+    match h.bookmarks.len() {
+        0 => list.to_string(),
+        1 => format!("{list}\n\n{}", t!("Its bookmark is removed with it.")),
+        n => format!("{list}\n\n{} {n}", t!("Bookmarks removed with it:")),
+    }
+}
+
+/// "Remove" on a saved server: asks first, there is no way back.
+fn ask_remove(h: Host, window: &mut Window, cx: &mut App) {
+    use crate::prompt::{Button, Kind};
+    let title = format!("{} {}?", t!("Remove the server"), h.name);
+    let message = removal_note(&h);
+    let remove = Button::new(t!("Remove"), Kind::Danger, move |_, _, cx| {
+        let name = h.name.clone();
+        change(cx, move |hs| hs.hosts.retain(|o| o.name != name));
+        Ok(())
+    });
+    // (Enter presses the primary button: Cancel)
+    let cancel = Button::new(t!("Cancel"), Kind::Primary, |_, _, _| Ok(()));
+    crate::prompt::show(title, Some(message), None, vec![remove, cancel], window, cx);
+}
+
 /// Where opening the host goes: its start folder as a remote place; an SFTP or FTP host without one opens in the folder the
 /// server logs the user into (`/~`).
 pub fn location(h: &Host) -> Option<Location> {
@@ -383,14 +408,11 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         v.push(div().text_sm().text_color(p.text_secondary).child(t!("No hosts saved yet.")).into_any_element());
     }
     for (i, h) in hosts.into_iter().enumerate() {
-        let (edit, remove) = (h.clone(), h.name.clone());
+        let (edit, remove) = (h.clone(), h.clone());
         let controls = h_flex()
             .gap_2()
             .child(button(("host-edit", i), p, t!("Edit"), move |w, cx| edit_dialog(Some(edit.clone()), w, cx)))
-            .child(button(("host-remove", i), p, t!("Remove"), move |_, cx| {
-                let name = remove.clone();
-                change(cx, move |hs| hs.hosts.retain(|o| o.name != name));
-            }))
+            .child(button(("host-remove", i), p, t!("Remove"), move |w, cx| ask_remove(remove.clone(), w, cx)))
             // B7: deletes into leaf's trash on the server, or permanent (per host)
             .when(matches!(h.scheme.as_str(), "sftp" | "ftp" | "ftps" | "dav" | "davs"), |d| {
                 let name = h.name.clone();
@@ -792,4 +814,17 @@ pub fn demo_hosts(cx: &mut App) {
     probes.0.insert("Test box".into(), Probe { online: Some(false), at: now, ..Probe::default() });
     cx.set_global(probes);
     cx.global_mut::<Store>().0.hosts = hosts;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Host, removal_note};
+
+    #[test]
+    fn removing_a_server_names_the_bookmarks_that_go() {
+        let mut h = Host::new("nas", "nas.local");
+        assert!(!removal_note(&h).contains("bookmark"));
+        h.bookmarks = vec!["/a".into(), "/b".into()];
+        assert!(removal_note(&h).ends_with("Bookmarks removed with it: 2"));
+    }
 }
