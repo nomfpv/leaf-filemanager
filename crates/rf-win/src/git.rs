@@ -951,11 +951,21 @@ pub fn clone(url: &str, dest_parent: &Path, on_progress: &mut dyn FnMut(&str)) -
     c.args(["clone", "--progress", "--", url, name]);
     let r = run_streaming(c, "git clone", on_progress);
     if r.as_ref().is_err_and(|e| e.to_string() == CANCELLED) {
-        drop_half_clone(&dest, before)
-            .map_err(|e| anyhow::anyhow!("The clone was cancelled, but the half-finished folder could not be removed: {}: {e}", dest.display()))?;
+        cleanup_cancelled_clone(&dest, before)?;
     }
     r?;
     Ok(dest)
+}
+
+/// Cleans up after a cancelled clone. Returns `Ok(())` for a plain quiet cancel, or an error
+/// when removal failed or an already-existing empty folder still holds files git had checked out.
+fn cleanup_cancelled_clone(dest: &Path, before: Before) -> Result<()> {
+    drop_half_clone(dest, before)
+        .map_err(|e| anyhow::anyhow!("The clone was cancelled, but the half-finished folder could not be removed: {}: {e}", dest.display()))?;
+    if before == Before::EmptyFolder && std::fs::read_dir(dest).is_ok_and(|mut d| d.next().is_some()) {
+        bail!("The clone was cancelled; files already written are still in {}", dest.display());
+    }
+    Ok(())
 }
 
 /// git writes its objects read-only, and Windows does not delete such a file.
@@ -1156,12 +1166,22 @@ mod tests {
         let mut ro = std::fs::metadata(new.join(".git/pack")).unwrap().permissions();
         ro.set_readonly(true);
         std::fs::set_permissions(new.join(".git/pack"), ro).unwrap();
-        drop_half_clone(&new, states.0).unwrap();
-        drop_half_clone(&empty, states.1).unwrap();
-        drop_half_clone(&full, states.2).unwrap();
+        cleanup_cancelled_clone(&new, states.0).unwrap();
+        cleanup_cancelled_clone(&empty, states.1).unwrap();
+        cleanup_cancelled_clone(&full, states.2).unwrap();
         assert!(!new.exists());
         assert!(empty.exists() && !empty.join(".git").exists());
         assert!(full.join(".git").exists());
+        // an empty folder that received checked-out files before Cancel keeps them and says so
+        let leftover = tmp.join("leftover");
+        std::fs::create_dir_all(&leftover).unwrap();
+        let before = Before::of(&leftover);
+        assert_eq!(before, Before::EmptyFolder);
+        std::fs::create_dir_all(leftover.join(".git")).unwrap();
+        std::fs::write(leftover.join("readme.txt"), "hi").unwrap();
+        let err = cleanup_cancelled_clone(&leftover, before).unwrap_err().to_string();
+        assert_eq!(err, format!("The clone was cancelled; files already written are still in {}", leftover.display()));
+        assert!(!leftover.join(".git").exists() && leftover.join("readme.txt").exists());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
