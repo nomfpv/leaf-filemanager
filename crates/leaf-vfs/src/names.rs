@@ -119,6 +119,18 @@ pub fn address_child(dir: &VPath, name: &str) -> Result<VPath, &'static str> {
     Ok(child)
 }
 
+/// `dir.join(name)` for what a copy or a move writes: this PC's rules for a folder here, the address rules for a server's
+/// (which may take `a:b` or `x?`).
+pub fn target_child(dir: &VPath, name: &str) -> Result<VPath, &'static str> {
+    if dir.scheme() == "file" { vchild(dir, name) } else { address_child(dir, name) }
+}
+
+/// A name some systems refuse (Windows' rules, on any system): a server that fails on such a name is taken to refuse the
+/// name, and the copy goes on with the others.
+pub fn picky(name: &str) -> bool {
+    name.chars().any(|c| c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|')) || name.ends_with(['.', ' ']) || is_device_name(name)
+}
+
 /// A local file name made from any name: characters that are not allowed become `_`, a final dot or space is dropped, a
 /// device name gets a `_` in front, and a long name is cut (keeping a short extension). Never empty, `.` or `..`.
 pub fn safe_local_name(name: &str) -> String {

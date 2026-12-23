@@ -912,8 +912,8 @@ fn download_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
     let cancelled = || tr.cancel.load(Ordering::Relaxed);
     let fs = leaf_vfs::fs_for(items[0].0.scheme()).map_err(anyhow_of)?;
     // the server's names of the items themselves are checked before any path is made from them: `D:evil.exe` or `C:` joined
-    // to `dest` would replace it (Windows' join), `..` would leave it; a refused item is left out and counted
-    let mut refused = 0usize;
+    // to `dest` would replace it (Windows' join), `..` would leave it; a refused item is left out and named at the end
+    let mut failed = Vec::new();
     let mut checked = Vec::new();
     let mut targets = Vec::new();
     for (v, is_dir) in items {
@@ -924,7 +924,7 @@ fn download_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
             }
             Err(why) => {
                 log::warn!("download: an item's name is refused ({why})");
-                refused += 1;
+                failed.push(format!("{} ({})", v.name(), crate::i18n::td(why)));
             }
         }
     }
@@ -999,7 +999,7 @@ fn download_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
             };
             target = leaf_sys::fileops::unique_name(dest, stem, ext);
             if target.parent() != Some(dest) {
-                refused += 1;
+                failed.push(format!("{} ({})", v.name(), t!("the name leads out of the folder")));
                 continue;
             }
         }
@@ -1038,14 +1038,15 @@ fn download_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
                 base_files += rep.files;
                 arrived.lock().unwrap_or_else(|e| e.into_inner()).push(target);
                 left_out += rep.skipped.len();
-                refused += rep.refused.len();
+                failed.extend(rep.refused.iter().map(|(_, name, why)| format!("{name} ({})", crate::i18n::td(why))));
             }
             Err(FsError::Cancelled) => return Ok(false),
-            Err(e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
+            Err(e) if stops_the_job(&e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
+            Err(e) => failed.push(format!("{} ({})", v.name(), crate::i18n::td(&e.to_string()))),
         }
     }
-    if refused > 0 {
-        return Err(anyhow::anyhow!("{} {refused}", t!("Everything else arrived. Left out, because their names cannot be used on this PC:")));
+    if !failed.is_empty() {
+        return Err(anyhow::anyhow!(not_copied(&failed, !arrived.lock().unwrap_or_else(|e| e.into_inner()).is_empty())));
     }
     if left_out > 0 {
         return Err(anyhow::anyhow!("{} {left_out}", t!("Everything else arrived. Left out (links, or a file where a folder has the name):")));
@@ -1087,7 +1088,7 @@ fn count(fs: &dyn Fs, v: &VPath, is_dir: bool, cancelled: &dyn Fn() -> bool, fil
             if e.link {
                 continue;
             }
-            let Ok(child) = leaf_vfs::names::vchild(&dir, &e.name) else { continue };
+            let Ok(child) = leaf_vfs::names::address_child(&dir, &e.name) else { continue };
             if e.is_dir() {
                 todo.push((child, depth + 1));
             } else {
@@ -1308,15 +1309,26 @@ fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
     if mv && items.iter().any(|(v, _)| leaf_remote::moves::whole_share(v)) {
         return Err(anyhow::anyhow!(t!("This is a whole share. leaf does not move, rename or delete a share; open it and choose what is inside.")));
     }
-    // the items' own names, checked before they become part of the target (the copy checks the names inside folders)
+    // the items' own names, checked by the target's rules before they become part of it (the copy checks the names inside
+    // folders); one it cannot take is left out and named at the end, the others go on
+    let mut failed = Vec::new();
+    let mut checked = Vec::new();
     let mut targets = Vec::new();
     for (v, is_dir) in items {
-        let t = leaf_vfs::names::vchild(dest, v.name()).map_err(|why| anyhow::anyhow!("{}: {why}", v.name()))?;
+        let t = match leaf_vfs::names::target_child(dest, v.name()) {
+            Ok(t) => t,
+            Err(why) => {
+                failed.push(format!("{} ({})", v.name(), crate::i18n::td(why)));
+                continue;
+            }
+        };
         if same_server(v) && dest.starts_with(v) && *is_dir {
             return Err(anyhow::anyhow!("{}: {}", v.name(), t!("a folder cannot go into itself")));
         }
+        checked.push((v.clone(), *is_dir));
         targets.push(t);
     }
+    let items = checked.as_slice();
     let (mut total_files, mut total_bytes) = (0u64, 0u64);
     // each item's own count (a copy done by the server reports its bytes only)
     let mut each = Vec::new();
@@ -1354,7 +1366,9 @@ fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
                 });
             }
             Ok(_) | Err(FsError::NotFound) => at.push(usize::MAX),
-            Err(e) => return Err(anyhow_of(e)),
+            Err(e) if stops_the_job(&e) => return Err(anyhow_of(e)),
+            // (a name the server does not even look up: the copy of this item meets the same error and it is named)
+            Err(_) => at.push(usize::MAX),
         }
     }
     let answers: Vec<Resolve> = if asked.is_empty() {
@@ -1397,7 +1411,11 @@ fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
                     // share that ignores case would take for the file itself.
                     Err(FsError::Unsupported) if !(v.parent() == target.parent() && v.name().to_lowercase() == target.name().to_lowercase()) => {}
                     Err(FsError::Exists) => return Err(anyhow::anyhow!("{}: {}", v.name(), t!("a folder of that name is there; it is not replaced"))),
-                    Err(e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
+                    Err(e) if stops_the_job(&e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
+                    Err(e) => {
+                        failed.push(format!("{} ({})", v.name(), crate::i18n::td(&e.to_string())));
+                        continue;
+                    }
                 }
             }
             by_copy.push(leaf_remote::moves::Item { from: v.clone(), to: target, replace: answer == Some(Resolve::Replace) });
@@ -1421,7 +1439,11 @@ fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
                 }
                 Err(FsError::Unsupported) => {}
                 Err(FsError::Cancelled) => return Ok(false),
-                Err(e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
+                Err(e) if stops_the_job(&e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
+                Err(e) => {
+                    failed.push(format!("{} ({})", v.name(), crate::i18n::td(&e.to_string())));
+                    continue;
+                }
             }
         }
         let inner = if answer == Some(Resolve::Replace) { Conflict::Replace } else { Conflict::KeepBoth };
@@ -1441,25 +1463,51 @@ fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
             Ok(rep) => {
                 base_bytes = base_bytes.saturating_add(rep.bytes);
                 base_files += rep.files;
-                left_out += rep.refused.len() + rep.skipped.len();
+                left_out += rep.skipped.len();
+                failed.extend(rep.refused.iter().map(|(_, name, why)| format!("{name} ({})", crate::i18n::td(why))));
                 outcome.lock().unwrap_or_else(|e| e.into_inner()).arrived.push(target.name().to_string());
                 if items.len() == 1 && !is_dir && v.scheme() == "file" && dest.scheme() == "sftp" && rep.bytes >= VERIFY_MIN {
                     *offer.lock().unwrap_or_else(|e| e.into_inner()) = Some((LocalFs::native(v), target.clone()));
                 }
             }
             Err(FsError::Cancelled) => return Ok(false),
-            Err(e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
+            Err(e) if stops_the_job(&e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
+            Err(e) => failed.push(format!("{} ({})", v.name(), crate::i18n::td(&e.to_string()))),
         }
     }
     if !by_copy.is_empty() {
         began.store(true, Ordering::Relaxed);
         outcome.lock().unwrap_or_else(|e| e.into_inner()).arrived.extend(by_copy.iter().map(|m| m.to.name().to_string()));
-        return move_by_copy(tr, &*from_fs, &*to_fs, &by_copy, items, outcome);
+        let moved = move_by_copy(tr, &*from_fs, &*to_fs, &by_copy, items, outcome);
+        if failed.is_empty() {
+            return moved;
+        }
+        match moved {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(e) => return Err(anyhow::anyhow!("{e}\n{}", not_copied(&failed, true))),
+        }
+    }
+    if !failed.is_empty() {
+        let arrived = !outcome.lock().unwrap_or_else(|e| e.into_inner()).arrived.is_empty();
+        return Err(anyhow::anyhow!(not_copied(&failed, arrived)));
     }
     if left_out > 0 {
-        return Err(anyhow::anyhow!("{} {left_out}", t!("Everything else arrived. Left out (links, a file where a folder has the name, or names that cannot be used there):")));
+        return Err(anyhow::anyhow!("{} {left_out}", t!("Everything else arrived. Left out (links, or a file where a folder has the name):")));
     }
     Ok(true)
+}
+
+/// An error that ends the whole job: every further item would meet it too.
+fn stops_the_job(e: &FsError) -> bool {
+    matches!(e, FsError::Cancelled | FsError::Offline(_) | FsError::Auth(_))
+}
+
+/// The line of a job that left items behind: the first five, each with why.
+fn not_copied(failed: &[String], others_arrived: bool) -> String {
+    let lead = if others_arrived { t!("Everything else arrived. Not copied:") } else { t!("Not copied:") };
+    let more = if failed.len() > 5 { ", ..." } else { "" };
+    format!("{lead} {}{more}", failed[..failed.len().min(5)].join(", "))
 }
 
 /// The part of a move that is a copy, a check and a removal. `items`: the job's own items, for the count and the kinds.
@@ -2418,7 +2466,14 @@ mod tests {
 
     use rf_core::Location;
 
-    use super::{TailStep, asks_first, tail_step, tell_read_only, upgrade_address_path};
+    use super::{TailStep, asks_first, not_copied, tail_step, tell_read_only, upgrade_address_path};
+
+    #[test]
+    fn what_a_job_left_behind_is_named_with_the_reason() {
+        let failed: Vec<String> = (1..=7).map(|n| format!("f{n} (why)")).collect();
+        assert_eq!(not_copied(&failed[..1], true), "Everything else arrived. Not copied: f1 (why)");
+        assert_eq!(not_copied(&failed, false), "Not copied: f1 (why), f2 (why), f3 (why), f4 (why), f5 (why), ...");
+    }
 
     #[test]
     fn a_delete_into_the_servers_trash_asks_only_when_every_delete_asks() {
