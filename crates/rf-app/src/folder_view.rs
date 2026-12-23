@@ -3365,6 +3365,28 @@ impl FolderView {
         cx.notify();
     }
 
+    /// Page Up and Page Down: by what the list shows at once, rows in the lists and rows of tiles in the Grid.
+    fn move_page(&mut self, down: bool, extend: bool, cx: &mut Context<Self>) {
+        // (the list's own padding above and below)
+        let (pad, row_h) = match self.view_mode {
+            ViewMode::Grid => (8., self.grid_row_h()),
+            ViewMode::Columns => (4., px(28.)),
+            ViewMode::Details => (4., self.row_h()),
+        };
+        let view_h = self.scroll.0.borrow().base_handle.bounds().size.height;
+        let rows = page_rows(f32::from(view_h), pad, f32::from(row_h)) as isize;
+        let sign = if down { 1 } else { -1 };
+        if self.view_mode != ViewMode::Grid {
+            self.move_cursor(sign * rows, extend, cx);
+            return;
+        }
+        // (a row of tiles at a time: the grouped Grid's rows are not all full; with no cursor yet the first step is the whole move)
+        let rows = if self.cursor.is_some() { rows } else { 1 };
+        for _ in 0..rows {
+            self.move_cursor(sign * self.row_step(), extend, cx);
+        }
+    }
+
     fn grid_tile_w(&self) -> Pixels {
         match self.grid_style {
             GridStyle::Tiles => px(self.grid_base_w()),
@@ -7329,12 +7351,12 @@ impl Render for FolderView {
                 }
                 ViewMode::Details => {}
             }))
-            .on_action(cx.listener(|this, _: &PageDown, _, cx| this.move_cursor(20, false, cx)))
-            .on_action(cx.listener(|this, _: &PageUp, _, cx| this.move_cursor(-20, false, cx)))
+            .on_action(cx.listener(|this, _: &PageDown, _, cx| this.move_page(true, false, cx)))
+            .on_action(cx.listener(|this, _: &PageUp, _, cx| this.move_page(false, false, cx)))
             .on_action(cx.listener(|this, _: &SelectFirst, _, cx| this.move_cursor(isize::MIN / 2, false, cx)))
             .on_action(cx.listener(|this, _: &SelectLast, _, cx| this.move_cursor(isize::MAX / 2, false, cx)))
-            .on_action(cx.listener(|this, _: &ExtendPageDown, _, cx| this.move_cursor(20, true, cx)))
-            .on_action(cx.listener(|this, _: &ExtendPageUp, _, cx| this.move_cursor(-20, true, cx)))
+            .on_action(cx.listener(|this, _: &ExtendPageDown, _, cx| this.move_page(true, true, cx)))
+            .on_action(cx.listener(|this, _: &ExtendPageUp, _, cx| this.move_page(false, true, cx)))
             .on_action(cx.listener(|this, _: &ExtendFirst, _, cx| this.move_cursor(isize::MIN / 2, true, cx)))
             .on_action(cx.listener(|this, _: &ExtendLast, _, cx| this.move_cursor(isize::MAX / 2, true, cx)))
             .on_action(cx.listener(|this, _: &ExtendLeft, _, cx| {
@@ -7574,6 +7596,11 @@ struct RowPress {
     pick_on_release: Option<(u32, bool, bool)>,
     /// A plain press on one of several selected items: the press keeps them all (they can be dragged), the release selects this one.
     only_on_release: bool,
+}
+
+/// How many whole rows of height `row_h` a list `view_h` high (with `pad` above and below) shows; at least one.
+fn page_rows(view_h: f32, pad: f32, row_h: f32) -> usize {
+    (((view_h - 2. * pad) / row_h.max(1.)).floor() as usize).max(1)
 }
 
 /// Whether a press on a row selects just that row once the button comes up without a drag, as in Explorer. Not for the second
