@@ -683,6 +683,9 @@ impl FolderView {
         // file to delete (#11: deleting a .zip asked to delete "" from inside it and failed)
         let inside = |p: &PathBuf| crate::archive_view::split_inside(p);
         if let Some((archive, _)) = inside(&paths[0]) {
+            if crate::archive_view::refuse_read_only(cx, &archive) {
+                return;
+            }
             let inners: Vec<String> = paths
                 .iter()
                 .filter_map(|p| inside(p).filter(|(a, _)| *a == archive))
@@ -766,6 +769,9 @@ impl FolderView {
         let Some(dir) = self.current_dir() else { return };
         // inside an archive: a folder entry, or an empty text file added to it
         if let Some((archive, inner)) = crate::archive_view::split(&dir) {
+            if crate::archive_view::refuse_read_only(cx, &archive) {
+                return;
+            }
             let taken: Vec<String> = self.entries.iter().map(|e| e.name.to_string()).collect();
             let inner = inner.to_string_lossy().replace('\\', "/").trim_matches('/').to_string();
             if folder {
@@ -899,6 +905,13 @@ impl FolderView {
         let Some(ei) = self.cursor_entry() else { return };
         if self.remote_of(ei).is_some_and(|v| leaf_remote::moves::whole_share(&v)) {
             crate::remote::refuse_share(cx);
+            return;
+        }
+        // (inside an archive that can only be read: said now, not after the new name was typed)
+        let at = self.parent_of(ei).map(|d| d.join(&*self.entry(ei).name));
+        if let Some((archive, _)) = at.as_deref().and_then(crate::archive_view::split_inside)
+            && crate::archive_view::refuse_read_only(cx, &archive)
+        {
             return;
         }
         let e = self.entry(ei);

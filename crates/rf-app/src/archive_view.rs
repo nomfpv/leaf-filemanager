@@ -158,6 +158,31 @@ fn edit_job(
     );
 }
 
+/// RAR, ISO and split volumes can only be read. Told by the name, so the UI thread may ask.
+fn read_only_by_name(archive: &Path) -> bool {
+    let n = lower_name(archive);
+    let volume = n.rsplit_once('.').is_some_and(|(_, e)| e.len() >= 3 && e.bytes().all(|b| b.is_ascii_digit()));
+    volume || n.ends_with(".rar") || n.ends_with(".iso")
+}
+
+/// Says that `archive` can't be changed, when it can't: asked before an edit is offered a question or a name box.
+pub(crate) fn refuse_read_only(cx: &mut gpui_kit::App, archive: &Path) -> bool {
+    if !read_only_by_name(archive) {
+        return false;
+    }
+    notice_later(cx, t!("Read-only archive").to_string(), t!("This archive can only be read. Extract it to change its files.").to_string());
+    true
+}
+
+/// A notice in the window in front.
+fn notice_later(cx: &mut gpui_kit::App, title: String, text: String) {
+    let Some(w) = cx.active_window() else { return };
+    // (deferred: this may run inside that window's own update)
+    cx.defer(move |cx| {
+        let _ = w.update(cx, |_, window, cx| crate::prompt::notice(title, text, window, cx));
+    });
+}
+
 /// Paste / drop into an archive's folder view: adds `sources` under `inner`.
 pub fn add_into(cx: &mut gpui_kit::App, archive: PathBuf, inner: PathBuf, sources: Vec<PathBuf>) {
     let title = format!("{} {} → {}", t!("Adding to archive:"), crate::i18n::items(sources.len()), rf_core::history::display_name(&archive));
@@ -179,13 +204,7 @@ pub fn add_into(cx: &mut gpui_kit::App, archive: PathBuf, inner: PathBuf, source
 
 /// A move into an archive only adds to it: said, so that nobody deletes the "moved" files' only other copy by mistake.
 pub(crate) fn say_originals_stay(cx: &mut gpui_kit::App) {
-    let Some(w) = cx.active_window() else { return };
-    // (deferred: this may run inside that window's own update)
-    cx.defer(move |cx| {
-        let _ = w.update(cx, |_, window, cx| {
-            crate::prompt::notice(t!("Added to the archive"), t!("Moving into an archive copies: the originals stay where they are.").to_string(), window, cx);
-        });
-    });
+    notice_later(cx, t!("Added to the archive").to_string(), t!("Moving into an archive copies: the originals stay where they are.").to_string());
 }
 
 /// F2 inside an archive: renames the entry (a folder renames everything below it).
@@ -655,6 +674,16 @@ fn names(paths: &[PathBuf]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_can_only_be_read_is_told_by_the_name() {
+        for name in ["a.rar", "a.ISO", "a.7z.001", "a.001"] {
+            assert!(read_only_by_name(Path::new(name)), "{name}");
+        }
+        for name in ["a.zip", "a.7z", "a.tar.gz", "a.tbz2"] {
+            assert!(!read_only_by_name(Path::new(name)), "{name}");
+        }
+    }
 
     /// #11: a .zip file itself is not an item inside an archive (deleting it asked to delete ""
     /// from inside it); its entries are.

@@ -1163,6 +1163,9 @@ fn transfer_run(
 ) {
     // into a folder inside an archive: add to the archive (copy semantics; RAR/ISO refuse)
     if let Some((archive, inner)) = crate::archive_view::split(&dest) {
+        if crate::archive_view::refuse_read_only(cx, &archive) {
+            return;
+        }
         crate::archive_view::add_into(cx, archive, inner, sources);
         if kind == Transfer::Move {
             crate::archive_view::say_originals_stay(cx);
