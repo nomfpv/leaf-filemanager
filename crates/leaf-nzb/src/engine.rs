@@ -505,14 +505,15 @@ impl Shared<'_> {
             if self.stop() {
                 break;
             }
-            if self.ctl.paused.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(200));
-                continue;
-            }
-            // the route changed (the VPN, or the Usenet route setting): closed, dialled again on the route of now
+            // the route changed (the VPN, the kill switch or the Usenet route setting): closed, also while paused, and dialled
+            // again on the route of now
             if client.as_ref().is_some_and(|(_, g)| *g != self.dialer.generation()) {
                 client = None;
                 self.closed(w);
+            }
+            if self.ctl.paused.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
             }
             if client.is_none() {
                 let generation = self.dialer.generation();
@@ -552,6 +553,10 @@ impl Shared<'_> {
                         continue;
                     }
                 }
+            }
+            // (changed while it was being dialled: nothing is asked over it)
+            if client.as_ref().is_some_and(|(_, g)| *g != self.dialer.generation()) {
+                continue;
             }
             let batch: Vec<(usize, Art)> = {
                 let mut d = self.dispatch.lock().unwrap_or_else(|e| e.into_inner());
@@ -625,6 +630,10 @@ impl Shared<'_> {
                 }
                 self.slots[w].lock().unwrap_or_else(|e| e.into_inner()).inflight.retain(|x| *x != a);
                 self.changed.notify_all();
+                // (the rest of what was asked for is not read over a route that is no longer the one to take)
+                if generation != self.dialer.generation() {
+                    c.abandon();
+                }
             });
             self.slots[w].lock().unwrap_or_else(|e| e.into_inner()).inflight.clear();
             let error = match result {
