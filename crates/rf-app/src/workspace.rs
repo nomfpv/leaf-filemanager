@@ -663,6 +663,9 @@ fn keep_session(id: WindowId, ws: WeakEntity<Workspace>, session: crate::setting
 /// A saved session waiting for the window that opens it (`open_named_session` -> `Workspace::new`).
 static PENDING_NAMED: std::sync::Mutex<Option<crate::settings::NamedSession>> = std::sync::Mutex::new(None);
 
+/// The second pane of a split tab on its way to a new window (`detach_tab` -> `Workspace::new`), and whether it had the focus.
+static PENDING_PANE: std::sync::Mutex<Option<(Location, bool)>> = std::sync::Mutex::new(None);
+
 /// Opens the session saved as `name` in a new window.
 pub fn open_named_session(name: &str, cx: &mut App) {
     let Some(session) = cx.global::<crate::settings::Settings>().saved_sessions.iter().find(|s| s.name == name).cloned() else { return };
@@ -1229,7 +1232,15 @@ impl Workspace {
         match start {
             Some(loc) => {
                 let select = START_SELECT.lock().unwrap().take();
-                this.open_tab_selecting(loc, select, window, cx)
+                this.open_tab_selecting(loc, select, window, cx);
+                let second = PENDING_PANE.lock().unwrap().take();
+                if let Some((second, active)) = second {
+                    // ("new tabs in dual pane" may have split it already, with a copy of the left pane)
+                    this.tabs[0].right = None;
+                    this.tabs[0].right_active = false;
+                    this.open_second_pane(0, second, active, window, cx);
+                    this.activate(0, window, cx);
+                }
             }
             // a saved session asked for by name (`open_named_session`): its tabs, its split panes, its active tab
             None if PENDING_NAMED.lock().unwrap().is_some() => {
@@ -3735,12 +3746,20 @@ impl Workspace {
         if self.tabs.len() < 2 || ix >= self.tabs.len() {
             return;
         }
-        let loc = self.tabs[ix].left.read(cx).location().clone();
+        let tab = &self.tabs[ix];
+        let loc = tab.left.read(cx).location().clone();
+        // (a split tab goes with both panes, and the focus where it was)
+        let second = tab.right.as_ref().map(|r| (r.read(cx).location().clone(), tab.right_active));
         self.close_tab(ix, window, cx);
         let mut b = window.bounds();
         b.origin.x += px(48.);
         b.origin.y += px(48.);
-        cx.defer(move |cx| crate::open_main_window(Some(loc), None, Some(WindowBounds::Windowed(b)), cx));
+        cx.defer(move |cx| {
+            *PENDING_PANE.lock().unwrap() = second;
+            crate::open_main_window(Some(loc), None, Some(WindowBounds::Windowed(b)), cx);
+            // (a window that could not open leaves nothing waiting for the next one)
+            PENDING_PANE.lock().unwrap().take();
+        });
     }
 
     /// Right-click on Back/Forward: the history as a menu.
