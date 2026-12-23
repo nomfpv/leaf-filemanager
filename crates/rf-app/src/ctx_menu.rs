@@ -1082,7 +1082,7 @@ fn compress(cx: &mut App, items: Vec<PathBuf>, format: rf_archive::Format) {
 }
 
 /// Files' "Create archive" dialog: name, format and compression level.
-fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
+pub(crate) fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
     use crate::prompt::{Button, Choice, Kind};
     let Some((dir, stem)) = archive_stem(&items) else { return };
     let count = items.len();

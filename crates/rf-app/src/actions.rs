@@ -172,6 +172,9 @@ gpui_kit::actions!(
         NewBasket,
         CopyBasketAsContext,
         CopyBasketAsMentions,
+        CreateArchive,
+        ExtractHere,
+        ExtractToFolder,
     ]
 );
 

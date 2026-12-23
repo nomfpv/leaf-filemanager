@@ -103,6 +103,9 @@ To write it again: `LEAF_WRITE_FEATURES=1 cargo test -p rf-app features_md`.
 | Open with | Opens the selected file in a program you choose. |  |
 | Properties | Shows the details of the selected items. | `Alt+Enter` |
 | Context menu | Opens the right-click menu for the selected items. | `Shift+F10`, `Menu` |
+| Create archive | Packs the selected items into an archive: you choose its name, format, compression level, password and part size. |  |
+| Extract here | Extracts the selected archives into the folder they are in. |  |
+| Extract to a new folder | Extracts each selected archive into a new folder named after it, next to it. |  |
 | Redo | Does again what Undo took back. | `Ctrl+Y` |
 
 ## Copying paths

@@ -24,6 +24,7 @@ use rf_core::{Entry, History, Location, SortDir, SortKey, SortSpec, format};
 use crate::actions::*;
 use crate::icons::{self, Category};
 use crate::image_cache::ImageCache;
+use crate::menu_model::{MenuContext, MenuPlace, Slot};
 use crate::places::{self, Places};
 use crate::theme::{self, Palette};
 
@@ -5148,6 +5149,60 @@ impl FolderView {
         server
     }
 
+    /// What a command made for a row of the right-click menu acts on; `None` after a notice that says why not. The condition is
+    /// the row's own `when` (the menu's switches in Settings hide rows, not commands).
+    fn menu_row(&mut self, slot: Slot, title: &'static str, cx: &mut Context<Self>) -> Option<MenuRow> {
+        // (a shortcut pressed while a name is typed is the rename box's)
+        if self.renaming.is_some() {
+            cx.propagate();
+            return None;
+        }
+        if self.shell_read_only(cx) || self.not_on_a_server(cx) {
+            return None;
+        }
+        let items = self.selection_paths();
+        // (as the menu: a list that is not one folder, a tag's files, goes by the first item's folder)
+        let Some(list_dir) = self.current_dir().or_else(|| items.first().and_then(|f| f.parent()).map(PathBuf::from)) else {
+            say(cx, title.to_string(), t!("Open a folder first.").to_string());
+            return None;
+        };
+        let single_dir = items.len() == 1 && self.selected_is_single_dir();
+        let dir = if single_dir { items[0].clone() } else { list_dir.clone() };
+        let in_archive = if items.is_empty() {
+            crate::archive_view::split(&dir).is_some() && !dir.exists()
+        } else {
+            crate::nav_touch::any_inside_archive(&crate::nav_touch::RealDisk, &items)
+        };
+        let image = items.len() == 1 && leaf_sys::fileactions::is_image(&items[0]);
+        let settings = cx.global::<crate::settings::Settings>();
+        let ctx = MenuContext {
+            target: MenuContext::target_of(items.len(), single_dir),
+            count: items.len(),
+            single_dir,
+            in_archive,
+            in_search: self.is_search(),
+            show_flatten: settings.show_flatten,
+            name_index: settings.name_index,
+            archive_path: if items.is_empty() { crate::archive_view::is_browsable_path(&dir) } else { crate::archive_view::split(&dir).is_some() },
+            ftp: crate::remote::is_address_path(&dir),
+            image,
+            runnable: items.len() == 1 && !image && leaf_sys::fileactions::is_runnable(&items[0]),
+            fonts: !items.is_empty() && items.iter().all(|p| leaf_sys::fileactions::is_font(p)),
+            extractable: !items.is_empty() && items.iter().all(|p| rf_archive::is_supported(p)),
+            pinned: (items.is_empty() || single_dir) && self.places_pinned_paths(cx).contains(&dir),
+            alias: if single_dir && crate::archive_view::split(&dir).is_none() { crate::aliases::name_of(&dir) } else { None },
+            ..Default::default()
+        };
+        // (the menu has "Unpin" in the place of "Pin" for a pinned folder)
+        let slot = if slot == Slot::Pin && ctx.pinned { Slot::Unpin } else { slot };
+        let row = crate::menu_model::places().find(|p| p.slot == slot && p.targets.contains(ctx.target) && p.when.is_none_or(|w| w(&ctx)));
+        let Some(row) = row else {
+            say(cx, title.to_string(), why_not(slot, &ctx).to_string());
+            return None;
+        };
+        Some(MenuRow { row, ctx, items, dir, list_dir })
+    }
+
     /// Copying leaves the links of a server out of the selection: said, not done in silence.
     pub(crate) fn note_links_left_out(&self, cx: &mut Context<Self>) {
         if self.on_server() && self.selected.iter().any(|&i| self.entries.get(i as usize).is_some_and(|e| e.link)) {
@@ -7506,6 +7561,21 @@ impl Render for FolderView {
                     crate::undo::undo(cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &CreateArchive, window, cx| {
+                if let Some(at) = this.menu_row(Slot::Compress, t!("Create archive"), cx) {
+                    crate::ctx_menu::create_archive_dialog(at.items, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ExtractHere, _, cx| {
+                if let Some(at) = this.menu_row(Slot::Extract, t!("Extract here"), cx) {
+                    crate::status_center::extract_to(cx, at.items, crate::status_center::ExtractTo::Here);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ExtractToFolder, _, cx| {
+                if let Some(at) = this.menu_row(Slot::Extract, t!("Extract to a new folder"), cx) {
+                    crate::status_center::extract_to(cx, at.items, crate::status_center::ExtractTo::Named);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ShowContextMenu, window, cx| {
                 let bg = this.selected.is_empty();
                 this.menu_at = this.keyboard_menu_point();
@@ -7973,6 +8043,40 @@ fn remote_drop_row(row: Stateful<Div>, to: rf_core::vpath::VPath, view: WeakEnti
                 crate::remote::transfer(cx, d.0.clone(), dest.clone(), mv, Some(after));
             }
         })
+}
+
+/// The row of the right-click menu a command stands for, and what it acts on (`FolderView::menu_row`).
+struct MenuRow {
+    row: &'static MenuPlace,
+    ctx: MenuContext,
+    items: Vec<PathBuf>,
+    /// The folder acted on: the selected one, else the list's.
+    dir: PathBuf,
+    list_dir: PathBuf,
+}
+
+/// Why the menu has no such row here.
+fn why_not(slot: Slot, ctx: &MenuContext) -> &'static str {
+    if slot == Slot::Flatten && !ctx.show_flatten {
+        return t!("Turn on \"Show the flatten option\" in Settings > Advanced first.");
+    }
+    if slot == Slot::IndexOut && !ctx.name_index {
+        return t!("The search index is off. Turn it on in Settings > Files first.");
+    }
+    if (ctx.in_archive || ctx.archive_path) && !matches!(slot, Slot::Extract | Slot::InstallFont | Slot::Wallpaper) {
+        return t!("This does not work inside an archive. Extract the items first.");
+    }
+    match slot {
+        Slot::Extract => t!("Select one or more archives."),
+        Slot::FolderWithSelection if ctx.in_search && ctx.count > 0 => t!("This does not work in search results. Open the folder first."),
+        Slot::DiskUsage if ctx.in_search && ctx.count == 0 => t!("This does not work in search results. Open the folder first."),
+        Slot::DiskUsage | Slot::Pin | Slot::Unpin => t!("Select one folder, or nothing for the folder shown."),
+        Slot::Flatten | Slot::Alias | Slot::IndexOut => t!("Select one folder."),
+        Slot::Wallpaper => t!("Select one picture."),
+        Slot::RunAdmin => t!("Select one program."),
+        Slot::InstallFont => t!("Select only font files."),
+        _ => t!("Select one or more items first."),
+    }
 }
 
 /// A short message in the Status Center.
