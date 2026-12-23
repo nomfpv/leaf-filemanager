@@ -2115,6 +2115,30 @@ impl Workspace {
         cx.notify();
     }
 
+    /// What the palette's commands have to act on in the pane that has the keyboard.
+    fn palette_now(&self, cx: &App) -> crate::command_palette::Now {
+        let (undo, redo) = crate::undo::next_labels();
+        let paste_files = leaf_sys::clipboard::has_files();
+        // (text or a picture can be pasted as a file too, so the clipboard is looked at as a whole)
+        let paste = leaf_sys::clipboard::can_paste() || crate::remote::clipboard_items(cx).is_some() || cx.read_from_clipboard().is_some();
+        let v = self.active_tab().read(cx);
+        let list = matches!(
+            v.location(),
+            Location::Home | Location::Path(_) | Location::Search { .. } | Location::Tag(_) | Location::Library { .. } | Location::Shell { .. } | Location::Remote(_) | Location::RemoteSearch { .. }
+        );
+        crate::command_palette::Now {
+            undo: undo.is_some(),
+            redo: redo.is_some(),
+            list,
+            items: v.item_count() > 0,
+            selected: !v.selected.is_empty(),
+            renamable: v.cursor_entry().is_some() || v.selected.len() > 1,
+            dual: v.dual,
+            paste,
+            paste_files,
+        }
+    }
+
     /// The command palette (Ctrl+Shift+P), with past folders among the commands unless the setting turned that off.
     fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let with_folders = cx.global::<crate::settings::Settings>().palette_folder_history;
@@ -2153,7 +2177,8 @@ impl Workspace {
             Vec::new()
         };
         let tabs = if mode == PaletteMode::Worktrees { self.wt_entries() } else { tabs };
-        let pal = cx.new(|cx| CommandPalette::new(mode, folders, tabs, window, cx));
+        let now = if matches!(mode, PaletteMode::Commands { .. }) { self.palette_now(cx) } else { Default::default() };
+        let pal = cx.new(|cx| CommandPalette::new(mode, folders, tabs, now, window, cx));
         self._palette_sub = Some(cx.subscribe_in(&pal, window, |this, _, ev: &PaletteEvent, window, cx| {
             this.palette = None;
             this._palette_sub = None;

@@ -16,6 +16,41 @@ use crate::registry::CommandSpec;
 
 type Cmd = &'static CommandSpec;
 
+/// What there is to act on, read when the palette opens: a command that would do nothing now is drawn grey.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Now {
+    pub undo: bool,
+    pub redo: bool,
+    /// A file list (or Home) is shown: the fields below say something about it. Other pages have selections of their own.
+    pub list: bool,
+    /// The list has items.
+    pub items: bool,
+    pub selected: bool,
+    /// There is one item Rename would open, or several for the bulk rename.
+    pub renamable: bool,
+    pub dual: bool,
+    /// Something to paste; files, for "Paste as shortcut".
+    pub paste: bool,
+    pub paste_files: bool,
+}
+
+/// Whether the command `id` has nothing to do.
+fn idle(id: &str, now: &Now) -> bool {
+    match id {
+        "Undo" => !now.undo,
+        "Redo" => !now.redo,
+        _ if !now.list => false,
+        "CopyItems" | "CutItems" | "DeleteItems" | "DeletePermanently" | "DuplicateItems" | "AddToShelf" | "AddToBasket" | "RemoveFromBasket" | "SendToDevice"
+        | "OpenWith" | "RotateLeft" | "RotateRight" | "MountImage" | "EjectImage" | "ProtectFromAgents" | "AllowAgentsHere" => !now.selected,
+        "CopyToOtherPane" | "MoveToOtherPane" => !(now.dual && now.selected),
+        "RenameItem" => !now.renamable,
+        "SelectAll" | "InvertSelection" | "ToggleSelection" => !now.items,
+        "PasteItems" | "PasteIntoSelected" => !now.paste,
+        "PasteShortcut" => !now.paste_files,
+        _ => false,
+    }
+}
+
 /// The palette's commands, from the registry (its order).
 fn commands() -> Vec<Cmd> {
     crate::registry::palette().collect()
@@ -87,6 +122,7 @@ pub struct CommandPalette {
     filtered: Vec<Row>,
     path: Option<PathBuf>,
     selected: usize,
+    now: Now,
     _sub: Subscription,
 }
 
@@ -191,7 +227,7 @@ fn filter(mode: PaletteMode, cmds: &[Cmd], folders: &[crate::folder_history::Vis
 
 impl CommandPalette {
     /// `folders`: the remembered folders, most recent first (`folder_history::snapshot`); unused when the mode lists none.
-    pub fn new(mode: PaletteMode, folders: Vec<crate::folder_history::Visit>, tabs: Vec<TabEntry>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(mode: PaletteMode, folders: Vec<crate::folder_history::Visit>, tabs: Vec<TabEntry>, now: Now, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let hint = match mode {
             PaletteMode::Commands { .. } => crate::t!("Search commands or type a path…"),
             PaletteMode::Folders => crate::t!("Search past folders…"),
@@ -207,7 +243,7 @@ impl CommandPalette {
         input.update(cx, |s, cx| s.focus(window, cx));
         let cmds = if matches!(mode, PaletteMode::Folders | PaletteMode::Tabs | PaletteMode::Worktrees) { Vec::new() } else { commands().into_iter().filter(|c| c.available(cx)).collect() };
         let ext = if matches!(mode, PaletteMode::Commands { .. }) { crate::ext::palette_commands() } else { Vec::new() };
-        let mut this = Self { input, mode, cmds, folders, tabs, ext, filtered: Vec::new(), path: None, selected: 0, _sub: sub };
+        let mut this = Self { input, mode, cmds, folders, tabs, ext, filtered: Vec::new(), path: None, selected: 0, now, _sub: sub };
         this.refilter(cx);
         this
     }
@@ -224,8 +260,14 @@ impl CommandPalette {
             hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
             self.filtered.extend(hits.into_iter().map(|(_, i)| Row::Ext(i)));
         }
-        self.selected = 0;
+        // (the first row that can do something)
+        let skip = usize::from(self.path.is_some());
+        self.selected = if skip == 1 { 0 } else { self.filtered.iter().take(VISIBLE).position(|r| !self.is_idle(r)).unwrap_or(0) };
         cx.notify();
+    }
+
+    fn is_idle(&self, row: &Row) -> bool {
+        matches!(row, Row::Cmd(i) if idle(self.cmds[*i].id, &self.now))
     }
 
     /// The rows drawn (and walked by Up/Down): the path row and at most [`VISIBLE`] others.
@@ -241,6 +283,10 @@ impl CommandPalette {
                 return;
             }
             ix -= 1;
+        }
+        // (a grey row: the palette stays, nothing is run)
+        if self.filtered.get(ix).is_some_and(|r| self.is_idle(r)) {
+            return;
         }
         match self.filtered.get(ix) {
             Some(Row::Cmd(ci)) => cx.emit(PaletteEvent::Run(self.cmds[*ci].make_action())),
@@ -262,7 +308,8 @@ impl CommandPalette {
         }
     }
 
-    fn row(&self, ix: usize, icon: L, label: String, keys: SharedString, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    #[allow(clippy::too_many_arguments)]
+    fn row(&self, ix: usize, icon: L, label: String, keys: SharedString, grey: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let sel = ix == self.selected;
         h_flex()
             .id(("pal", ix))
@@ -273,8 +320,9 @@ impl CommandPalette {
             .rounded(theme::RADIUS_SM)
             .text_sm()
             .when(sel, |d| d.bg(p.selection))
-            .when(!sel, |d| d.hover(|s| s.bg(p.hover)))
-            .child(Icon::new(icon).size(px(16.)).text_color(if sel { p.accent } else { p.text_secondary }))
+            .when(!sel && !grey, |d| d.hover(|s| s.bg(p.hover)))
+            .when(grey, |d| d.text_color(p.text_tertiary))
+            .child(Icon::new(icon).size(px(16.)).text_color(if grey { p.text_tertiary } else if sel { p.accent } else { p.text_secondary }))
             .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label))
             // (a folder's full path here can be long: it gives way first)
             .when(!keys.is_empty(), |d| {
@@ -304,11 +352,12 @@ impl Render for CommandPalette {
         let mut list = v_flex().gap_0p5();
         let mut ix = 0;
         if let Some(path) = self.path.clone() {
-            list = list.child(self.row(ix, L::FolderOpen, format!("{} {}", crate::t!("Go to:"), path.display()), "Enter".into(), &p, cx));
+            list = list.child(self.row(ix, L::FolderOpen, format!("{} {}", crate::t!("Go to:"), path.display()), "Enter".into(), false, &p, cx));
             ix += 1;
         }
         let visible: Vec<Row> = self.filtered.iter().take(VISIBLE).cloned().collect();
         for r in visible {
+            let grey = self.is_idle(&r);
             let (icon, label, keys): (L, String, SharedString) = match r {
                 Row::Cmd(ci) => {
                     let c = &self.cmds[ci];
@@ -331,7 +380,7 @@ impl Render for CommandPalette {
                     (if t.closed { L::RotateCcw } else if self.mode == PaletteMode::Worktrees { L::GitBranch } else { L::PanelTop }, t.label.clone(), detail.into())
                 }
             };
-            list = list.child(self.row(ix, icon, label, keys, &p, cx));
+            list = list.child(self.row(ix, icon, label, keys, grey, &p, cx));
             ix += 1;
         }
         // scrim + card
@@ -470,6 +519,21 @@ mod tests {
         let cmds = commands();
         let found = filter(PaletteMode::Commands { with_folders: false }, &cmds, &[], "reload");
         assert!(found.iter().any(|r| matches!(r, Row::Cmd(i) if cmds[*i].id == "Refresh")));
+    }
+
+    #[test]
+    fn a_command_with_nothing_to_act_on_is_grey() {
+        use super::{Now, idle};
+        let empty = Now { list: true, ..Default::default() };
+        for id in ["Undo", "Redo", "RenameItem", "CopyItems", "PasteItems", "SelectAll"] {
+            assert!(idle(id, &empty), "{id}");
+        }
+        assert!(!idle("NewTab", &empty) && !idle("CopyPath", &empty));
+        // (the Recycle Bin and other pages have selections of their own)
+        assert!(!idle("DeleteItems", &Now::default()));
+        let full = Now { undo: true, list: true, items: true, selected: true, renamable: true, paste: true, ..Default::default() };
+        assert!(!idle("Undo", &full) && !idle("RenameItem", &full) && idle("Redo", &full));
+        assert!(idle("CopyToOtherPane", &full) && !idle("CopyToOtherPane", &Now { dual: true, ..full }));
     }
 
     #[test]
