@@ -315,7 +315,7 @@ mod count_tests {
 
     #[test]
     fn when_to_look_again() {
-        let min = |m| Duration::from_secs(m * 60);
+        let min = |m: u64| Duration::from_secs(m * 60);
         // Never looked yet: both local and network look once, unless already busy.
         assert!(should_look(false, None, 0, 0, false));
         assert!(should_look(false, None, 0, 0, true));

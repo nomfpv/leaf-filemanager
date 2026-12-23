@@ -1013,7 +1013,7 @@ fn gone_for_good(asked: &[RecycleItem], left: &[RecycleItem], exists: impl Fn(&s
 mod forget_tests {
     use std::path::Path;
 
-    use super::{RecycleItem, gone_for_good, original_path};
+    use super::{RecycleItem, gone_for_good};
 
     fn item(name: &str, bin: &str) -> RecycleItem {
         RecycleItem { name: name.into(), original_location: "home".into(), deleted_ms: 0, size: 0, parsing_path: bin.into(), is_dir: false }
@@ -1031,9 +1031,9 @@ mod forget_tests {
     #[cfg(windows)]
     #[test]
     fn a_name_shown_without_its_extension_gets_it_back() {
-        assert_eq!(original_path(&item("report", "$R1.docx")), Path::new("home").join("report.docx"));
-        assert_eq!(original_path(&item("Report.DOCX", "$R1.docx")), Path::new("home").join("Report.DOCX"));
-        assert_eq!(original_path(&item("folder", "$R2")), Path::new("home").join("folder"));
+        assert_eq!(super::original_path(&item("report", "$R1.docx")), Path::new("home").join("report.docx"));
+        assert_eq!(super::original_path(&item("Report.DOCX", "$R1.docx")), Path::new("home").join("Report.DOCX"));
+        assert_eq!(super::original_path(&item("folder", "$R2")), Path::new("home").join("folder"));
     }
 }
 

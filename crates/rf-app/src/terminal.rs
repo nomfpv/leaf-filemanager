@@ -54,11 +54,6 @@ pub fn ssh_args(v: &rf_core::vpath::VPath) -> Option<Vec<std::ffi::OsString>> {
     Some(args)
 }
 
-/// `s` as one word for a POSIX shell: in single quotes, a quote inside as `'''`.
-pub fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
-}
-
 /// Whether a terminal button has anything to open for this location (from the location alone: it runs every frame).
 pub fn offered(loc: &Location) -> bool {
     if let Location::Remote(v) = loc {
@@ -112,7 +107,6 @@ mod tests {
 
     #[test]
     fn the_remote_path_is_quoted_for_the_remote_shell() {
-        assert_eq!(sh_quote("/srv/it's $HOME;rm -rf"), r"'/srv/it'\''s $HOME;rm -rf'");
         let v = rf_core::vpath::VPath::parse("sftp://me@nas.local:2222/srv/it's here").unwrap();
         let a: Vec<String> = ssh_args(&v).unwrap().iter().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(&a[..6], ["-l", "me", "-p", "2222", "-t", "--"]);

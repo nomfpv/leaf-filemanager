@@ -768,6 +768,7 @@ fn lands_inside(top: &Path, link: &Path) -> bool {
 
 /// Whether a link at `rel` (a path of the offer) pointing at `to` lands inside the top-level item it came with. A link sent on its
 /// own (at the top level) never does: its target is outside what was sent.
+#[cfg_attr(not(unix), allow(dead_code))] // (links are made only off Windows)
 pub fn link_stays_inside(rel: &str, to: &str) -> bool {
     if to.is_empty() || to.starts_with('/') || to.contains([':', '\\']) {
         return false;
