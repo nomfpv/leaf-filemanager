@@ -1088,6 +1088,12 @@ impl FolderView {
             self.recycle = None; // fresh listing each visit
         }
         self.home_edit = false;
+        // the folder already open: it stays as it is, with its selection, scroll place and filter, as in Explorer (F5 reads it again)
+        if self.stays_on(&to) {
+            self.apply_reselect(cx);
+            cx.notify();
+            return;
+        }
         match &to {
             Location::Search { .. } | Location::RemoteSearch { .. } => crate::usage::bump(crate::usage::Counter::Searches, 1),
             l if l.path().is_some() => crate::usage::bump(crate::usage::Counter::FoldersOpened, 1),
@@ -1097,6 +1103,15 @@ impl FolderView {
         self.forget_pending_selection();
         self.filter.query.clear();
         self.load(cx);
+    }
+
+    /// Whether going to `to` leaves the view as it is: a folder that is open and listed. (A search run again, a fresh Trash and
+    /// a folder that would not open are loaded.)
+    pub(crate) fn stays_on(&self, to: &Location) -> bool {
+        matches!(to, Location::Home | Location::Path(_) | Location::Remote(_) | Location::Shell { .. } | Location::Settings)
+            && self.error.is_none()
+            && self.reread_error.is_none()
+            && to.clone().cleaned() == *self.location()
     }
 
     /// Leaving a folder: a rename box that waits for its new item, and pasted files still to be selected, stay behind.

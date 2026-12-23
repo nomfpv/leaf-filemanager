@@ -991,8 +991,12 @@ impl Workspace {
         match ev {
             // not `navigate`: that gives the focus to the file list, and the tree keeps it like Explorer's navigation pane does
             TreeEvent::Navigate(path) => {
-                self.active_tab().clone().update(cx, |v, cx| v.navigate(Location::Path(path.clone()), cx));
-                self.search.update(cx, |s, cx| s.set_value("", window, cx));
+                let to = Location::Path(path.clone());
+                let stays = self.active_tab().read(cx).stays_on(&to);
+                self.active_tab().clone().update(cx, |v, cx| v.navigate(to, cx));
+                if !stays {
+                    self.search.update(cx, |s, cx| s.set_value("", window, cx));
+                }
             }
             TreeEvent::OpenTab(path) => {
                 let keep = self.active;
