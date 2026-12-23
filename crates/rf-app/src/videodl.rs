@@ -535,6 +535,10 @@ fn work(tr: &Tracker, m: &MediaRequest, plan: Plan, arrived: &Mutex<Vec<PathBuf>
         Err(e) => return fail(format!("{}
 {e}", t!("The VPN's proxy could not be handed to yt-dlp, so nothing was downloaded."))),
     };
+    let had = match m.playlist.then(|| yt::list_begin(&work_dir)).transpose() {
+        Ok(n) => n.unwrap_or(0),
+        Err(e) => return fail(format!("{}\n{e}", t!("The file could not be written in this folder"))),
+    };
     let args = yt::args(&job);
     // (the VPN proxy's password goes in the process's environment, not on its command line)
     let ctl = yt::RunCtl { cancel: tr.cancel.clone(), paused: tr.paused.clone(), env: job.proxy.as_deref().map(yt::proxy_env).unwrap_or_default() };
@@ -557,52 +561,81 @@ fn work(tr: &Tracker, m: &MediaRequest, plan: Plan, arrived: &Mutex<Vec<PathBuf>
         Ok(e) => e,
         Err(e) => return fail(format!("{}\n{e}", t!("yt-dlp could not be started."))),
     };
-    if end.cancelled || tr.cancel.load(Ordering::Relaxed) {
+    let cancelled = end.cancelled || tr.cancel.load(Ordering::Relaxed);
+    // (the finished videos of a list are the user's, also when the rest is cancelled; a single one goes with the cancel)
+    if cancelled && !m.playlist {
         yt::remove_work_dir(&work_dir);
         return Ok(false);
     }
     // (through the VPN ffmpeg has no network and live streams are left out: said plainly, not as yt-dlp's error)
-    let direct_needed = job.proxy.is_some() && (end.live || end.errors.iter().any(|e| e.contains("ffmpeg exited")) || (end.errors.is_empty() && end.code == Some(0)));
-    if end.items.is_empty() && direct_needed {
-        return fail(t!("This is a live stream or a format only ffmpeg can fetch, and that cannot be sent through leaf's VPN. Nothing was downloaded.").to_string());
-    }
-    if end.items.is_empty() {
-        log::warn!("videodl: {} -> code {:?}, {} error lines", m.req.url, end.code, end.errors.len());
+    let direct_needed = job.proxy.is_some() && (end.live || end.errors.iter().any(|e| e.contains("ffmpeg exited")) || (end.errors.is_empty() && end.code == Some(0) && had == 0));
+    let list_failed = m.playlist && !cancelled && end.code != Some(0);
+    let why = || {
+        if direct_needed {
+            return t!("This is a live stream or a format only ffmpeg can fetch, and that cannot be sent through leaf's VPN. Nothing was downloaded.").to_string();
+        }
         // (yt-dlp may repeat the proxy address with its login in an error line)
         let errors: Vec<String> = match job.proxy.as_deref() {
             Some(p) => end.errors.iter().map(|e| yt::redact(e, p)).collect(),
             None => end.errors.clone(),
         };
-        return fail(fail_text(&errors));
+        fail_text(&errors)
+    };
+    if end.items.is_empty() && !cancelled {
+        // (a list whose videos were all handed over by an earlier run has nothing left to do)
+        if had > 0 && end.code == Some(0) {
+            yt::remove_work_dir(&work_dir);
+            return Ok(true);
+        }
+        log::warn!("videodl: {} -> code {:?}, {} error lines", m.req.url, end.code, end.errors.len());
+        if had == 0 {
+            return fail(why());
+        }
     }
-    // every finished video goes from the work folder to its place, named from its title
+    // every finished video goes from the work folder to its place, named from its title. After a cancel (of the job or of a
+    // name question) the rest of a list is placed without asking, beside what has its name.
     let mut saved: Vec<PathBuf> = Vec::new();
+    let mut ask = !cancelled;
+    let mut stopped = cancelled;
     for (title, file) in &end.items {
         let Some(file_name) = file.file_name() else { continue };
-        let file = work_dir.join(file_name);
-        if !file.is_file() {
+        let moved = work_dir.join(file_name);
+        if !moved.is_file() {
             continue;
         }
-        match place(tr, &m.req.dest, &plan.categories, &work_dir, &file, title) {
-            Placed::Saved(p) => saved.push(p),
-            Placed::Skipped => {}
-            Placed::Cancelled => {
+        let mut placed = place(tr, &m.req.dest, &plan.categories, &work_dir, &moved, title, ask);
+        if matches!(placed, Placed::Cancelled) {
+            if !m.playlist {
                 yt::remove_work_dir(&work_dir);
                 return Ok(false);
             }
+            (ask, stopped) = (false, true);
+            placed = place(tr, &m.req.dest, &plan.categories, &work_dir, &moved, title, ask);
+        }
+        match placed {
+            Placed::Saved(p) => saved.push(p),
+            Placed::Skipped | Placed::Cancelled => {}
             Placed::Failed(e) => return fail(format!("{}\n{e}", t!("The file could not be written in this folder"))),
         }
+        if let Some((_, id)) = end.ids.iter().find(|(f, _)| f == file) {
+            yt::list_done(&work_dir, id);
+        }
+    }
+    let done = had + saved.len();
+    let any = !saved.is_empty();
+    arrived.lock().unwrap_or_else(|e| e.into_inner()).extend(saved);
+    if list_failed && !stopped {
+        // (the work folder stays: Retry fetches what is missing, from the parts it has)
+        let count = if end.total >= done && end.total > 0 {
+            t!("{n} of {total} downloaded").replace("{n}", &done.to_string()).replace("{total}", &end.total.to_string())
+        } else {
+            t!("{n} videos downloaded, the others failed").replace("{n}", &done.to_string())
+        };
+        return fail(format!("{count}\n{}", why()));
     }
     // (what is left in the folder is leaf's own: stale parts of a skipped video)
     yt::remove_work_dir(&work_dir);
-    if saved.is_empty() {
-        return Ok(false);
-    }
-    arrived.lock().unwrap_or_else(|e| e.into_inner()).extend(saved);
-    if end.code.is_some_and(|c| c != 0) {
-        log::info!("videodl: some videos of the list failed ({} error lines)", end.errors.len());
-    }
-    Ok(true)
+    Ok(any && !stopped)
 }
 
 enum Placed {
@@ -623,8 +656,9 @@ fn free_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
 }
 
 /// Moves a finished file (and its subtitle files) out of the work folder: named from the title, into the category's folder when the
-/// settings sort, and, when that name is taken, after the conflict dialog's answer (never replacing without it).
-fn place(tr: &Tracker, dest: &Path, categories: &[(String, Vec<String>)], work_dir: &Path, file: &Path, title: &str) -> Placed {
+/// settings sort, and, when that name is taken, after the conflict dialog's answer (never replacing without it). `ask` off: a free
+/// name, without asking.
+fn place(tr: &Tracker, dest: &Path, categories: &[(String, Vec<String>)], work_dir: &Path, file: &Path, title: &str, ask: bool) -> Placed {
     let ext = file.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
     let dir = categories
         .iter()
@@ -652,7 +686,7 @@ fn place(tr: &Tracker, dest: &Path, categories: &[(String, Vec<String>)], work_d
             dst_time: meta.as_ref().and_then(|m| m.modified().ok()),
         };
         let mismatched = conflict.mismatched();
-        let answer = match tr.ask.as_ref() {
+        let answer = match tr.ask.as_ref().filter(|_| ask) {
             Some(ask) => match ask(std::slice::from_ref(&conflict)).and_then(|v| v.first().copied()) {
                 Some(Resolve::Replace) if !mismatched && !conflict.dst_dir && meta.as_ref().is_some_and(|m| m.is_file()) => Some(true),
                 Some(Resolve::Skip) => return Placed::Skipped,

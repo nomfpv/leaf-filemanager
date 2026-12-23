@@ -131,6 +131,13 @@ pub fn args(job: &Job) -> Vec<OsString> {
         put("--cookies-from-browser");
         put(b);
     }
+    if job.playlist {
+        // the videos an earlier run of this job already handed over are not fetched again (see `crate::run::list_begin`)
+        for s in ["--print", "pre_process:LEAFN|%(n_entries)s", "--print", "after_move:LEAFID|%(extractor_key)s|%(id)s", "--download-archive"] {
+            a.push(s.into());
+        }
+        a.push(job.work_dir.join(crate::run::SKIP_FILE).into_os_string());
+    }
     // (`--ignore-config` above drops the user's and the system's config files but, as documented, not the ones named by
     // `--config-locations`; no `--proxy` follows on the command line, so nothing can override the file's)
     if job.proxy.is_some() {
