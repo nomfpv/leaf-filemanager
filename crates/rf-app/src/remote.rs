@@ -1727,7 +1727,6 @@ fn trash_on(v: &VPath, cx: &mut App) -> bool {
 /// deleting"), with "Delete permanently" offered in the question. A permanent delete is always asked when confirming is on:
 /// it cannot be undone. Folders go with everything in them; a link is unlinked, what it points to is left alone.
 pub fn delete(items: Vec<(VPath, bool)>, permanent: bool, view: WeakEntity<crate::folder_view::FolderView>, window: &mut Window, cx: &mut App) {
-    use crate::settings::DeletePref;
     if items.is_empty() {
         return;
     }
@@ -1735,8 +1734,9 @@ pub fn delete(items: Vec<(VPath, bool)>, permanent: bool, view: WeakEntity<crate
         crate::prompt::notice(t!("A whole share"), t!("This is a whole share. leaf does not move, rename or delete a share; open it and choose what is inside.").to_string(), window, cx);
         return;
     }
-    let ask = !matches!(cx.global::<crate::settings::Settings>().confirm_delete, DeletePref::Never);
-    if !permanent && trash_on(&items[0].0, cx) {
+    let to_trash = !permanent && trash_on(&items[0].0, cx);
+    let ask = asks_first(cx.global::<crate::settings::Settings>().confirm_delete, to_trash);
+    if to_trash {
         if !ask {
             trash_now(items, view, cx);
             return;
@@ -1777,6 +1777,17 @@ pub fn delete(items: Vec<(VPath, bool)>, permanent: bool, view: WeakEntity<crate
         return;
     }
     ask_permanent(items, None, view, window, cx);
+}
+
+/// Whether a delete on a server asks first, as on this computer: with "only for permanent deletion", a move into the server's
+/// trash (Ctrl+Z puts it back) does not.
+fn asks_first(pref: crate::settings::DeletePref, to_trash: bool) -> bool {
+    use crate::settings::DeletePref;
+    match pref {
+        DeletePref::Always => true,
+        DeletePref::PermanentOnly => !to_trash,
+        DeletePref::Never => false,
+    }
 }
 
 /// "Delete permanently?" for `items` on a server; `why`: the reason they did not go into leaf's trash.
@@ -2407,7 +2418,15 @@ mod tests {
 
     use rf_core::Location;
 
-    use super::{TailStep, tail_step, tell_read_only, upgrade_address_path};
+    use super::{TailStep, asks_first, tail_step, tell_read_only, upgrade_address_path};
+
+    #[test]
+    fn a_delete_into_the_servers_trash_asks_only_when_every_delete_asks() {
+        use crate::settings::DeletePref::{Always, Never, PermanentOnly};
+        assert!(!asks_first(PermanentOnly, true) && asks_first(PermanentOnly, false));
+        assert!(asks_first(Always, true) && asks_first(Always, false));
+        assert!(!asks_first(Never, true) && !asks_first(Never, false));
+    }
 
     #[test]
     fn the_read_only_copy_is_said_once_for_a_server_and_only_when_it_opened() {

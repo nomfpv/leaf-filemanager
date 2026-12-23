@@ -754,7 +754,7 @@ impl FolderView {
     /// Properties of the current folder (background menu).
     pub(crate) fn folder_properties(&self, cx: &mut App) {
         if let rf_core::history::Location::Remote(dir) | rf_core::history::Location::RemoteSearch { root: dir, .. } = self.location() {
-            crate::properties_view::open_remote(dir.clone(), cx);
+            crate::properties_view::open_remote(dir.clone(), 1, cx);
             return;
         }
         let Some(dir) = self.current_dir() else { return };
