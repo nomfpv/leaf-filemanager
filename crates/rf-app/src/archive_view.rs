@@ -132,6 +132,7 @@ fn edit_job(
     archive: PathBuf,
     dir: String,
     gone: Gone,
+    renamed: Arc<std::sync::atomic::AtomicU64>,
     work: impl FnOnce(Arc<leaf_sys::fileops::Tracker>) -> anyhow::Result<bool> + Send + 'static,
 ) {
     let added = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -154,6 +155,12 @@ fn edit_job(
             let added = std::mem::take(&mut *added.lock().unwrap());
             let gone = if ok { gone } else { Vec::new() };
             crate::workspace::archive_changed(cx, archive, dir, added, gone);
+            // (an add never writes over an entry: what found its name taken went in as "name (2)")
+            let n = renamed.load(std::sync::atomic::Ordering::Relaxed);
+            if ok && n > 0 {
+                let text = format!("{}: {n}", t!("Items that got another name, such as \"name (2)\", because theirs was taken"));
+                notice_later(cx, t!("Added under new names").to_string(), text);
+            }
         })),
     );
 }
@@ -187,12 +194,15 @@ fn notice_later(cx: &mut gpui_kit::App, title: String, text: String) {
 pub fn add_into(cx: &mut gpui_kit::App, archive: PathBuf, inner: PathBuf, sources: Vec<PathBuf>) {
     let title = format!("{} {} → {}", t!("Adding to archive:"), crate::i18n::items(sources.len()), rf_core::history::display_name(&archive));
     let inner_dir = inner.to_string_lossy().replace('\\', "/").trim_matches('/').to_string();
-    edit_job(cx, title, archive.clone(), inner_dir.clone(), Vec::new(), move |t| {
+    let renamed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let renamed_out = renamed.clone();
+    edit_job(cx, title, archive.clone(), inner_dir.clone(), Vec::new(), renamed, move |t| {
         let cancel = t.cancel.clone();
         let opts = options(&archive);
         let mut prog = crate::status_center::archive_progress_pub(&t);
         match rf_archive::add(&archive, &sources, &inner_dir, &opts, &mut prog, &|| cancel.load(std::sync::atomic::Ordering::Relaxed)) {
-            Ok(_) => {
+            Ok(stats) => {
+                renamed_out.store(stats.renamed, std::sync::atomic::Ordering::Relaxed);
                 crate::undo::more::push_final(t!("Add to archive"));
                 Ok(true)
             }
@@ -212,7 +222,7 @@ pub fn rename_inside(cx: &mut gpui_kit::App, archive: PathBuf, inner: String, ne
     let title = format!("{} {} → {new_name}", t!("Renaming in archive:"), inner.rsplit('/').next().unwrap_or_default());
     let dir = inner.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
     let gone = vec![(full_path(&archive, &inner), Some(full_path(&archive, &dir).join(&new_name)))];
-    edit_job(cx, title, archive.clone(), dir, gone, move |t| {
+    edit_job(cx, title, archive.clone(), dir, gone, Default::default(), move |t| {
         let cancel = t.cancel.clone();
         let opts = options(&archive);
         let mut prog = crate::status_center::archive_progress_pub(&t);
@@ -230,7 +240,7 @@ pub fn rename_inside(cx: &mut gpui_kit::App, archive: PathBuf, inner: String, ne
 /// "New folder" inside an archive.
 pub fn mkdir_inside(cx: &mut gpui_kit::App, archive: PathBuf, inner_dir: String, name: String) {
     let title = format!("{} {name}", t!("Creating folder in archive:"));
-    edit_job(cx, title, archive.clone(), inner_dir.clone(), Vec::new(), move |t| {
+    edit_job(cx, title, archive.clone(), inner_dir.clone(), Vec::new(), Default::default(), move |t| {
         let cancel = t.cancel.clone();
         let opts = options(&archive);
         let mut prog = crate::status_center::archive_progress_pub(&t);
@@ -263,7 +273,7 @@ pub fn delete_inside(cx: &mut gpui_kit::App, archive: PathBuf, inners: Vec<Strin
     let title = format!("{} {} ← {}", t!("Deleting from archive:"), crate::i18n::items(inners.len()), rf_core::history::display_name(&archive));
     let dir = inners.first().and_then(|i| i.rsplit_once('/')).map(|(d, _)| d.to_string()).unwrap_or_default();
     let gone = inners.iter().map(|i| (full_path(&archive, i), None)).collect();
-    edit_job(cx, title, archive.clone(), dir, gone, move |t| {
+    edit_job(cx, title, archive.clone(), dir, gone, Default::default(), move |t| {
         let cancel = t.cancel.clone();
         let opts = options(&archive);
         let mut prog = crate::status_center::archive_progress_pub(&t);
@@ -492,7 +502,9 @@ pub fn open_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
         return;
     }
     let title = format!("{} {}", t!("Opening from archive:"), names(&paths));
-    crate::status_center::start_extracting(cx, title, move |t, left| {
+    let first = paths[0].clone();
+    let told = move |cx: &mut gpui_kit::App| say_copy_is_read_only(cx, &first);
+    crate::status_center::start_extracting_then(cx, title, move |t, left| {
         let cancel = t.cancel.clone();
         let mut prog = crate::status_center::archive_progress_pub(&t);
         let real = match extract_items(&paths, &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
@@ -509,7 +521,20 @@ pub fn open_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
             leaf_sys::openrules::open(&p)?;
         }
         Ok(true)
-    });
+    }, told);
+}
+
+/// Says once per archive that what was opened from it is a read-only copy: without this an editor just refuses to save.
+fn say_copy_is_read_only(cx: &mut gpui_kit::App, path: &Path) {
+    static TOLD: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let Some((archive, _)) = split(path) else { return };
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    if told.contains(&archive) {
+        return;
+    }
+    told.push(archive);
+    let text = t!("This opens a read-only copy of the file: what you change in it is not saved into the archive. To edit it, copy it to a folder first (Ctrl+C here, Ctrl+V there) and open that file.");
+    notice_later(cx, t!("Read-only copy").to_string(), text.to_string());
 }
 
 /// Ctrl+C on items inside an archive: the clipboard is emptied at once (a quick paste must not

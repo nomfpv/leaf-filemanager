@@ -1330,6 +1330,21 @@ enum Pasted {
 /// Writes the clipboard's text or picture into `dir` as a new file ("Yapıştırılan metin.txt", "Yapıştırılan resim.png"; a picture that
 /// came as a bitmap is saved as PNG), then selects it with its rename box open, as a new file is.
 fn paste_as_file(what: Pasted, dir: PathBuf, view: WeakEntity<FolderView>, cx: &mut App) {
+    // inside an archive: written to a scratch folder and added from there, as "New text document" is
+    let inside = crate::archive_view::split(&dir);
+    if let Some((archive, _)) = &inside
+        && crate::archive_view::refuse_read_only(cx, archive)
+    {
+        return;
+    }
+    let taken: Vec<String> = match view.upgrade() {
+        Some(v) if inside.is_some() => v.read(cx).entries.iter().map(|e| e.name.to_string()).collect(),
+        _ => Vec::new(),
+    };
+    let scratch = inside.is_some().then(|| {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        std::env::temp_dir().join(format!("leaf-paste-{}-{stamp}", std::process::id()))
+    });
     let task = cx.background_spawn(async move {
         let (stem, ext, bytes) = match what {
             Pasted::Text(t) => (t!("Pasted text"), ".txt".to_string(), t.into_bytes()),
@@ -1350,17 +1365,32 @@ fn paste_as_file(what: Pasted, dir: PathBuf, view: WeakEntity<FolderView>, cx: &
                 (t!("Pasted picture"), format!(".{ext}"), bytes)
             }
         };
-        let path = fileops::unique_name(&dir, stem, &ext);
+        let path = match &scratch {
+            Some(folder) => {
+                std::fs::create_dir_all(folder)?;
+                folder.join(crate::archive_view::unique_name(stem, &ext, &taken))
+            }
+            None => fileops::unique_name(&dir, stem, &ext),
+        };
         std::fs::OpenOptions::new().write(true).create_new(true).open(&path).and_then(|mut f| std::io::Write::write_all(&mut f, &bytes))?;
         anyhow::Ok(path)
     });
     cx.spawn(async move |cx| match task.await {
-        Ok(path) => {
-            crate::undo::push(crate::undo::UndoOp::Created { path: path.clone() });
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-            let _ = view.update(cx, |v, cx| v.expect_new_item(name, cx));
+        Ok(path) => match inside {
+            Some((archive, inner)) => {
+                let _ = cx.update(|cx| crate::archive_view::add_into(cx, archive, inner, vec![path]));
+            }
+            None => {
+                crate::undo::push(crate::undo::UndoOp::Created { path: path.clone() });
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                let _ = view.update(cx, |v, cx| v.expect_new_item(name, cx));
+            }
+        },
+        // (said on the status card: a log line alone looked like a dead key)
+        Err(e) => {
+            log::warn!("paste as a file: {e:#}");
+            let _ = cx.update(|cx| crate::status_center::start(cx, t!("Paste").to_string(), move |_| Err(e)));
         }
-        Err(e) => log::warn!("paste as a file: {e:#}"),
     })
     .detach();
 }
