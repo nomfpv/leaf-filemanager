@@ -4281,6 +4281,8 @@ impl Workspace {
     fn escape_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.search.read(cx).value().is_empty() {
             self.search_mode = false;
+            // (a box emptied by hand over a search's results gets the search's words back)
+            self.box_place = None;
             self.focus_active(window, cx);
             cx.notify();
         } else {
