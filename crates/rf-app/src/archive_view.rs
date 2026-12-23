@@ -190,13 +190,14 @@ pub(crate) fn refuse_read_only(cx: &mut gpui_kit::App, archive: &Path) -> bool {
     true
 }
 
-/// A notice in the window in front.
-fn notice_later(cx: &mut gpui_kit::App, title: String, text: String) {
-    let Some(w) = cx.active_window() else { return };
+/// A notice in the window in front (or the first, when none is); `false`: there is no window to show it in.
+fn notice_later(cx: &mut gpui_kit::App, title: String, text: String) -> bool {
+    let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) else { return false };
     // (deferred: this may run inside that window's own update)
     cx.defer(move |cx| {
         let _ = w.update(cx, |_, window, cx| crate::prompt::notice(title, text, window, cx));
     });
+    true
 }
 
 /// A folder of one's own under [`temp_root`] (private to the user) for a file that is made only to be added to an archive;
@@ -614,9 +615,10 @@ fn say_copy_is_read_only(cx: &mut gpui_kit::App, path: &Path) {
     if told.contains(&archive) {
         return;
     }
-    told.push(archive);
     let text = t!("This opens a read-only copy of the file: what you change in it is not saved into the archive. To edit it, copy it to a folder first (Ctrl+C here, Ctrl+V there) and open that file.");
-    notice_later(cx, t!("Read-only copy").to_string(), text.to_string());
+    if notice_later(cx, t!("Read-only copy").to_string(), text.to_string()) {
+        told.push(archive);
+    }
 }
 
 /// Ctrl+C on items inside an archive: the clipboard is emptied at once (a quick paste must not
