@@ -246,7 +246,8 @@ fn with_args(mut c: Command, args: &[&str]) -> Command {
     c
 }
 
-/// git for a checkpoint store: no attributes (so no filter and no line-end change), leaf's own index when `own_index`, and a fixed
+/// git for a checkpoint store: no attributes of the work tree and no filter (files are stored and written back byte for byte,
+/// and no program of the repository runs), leaf's own index when `own_index`, and a fixed
 /// author so `commit-tree` works without a configured name.
 fn store_git(root: &Path, git_dir: &Path, empty_tree: &str, own_index: bool) -> Command {
     let mut c = Command::new("git");
@@ -254,6 +255,10 @@ fn store_git(root: &Path, git_dir: &Path, empty_tree: &str, own_index: bool) -> 
     c.arg("-C").arg(root).args(["--no-pager", "--attr-source", empty_tree]);
     for kv in ["core.autocrlf=false", "core.safecrlf=false", "core.fsmonitor=false", "core.quotepath=false", "gc.auto=0", "maintenance.auto=false", "diff.external="] {
         c.args(["-c", kv]);
+    }
+    if leaf_proc::git::no_filters(&mut c, root).is_err() {
+        // (git stops at a switch it does not know: nothing runs when the filters could not be switched off)
+        c.arg("--leaf-could-not-switch-off-filters");
     }
     c.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_AUTHOR_NAME", "leaf")
@@ -1476,6 +1481,30 @@ mod tests {
         let err = restore_missing(&store, "a.txt").unwrap_err();
         assert!(err.contains("there again"), "{err}");
         assert_eq!(std::fs::read(d.join("a.txt")).unwrap(), b"new\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_repositorys_filter_does_not_run_for_checkpoints() {
+        if !git_ok() {
+            return;
+        }
+        let d = repo("filter");
+        // (`--attr-source` does not switch this file off; either direction of the filter would change the bytes)
+        write(&d, ".git/info/attributes", b"a.txt filter=leafcp\n");
+        g(&d, &["config", "filter.leafcp.clean", "tr a-z A-Z"]);
+        g(&d, &["config", "filter.leafcp.smudge", "tr o 0"]);
+        g(&d, &["config", "filter.leafcp.required", "true"]);
+        let store = store_for(&d, &temp("filter-data")).unwrap();
+        write(&d, "a.txt", b"one\ntwo\n");
+        let cp = create(&store, "", false, None).unwrap();
+        assert_eq!(g(&d, &["cat-file", "blob", &format!("{}:a.txt", cp.handle)]), b"one\ntwo\n", "stored raw");
+        write(&d, "a.txt", b"other\n");
+        let p = plan(&store, &cp).unwrap();
+        let done = restore(&store, &cp, None, &|_: &[PathBuf]| -> Result<(), String> { Ok(()) }).unwrap();
+        assert_eq!(p.count(Change::Changed), 1);
+        assert!(done.failed.is_empty(), "{:?}", done.failed);
+        assert_eq!(std::fs::read(d.join("a.txt")).unwrap(), b"one\ntwo\n", "written back raw");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

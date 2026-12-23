@@ -193,6 +193,29 @@ fn filters(dir: &Path) -> Result<Filters, String> {
     Ok(f)
 }
 
+/// Switches off every filter `dir`'s configuration knows, whoever defined it: for a caller that stores files and writes them
+/// back byte for byte (checkpoints). `--attr-source` alone does not do that, `.git/info/attributes` still names filters.
+/// `Err`: the filters could not be listed; nothing may be run on `c` then. Blocks.
+pub fn no_filters(c: &mut Command, dir: &Path) -> Result<(), String> {
+    let (code, out) = query(dir, &["config", "-z", "--name-only", "--get-regexp", "^filter\\."])?;
+    match code {
+        Some(0) => {}
+        Some(1) => return Ok(()),
+        _ => return Err("git could not read the repository's settings".into()),
+    }
+    let text = String::from_utf8_lossy(&out);
+    let names: BTreeSet<&str> = text.split('\0').filter_map(|k| k.strip_prefix("filter.").and_then(|k| k.rsplit_once('.')).map(|(name, _)| name)).collect();
+    let mut config = Vec::new();
+    for name in names {
+        for p in ["clean", "smudge", "process"] {
+            config.push((format!("filter.{name}.{p}"), String::new()));
+        }
+        config.push((format!("filter.{name}.required"), "false".into()));
+    }
+    set_config(c, &config);
+    Ok(())
+}
+
 /// The repository (the same for all its worktrees).
 fn repo_id(dir: &Path) -> Result<String, String> {
     let (code, out) = query(dir, &["rev-parse", "--git-common-dir"])?;
