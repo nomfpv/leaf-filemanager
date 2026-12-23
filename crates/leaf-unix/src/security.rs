@@ -122,8 +122,9 @@ pub struct TreeChmod {
     pub error: Option<String>,
 }
 
-/// `chmod` on `dir` and everything under it, as `chmod -R` with `X`: folders stay enterable, files get x only if they had it. A
-/// folder whose mode already is `mode` is left as it is; the special bits go to `dir` only. Links are neither changed nor entered.
+/// `chmod` on `dir` and everything under it, as `chmod -R` with `X`: folders stay enterable, files get x only if they had it. `dir`
+/// is left as it is when it already has what a folder would get; the special bits of `mode` go to `dir` only, and the folders
+/// below keep their setgid bit (what makes new files take the folder's group). Links are neither changed nor entered.
 /// The first error stops, `cancel` is polled per item; either way the answer says how far it came.
 pub fn chmod_tree(dir: &Path, mode: Mode, cancel: &dyn Fn() -> bool) -> TreeChmod {
     let now = std::fs::symlink_metadata(dir).map(|m| m.mode() & 0o7777).unwrap_or(mode.0);
@@ -139,8 +140,9 @@ fn walk_chmod(dir: &Path, mode: Mode, cancel: &dyn Fn() -> bool, done: &mut Tree
         done.cancelled = true;
         return Ok(());
     }
-    if done.top != mode {
-        let top = Mode::new(mode.0 & !0o777 | folder_mode(mode));
+    // (compared with the folder form: with 0644 asked for, a folder that is 0644 now is closed and the walk would end in it)
+    let top = Mode::new(mode.0 & !0o777 | folder_mode(mode));
+    if done.top != top {
         if chmod_one(dir, top)? {
             done.changed += 1;
             done.top = top;
@@ -159,7 +161,7 @@ fn walk_chmod(dir: &Path, mode: Mode, cancel: &dyn Fn() -> bool, done: &mut Tree
             if m.file_type().is_symlink() {
                 continue;
             }
-            let want = if m.is_dir() { inner } else { Mode::new(file_mode(mode, m.mode())) };
+            let want = if m.is_dir() { Mode::new(inner.0 | m.mode() & 0o2000) } else { Mode::new(file_mode(mode, m.mode())) };
             if chmod_one(&p, want)? {
                 done.changed += 1;
             }
@@ -247,6 +249,14 @@ mod tests {
         assert_eq!(done.top.0, 0o755);
         assert_eq!((mode_of("sub"), mode_of("sub/b.txt"), mode_of("run.sh")), (0o755, 0o644, 0o644));
         assert!(unix_info(&dir.join("link")).unwrap().is_link);
+        // a shared folder below keeps handing its group on
+        std::fs::set_permissions(dir.join("sub"), std::fs::Permissions::from_mode(0o2775)).unwrap();
+        assert!(chmod_tree(&dir, Mode::new(0o755), &|| false).error.is_none());
+        assert_eq!(std::fs::metadata(dir.join("sub")).unwrap().mode() & 0o7777, 0o2755);
+        // a top folder that is closed is opened although its mode is the one asked for
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let done = chmod_tree(&dir, Mode::new(0o644), &|| false);
+        assert!(done.error.is_none() && done.top.0 == 0o755, "{done:?}");
         let none = chmod_tree(&dir, Mode::new(0o700), &|| true);
         assert!(none.cancelled && none.changed == 0, "{none:?}");
         let _ = std::fs::remove_dir_all(&dir);
