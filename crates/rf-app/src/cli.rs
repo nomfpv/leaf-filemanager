@@ -8,6 +8,40 @@ use std::path::Path;
 /// "open folders from other programs in a new window" says.
 pub const NEW_TAB_PREFIX: &str = "\u{1}new-tab:";
 
+/// The path a `file:` address names (`file:///a%20b` or `file://localhost/a`: what `gio open` and GTK programs pass to a desktop
+/// entry with `%U`). `None` for anything else: another scheme, another host, or bytes that are no name leaf can be given.
+fn from_file_uri(a: &str) -> Option<String> {
+    let a = a.trim();
+    if !a.get(..7)?.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let rest = &a[7..];
+    let (host, path) = rest.split_at(rest.find('/')?);
+    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let b = path.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2]))
+        {
+            out.push(h * 16 + l);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    if out.contains(&0) {
+        return None;
+    }
+    String::from_utf8(out).ok()
+}
+
 /// The command line after normalising: the arguments (the program's name first, as `std::env::args` gives them) and whether
 /// `--new-tab` was asked for.
 pub struct Cli {
@@ -59,40 +93,6 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Cli {
         out.push(if is_plain_relative(&a) { absolute(&a) } else { a });
     }
     Cli { args: out, new_tab, download: None }
-}
-
-/// The path a `file:` address names (`file:///a%20b` or `file://localhost/a`: what `gio open` and GTK programs pass to a desktop
-/// entry with `%U`). `None` for anything else: another scheme, another host, or bytes that are no name leaf can be given.
-fn from_file_uri(a: &str) -> Option<String> {
-    let a = a.trim();
-    if !a.get(..7)?.eq_ignore_ascii_case("file://") {
-        return None;
-    }
-    let rest = &a[7..];
-    let (host, path) = rest.split_at(rest.find('/')?);
-    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
-        return None;
-    }
-    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
-    let b = path.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2]))
-        {
-            out.push(h * 16 + l);
-            i += 3;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    if out.contains(&0) {
-        return None;
-    }
-    String::from_utf8(out).ok()
 }
 
 /// A relative file name that is there (not a switch, a shell name or a URL).
