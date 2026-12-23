@@ -20,6 +20,41 @@ use crate::wire::{ErrKind, WireEntry};
 /// The folder in a shared folder's root that removed and replaced files go to (the same one leaf's sync jobs use).
 pub const TRASH: &str = leaf_sync::TRASH_DIR;
 
+/// A shared folder's own mark: a small file in its root holding the share's id, so that a folder that was moved or renamed is
+/// known again. It is never sent: the sharing PC leaves it out of the sync, and the friend's PC does not show or touch it.
+pub const MARK: &str = ".leaf-share";
+
+fn is_mark(name: &str) -> bool {
+    if cfg!(windows) { name.eq_ignore_ascii_case(MARK) } else { name == MARK }
+}
+
+/// The share `folder` is marked for.
+pub(crate) fn mark_of(folder: &Path) -> Option<String> {
+    let p = folder.join(MARK);
+    fs::symlink_metadata(&p).ok().filter(|m| m.is_file() && m.len() <= 256)?;
+    Some(fs::read_to_string(&p).ok()?.trim().to_string())
+}
+
+/// Marks `folder` for `share` (never through a link).
+pub(crate) fn write_mark(folder: &Path, share: &str) {
+    let p = folder.join(MARK);
+    if fs::symlink_metadata(&p).is_ok_and(|m| is_link(&m)) {
+        return;
+    }
+    if let Err(e) = fs::write(&p, share) {
+        log::info!("share: {} could not be marked: {e}", folder.display());
+    }
+}
+
+/// [`write_mark`] for a folder that is in use and has no mark yet (a share made before there were marks). Never an empty one: that
+/// may be the mount point of a drive that is not there.
+pub(crate) fn mark_if_unmarked(folder: &Path, share: &str) {
+    let in_use = fs::read_dir(folder).is_ok_and(|mut d| d.next().is_some());
+    if in_use && fs::symlink_metadata(folder.join(MARK)).is_err() {
+        write_mark(folder, share);
+    }
+}
+
 pub struct Folder {
     root: PathBuf,
     /// The root as the system resolves it, for the last check of every path.
@@ -129,6 +164,9 @@ impl Folder {
         if let Some(why) = parts.iter().find_map(|p| names::local_problem(p)) {
             return Err(refused(rel, why));
         }
+        if parts.len() == 1 && is_mark(&parts[0]) {
+            return Err(FsError::Denied);
+        }
         let mut cur = self.root.clone();
         for (i, p) in parts.iter().enumerate() {
             cur.push(p);
@@ -169,6 +207,9 @@ impl Folder {
                 log::info!("share: a name that is not Unicode is left out in {}", dir.display());
                 continue;
             };
+            if rel.is_empty() && is_mark(&name) {
+                continue;
+            }
             match fs::symlink_metadata(e.path()) {
                 Ok(m) => out.push(entry_of(&name, &m)),
                 Err(err) => log::info!("share: {name} could not be read: {err}"),

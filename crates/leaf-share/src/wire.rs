@@ -22,8 +22,8 @@ pub enum Open {
     /// The first connection: the invite's secret.
     Join { proto: u32, share: String, secret: String, name: String, #[serde(default)] ext: bool, #[serde(default)] status: bool },
     /// Every later one. `ext`: this leaf understands the extension notice (`ext_msg`); `status`: it understands [`Notice::Status`].
-    /// An older leaf does not send these fields.
-    Resume { proto: u32, share: String, name: String, #[serde(default)] ext: bool, #[serde(default)] status: bool },
+    /// `moved`: the folder on this PC is at a new place since the last connection. An older leaf does not send these fields.
+    Resume { proto: u32, share: String, name: String, #[serde(default)] ext: bool, #[serde(default)] status: bool, #[serde(default)] moved: bool },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

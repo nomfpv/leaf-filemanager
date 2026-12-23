@@ -459,6 +459,28 @@ fn review(id: String, reason: &str, held: &leaf_sync::Held, window: &mut Window,
     crate::prompt::show(t!("Is this meant?"), Some(message), None, vec![cancel, go], window, cx);
 }
 
+/// "Folder moved…": the shared folder was moved or renamed on this PC, and the user points at where it is now.
+fn relocate(id: String, cx: &mut App) {
+    let (tx, rx) = futures::channel::oneshot::channel::<Option<PathBuf>>();
+    let title = t!("Choose where the shared folder is now");
+    leaf_sys::sta::run(move |owner| {
+        let _ = tx.send(leaf_sys::dialogs::pick(owner, title, leaf_sys::dialogs::Pick::Folder));
+    });
+    cx.spawn(async move |cx| {
+        let Ok(Some(folder)) = rx.await else { return };
+        let _ = cx.update(|cx| {
+            let Some(svc) = service(cx) else { return };
+            let r = svc.relocate(&id, &folder);
+            refresh(cx);
+            cx.refresh_windows();
+            if let Err(e) = r {
+                in_window(cx, move |window, cx| crate::prompt::notice(t!("The folder cannot be used"), e, window, cx));
+            }
+        });
+    })
+    .detach();
+}
+
 fn set_address(s: &ShareInfo, window: &mut Window, cx: &mut App) {
     let id = s.id.clone();
     let ok = Button::new(t!("Save"), Kind::Primary, move |text, _, cx| {
@@ -577,6 +599,8 @@ pub fn section(p: &Palette, cx: &mut App) -> Option<Div> {
         if !host {
             buttons = buttons.child(crate::sync_ui::small_button(("share-addr", i), t!("Address\u{2026}"), p).on_click(move |_, window, cx| set_address(&s4, window, cx)));
         }
+        let mid = s.id.clone();
+        buttons = buttons.child(crate::sync_ui::small_button(("share-move", i), t!("Folder moved\u{2026}"), p).on_click(move |_, _, cx| relocate(mid.clone(), cx)));
         let pid = s.id.clone();
         buttons = buttons
             .child(crate::sync_ui::small_button(("share-pause", i), if paused { t!("Resume") } else { t!("Pause") }, p).on_click(move |_, _, cx| {

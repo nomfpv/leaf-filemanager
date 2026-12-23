@@ -311,6 +311,7 @@ impl ShareService {
             let mut store = lock(&self.inner.store);
             let key = path_key(folder);
             if let Some(s) = store.shares.iter().find(|s| s.role == Role::Host && path_key(&s.folder) == key) {
+                crate::folder::write_mark(folder, &s.id);
                 return Ok(s.id.clone());
             }
             if let Some(s) = store.shares.iter().find(|s| overlap(&key, &path_key(&s.folder))) {
@@ -333,6 +334,7 @@ impl ShareService {
                 last_result: String::new(),
                 last_failed: false,
                 kept_apart: Vec::new(),
+                relocated: false,
                 exclude: Vec::new(),
                 invites: Vec::new(),
                 allow_ext: false,
@@ -340,6 +342,7 @@ impl ShareService {
             store.save();
             id
         };
+        crate::folder::write_mark(folder, &id);
         self.inner.ensure_transport()?;
         self.inner.activate(&id);
         self.inner.listener.changed();
@@ -466,6 +469,57 @@ impl ShareService {
         self.inner.listener.changed();
     }
 
+    /// Points a share whose folder was moved or renamed at its new place. Only the folder that carries this share's mark is taken,
+    /// and only when the old place no longer does: any other folder would be merged with the friend's without a word.
+    pub fn relocate(&self, share: &str, folder: &Path) -> Result<(), String> {
+        let meta = std::fs::symlink_metadata(folder).map_err(|e| format!("The folder cannot be read ({e})"))?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err("Only a folder can be shared (not a file or a link)".into());
+        }
+        if lock(&self.inner.live).get(share).is_some_and(|l| l.syncing.is_some()) {
+            return Err("A sync is running; try again when it has ended".into());
+        }
+        {
+            let mut store = lock(&self.inner.store);
+            let old = store.get(share).ok_or("The shared folder is not there any more")?.folder.clone();
+            let key = path_key(folder);
+            if key == path_key(&old) {
+                return Ok(());
+            }
+            if crate::folder::mark_of(folder).as_deref() != Some(share) {
+                return Err("This is not that shared folder. Choose the folder itself where it was moved or renamed to (for another folder, leave and share or join again)".into());
+            }
+            if crate::folder::mark_of(&old).as_deref() == Some(share) {
+                return Err(format!("The shared folder is still at {}", old.display()));
+            }
+            if let Some(s) = store.shares.iter().find(|s| s.id != share && overlap(&key, &path_key(&s.folder))) {
+                return Err(format!("That place is inside a shared folder, or holds one ({})", s.folder.display()));
+            }
+            let Some(s) = store.get_mut(share) else { return Ok(()) };
+            s.folder = folder.to_path_buf();
+            s.relocated = true;
+            s.held = None;
+            s.allowed = None;
+            // (a pause for the missing folder ends with it; the user's own pause stays)
+            if s.role == Role::Host && s.paused.as_ref().is_some_and(|r| !r.is_empty()) {
+                s.paused = None;
+            }
+            store.save();
+        }
+        // the watch and the connection were for the old place
+        if let Some(l) = lock(&self.inner.live).remove(share) {
+            l.stop.store(true, Ordering::Relaxed);
+            l.wake.notify_one();
+        }
+        if let Some(sess) = lock(&self.inner.sessions).remove(share) {
+            sess.link.close();
+        }
+        self.inner.ensure_transport()?;
+        self.inner.activate(share);
+        self.inner.listener.changed();
+        Ok(())
+    }
+
     /// The user has read which files were kept apart.
     pub fn dismiss_kept(&self, share: &str) {
         {
@@ -566,6 +620,11 @@ impl ShareService {
                 sess.link.close();
             });
         }
+        if let Some(rec) = &rec
+            && crate::folder::mark_of(&rec.folder).as_deref() == Some(share)
+        {
+            let _ = std::fs::remove_file(rec.folder.join(crate::folder::MARK));
+        }
         if rec.is_some() {
             let _ = std::fs::remove_file(self.inner.cfg.state_dir.join("state").join(format!("{share}.state")));
         }
@@ -595,7 +654,8 @@ impl ShareService {
 /// Whether `folder` is there and holds something (or cannot be looked into, so nobody knows that it does not).
 pub fn has_content(folder: &Path) -> bool {
     match std::fs::read_dir(folder) {
-        Ok(mut entries) => entries.next().is_some(),
+        // (a mark left behind alone is an empty folder)
+        Ok(mut entries) => entries.any(|e| e.map_or(true, |e| e.file_name() != crate::folder::MARK)),
         Err(e) => e.kind() != std::io::ErrorKind::NotFound,
     }
 }
@@ -837,6 +897,7 @@ impl Inner {
     /// Starts what a share needs: its folder watch, and its sync loop (the sharing PC) or its dialing (the friend's).
     fn activate(self: &Arc<Self>, id: &str) {
         let Some(rec) = lock(&self.store).get(id).cloned() else { return };
+        crate::folder::mark_if_unmarked(&rec.folder, id);
         let wake = Arc::new(Notify::new());
         let stop = Arc::new(AtomicBool::new(false));
         let w = wake.clone();
@@ -1002,7 +1063,7 @@ impl Inner {
             anyhow::bail!("another device answered at {}", peer.address);
         }
         let (mut s, mut r) = link.open().await?;
-        wire::write_frame(&mut s, &Open::Resume { proto: PROTO, share: rec.id.clone(), name: self.cfg.name.clone(), ext: true, status: true }).await?;
+        wire::write_frame(&mut s, &Open::Resume { proto: PROTO, share: rec.id.clone(), name: self.cfg.name.clone(), ext: true, status: true, moved: rec.relocated }).await?;
         let reply: OpenReply = match tokio::time::timeout(HELLO_TIME, wire::read_frame(&mut r)).await {
             Ok(Ok(r)) => r,
             _ => {
@@ -1016,7 +1077,14 @@ impl Inner {
         };
         {
             let mut store = lock(&self.store);
+            // (the folder was pointed elsewhere while this connected: that one dials for itself)
+            if store.get(&rec.id).is_none_or(|s| s.folder != rec.folder) {
+                drop(store);
+                link.close();
+                anyhow::bail!("the shared folder changed while connecting");
+            }
             if let Some(s) = store.get_mut(&rec.id) {
+                s.relocated = false;
                 s.friend_can_write = can_write;
                 s.keeps_own = keeps_own;
                 if let Some(p) = s.peer.as_mut() {
@@ -1061,7 +1129,12 @@ impl Inner {
         });
         let share = id.to_string();
         self.rt.spawn(async move {
-            let folder = match tokio::task::spawn_blocking(move || Folder::new(&folder)).await {
+            let id = share.clone();
+            let marked = move || {
+                crate::folder::mark_if_unmarked(&folder, &id);
+                Folder::new(&folder)
+            };
+            let folder = match tokio::task::spawn_blocking(marked).await {
                 Ok(Ok(f)) => Some(Arc::new(f)),
                 Ok(Err(e)) => {
                     log::warn!("share: the shared folder cannot be used: {e}");
@@ -1133,12 +1206,14 @@ impl Inner {
                 last_result: String::new(),
                 last_failed: false,
                 kept_apart: Vec::new(),
+                relocated: false,
                 exclude: Vec::new(),
                 invites: Vec::new(),
                 allow_ext: false,
             });
             store.save();
         }
+        crate::folder::write_mark(&folder, &inv.share);
         lock(&self.live).remove(&inv.share);
         self.activate(&inv.share);
         self.start_guest_session(&inv.share, folder, link, s, r, host_ext);
@@ -1182,7 +1257,7 @@ impl Inner {
             return;
         };
         match open {
-            Open::Resume { proto, share, name, ext: guest_ext, status } if proto == PROTO => {
+            Open::Resume { proto, share, name, ext: guest_ext, status, moved } if proto == PROTO => {
                 let ok = {
                     let mut store = lock(&self.store);
                     match store.get_mut(&share) {
@@ -1191,6 +1266,7 @@ impl Inner {
                                 p.address = link.remote_address();
                                 p.name = name;
                             }
+                            rec.relocated |= moved;
                             let w = OpenReply::Welcome { name: self.cfg.name.clone(), folder: rec.name.clone(), can_write: rec.friend_can_write, ext: true, keeps_own: true };
                             store.save();
                             Some(w)

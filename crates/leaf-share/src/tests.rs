@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use rf_nearby::kit::Identity;
 
-use crate::folder::{Folder, TRASH};
+use crate::folder::{Folder, MARK, TRASH};
 use crate::store::Invite;
 use crate::transport::{Quic, Transport as _};
 use crate::wire::{self, Open, OpenReply, PROTO};
@@ -50,7 +50,7 @@ fn read(p: PathBuf) -> String {
 }
 
 fn names_in(dir: &Path) -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n != TRASH).collect();
+    let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n != TRASH && n != MARK).collect();
     v.sort();
     v
 }
@@ -217,15 +217,15 @@ fn a_peer_not_stored_for_the_share_gets_nothing() {
     let port = p.host.port();
     // a device that never joined
     let stranger = p.root.join("stranger");
-    assert_eq!(raw_open(&stranger, port, Open::Resume { proto: PROTO, share: p.id.clone(), name: "x".into(), ext: false, status: false }), None);
+    assert_eq!(raw_open(&stranger, port, Open::Resume { proto: PROTO, share: p.id.clone(), name: "x".into(), ext: false, status: false, moved: false }), None);
     // the friend itself, for a share it is not stored for
     let other = p.root.join("other");
     std::fs::create_dir_all(&other).unwrap();
     let other_id = p.host.create(&other).unwrap();
     let friend = p.root.join("g").join("id");
-    assert_eq!(raw_open(&friend, port, Open::Resume { proto: PROTO, share: other_id, name: "x".into(), ext: false, status: false }), None);
+    assert_eq!(raw_open(&friend, port, Open::Resume { proto: PROTO, share: other_id, name: "x".into(), ext: false, status: false, moved: false }), None);
     // while the friend, for its share, is answered
-    assert!(matches!(raw_open(&friend, port, Open::Resume { proto: PROTO, share: p.id.clone(), name: "x".into(), ext: false, status: false }), Some(OpenReply::Welcome { .. })));
+    assert!(matches!(raw_open(&friend, port, Open::Resume { proto: PROTO, share: p.id.clone(), name: "x".into(), ext: false, status: false, moved: false }), Some(OpenReply::Welcome { .. })));
 }
 
 #[test]
@@ -346,4 +346,32 @@ fn the_friends_pc_says_in_sync_only_when_the_sharing_pc_does() {
         p.host.list().iter().any(|s| matches!(s.state, State::Paused { .. })) && p.guest.list().iter().any(|s| s.state == State::PeerPaused)
     });
     assert_eq!(read(p.gf.join("a.txt")), "one");
+}
+
+#[test]
+fn a_moved_shared_folder_is_pointed_at_its_new_place_and_no_other_is_taken() {
+    let p = joined_pair();
+    wait("the friend's mark", 20, || p.gf.join(MARK).is_file());
+    let other = p.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("mine.txt"), "private").unwrap();
+    assert!(p.guest.relocate(&p.id, &other).is_err(), "a folder without the mark");
+    let moved = p.root.join("moved");
+    // (the watch lets go of a folder a moment after it was told)
+    wait("the rename", 10, || std::fs::rename(&p.gf, &moved).is_ok());
+    p.guest.relocate(&p.id, &moved).unwrap();
+    std::fs::write(p.hf.join("b.txt"), "two").unwrap();
+    // (a sync that ran between the rename and the new place has paused the share)
+    p.host.set_paused(&p.id, false);
+    wait("the file at the new place", 60, || read(moved.join("b.txt")) == "two");
+    assert_eq!(names_in(&p.hf), ["a.txt", "b.txt"]);
+    assert_eq!(read(other.join("mine.txt")), "private");
+
+    let host_moved = p.root.join("host-moved");
+    wait("the sync to end", 30, || p.host.list().iter().any(|s| s.state == State::InSync));
+    wait("the second rename", 10, || std::fs::rename(&p.hf, &host_moved).is_ok());
+    wait("the new place taken", 20, || p.host.relocate(&p.id, &host_moved).is_ok());
+    std::fs::write(host_moved.join("c.txt"), "three").unwrap();
+    wait("the file from the new place", 60, || read(moved.join("c.txt")) == "three");
+    assert_eq!(names_in(&moved), ["a.txt", "b.txt", "c.txt"]);
 }

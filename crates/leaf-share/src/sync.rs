@@ -27,6 +27,7 @@ fn excludes(rec: &ShareRec) -> Vec<String> {
         v.extend(text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string));
     }
     v.push(format!("*{}", rf_nearby::PART));
+    v.push(crate::folder::MARK.to_string());
     // the friend's own work put aside in a one-way share ([`own_name`]): it stays on their PC, never removed and never sent
     v.push("* (not sent ????-??-??*)*".to_string());
     v
@@ -86,6 +87,9 @@ fn finish(inner: &Inner, id: &str, ok: bool, result: String) {
         }
     }
     set_syncing(inner, id, None);
+    if ok && let Some(folder) = lock(&inner.store).get(id).map(|s| s.folder.clone()) {
+        crate::folder::mark_if_unmarked(&folder, id);
+    }
     tell(inner, id, if ok { HostState::Synced } else { HostState::Failed });
 }
 
@@ -94,6 +98,15 @@ pub(crate) fn sync_share(inner: &Arc<Inner>, id: &str, link: Arc<dyn Link>) {
     let Some(stop) = lock(&inner.live).get(id).map(|l| l.stop.clone()) else { return };
     let remote = RemoteFs { link: link.clone(), share: id.to_string(), rt: inner.rt.clone() };
     let state_dir = inner.cfg.state_dir.join("state");
+    // one of the folders is at a new place: what the last sync saw says nothing about it, so nothing is removed on its account
+    if rec.relocated {
+        leaf_sync::forget_state(&state_dir, id);
+        let mut store = lock(&inner.store);
+        if let Some(s) = store.get_mut(id) {
+            s.relocated = false;
+            store.save();
+        }
+    }
     let job = job_of(&rec);
     let cancelled = || stop.load(Ordering::Relaxed) || link.is_closed();
     set_syncing(inner, id, Some(0));

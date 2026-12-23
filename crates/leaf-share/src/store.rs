@@ -73,6 +73,10 @@ pub struct ShareRec {
     /// The files changed on both PCs and kept apart, until the user has seen them.
     #[serde(default)]
     pub kept_apart: Vec<String>,
+    /// A folder of this share was pointed at a new place. On the sharing PC: the next sync starts without its record. On the
+    /// friend's PC: the sharing PC still has to be told.
+    #[serde(default)]
+    pub relocated: bool,
     /// Globs left out on both sides, besides what `.leafignore` in the folder says.
     #[serde(default)]
     pub exclude: Vec<String>,
