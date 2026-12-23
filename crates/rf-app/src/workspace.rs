@@ -563,6 +563,17 @@ fn session_key(left: &[String], panes: &[crate::settings::SessionPane]) -> Vec<S
     left.iter().cloned().chain(panes.iter().map(|p| format!("\u{1}{}\u{1}{}", p.tab, p.location))).collect()
 }
 
+/// The nearest folder above `gone` that is there.
+pub(crate) fn nearest_folder(gone: &Path) -> PathBuf {
+    let there = |p: &&Path| crate::is_dir_bounded(p.to_path_buf(), std::time::Duration::from_secs(2)) == Some(true);
+    gone.ancestors().skip(1).find(there).unwrap_or(Path::new("/")).to_path_buf()
+}
+
+pub(crate) fn say_folder_gone(gone: &Path, shown: &Path, cx: &mut App) {
+    let text = format!("{}\n\n{}\n{}", gone.display(), crate::t!("This folder is not there. The nearest one that is was opened:"), shown.display());
+    crate::hosts_ui::notice_anywhere(crate::t!("Folder not found"), text, cx);
+}
+
 /// What a launch message opens: a folder (or Home), and maybe a name to select there.
 pub fn parse_launch(msg: &str) -> (Location, Option<String>) {
     let m = msg.trim();
@@ -853,7 +864,18 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
         crate::quick_search::toggle(cx);
         return true;
     }
-    let (loc, select) = parse_launch(&msg);
+    let (mut loc, select) = parse_launch(&msg);
+    // Off Windows: a folder that is not there opens the nearest one that is (a file or an archive is not "gone")
+    if cfg!(not(windows))
+        && let Location::Path(p) = &loc
+        && p.is_absolute()
+        && crate::is_dir_bounded(p.clone(), std::time::Duration::from_secs(2)) == Some(false)
+        && !p.is_file()
+    {
+        let near = nearest_folder(p);
+        say_folder_gone(p, &near, cx);
+        loc = Location::Path(near);
+    }
     // (with "open folders from other programs in a new window" on, no window takes it as a tab: issue 77)
     let list = if cx.global::<crate::settings::Settings>().launch_in_new_window && !force_tab {
         Vec::new()
@@ -3583,7 +3605,7 @@ impl Workspace {
             Some((old.clone(), String::new())),
             vec![
                 crate::prompt::Button::new(t!("Rename"), crate::prompt::Kind::Primary, move |text, window, cx| {
-                    let name = text.unwrap_or_default().trim().to_string();
+                    let name = crate::ops::typed_name(&text.unwrap_or_default()).to_string();
                     const INVALID: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
                     if name.is_empty() || name.contains(INVALID) || name.ends_with('.') {
                         return Err(t!("A file name can't contain any of these characters: \\ / : * ? \" < > | and can't end with a period.").to_string());

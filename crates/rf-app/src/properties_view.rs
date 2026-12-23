@@ -819,7 +819,7 @@ impl PropsView {
     fn renamed_to(&self, cx: &App) -> Option<String> {
         match (&self.name, self.single()) {
             (Some(n), Some(p)) => {
-                let v = n.read(cx).value().trim().to_string();
+                let v = crate::ops::typed_name(&n.read(cx).value()).to_string();
                 (v != file_name(p)).then_some(v)
             }
             _ => None,

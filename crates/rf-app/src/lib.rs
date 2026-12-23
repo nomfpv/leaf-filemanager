@@ -574,6 +574,8 @@ pub fn run_with(ext: ext::Extensions) {
         other => other,
     };
     let mut start: Option<Location> = None;
+    // (off Windows) the folder the command line named that is not there
+    let mut gone: Option<PathBuf> = None;
     // Explorer's command line, read as Explorer reads it (rf_core::explorer_args): `/select,<file>` (also what `leaf reveal` becomes)
     // opens its folder with the file selected; on Windows also `/e,`, `/n,`, `/root,<folder>` from programs that start Explorer, and
     // what leaf does not read goes to Explorer as it came. (Callers also write `/select, <file>`: the path then comes as the next
@@ -665,7 +667,12 @@ pub fn run_with(ext: ext::Extensions) {
                 }
                 return;
             }
-            if is_dir == Some(false) && !archive {
+            // Off Windows there is no Explorer to hand a folder that is not there to: the nearest one that is, and said
+            if cfg!(not(windows)) && is_dir == Some(false) && !archive && !shell_namespace {
+                let full = PathBuf::from(absolute(&arg));
+                start = Some(Location::Path(workspace::nearest_folder(&full)));
+                gone = Some(full);
+            } else if is_dir == Some(false) && !archive {
                 // Explorer opens folders through the verb we took over: what we just handed it may
                 // come straight back. Never ping-pong; a path is then shown here (with its error).
                 leaf_sys::handover::trace("main: not a folder for us (or a namespace we do not list): to Explorer unless it just came from there");
@@ -772,7 +779,8 @@ pub fn run_with(ext: ext::Extensions) {
         _ if new_window => leaf_sys::jumplist::NEW_WINDOW_ARG.to_string(),
         _ if quick_search => quick_search::LAUNCH_ARG.to_string(),
         _ if select.is_some() => format!("{}{}", workspace::SELECT_PREFIX, select.as_deref().unwrap_or_default()),
-        Some(Location::Path(p)) => p.to_string_lossy().into_owned(),
+        // (the running window finds the nearest folder itself, and says it there)
+        Some(Location::Path(p)) => gone.as_ref().unwrap_or(p).to_string_lossy().into_owned(),
         Some(Location::RecycleBin) => "shell:RecycleBinFolder".to_string(),
         Some(Location::Shell { parsing, .. }) => format!("{}{parsing}", workspace::SHELL_PREFIX),
         // a search link goes on to the running window as a search link
@@ -907,6 +915,9 @@ pub fn run_with(ext: ext::Extensions) {
         } else {
             start_mark("opening the window");
             open_main_window(if open_look_settings { Some(Location::Settings) } else { start }, None, None, cx);
+            if let (Some(gone), false) = (&gone, open_look_settings) {
+                workspace::say_folder_gone(gone, &workspace::nearest_folder(gone), cx);
+            }
             start_mark("window opened");
             // the setup guide, until it was finished or skipped once: a window of its own over the main one (not in a test copy,
             // and not when the settings could not be read)
@@ -1030,6 +1041,15 @@ fn retired_arg(a: &str) -> bool {
 
 #[cfg(test)]
 mod guard_tests {
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_is_gone_gives_the_nearest_one_that_is_there() {
+        let root = std::env::temp_dir().join(format!("leaf-gone-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        assert_eq!(super::workspace::nearest_folder(&root.join("a/b/c")), root.join("a"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_decoder_that_panics_ends_the_job_with_an_error() {
         let odd: &[u8] = b"";

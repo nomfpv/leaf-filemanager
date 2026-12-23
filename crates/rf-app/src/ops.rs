@@ -958,7 +958,7 @@ impl FolderView {
 
     pub fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((ei, input)) = self.renaming.take() else { return };
-        let typed = input.read(cx).value().trim().to_string();
+        let typed = typed_name(&input.read(cx).value()).to_string();
         let new_name = match self.hidden_extension(ei, cx) {
             Some(ext) if !typed.is_empty() => format!("{typed}{ext}"),
             _ => typed,
@@ -1487,6 +1487,11 @@ impl FolderView {
     }
 }
 
+/// A typed file name as it is given: Windows cuts the blanks around it, elsewhere the trailing spaces are part of the name.
+pub(crate) fn typed_name(text: &str) -> &str {
+    if cfg!(windows) { text.trim() } else { text.trim_start().trim_end_matches(['\t', '\r', '\n']) }
+}
+
 /// Says which shortcuts could not be made (a folder that cannot be written to), with the reason of the first.
 pub(crate) fn shortcuts_failed(failed: &[String], cx: &mut App) {
     let Some(first) = failed.first() else { return };
@@ -1536,6 +1541,12 @@ mod tests {
     use super::{Flattened, PathBuf, Transfer, by_parent, cut_is_spent, fileops, flatten, link_to_name, path_text, reflatten, unflatten};
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn a_typed_name_keeps_trailing_spaces_except_on_windows() {
+        assert_eq!(super::typed_name("  a b  "), if cfg!(windows) { "a b" } else { "a b  " });
+        assert_eq!(super::typed_name("   "), "");
+    }
 
     #[test]
     fn a_link_keeps_the_ending_of_what_it_points_at() {
