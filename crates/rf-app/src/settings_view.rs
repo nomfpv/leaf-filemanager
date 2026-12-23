@@ -177,12 +177,53 @@ struct Found {
     page: Page,
     /// The expander it is inside (opened when the result is picked).
     expander: Option<&'static str>,
+    /// Not on the page as things stand: what brings it there.
+    needs: Option<Needs>,
+}
+
+/// Why a setting is not on its page right now.
+#[derive(Debug, Clone, PartialEq)]
+struct Needs {
+    /// The title of the card with the switch: what a picked result marks.
+    mark: String,
+    /// The sentence under the result.
+    why: String,
+}
+
+/// Until it is dropped, the settings noted are ones `Needs` hides.
+pub(crate) struct Behind(Option<Needs>);
+
+impl Drop for Behind {
+    fn drop(&mut self) {
+        COLLECT_NEEDS.with(|n| *n.borrow_mut() = self.0.take());
+    }
+}
+
+fn behind(mark: String, why: String) -> Behind {
+    Behind(COLLECT_NEEDS.with(|n| n.borrow_mut().replace(Needs { mark, why })))
+}
+
+/// Behind the switch titled `switch`, which is off.
+pub(crate) fn behind_switch(switch: &str) -> Behind {
+    behind(switch.to_string(), t!("Hidden while \"{switch}\" is off").replace("{switch}", switch))
+}
+
+/// Behind the choice `value` of the setting titled `setting`.
+fn behind_choice(setting: &str, value: &str) -> Behind {
+    behind(setting.to_string(), t!("Shown only when \"{setting}\" is \"{value}\"").replace("{setting}", setting).replace("{value}", value))
+}
+
+/// Behind a part of leaf that is switched off (the mark is its "Turn on" line).
+fn behind_module(m: crate::modules::Module) -> Behind {
+    let name = crate::i18n::t(crate::modules::spec(m).name);
+    behind(format!("{name}: {}", crate::i18n::t("off")), t!("Hidden while {part} is turned off").replace("{part}", name))
 }
 
 thread_local! {
     /// Some while the pages are being built to list their settings (see [`collect`]).
     static COLLECT: std::cell::RefCell<Option<Vec<Found>>> = const { std::cell::RefCell::new(None) };
     static COLLECT_AT: std::cell::Cell<(Page, Option<&'static str>)> = const { std::cell::Cell::new((Page::General, None)) };
+    static COLLECT_NEEDS: std::cell::RefCell<Option<Needs>> = const { std::cell::RefCell::new(None) };
 }
 
 thread_local! {
@@ -284,7 +325,8 @@ pub(crate) fn note_setting(title: &str, desc: Option<&str>) {
     COLLECT.with(|c| {
         if let Some(list) = c.borrow_mut().as_mut() {
             let (page, expander) = COLLECT_AT.with(|a| a.get());
-            list.push(Found { title: title.to_string(), desc: desc.map(str::to_string), page, expander });
+            let needs = COLLECT_NEEDS.with(|n| n.borrow().clone());
+            list.push(Found { title: title.to_string(), desc: desc.map(str::to_string), page, expander, needs });
         }
     });
 }
@@ -306,8 +348,13 @@ fn matching(all: Vec<Found>, query: &str) -> Vec<Found> {
 /// Every setting of every page: the pages are built once with the builders noting their texts.
 fn collect(p: &Palette, s: &Settings, cx: &mut App) -> Vec<Found> {
     COLLECT.with(|c| *c.borrow_mut() = Some(Vec::new()));
-    for (page, _, _) in PAGES {
+    for (page, _, label) in PAGES {
         COLLECT_AT.with(|a| a.set((page, None)));
+        // the page itself is found by its name (with its part of leaf off, the page only says so)
+        {
+            let _behind = crate::modules::of_page(page).filter(|&m| !crate::modules::enabled_in(s, m)).map(behind_module);
+            note_setting(&page_title(page, crate::i18n::t(label)), None);
+        }
         let _ = build_page(page, p, s, cx);
     }
     COLLECT.with(|c| c.borrow_mut().take()).unwrap_or_default()
@@ -371,17 +418,39 @@ fn module_page(page: Page, p: &Palette, s: &Settings, cx: &mut App, build: impl 
 /// A card that only means something while the agent layer is on (its switch is the card above them): when it is off the card is an empty
 /// strip that cancels the page's gap.
 fn agents_only(s: &Settings, card: impl FnOnce() -> AnyElement) -> AnyElement {
-    if crate::modules::enabled_in(s, crate::modules::Module::Agents) { card() } else { div().h_0().mt(px(-8.)).into_any_element() }
+    if crate::modules::enabled_in(s, crate::modules::Module::Agents) {
+        return card();
+    }
+    if collecting() {
+        let _behind = behind_switch(t!("Agent layer"));
+        let _ = card();
+    }
+    div().h_0().mt(px(-8.)).into_any_element()
 }
 
 /// A card of the developer-tools module: gone while it is off (the one "Turn on" line is under the section).
 fn dev_only(s: &Settings, card: impl FnOnce() -> AnyElement) -> AnyElement {
-    if crate::modules::enabled_in(s, crate::modules::Module::Dev) { card() } else { div().h_0().mt(px(-8.)).into_any_element() }
+    if crate::modules::enabled_in(s, crate::modules::Module::Dev) {
+        return card();
+    }
+    if collecting() {
+        let _behind = behind_module(crate::modules::Module::Dev);
+        let _ = card();
+    }
+    div().h_0().mt(px(-8.)).into_any_element()
 }
 
 /// A card of a module: itself when the module is on, else its one line with the "Turn on" button.
-fn gated(p: &Palette, s: &Settings, m: crate::modules::Module, card: impl FnOnce() -> AnyElement) -> AnyElement {
-    if crate::modules::enabled_in(s, m) { card() } else { crate::setup::off_card(p, m) }
+fn gated(p: &Palette, s: &Settings, m: crate::modules::Module, title: &str, card: impl FnOnce() -> AnyElement) -> AnyElement {
+    if crate::modules::enabled_in(s, m) {
+        return own_card(title, card());
+    }
+    // (the search names it without building it: nothing of a part that is off runs)
+    if collecting() {
+        let _behind = behind_module(m);
+        note_setting(title, None);
+    }
+    crate::setup::off_card(p, m)
 }
 
 /// The real cards of `page` with these titles, in this order, for the setup guide (`setup.rs`): expanders are open. A title that is not
@@ -827,7 +896,11 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
             rows.push(div().py_4().text_sm().text_color(p.text_secondary).child(t!("No setting matches")).into_any_element());
         }
         for (i, f) in found.into_iter().enumerate() {
-            let (pg, key, target) = (f.page, f.expander, f.title.clone());
+            // (a hidden setting leads to the switch that hides it)
+            let (pg, key, target) = match &f.needs {
+                Some(n) => (f.page, None, n.mark.clone()),
+                None => (f.page, f.expander, f.title.clone()),
+            };
             let page_label = PAGES.iter().find(|x| x.0 == pg).map(|x| crate::i18n::t(x.2)).unwrap_or_default();
             let search = search.clone();
             rows.push(
@@ -867,7 +940,8 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                                     .min_w_0()
                                     .gap_0p5()
                                     .child(div().text_sm().child(f.title))
-                                    .children(f.desc.map(|d| div().text_xs().text_color(p.text_secondary).child(d))),
+                                    .children(f.desc.map(|d| div().text_xs().text_color(p.text_secondary).child(d)))
+                                    .children(f.needs.map(|n| div().text_xs().text_color(p.warning).child(n.why))),
                             )
                             .child(div().flex_shrink_0().text_xs().text_color(p.text_secondary).child(page_label))
                             .child(Icon::new(L::ChevronRight).size(px(14.)).flex_shrink_0().text_color(p.text_secondary)),
@@ -1975,7 +2049,9 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         ),
     ];
     // HyperGlass look, right under the backdrop card (index 5) while Glass is the material
-    if s.backdrop_in_use() == BackdropPref::Glass || crate::glass::forced() {
+    let glass = s.backdrop_in_use() == BackdropPref::Glass || crate::glass::forced();
+    if glass || (collecting() && crate::settings::glass_available()) {
+        let _behind = (!glass).then(|| behind_choice(t!("Background material"), t!("HyperGlass (experimental)")));
         v.insert(6, hyperglass_card(p, s, cx));
     }
     // tint swatches
@@ -2526,8 +2602,9 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Double-click a ZIP, 7z or tar file to browse it; files you open inside are extracted to a temporary folder")),
         sw("browse-arc", p, s.browse_archives, |s, v| s.browse_archives = v),
     ));
-    if s.browse_archives {
+    if s.browse_archives || collecting() {
         use crate::settings::ArchiveOpen as A;
+        let _behind = (!s.browse_archives).then(|| behind_switch(t!("Open archives like folders")));
         v.push(card(
             p,
             L::AppWindow,
@@ -2573,7 +2650,8 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(&name_index_status()),
         sw("name-index", p, s.name_index, |s, v| s.name_index = v),
     ));
-    if s.name_index {
+    if s.name_index || collecting() {
+        let _behind = (!s.name_index).then(|| behind_switch(t!("Fast search index")));
         v.push(own_card(t!("Folders left out of the index"), index_exclusions(p, s)));
     }
     v.push(card(
@@ -2947,7 +3025,9 @@ fn dev(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             |s, v| s.terminal = v,
         ),
     )];
-    if s.terminal == rf_core::terminal::Terminal::Custom {
+    let custom = s.terminal == rf_core::terminal::Terminal::Custom;
+    if custom || collecting() {
+        let _behind = (!custom).then(|| behind_choice(t!("Terminal"), crate::i18n::t(rf_core::terminal::Terminal::Custom.label())));
         let shown = if s.terminal_custom.is_empty() { t!("Not set: Automatic is used").to_string() } else { s.terminal_custom.clone() };
         let current = s.terminal_custom.clone();
         terminal_cards.push(card(
@@ -3217,9 +3297,10 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         }),
         switch("space-ql", p, ql, move |_, cx| settings::update(cx, |s| s.space_quicklook = !ql)),
     )));
-    if !enabled {
+    if !enabled && !collecting() {
         return v;
     }
+    let _behind = (!enabled).then(|| behind_switch(t!("Use Preview")));
     v.extend(own_group(t!("Preview with Space outside leaf too (other file managers, the desktop)"), cx, |_| {
         let mut wide = vec![card(
             p,
@@ -3515,7 +3596,8 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
     let dfm_dev = default_fm_refused();
     // while leaf is the default file manager: archives can be given to it too (only the
     // user can pick the default app, in Windows' own page)
-    let archives = (dfm_on && cfg!(windows)).then(|| {
+    let archives = ((dfm_on || collecting()) && cfg!(windows)).then(|| {
+        let _behind = (!dfm_on).then(|| behind_switch(t!("Set as default file manager")));
         card(
             p,
             L::FileArchive,
@@ -3702,11 +3784,11 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
         ),
         own_card(t!("Categories"), download_categories_card(p, s)),
         own_card(t!("Connections to one server"), download_servers_card(p, s)),
-        gated(p, s, crate::modules::Module::Downloads, || own_card(t!("Proxy for downloads"), download_proxy_card(p, s))),
-        gated(p, s, crate::modules::Module::Downloads, || own_card(t!("Run the download queue at set times"), download_schedule_card(p, s))),
-        gated(p, s, crate::modules::Module::VideoDl, || own_card(t!("Videos from websites"), crate::videodl::settings_card(p, s))),
-        gated(p, s, crate::modules::Module::Usenet, || own_card(t!("Usenet servers"), crate::usenet::servers_card(p, s))),
-        gated(p, s, crate::modules::Module::Torrent, || own_card(t!("Torrents"), crate::torrent::settings_card(p, s))),
+        gated(p, s, crate::modules::Module::Downloads, t!("Proxy for downloads"), || download_proxy_card(p, s)),
+        gated(p, s, crate::modules::Module::Downloads, t!("Run the download queue at set times"), || download_schedule_card(p, s)),
+        gated(p, s, crate::modules::Module::VideoDl, t!("Videos from websites"), || crate::videodl::settings_card(p, s)),
+        gated(p, s, crate::modules::Module::Usenet, t!("Usenet servers"), || crate::usenet::servers_card(p, s)),
+        gated(p, s, crate::modules::Module::Torrent, t!("Torrents"), || crate::torrent::settings_card(p, s)),
         card(
             p,
             L::Globe,
@@ -4252,7 +4334,9 @@ fn index_exclusions(p: &Palette, s: &Settings) -> AnyElement {
         );
     }
     let defaults = leaf_sys::nameindex::default_excluded_names().join(", ");
-    shell(p)
+    let title = t!("Folders left out of the index");
+    note_setting(title, None);
+    let card = shell(p)
         .child(
             h_flex()
                 .min_h(px(48.))
@@ -4277,8 +4361,8 @@ fn index_exclusions(p: &Palette, s: &Settings) -> AnyElement {
                     pick_into(window, cx, t!("Folder to leave out of the index"), PickTarget::IndexExclude)
                 })),
         )
-        .when(!s.index_excluded.is_empty(), |d| d.child(div().h(px(1.)).bg(p.divider)).child(list))
-        .into_any_element()
+        .when(!s.index_excluded.is_empty(), |d| d.child(div().h(px(1.)).bg(p.divider)).child(list));
+    found_mark(title, p, card).into_any_element()
 }
 
 #[cfg(test)]
@@ -4287,7 +4371,7 @@ mod search_tests {
 
     #[test]
     fn settings_are_found_by_every_word_of_the_query() {
-        let f = |title: &str, desc: Option<&str>, page: Page| Found { title: title.into(), desc: desc.map(str::to_string), page, expander: None };
+        let f = |title: &str, desc: Option<&str>, page: Page| Found { title: title.into(), desc: desc.map(str::to_string), page, expander: None, needs: None };
         let all = vec![
             f("Open archives like folders", Some("ZIP, 7z and tar files"), Page::Files),
             f("Preview pane", None, Page::Layout),
@@ -4627,7 +4711,8 @@ fn download_schedule_card(p: &Palette, s: &Settings) -> AnyElement {
             Some(t!("Outside the window downloads wait, and running ones pause until it opens again.").into()),
             Some(sw("download-schedule", p, s.download_schedule, |s, v| s.download_schedule = v)),
         ))
-        .when(s.download_schedule, |d| {
+        .when(s.download_schedule || collecting(), |d| {
+            let _behind = (!s.download_schedule).then(|| behind_switch(t!("Run the download queue at set times")));
             d.child(card_body(p, L::Clock, t!("Start at").into(), None, Some(dropdown("download-start", p, s.download_schedule_start, times(s.download_schedule_start), |s, v| s.download_schedule_start = v))))
                 .child(card_body(
                     p,
