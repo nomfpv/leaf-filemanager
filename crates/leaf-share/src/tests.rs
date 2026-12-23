@@ -442,3 +442,29 @@ fn a_moved_folder_does_not_sync_with_a_sharing_pc_that_cannot_be_told() {
     p.guest.set_address(&p.id, &format!("127.0.0.1:{port}"));
     wait("the reason on the row", 60, || p.guest.list().iter().any(|s| matches!(&s.state, State::Paused { reason } if reason.contains("newer leaf"))));
 }
+
+#[test]
+fn a_share_the_friend_left_takes_a_new_friend_and_loses_no_file_to_it() {
+    let p = joined_pair();
+    std::fs::write(p.hf.join("b.txt"), "two").unwrap();
+    p.host.sync_now(&p.id);
+    wait("the second file", 20, || read(p.gf.join("b.txt")) == "two");
+    wait("the sync to end", 20, || p.host.list().iter().any(|s| s.state == State::InSync));
+    p.guest.leave(&p.id);
+    wait("the friend is gone", 20, || p.host.list().iter().any(|s| s.peer_name.is_empty() && matches!(s.state, State::Paused { .. })));
+    let friend = p.root.join("g").join("id");
+    assert_eq!(raw_open(&friend, p.host.port(), Open::Resume { proto: PROTO, share: p.id.clone(), name: "x".into(), ext: false, status: false, moved: false }), None);
+    let invite = p.host.invite(&p.id, "127.0.0.1").unwrap();
+    let (next, nl) = service(&p.root.join("n"), "Next");
+    let nf = p.root.join("next");
+    next.join(&invite, &nf).unwrap();
+    wait("the code", 20, || !nl.codes.lock().unwrap().is_empty());
+    next.confirm_pairing(&p.id, true);
+    wait("the join", 30, || {
+        p.host.confirm_pairing(&p.id, true);
+        nl.joined.lock().unwrap().iter().any(|(_, r)| r.is_ok())
+    });
+    wait("the files at the new friend's", 40, || read(nf.join("a.txt")) == "one" && read(nf.join("b.txt")) == "two");
+    assert_eq!(names_in(&p.hf), ["a.txt", "b.txt"]);
+    assert!(p.host.list().iter().all(|s| !matches!(s.state, State::Paused { .. })));
+}

@@ -613,11 +613,15 @@ impl ShareService {
             l.wake.notify_waiters();
             l.wake.notify_one();
         }
-        if let Some(sess) = lock(&self.inner.sessions).remove(share) {
+        let telling = lock(&self.inner.sessions).remove(share);
+        if let Some(sess) = telling.clone() {
+            let inner = self.inner.clone();
             self.inner.rt.spawn(async move {
                 sess.notice(&Notice::Left).await;
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 sess.link.close();
+                // (only now: closing the transport ends the link, and the other PC would never hear of the leaving)
+                inner.maybe_close_transport();
             });
         }
         if let Some(rec) = &rec
@@ -628,7 +632,9 @@ impl ShareService {
         if rec.is_some() {
             let _ = std::fs::remove_file(self.inner.cfg.state_dir.join("state").join(format!("{share}.state")));
         }
-        self.inner.maybe_close_transport();
+        if telling.is_none() {
+            self.inner.maybe_close_transport();
+        }
         self.inner.listener.changed();
     }
 
@@ -805,6 +811,25 @@ impl Inner {
         };
         self.listener.paused(share, &name, reason);
         self.listener.changed();
+    }
+
+    /// The friend left this PC's share: they are forgotten, so that they do not come back by themselves and another can be
+    /// invited.
+    fn friend_left(&self, share: &str, fingerprint: &str) {
+        let who = {
+            let mut store = lock(&self.store);
+            let Some(s) = store.get_mut(share) else { return };
+            // (someone else's by now: nothing of theirs is touched)
+            if s.peer.as_ref().is_none_or(|p| p.fingerprint != fingerprint) {
+                return;
+            }
+            let who = s.peer.take().map(|p| p.name).unwrap_or_default();
+            s.invites.clear();
+            s.held = None;
+            s.allowed = None;
+            who
+        };
+        self.pause(share, &format!("{who} left this shared folder; the files here stay"));
     }
 
     /// [`Inner::pause`] for something the user can confirm.
@@ -1346,6 +1371,16 @@ impl Inner {
                         return;
                     };
                     rec.peer = Some(PeerRec { id: kit::id_of(&fp), fingerprint: fp.clone(), name, address: link.remote_address() });
+                    // a new friend starts from nothing: what an earlier one's folder held says nothing about this one's, and
+                    // nothing may be removed on its account. The pause for "left" ends; the user's own pause stays.
+                    rec.paused = rec.paused.take().filter(String::is_empty);
+                    rec.held = None;
+                    rec.allowed = None;
+                    rec.last_sync_ms = 0;
+                    rec.last_result = String::new();
+                    rec.last_failed = false;
+                    rec.relocated = false;
+                    leaf_sync::forget_state(&self.cfg.state_dir.join("state"), &share);
                     let w = OpenReply::Welcome { name: self.cfg.name.clone(), folder: rec.name.clone(), can_write: rec.friend_can_write, ext: true, keeps_own: true, takes_moved: true };
                     store.save();
                     w
@@ -1371,9 +1406,11 @@ impl Inner {
                 match n {
                     Notice::Changed => inner.wake(&share),
                     Notice::Left => {
-                        let who = lock(&inner.store).get(&share).and_then(|s| s.peer.as_ref().map(|p| p.name.clone())).unwrap_or_default();
-                        inner.pause(&share, &format!("{who} left this shared folder; the files here stay"));
+                        let fingerprint = sess.link.peer_fingerprint();
                         sess.link.close();
+                        // (first: the word that the link is down still needs to know whose it was)
+                        inner.drop_session(&share, &sess);
+                        inner.friend_left(&share, &fingerprint);
                         break;
                     }
                     Notice::CanWrite { .. } | Notice::Status { .. } | Notice::Kept { .. } | Notice::Unknown => {}
