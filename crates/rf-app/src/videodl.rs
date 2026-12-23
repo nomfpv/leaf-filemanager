@@ -131,8 +131,12 @@ pub fn route(cx: &mut App, req: Request, after: After, batch: bool) {
     let on_done: crate::status_center::OnDone = {
         let id_cell = id_cell.clone();
         let req = req.clone();
-        Box::new(move |_, cx| {
+        Box::new(move |ok, cx| {
             crate::status_center::remove(cx, id_cell.get());
+            // (cancelled: nothing follows, neither the question nor a download)
+            if !ok {
+                return;
+            }
             let outcome = result.lock().unwrap_or_else(|e| e.into_inner()).take();
             let outcome = match outcome {
                 Some(Asked::NoVpn) => return notice(cx, t!("Video page"), no_vpn_text().to_string()),
@@ -160,7 +164,7 @@ pub fn route(cx: &mut App, req: Request, after: After, batch: bool) {
         move |tr| {
             (tr.on_progress)(0, 0, Some(t!("Asking yt-dlp what is on this page").to_string()));
             *work_result.lock().unwrap_or_else(|e| e.into_inner()) = probe_limited(&tr, &exe, &url, None, through_vpn);
-            Ok(true)
+            Ok(!tr.cancel.load(Ordering::Relaxed))
         },
         Some(on_done),
     );
@@ -310,8 +314,11 @@ pub fn from_browser(url: String, cookies_from: Option<String>, cx: &mut App) {
     let (work_result, url, cookies_probe) = (result.clone(), req.url.clone(), cookies_from.clone());
     let on_done: crate::status_center::OnDone = {
         let id_cell = id_cell.clone();
-        Box::new(move |_, cx| {
+        Box::new(move |ok, cx| {
             crate::status_center::remove(cx, id_cell.get());
+            if !ok {
+                return;
+            }
             let outcome = match result.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 Some(Asked::NoVpn | Asked::NoProxy) => return notice(cx, t!("Video page"), no_vpn_text().to_string()),
                 Some(Asked::Answer(r)) => Some(r),
@@ -332,7 +339,7 @@ pub fn from_browser(url: String, cookies_from: Option<String>, cx: &mut App) {
         move |tr| {
             (tr.on_progress)(0, 0, Some(t!("Asking yt-dlp what is on this page").to_string()));
             *work_result.lock().unwrap_or_else(|e| e.into_inner()) = probe_limited(&tr, &exe, &url, cookies_probe.as_deref(), through_vpn);
-            Ok(true)
+            Ok(!tr.cancel.load(Ordering::Relaxed))
         },
         Some(on_done),
     );
@@ -858,7 +865,7 @@ fn probe_limited(tr: &Tracker, exe: &Path, url: &str, cookies_from: Option<&str>
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    let r = yt::probe(exe, url, cookies_from, proxy.as_deref());
+    let r = yt::probe(exe, url, cookies_from, proxy.as_deref(), &tr.cancel);
     RUNNING.fetch_sub(1, Ordering::SeqCst);
     Some(Asked::Answer(r))
 }
