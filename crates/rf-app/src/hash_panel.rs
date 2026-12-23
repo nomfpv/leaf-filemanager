@@ -405,6 +405,24 @@ impl Render for HashPanel {
                 .text_color(p.danger)
                 .child(Icon::new(L::TriangleAlert).size(px(13.)))
                 .child(div().flex_1().min_w_0().child(crate::i18n::td(m)))
+                .child(
+                    div()
+                        .id("hp-again")
+                        .px_2()
+                        .py_0p5()
+                        .flex_shrink_0()
+                        .rounded(theme::RADIUS_SM)
+                        .bg(p.hover)
+                        .text_color(p.text)
+                        .cursor_pointer()
+                        .tab_index(0)
+                        .hover(|s| s.bg(p.pressed))
+                        .child(t!("Try again"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let path = this.path.clone();
+                            this.set_path(path, cx);
+                        })),
+                )
                 .into_any_element(),
             Phase::Done => div().into_any_element(),
         };

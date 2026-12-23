@@ -624,7 +624,7 @@ impl Render for DiskUsageView {
         }
         let tokens_on = cx.global::<crate::settings::Settings>().ai_layer;
         let Some(tw) = Weighed::of(&self.tree, &self.tokens, &self.activity) else {
-            return self.render_scanning(&p).into_any_element();
+            return self.render_scanning(&p, cx).into_any_element();
         };
         let t = &tw;
         let metric = self.metric;
@@ -1100,18 +1100,47 @@ impl Render for DiskUsageView {
 }
 
 impl DiskUsageView {
-    fn render_scanning(&self, p: &Palette) -> impl IntoElement {
+    /// "Stop" on the counting page: dropping the scan cancels the walk.
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        self.scan = None;
+        cx.notify();
+    }
+
+    fn scan_again(&mut self, cx: &mut Context<Self>) {
+        self.scan = Some(DiskScan::start(self.root.clone()));
+        self.progress = (0, 0);
+        self.started = std::time::Instant::now();
+        self.poll(cx);
+        cx.notify();
+    }
+
+    fn render_scanning(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let (entries, bytes) = self.progress;
         let secs = self.started.elapsed().as_secs();
+        let running = self.scan.is_some();
+        let button = div()
+            .id("du-stop")
+            .px_3()
+            .py_1()
+            .rounded(theme::RADIUS_SM)
+            .border_1()
+            .border_color(p.border)
+            .text_sm()
+            .text_color(p.text)
+            .cursor_pointer()
+            .tab_index(0)
+            .hover(|s| s.bg(p.hover))
+            .child(if running { t!("Stop") } else { t!("Scan again") })
+            .on_click(cx.listener(move |v, _, _, cx| if running { v.stop(cx) } else { v.scan_again(cx) }));
         v_flex()
             .size_full()
             .items_center()
             .justify_center()
             .gap_2()
             .child(Icon::new(L::ChartPie).size(px(40.)).text_color(p.accent))
-            .child(div().text_color(p.text).child(t!("Working out disk usage…")))
-            .child(div().text_sm().text_color(p.text_secondary).child(format!("{} {} · {} · {} s", count(entries), t!("items"), format::size(bytes), secs)))
-            .child(div().text_xs().text_color(p.text_tertiary).child(t!("Closing the tab stops the scan")))
+            .child(div().text_color(p.text).child(if running { t!("Working out disk usage…") } else { t!("The scan was stopped") }))
+            .when(running, |d| d.child(div().text_sm().text_color(p.text_secondary).child(format!("{} {} · {} · {} s", count(entries), t!("items"), format::size(bytes), secs))))
+            .child(button)
     }
 }
 
