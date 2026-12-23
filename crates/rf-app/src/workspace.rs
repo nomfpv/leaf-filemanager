@@ -1686,6 +1686,10 @@ impl Workspace {
             // a folder or drive has the sidebar's menu; a recent file a short one of its own
             FolderEvent::HomeMenu(path, true) => this.sidebar_menu(path.clone(), window, cx),
             FolderEvent::HomeMenu(path, false) => this.home_file_menu(path.clone(), window, cx),
+            // a network place has the sidebar's menu; a phone or camera has none there, so just the two ways to open it
+            FolderEvent::PlaceMenu(Location::Remote(v)) => this.net_menu(v.clone(), window, cx),
+            FolderEvent::PlaceMenu(Location::Path(path)) => this.sidebar_menu(path.clone(), window, cx),
+            FolderEvent::PlaceMenu(loc) => this.place_menu(loc.clone(), window, cx),
             FolderEvent::ServerMenu(name) => {
                 let at = crate::hosts_ui::all(cx).iter().find(|h| h.name == *name).and_then(|h| rf_core::vpath::VPath::parse(&h.address()).ok());
                 if let Some(v) = at {
@@ -3508,6 +3512,25 @@ impl Workspace {
     }
 
     /// Right-click on a mounted share in the sidebar's Network list: open it, copy its address, disconnect.
+    /// Open, or open in a new tab: for a place with no folder behind it (a phone, a camera).
+    fn place_menu(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::fluent_menu::{Item, Menu, MenuIcon};
+        let me = cx.entity().downgrade();
+        let (a, b) = (loc.clone(), loc);
+        let items = vec![
+            Item::action(t!("Open"), MenuIcon::Lucide(L::SquareArrowOutUpRight), {
+                let me = me.clone();
+                move |w: &mut Window, cx: &mut App| {
+                    let _ = me.update(cx, |ws, cx| ws.navigate(a.clone(), w, cx));
+                }
+            }),
+            Item::action(t!("Open in new tab"), MenuIcon::Lucide(L::SquarePlus), move |w: &mut Window, cx: &mut App| {
+                let _ = me.update(cx, |ws, cx| ws.open_tab(b.clone(), w, cx));
+            }),
+        ];
+        crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
+    }
+
     fn net_menu(&mut self, v: rf_core::vpath::VPath, window: &mut Window, cx: &mut Context<Self>) {
         use crate::fluent_menu::{Item, Menu, MenuIcon};
         let me = cx.entity().downgrade();

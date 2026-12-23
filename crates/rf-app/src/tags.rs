@@ -57,6 +57,19 @@ pub fn forget(cx: &mut App, paths: &[PathBuf]) {
     }
 }
 
+/// Files dropped on a tag: they get it. None of them loses it, and nothing is moved.
+pub fn add_to(cx: &mut App, id: u32, paths: &[PathBuf]) {
+    // (a web address dragged out of a browser is no file)
+    if crate::downloads::dropped_link(paths).is_some() {
+        return;
+    }
+    // (`toggle` takes a tag off when all have it, so only those without it are handed over)
+    let new: Vec<PathBuf> = paths.iter().filter(|p| !cx.global::<Tags>().0.has(p, id)).cloned().collect();
+    if !new.is_empty() {
+        update(cx, |t| t.toggle(&new, id));
+    }
+}
+
 /// "This path is now that path", from (old path, new path) pairs, a folder's children with it: tags, saved layouts, baskets,
 /// pins, the shelf, open tabs and lists all follow. Every place that moves or renames paths calls this once with what it did (a
 /// copy does not: it leaves the copy untagged). Nothing is written when nothing is affected.

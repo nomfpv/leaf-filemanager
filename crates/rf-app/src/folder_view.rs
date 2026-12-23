@@ -261,6 +261,8 @@ pub enum FolderEvent {
     BulkRename(Vec<PathBuf>),
     /// Right-click on a tile or row of the Home page (`true`: a folder or drive).
     HomeMenu(PathBuf, bool),
+    /// Right-click on a device or network tile of the Home page.
+    PlaceMenu(Location),
     /// Right-click on a saved server on the Servers page (by its name), or on one of its bookmarks (name, path).
     ServerMenu(String),
     ServerBookmarkMenu(String, String),

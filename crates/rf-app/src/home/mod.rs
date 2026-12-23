@@ -510,6 +510,8 @@ pub fn render(v: &mut FolderView, p: &Palette, cx: &mut Context<FolderView>) -> 
         };
         if editing {
             card = card.border_1().border_dashed().border_color(p.border_strong);
+            // while arranging the page the tiles do nothing (no open, menu or drop); the wheel still scrolls
+            card = card.relative().child(div().absolute().left_0().right_0().bottom_0().top(px(W_PAD + HEAD_H + 12.)).block_mouse_except_scroll());
         }
         grid = grid.child(card);
     }
