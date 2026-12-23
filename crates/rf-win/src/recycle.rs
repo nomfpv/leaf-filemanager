@@ -169,6 +169,11 @@ pub fn list() -> anyhow::Result<Vec<RecycleItem>> {
     Ok(out)
 }
 
+/// (Linux) the drives whose trash did not answer in time. The shell lists the bin as one: none here.
+pub fn unanswered() -> Vec<std::path::PathBuf> {
+    Vec::new()
+}
+
 /// Whether two keys (`parsing_path`) name the same item in the bin: case is not told apart here (as the file system does not).
 pub fn same_key(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()

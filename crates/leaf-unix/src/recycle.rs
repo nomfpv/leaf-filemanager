@@ -219,9 +219,10 @@ fn mounts(mountinfo: &str) -> Vec<(PathBuf, String)> {
     out
 }
 
-/// Whether a look at `top` could hang: it, or a folder above it, is mounted from something that may be gone.
+/// Whether a look at `top` could hang: it, or a folder above it, is mounted from something that may be gone, or is an automount
+/// point (a look there mounts what waits, which can be a share that no longer answers).
 fn may_hang(top: &Path, mounts: &[(PathBuf, String)]) -> bool {
-    mounts.iter().any(|(m, fs)| top.starts_with(m) && !LOCAL_FS.contains(&fs.as_str()) && !NO_TRASH_FS.contains(&fs.as_str()))
+    mounts.iter().any(|(m, fs)| top.starts_with(m) && !LOCAL_FS.contains(&fs.as_str()) && (fs == "autofs" || !NO_TRASH_FS.contains(&fs.as_str())))
 }
 
 /// The list of top folders leaf has put something into the trash of: a nested btrfs subvolume has a trash of its own and is in no
@@ -269,16 +270,22 @@ fn usable(t: &Trash) -> Option<(Trash, (u64, u64))> {
 }
 
 /// [`usable`] of each candidate, in their order. Those of a mount that may be gone are asked on a thread of their own, and the list
-/// waits [`MOUNT_LIMIT`] for them at most; while such a thread is stuck no second one is started for that folder.
-fn usable_all(cands: Vec<Trash>, mounts: &[(PathBuf, String)]) -> Vec<Trash> {
+/// waits [`MOUNT_LIMIT`] for them at most; while such a thread is stuck no second one is started for that folder. The second
+/// answer names the folders that did not say in time: their trashes are not known to be empty.
+fn usable_all(cands: Vec<Trash>, mounts: &[(PathBuf, String)]) -> (Vec<Trash>, Vec<PathBuf>) {
     use std::collections::HashMap;
     use std::time::Instant;
     static ASKING: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, Instant>>> = std::sync::LazyLock::new(Default::default);
     let mut found: Vec<Option<(Trash, (u64, u64))>> = cands.iter().map(|_| None).collect();
     let mut slow: HashMap<PathBuf, Vec<(usize, Trash)>> = HashMap::new();
+    // which of the slow ones have not answered yet
+    let mut waiting: HashMap<usize, PathBuf> = HashMap::new();
     for (i, c) in cands.into_iter().enumerate() {
         match c.top.clone() {
-            Some(top) if may_hang(&top, mounts) => slow.entry(top).or_default().push((i, c)),
+            Some(top) if may_hang(&top, mounts) => {
+                waiting.insert(i, top.clone());
+                slow.entry(top).or_default().push((i, c));
+            }
             _ => found[i] = usable(&c),
         }
     }
@@ -305,7 +312,11 @@ fn usable_all(cands: Vec<Trash>, mounts: &[(PathBuf, String)]) -> Vec<Trash> {
     let until = Instant::now() + MOUNT_LIMIT;
     while let Ok((i, t)) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
         found[i] = t;
+        waiting.remove(&i);
     }
+    let mut silent: Vec<PathBuf> = waiting.into_values().collect();
+    silent.sort();
+    silent.dedup();
     let mut seen = Vec::new();
     let mut out = Vec::new();
     for (t, id) in found.into_iter().flatten() {
@@ -314,11 +325,33 @@ fn usable_all(cands: Vec<Trash>, mounts: &[(PathBuf, String)]) -> Vec<Trash> {
             out.push(t);
         }
     }
-    out
+    (out, silent)
 }
 
 /// Every trash folder that exists and passes [`checked`] (none are made): the home trash, those leaf has used, then each mount's.
 pub(crate) fn all_trashes() -> Vec<Trash> {
+    all_trashes_asked().0
+}
+
+/// The drives whose trash was not looked at because they did not answer in time (see [`usable_all`]).
+pub fn unanswered() -> Vec<PathBuf> {
+    all_trashes_asked().1
+}
+
+fn named(drives: &[PathBuf]) -> String {
+    drives.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
+}
+
+/// "Not in a trash", which is not the whole truth while a drive is silent.
+fn no_trash_holds_it(silent: &[PathBuf]) -> anyhow::Error {
+    if silent.is_empty() {
+        anyhow::anyhow!("not in a trash")
+    } else {
+        anyhow::anyhow!("not in a trash that could be read; no answer from {}", named(silent))
+    }
+}
+
+fn all_trashes_asked() -> (Vec<Trash>, Vec<PathBuf>) {
     let mut cands = Vec::new();
     if let Some(home) = home_trash_dir() {
         cands.push(Trash { dir: home, top: None });
@@ -691,13 +724,13 @@ pub fn restore_reporting(items: &[RecycleItem]) -> (Vec<PathBuf>, anyhow::Result
 }
 
 fn restore_into(items: &[RecycleItem], back: &mut Vec<PathBuf>) -> anyhow::Result<()> {
-    let trashes = all_trashes();
+    let (trashes, silent) = all_trashes_asked();
     let mut failed = Vec::new();
     for it in items {
         let at = PathBuf::from(&it.parsing_path);
         let r = match owner_of(&at, &trashes) {
             Some(t) => restore_one(&t, &at),
-            None => Err(anyhow::anyhow!("not in a trash")),
+            None => Err(no_trash_holds_it(&silent)),
         };
         match r {
             Ok(orig) => back.push(orig),
@@ -755,13 +788,13 @@ pub(crate) fn empty_trash(t: &Trash) -> anyhow::Result<usize> {
 /// is refused (nothing outside a trash is ever touched).
 pub fn delete_by_keys(keys: &[String]) -> anyhow::Result<()> {
     anyhow::ensure!(!keys.is_empty(), "no items to delete");
-    let trashes = all_trashes();
+    let (trashes, silent) = all_trashes_asked();
     let mut failed = Vec::new();
     for k in keys {
         let at = PathBuf::from(k);
         let r = match owner_of(&at, &trashes) {
             Some(t) => delete_one(&t, &at),
-            None => Err(anyhow::anyhow!("not in a trash")),
+            None => Err(no_trash_holds_it(&silent)),
         };
         if let Err(e) = r {
             failed.push(format!("{k}: {e}"));
@@ -782,7 +815,8 @@ pub fn empty(confirm: bool) -> anyhow::Result<()> {
         return leaf_common::stub_err!("recycle::empty (system confirmation)");
     }
     let mut failed = 0;
-    for t in all_trashes() {
+    let (trashes, silent) = all_trashes_asked();
+    for t in trashes {
         match empty_trash(&t) {
             Ok(n) => failed += n,
             Err(e) => {
@@ -791,7 +825,14 @@ pub fn empty(confirm: bool) -> anyhow::Result<()> {
             }
         }
     }
-    anyhow::ensure!(failed == 0, "{failed} item(s) could not be deleted from the trash");
+    let mut wrong = Vec::new();
+    if failed > 0 {
+        wrong.push(format!("{failed} item(s) could not be deleted from the trash"));
+    }
+    if !silent.is_empty() {
+        wrong.push(format!("the trash was not emptied on drives that did not answer: {}", named(&silent)));
+    }
+    anyhow::ensure!(wrong.is_empty(), "{}", wrong.join("; "));
     Ok(())
 }
 
@@ -900,6 +941,8 @@ mod tests {
         assert!(!may_hang(Path::new("/tmp"), &m));
         assert!(may_hang(Path::new("/net"), &m), "the share over its automount point");
         assert!(may_hang(Path::new("/net/sub"), &m));
+        let auto = mounts("22 1 0:20 / / rw - ext4 /dev/a rw\n24 22 0:22 / /net rw - autofs systemd-1 rw\n");
+        assert!(may_hang(Path::new("/net/host"), &auto), "nothing mounted there yet: the look would do it");
         let root = std::env::temp_dir().join(format!("leaf-unix-trash-remember-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let file = root.join("trash-folders");
@@ -910,7 +953,7 @@ mod tests {
         // two ways to one folder are one trash
         let t = Trash { dir: root.join("Trash"), top: None };
         ready(&t, std::fs::metadata(&root).unwrap().dev()).unwrap();
-        assert_eq!(usable_all(vec![t.clone(), t.clone()], &m).len(), 1);
+        assert_eq!(usable_all(vec![t.clone(), t.clone()], &m).0.len(), 1);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
