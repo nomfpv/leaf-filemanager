@@ -15,6 +15,7 @@ use leaf_sys::diskusage::{DiskScan, DiskTree, Metric};
 
 use crate::fluent_menu::{self, Item, Menu, MenuIcon};
 use crate::icons;
+use crate::settings::ClickPref;
 use crate::t;
 use crate::theme::{self, Palette};
 
@@ -191,6 +192,31 @@ const BAR_W: f32 = 110.;
 const PCT_W: f32 = 40.;
 const FILES_W: f32 = 72.;
 
+/// What a click on an item does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Press {
+    Open,
+    Select,
+    Nothing,
+}
+
+/// As in the file list: "Open items with a single click" decides what one click does, and a second click counts only on the item
+/// its first one hit (a level and an item), never on what a level just opened put under the pointer.
+fn press(single: ClickPref, is_dir: bool, clicks: usize, first: Option<(u32, u32)>, here: (u32, u32)) -> Press {
+    let single = match single {
+        ClickPref::Never => false,
+        ClickPref::Folders => is_dir,
+        ClickPref::Always => true,
+    };
+    match clicks {
+        0 | 1 if single => Press::Open,
+        0 | 1 => Press::Select,
+        // (opened by the first click already, when one click opens)
+        _ if first == Some(here) && !single => Press::Open,
+        _ => Press::Nothing,
+    }
+}
+
 /// One drawn rectangle of the treemap.
 struct Cell {
     id: u32,
@@ -219,6 +245,8 @@ pub struct DiskUsageView {
     sort: SortCol,
     sort_desc: bool,
     selected: Option<u32>,
+    /// The level and item the first click of a possible double click hit (`press`).
+    first_click: Option<(u32, u32)>,
     hover: Option<u32>,
     /// Size of the treemap area, measured while drawing.
     area: Size<Pixels>,
@@ -248,6 +276,7 @@ impl DiskUsageView {
             sort: SortCol::Size,
             sort_desc: true,
             selected: None,
+            first_click: None,
             hover: None,
             area: size(px(600.), px(400.)),
             cells: None,
@@ -444,17 +473,30 @@ impl DiskUsageView {
         .detach();
     }
 
-    /// Click on a row or rectangle: folders open, files get selected; a double click on a
-    /// file opens it.
+    /// Click on a row or rectangle (`press`).
     fn activate(&mut self, id: u32, clicks: usize, cx: &mut Context<Self>) {
+        let Some(t) = &self.tree else { return };
+        let here = (self.cur, id);
+        let single = cx.global::<crate::settings::Settings>().single_click;
+        let what = press(single, t.is_dir(id), clicks, self.first_click, here);
+        self.first_click = (clicks <= 1).then_some(here);
+        match what {
+            Press::Open => self.open(id, cx),
+            Press::Select => {
+                self.selected = Some(id);
+                cx.notify();
+            }
+            Press::Nothing => {}
+        }
+    }
+
+    /// A folder is shown in this view, a file is opened in its program.
+    fn open(&mut self, id: u32, cx: &mut Context<Self>) {
         let Some(t) = &self.tree else { return };
         if t.is_dir(id) {
             self.go(id, cx);
-        } else if clicks >= 2 {
-            crate::folder_view::open_in_background(t.path(id), cx);
         } else {
-            self.selected = Some(id);
-            cx.notify();
+            crate::folder_view::open_in_background(t.path(id), cx);
         }
     }
 
@@ -485,7 +527,7 @@ impl DiskUsageView {
             let me = me.clone();
             let label = if is_dir { t!("Go to this folder") } else { t!("Open") };
             items.push(Item::action(label, MenuIcon::Lucide(if is_dir { L::FolderOpen } else { L::SquareArrowOutUpRight }), move |_, cx| {
-                let _ = me.update(cx, |v, cx| v.activate(id, 2, cx));
+                let _ = me.update(cx, |v, cx| v.open(id, cx));
             }));
         }
         if is_dir {
@@ -1070,5 +1112,23 @@ impl DiskUsageView {
             .child(div().text_color(p.text).child(t!("Working out disk usage…")))
             .child(div().text_sm().text_color(p.text_secondary).child(format!("{} {} · {} · {} s", count(entries), t!("items"), format::size(bytes), secs)))
             .child(div().text_xs().text_color(p.text_tertiary).child(t!("Closing the tab stops the scan")))
+    }
+}
+
+#[cfg(test)]
+mod press_tests {
+    use super::{Press, press};
+    use crate::settings::ClickPref::{Always, Folders, Never};
+
+    #[test]
+    fn a_double_click_opens_only_the_item_its_first_click_hit() {
+        assert_eq!(press(Never, true, 1, None, (0, 4)), Press::Select, "one click does not open a folder when the setting says never");
+        assert_eq!(press(Never, true, 2, Some((0, 4)), (0, 4)), Press::Open);
+        assert_eq!(press(Never, false, 2, Some((0, 4)), (0, 4)), Press::Open);
+        assert_eq!(press(Always, true, 1, None, (0, 4)), Press::Open);
+        assert_eq!(press(Folders, false, 1, None, (0, 4)), Press::Select);
+        // the first click opened folder 4: the second one lands on a file of the new level and must not start it
+        assert_eq!(press(Folders, false, 2, Some((0, 4)), (4, 9)), Press::Nothing);
+        assert_eq!(press(Always, true, 2, Some((0, 4)), (0, 4)), Press::Nothing);
     }
 }
