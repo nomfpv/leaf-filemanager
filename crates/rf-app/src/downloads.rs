@@ -487,7 +487,7 @@ pub fn start_with(cx: &mut App, req: Request, after: Option<Box<dyn FnOnce(Vec<P
         Box::new(move |ok, cx| {
             let id = id_cell.get();
             let v = arrived_now(&arrived);
-            // the saved list: it is no longer waiting; the last 50 that ended are kept
+            // the saved list: it is no longer waiting; the last that ended are kept (`dl::store::HISTORY`)
             LIVE.lock().unwrap_or_else(|e| e.into_inner()).retain(|l| l.key != key);
             {
                 let mut st = store();

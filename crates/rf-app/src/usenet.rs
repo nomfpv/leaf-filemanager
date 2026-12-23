@@ -762,7 +762,7 @@ fn work(tr: &Tracker, job: &SavedJob, s: &Settings, limit: &Arc<AtomicU64>, fold
     }
     let servers: Vec<leaf_nzb::Server> = s.usenet_servers.iter().filter(|v| v.enabled && !v.host.trim().is_empty()).map(engine_server).collect();
     if servers.is_empty() {
-        return fail(t!("No Usenet server is set up. Add one in Settings > Downloads > Usenet servers.").to_string());
+        return fail(t!("No Usenet server is set up. Add one in Settings > Advanced > Downloads > Usenet servers.").to_string());
     }
     let name = leaf_nzb::nzb::safe_name(if nzb.title.is_empty() { &job.title } else { &nzb.title });
     let name = if name.is_empty() { format!("usenet-{}", job.key) } else { name };
@@ -808,7 +808,7 @@ fn fail_text(e: &leaf_nzb::Error, kept: &Path) -> String {
     use leaf_nzb::engine::Error as D;
     let kept_line = format!("{} {}", t!("What was downloaded is kept in"), kept.display());
     let (what, detail) = match e {
-        leaf_nzb::Error::Download(D::NoServers) => (t!("No Usenet server is set up. Add one in Settings > Downloads > Usenet servers.").to_string(), None),
+        leaf_nzb::Error::Download(D::NoServers) => (t!("No Usenet server is set up. Add one in Settings > Advanced > Downloads > Usenet servers.").to_string(), None),
         leaf_nzb::Error::Download(D::Crashed) => (t!("The download stopped because of an error in leaf").to_string(), None),
         leaf_nzb::Error::Download(D::NoRoom(_)) => (t!("There is not enough free space on this PC for this download").to_string(), None),
         leaf_nzb::Error::Download(D::Unreachable(d)) => (t!("No Usenet server could be used: the sign-in was refused or the server did not answer").to_string(), Some(d.clone())),

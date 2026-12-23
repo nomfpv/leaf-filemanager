@@ -3433,6 +3433,12 @@ fn win_only(card: impl FnOnce() -> AnyElement) -> AnyElement {
     if cfg!(windows) { card() } else { div().h_0().mt(px(-8.)).into_any_element() }
 }
 
+/// What the "Download history" card says.
+fn history_text(n: usize) -> String {
+    let text = if n == 1 { t!("1 finished or failed download is remembered (the last {max} are kept)") } else { t!("{n} finished or failed downloads are remembered (the last {max} are kept)") };
+    text.replace("{n}", &n.to_string()).replace("{max}", &leaf_download::store::HISTORY.to_string())
+}
+
 fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
     let start_on = leaf_sys::dialogs::starts_with_windows();
     let load = hybrid::load_snapshot();
@@ -3675,7 +3681,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
             p,
             L::Clock,
             t!("Download history"),
-            Some(format!("{} {}", crate::downloads::history_len(), t!("finished or failed downloads are remembered (the last 50)")).as_str()),
+            Some(history_text(crate::downloads::history_len()).as_str()),
             button("download-history-clear", p, t!("Clear"), |_, cx| {
                 crate::downloads::clear_history();
                 cx.refresh_windows();
