@@ -268,7 +268,9 @@ pub(crate) fn join(root: &VPath, rel: &str) -> Result<VPath, &'static str> {
     Ok(p)
 }
 
-fn scan(which: &str, fs: &dyn Fs, root: &VPath, filter: &Filter, fold: bool, cancelled: &dyn Fn() -> bool) -> Result<Scan, Error> {
+/// `source`: set for the destination of a one-way job (Mirror, Backup). Its own `.gitignore` files then only leave out what
+/// the source does not have: they never keep a source file out of the copy.
+fn scan(which: &str, fs: &dyn Fs, root: &VPath, filter: &Filter, fold: bool, source: Option<&BTreeMap<String, Item>>, cancelled: &dyn Fn() -> bool) -> Result<Scan, Error> {
     let mut s = Scan::default();
     match fs.stat(root) {
         Ok(m) if m.kind == Kind::Dir => {}
@@ -284,8 +286,9 @@ fn scan(which: &str, fs: &dyn Fs, root: &VPath, filter: &Filter, fold: bool, can
         Err(e) => return Err(Error::new(format!("The {which} folder could not be read"), e.to_string())),
     }
     let mut git = GitStack::default();
-    let mut stack: Vec<(VPath, String, usize)> = vec![(root.clone(), String::new(), 0)];
-    while let Some((dir, rel, depth)) = stack.pop() {
+    // (the last value: the folder is one a `.gitignore` ignores, looked into only because the source has it too)
+    let mut stack: Vec<(VPath, String, usize, bool)> = vec![(root.clone(), String::new(), 0, false)];
+    while let Some((dir, rel, depth, ignored_above)) = stack.pop() {
         if cancelled() {
             return Err(cancelled_error());
         }
@@ -336,7 +339,8 @@ fn scan(which: &str, fs: &dyn Fs, root: &VPath, filter: &Filter, fold: bool, can
             let link = e.link || e.is_symlink();
             let info = Info { dir: e.is_dir() && !link, link, size: if e.is_dir() { 0 } else { e.size }, mtime_ms: e.modified_ms };
             let key = key_of(&child_rel, fold);
-            if filter.leaves_out(&child_rel, &name, info.dir, e.is_hidden()) || filter.gitignore && git.ignores(&child_rel, info.dir) {
+            let ignored = filter.gitignore && (ignored_above || git.ignores(&child_rel, info.dir));
+            if filter.leaves_out(&child_rel, &name, info.dir, e.is_hidden()) || ignored && !source.is_some_and(|src| src.contains_key(&key)) {
                 s.out.insert(key);
                 continue;
             }
@@ -351,7 +355,7 @@ fn scan(which: &str, fs: &dyn Fs, root: &VPath, filter: &Filter, fold: bool, can
                 if depth + 1 >= MAX_DEPTH {
                     return Err(Error::new(format!("The {which} folder goes deeper than {MAX_DEPTH} levels"), child_rel));
                 }
-                stack.push((child, child_rel.clone(), depth + 1));
+                stack.push((child, child_rel.clone(), depth + 1, ignored));
             }
             s.items.insert(key, Item { rel: child_rel, info });
         }
@@ -597,11 +601,15 @@ fn plan_with(job: &Job, left_fs: &dyn Fs, right_fs: &dyn Fs, state_dir: &Path, c
     let fold = folds(&lroot, &rroot);
     let filter = Filter::of(job);
     let state = State::load(state_dir, &job.id);
-    let mut l = scan("left", left_fs, &lroot, &filter, fold, cancelled)?;
-    let mut r = scan("right", right_fs, &rroot, &filter, fold, cancelled)?;
+    let two_way = job.mode == Mode::TwoWay;
+    let mut l = scan("left", left_fs, &lroot, &filter, fold, None, cancelled)?;
+    let mut r = scan("right", right_fs, &rroot, &filter, fold, (!two_way).then_some(&l.items), cancelled)?;
 
     if filter.gitignore {
-        leave_out_ignored(&mut l, &r.ignores);
+        // (one way, the destination's rules say nothing about the source)
+        if two_way {
+            leave_out_ignored(&mut l, &r.ignores);
+        }
         leave_out_ignored(&mut r, &l.ignores);
     }
 
@@ -636,7 +644,6 @@ fn plan_with(job: &Job, left_fs: &dyn Fs, right_fs: &dyn Fs, state_dir: &Path, c
     let mut same = Vec::new();
     // each path's spelling on the left and on the right (parents come before their children)
     let mut spell: BTreeMap<String, (String, String)> = BTreeMap::new();
-    let two_way = job.mode == Mode::TwoWay;
 
     for key in keys {
         if under(key, &out) {

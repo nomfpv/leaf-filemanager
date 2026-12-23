@@ -1,6 +1,7 @@
 //! What a job takes and what it leaves out: include and exclude globs, hidden items, `.gitignore` files. The same filter is used
 //! on both sides, and a path left out on EITHER side is left out of the plan altogether (never copied, never removed): a file one
-//! side ignores is never "missing" there.
+//! side ignores is never "missing" there. The one exception: in a one-way job (Mirror, Backup) the destination's `.gitignore`
+//! files never keep a source file out of the copy, they only protect what the destination alone has.
 
 use std::path::Path;
 

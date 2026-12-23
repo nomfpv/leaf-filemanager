@@ -536,3 +536,24 @@ fn what_one_sides_gitignore_ignores_is_not_removed_on_the_other() {
     assert_eq!(p.counts().delete_right, 1, "{:?}", p.rows);
     assert!(p.rows.iter().all(|r| !r.rel.starts_with("node_modules")), "{:?}", p.rows);
 }
+
+#[test]
+fn an_old_gitignore_in_a_backup_keeps_no_source_file_out() {
+    for mode in [Mode::Backup, Mode::Mirror] {
+        let state = temp("oldrule");
+        let fs = MemFs::new();
+        fs.put_file(&v("mem://t/l/new.log"), b"n".to_vec(), T0);
+        fs.put_file(&v("mem://t/l/build/out.txt"), b"o".to_vec(), T0);
+        fs.put_file(&v("mem://t/r/.gitignore"), b"*.log\nbuild/\n".to_vec(), T0);
+        fs.put_file(&v("mem://t/r/old.log"), b"old".to_vec(), T0);
+        fs.put_file(&v("mem://t/r/build/cache.bin"), b"c".to_vec(), T0);
+        let mut job = Job::new("o", "mem://t/l", "mem://t/r");
+        job.gitignore = true;
+        job.mode = mode;
+        let p = plan(&job, &fs, &fs, &state, &|| false).unwrap();
+        let copied: Vec<&str> = p.rows.iter().filter(|r| r.action == Action::ToRight).map(|r| r.rel.as_str()).collect();
+        assert!(copied.contains(&"new.log") && copied.contains(&"build/out.txt"), "{:?}", p.rows);
+        // what only the backup has and its rules ignore stays, whatever the job
+        assert!(p.rows.iter().all(|r| r.rel != "old.log" && r.rel != "build/cache.bin"), "{:?}", p.rows);
+    }
+}
