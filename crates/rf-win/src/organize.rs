@@ -207,7 +207,7 @@ impl Recycler for ShellRecycler {
     }
 
     fn bin_takes(&self, path: &Path) -> bool {
-        bin_accepts(bin_settings(path), std::fs::metadata(verbatim(path)).map_or(0, |m| m.len()))
+        bin_holds(bin_settings(path), path)
     }
 
     fn recycle(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
@@ -253,6 +253,44 @@ pub fn bin_accepts(s: BinSettings, size: u64) -> bool {
         (None, 0) => true,
         (None, drive) => size <= drive / 10,
     }
+}
+
+/// Would the bin take this file, or this folder with everything in it? A folder's own size says nothing (0): its files are added
+/// up, until they are too much. Not with a path too long for the shell in it, and not when something cannot be read: the shell
+/// would ask about deleting for good.
+fn bin_holds(s: BinSettings, path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    const MAX_PATH: usize = 260;
+    const REPARSE_POINT: u32 = 0x400;
+    if !bin_accepts(s, 0) {
+        return false;
+    }
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        let plain = p.to_string_lossy();
+        if plain.strip_prefix(r"\\?\").unwrap_or(&plain).encode_utf16().count() >= MAX_PATH {
+            return false;
+        }
+        let Ok(m) = std::fs::symlink_metadata(verbatim(&p)) else { return false };
+        // (a junction or link goes as itself: what it points to is not counted)
+        if m.file_attributes() & REPARSE_POINT != 0 {
+            continue;
+        }
+        if m.is_dir() {
+            let Ok(entries) = std::fs::read_dir(verbatim(&p)) else { return false };
+            for e in entries {
+                let Ok(e) = e else { return false };
+                stack.push(p.join(e.file_name()));
+            }
+        } else {
+            total = total.saturating_add(m.len());
+            if !bin_accepts(s, total) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Reads the Recycle Bin settings of the drive `path` is on (read only: nothing is written).
@@ -1475,6 +1513,24 @@ mod tests {
         let rep = go(&p.steps, &RunOptions::manual(now()), &bin);
         assert_eq!(rep.skipped, [Skip { path: c.clone(), why: Why::Changed }]);
         assert!(bin.sent.borrow().is_empty() && c.exists());
+    }
+
+    #[test]
+    fn a_folder_counts_with_everything_in_it_against_the_bins_size() {
+        let d = std::env::temp_dir().join(format!("rf-bin-holds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("big/deeper")).unwrap();
+        std::fs::write(d.join("big/a"), [0u8; 60]).unwrap();
+        std::fs::write(d.join("big/deeper/b"), [0u8; 60]).unwrap();
+        let max = |n| BinSettings { disabled: false, max_bytes: Some(n), drive_bytes: 1 << 40 };
+        assert!(bin_holds(max(120), &d.join("big")));
+        assert!(!bin_holds(max(100), &d.join("big")), "each file fits, the folder does not");
+        assert!(bin_holds(max(100), &d.join("big/a")));
+        // a path the shell cannot take to the bin
+        let long = d.join("long").join("n".repeat(120)).join("m".repeat(150));
+        std::fs::create_dir_all(verbatim(&long)).unwrap();
+        assert!(!bin_holds(max(1 << 30), &d.join("long")));
+        let _ = std::fs::remove_dir_all(verbatim(&d));
     }
 
     #[test]
