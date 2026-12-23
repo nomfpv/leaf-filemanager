@@ -174,7 +174,7 @@ fn filters(dir: &Path) -> Result<Filters, String> {
     for (name, vars) in &repo {
         let own = user.get(name);
         // what the repository sets that the user's configuration does not say itself
-        let foreign: Vec<(&str, &String)> = PROGRAMS.iter().filter_map(|p| vars.get(*p).filter(|v| !v.is_empty() && own.and_then(|o| o.get(*p)) != Some(v)).map(|v| (*p, v))).collect();
+        let foreign: Vec<(&str, &String)> = PROGRAMS.iter().filter_map(|p| vars.get(*p).filter(|v| !v.is_empty() && own.and_then(|o| o.get(*p)) != Some(*v)).map(|v| (*p, v))).collect();
         if foreign.is_empty() || foreign.iter().all(|(var, v)| allowed.contains(&trust_line(&id, name, var, v))) {
             continue;
         }
