@@ -134,7 +134,7 @@ fn delete_dialog(id: u32, window: &mut Window, cx: &mut App) {
 
 pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     super::ensure(cx);
-    let Organizer { file, problem, blocked } = cx.global::<Organizer>();
+    let Organizer { file, problem, blocked, .. } = cx.global::<Organizer>();
     let (rules, auto_on, problem, blocked) = (file.rules.clone(), file.auto_enabled, problem.clone(), *blocked);
     let protected = super::protected();
 
@@ -185,7 +185,7 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     }
     let n = rules.len();
     for (i, r) in rules.iter().enumerate() {
-        let refusal = super::refusal(&protected, &r.folder, r.subfolders).map(|w| w.text());
+        let refusal = super::refusal_cached(&protected, &r.folder, r.subfolders, cx).map(|w| w.text());
         out.push(rule_card(p, r, i == 0, i + 1 == n, refusal, cx));
     }
     out

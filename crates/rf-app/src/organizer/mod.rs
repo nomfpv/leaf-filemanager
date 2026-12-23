@@ -10,6 +10,7 @@
 //!   a run ("Uygula" / "Vazgeç").
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -37,11 +38,20 @@ pub enum Problem {
     Unreadable(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CachedRefusal {
+    Pending,
+    Ready(Option<rf_core::organize::Refusal>),
+}
+
 pub struct Organizer {
     pub file: RulesFile,
     pub problem: Option<Problem>,
     /// The file could not be read: rules are not written until the app is restarted.
     blocked: bool,
+    /// Cached background `refusal()` verdicts keyed by `(folder, subfolders)` so Settings and
+    /// the rule editor never call `canonicalize` on the UI thread while drawing.
+    refusals: HashMap<(PathBuf, bool), CachedRefusal>,
 }
 impl Global for Organizer {}
 
@@ -75,7 +85,7 @@ pub fn ensure(cx: &mut App) {
         return;
     }
     let (file, problem, blocked) = from_outcome(file_path().map(|p| RulesFile::load(&p)));
-    cx.set_global(Organizer { file, problem, blocked });
+    cx.set_global(Organizer { file, problem, blocked, refusals: HashMap::new() });
 }
 
 /// The app is up: start the watchers of the automatic rules, if any. Called once from the
@@ -207,6 +217,48 @@ pub fn refusal(protected: &ProtectedPaths, folder: &Path, subfolders: bool) -> O
         // what %TEMP% holds on some machines; a place that is itself reached through a link), and then the two texts never meet.
         protected.refuse(&real, subfolders).or_else(|| real_places(protected).refuse(&real, subfolders))
     })
+}
+
+/// Non-blocking refusal check for UI rendering: returns an immediate verdict when the path text
+/// alone is refused or the resolved verdict is already cached; otherwise resolves `refusal()` in
+/// the background, caches the answer, and refreshes windows when it arrives.
+pub fn refusal_cached(protected: &ProtectedPaths, folder: &Path, subfolders: bool, cx: &mut App) -> Option<rf_core::organize::Refusal> {
+    if folder.as_os_str().is_empty() {
+        return None;
+    }
+    if let Some(why) = protected.refuse(folder, subfolders) {
+        return Some(why);
+    }
+    ensure(cx);
+    let key = (folder.to_path_buf(), subfolders);
+    if let Some(entry) = cx.global::<Organizer>().refusals.get(&key).copied() {
+        return match entry {
+            CachedRefusal::Ready(v) => v,
+            CachedRefusal::Pending => None,
+        };
+    }
+    cx.update_global::<Organizer, _>(|o, _| {
+        if o.refusals.len() >= 256 {
+            o.refusals.retain(|_, v| matches!(v, CachedRefusal::Pending));
+        }
+        o.refusals.insert(key.clone(), CachedRefusal::Pending);
+    });
+    let protected = protected.clone();
+    let folder_bg = folder.to_path_buf();
+    let work = cx.background_spawn(async move { refusal(&protected, &folder_bg, subfolders) });
+    cx.spawn(async move |cx| {
+        let verdict = work.await;
+        cx.update(|cx| {
+            if cx.has_global::<Organizer>() {
+                cx.update_global::<Organizer, _>(|o, _| {
+                    o.refusals.insert(key, CachedRefusal::Ready(verdict));
+                });
+                cx.refresh_windows();
+            }
+        });
+    })
+    .detach();
+    None
 }
 
 /// The protected places with every path replaced by the real path the system resolves it to (a place that cannot be resolved, for

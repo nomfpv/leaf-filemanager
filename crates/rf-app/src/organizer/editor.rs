@@ -141,6 +141,10 @@ pub struct EditorView {
     /// needs the window).
     pending_dest: Option<String>,
     protected: ProtectedPaths,
+    /// Cached refusal verdict for `(folder, subfolders)`, resolved off the UI thread.
+    folder_refusal: Option<rf_core::organize::Refusal>,
+    refusal_gen: u64,
+    _refusal_task: Option<Task<()>>,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
@@ -203,11 +207,15 @@ impl EditorView {
             samples: Vec::new(),
             pending_dest: None,
             protected: super::protected(),
+            folder_refusal: None,
+            refusal_gen: 0,
+            _refusal_task: None,
             focus,
             _subs: subs,
             _tasks: Vec::new(),
         };
         me.reload_sample(cx);
+        me.reload_refusal(cx);
         me
     }
 
@@ -310,7 +318,7 @@ impl EditorView {
             auto: self.auto,
         };
         rule.validate().map_err(|p| problem_text(&p))?;
-        if let Some(why) = super::refusal(&self.protected, &rule.folder, rule.subfolders) {
+        if let Some(why) = self.protected.refuse(&rule.folder, rule.subfolders).or(self.folder_refusal) {
             return Err(crate::i18n::td(why.text()));
         }
         // a fixed destination in a protected place (Windows, Program Files, AppData ...)
@@ -355,6 +363,34 @@ impl EditorView {
         self._tasks.push(t);
     }
 
+    /// Resolves whether the chosen folder is protected off the UI thread and caches the verdict.
+    fn reload_refusal(&mut self, cx: &mut Context<Self>) {
+        self.refusal_gen += 1;
+        let generation = self.refusal_gen;
+        self._refusal_task = None;
+        let Some(folder) = self.folder.clone() else {
+            self.folder_refusal = None;
+            return;
+        };
+        if let Some(why) = self.protected.refuse(&folder, self.subfolders) {
+            self.folder_refusal = Some(why);
+            return;
+        }
+        self.folder_refusal = None;
+        let protected = self.protected.clone();
+        let subfolders = self.subfolders;
+        let work = cx.background_spawn(async move { super::refusal(&protected, &folder, subfolders) });
+        self._refusal_task = Some(cx.spawn(async move |this, cx| {
+            let why = work.await;
+            let _ = this.update(cx, |v, cx| {
+                if v.refusal_gen == generation {
+                    v.folder_refusal = why;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     fn pick_folder(&mut self, for_dest: bool, cx: &mut Context<Self>) {
         let (tx, rx) = futures::channel::oneshot::channel::<Option<PathBuf>>();
         let title = if for_dest { t!("Choose the destination folder") } else { t!("Choose the folder to watch") };
@@ -370,6 +406,7 @@ impl EditorView {
                     v.folder = Some(path);
                     v.error = None;
                     v.reload_sample(cx);
+                    v.reload_refusal(cx);
                 }
                 cx.notify();
             });
@@ -548,7 +585,7 @@ impl Render for EditorView {
         }
 
         // --- folder
-        let refusal = self.folder.as_ref().and_then(|f| super::refusal(&self.protected, f, self.subfolders));
+        let refusal = self.folder_refusal;
         let folder_row = h_flex()
             .gap_2()
             .items_center()
@@ -817,6 +854,7 @@ impl Render for EditorView {
                 .children(refusal.map(|r| div().text_xs().text_color(p.danger).child(crate::i18n::td(r.text()))))
                 .child(checkbox("ed-sub", t!("Files in subfolders too").into(), self.subfolders, &p).on_click(cx.listener(|this, _, _, cx| {
                     this.subfolders = !this.subfolders;
+                    this.reload_refusal(cx);
                     cx.notify();
                 }))),
         );
