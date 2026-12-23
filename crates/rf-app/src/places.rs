@@ -340,7 +340,8 @@ impl Places {
             let _ = this.update(cx, |p, cx| {
                 p.pinned = pinned;
                 // (Linux) a mount that was listed and is gone (ejected, pulled out): the tabs on it go Home, as on Windows
-                if cfg!(not(windows)) {
+                // (an empty list is a mount table that could not be read, not every drive ejected: "/" is always one)
+                if cfg!(not(windows)) && !drives.is_empty() {
                     for gone in p.drives.iter().filter(|old| !drives.iter().any(|d| d.root == old.root)) {
                         let root = gone.root.clone();
                         cx.defer(move |cx| crate::workspace::release_mount(&root, cx));
