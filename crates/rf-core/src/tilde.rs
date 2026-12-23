@@ -37,11 +37,11 @@ mod tests {
 
     #[test]
     fn tilde_stands_for_the_home_folder_only_alone_or_before_a_separator() {
-        let win = |t: &str| expand_in(t, Some(Path::new(r"C:\Users\u")), true).into_owned();
-        assert_eq!(win("~"), r"C:\Users\u");
-        assert_eq!(win(r"~\a\b"), r"C:\Users\u\a\b");
-        assert_eq!(win("~/a/b"), r"C:\Users\u\a\b");
-        assert_eq!(win("~/"), "C:\\Users\\u\\");
+        let win = |t: &str| expand_in(t, Some(Path::new(r"C:\home\u")), true).into_owned();
+        assert_eq!(win("~"), r"C:\home\u");
+        assert_eq!(win(r"~\a\b"), r"C:\home\u\a\b");
+        assert_eq!(win("~/a/b"), r"C:\home\u\a\b");
+        assert_eq!(win("~/"), "C:\\home\\u\\");
         assert_eq!(expand_in(r"~\a", Some(Path::new("C:\\")), true), r"C:\a");
         let unix = |t: &str| expand_in(t, Some(Path::new("/home/u")), false).into_owned();
         assert_eq!(unix("~"), "/home/u");
