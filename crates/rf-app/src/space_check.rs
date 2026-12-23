@@ -3,6 +3,7 @@
 
 use gpui_kit::App;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::t;
 use leaf_sys::fileops::Transfer;
@@ -25,7 +26,7 @@ fn same_drive(a: &Path, b: &Path) -> bool {
 }
 
 /// `Some((needed, free))` when the selection is bigger than the room at `dest`; on a worker (it walks the folders).
-pub fn shortfall(kind: Transfer, sources: &[PathBuf], dest: &Path) -> Option<(u64, u64)> {
+pub fn shortfall(kind: Transfer, sources: &[PathBuf], dest: &Path, cancel: &AtomicBool) -> Option<(u64, u64)> {
     // on one file system a move is a rename: nothing to measure, nothing to warn about (Windows tells by the drive letter, in
     // [`needed`]; here it takes a look at the disk, so it is done on this worker)
     #[cfg(not(windows))]
@@ -41,7 +42,7 @@ pub fn shortfall(kind: Transfer, sources: &[PathBuf], dest: &Path) -> Option<(u6
     }
     let mut total = 0u64;
     for s in sources {
-        total = total.saturating_add(tree_size(s));
+        total = total.saturating_add(tree_size(s, cancel));
         if total > free {
             return Some((total, free));
         }
@@ -49,7 +50,7 @@ pub fn shortfall(kind: Transfer, sources: &[PathBuf], dest: &Path) -> Option<(u6
     None
 }
 
-fn tree_size(p: &Path) -> u64 {
+fn tree_size(p: &Path, cancel: &AtomicBool) -> u64 {
     let Ok(m) = std::fs::symlink_metadata(p) else { return 0 };
     if m.is_file() {
         return m.len();
@@ -60,6 +61,9 @@ fn tree_size(p: &Path) -> u64 {
     let mut sum = 0u64;
     let mut stack = vec![p.to_path_buf()];
     while let Some(d) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
             let Ok(ft) = e.file_type() else { continue };

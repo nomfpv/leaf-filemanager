@@ -1151,31 +1151,58 @@ fn transfer_inner(
 ) {
     // to another drive: the selection's size against the target's free space first (asks before starting when it will not fit)
     if crate::space_check::needed(kind, &sources, &dest) {
-        let measured = {
-            let (s, d) = (sources.clone(), dest.clone());
-            cx.background_spawn(async move { crate::space_check::shortfall(kind, &s, &d) })
-        };
-        cx.spawn(async move |cx| {
-            let short_by = measured.await;
-            cx.update(|cx| {
-                let go = move |yes: bool, cx: &mut App| {
-                    if yes {
-                        transfer_run(cx, kind, sources, dest, record, after);
-                    } else if let (Record::Replay(_), Some(after)) = (record, after) {
-                        // (an undo that was not started is not used up: it has to hear of it)
-                        after(false, Vec::new(), cx);
-                    }
-                };
-                match short_by {
-                    Some((need, free)) => crate::space_check::ask(cx, need, free, go),
-                    None => go(true, cx),
-                }
-            });
-        })
-        .detach();
-        return;
+        return measure_then_run(cx, kind, sources, dest, record, after);
     }
     transfer_run(cx, kind, sources, dest, record, after)
+}
+
+/// Counting a big or slow tree takes a while: it is a job of its own, seen and cancellable, so nobody pastes a second time.
+#[allow(clippy::type_complexity)]
+fn measure_then_run(
+    cx: &mut App,
+    kind: Transfer,
+    sources: Vec<std::path::PathBuf>,
+    dest: std::path::PathBuf,
+    record: Record,
+    after: Option<Box<dyn FnOnce(bool, Vec<std::path::PathBuf>, &mut App)>>,
+) {
+    let words = match kind {
+        Transfer::Copy => t!("Preparing to copy {items}: {dest}"),
+        Transfer::Move => t!("Preparing to move {items}: {dest}"),
+    }
+    .replace("{items}", &crate::i18n::items(sources.len()))
+    .replace("{dest}", &short(&dest));
+    let short_by = Arc::new(std::sync::Mutex::new(None));
+    let found = short_by.clone();
+    let (measured, to) = (sources.clone(), dest.clone());
+    let own_id = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let own_id_done = own_id.clone();
+    let id = start_with_id(cx, words.clone(), move |t| {
+        (t.on_progress)(0, 0, Some(t!("Counting the files…").to_string()));
+        *found.lock().unwrap() = crate::space_check::shortfall(kind, &measured, &to, &t.cancel);
+        Ok(!t.cancel.load(Ordering::Relaxed))
+    }, Some(Box::new(move |ok, cx: &mut App| {
+        let go = move |yes: bool, cx: &mut App| {
+            if yes {
+                transfer_run(cx, kind, sources, dest, record, after);
+            } else if let (Record::Replay(_), Some(after)) = (record, after) {
+                // (an undo that was not started is not used up: it has to hear of it)
+                after(false, Vec::new(), cx);
+            }
+        };
+        if !ok {
+            return go(false, cx);
+        }
+        // (the transfer's own row takes over)
+        remove(cx, own_id_done.get());
+        let short_by = short_by.lock().unwrap().take();
+        match short_by {
+            Some((need, free)) => crate::space_check::ask(cx, need, free, go),
+            None => go(true, cx),
+        }
+    })));
+    own_id.set(id);
+    set_extras(cx, id, Some(words), None, None);
 }
 
 #[allow(clippy::type_complexity)]
