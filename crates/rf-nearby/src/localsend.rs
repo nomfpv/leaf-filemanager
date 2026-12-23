@@ -1106,6 +1106,10 @@ async fn upload<R: AsyncBufRead + Unpin>(inner: &Arc<Inner>, s: &mut R, q: &Hash
         .await?;
         io::Write::flush(&mut file)?;
         drop(file);
+        // (ended meanwhile: the part at this place may be a newer session's by now)
+        if dead.load(Ordering::SeqCst) {
+            return Err(io::Error::other("cancelled"));
+        }
         // (never over a file that is there now: another one with the name arrived meanwhile)
         let mut final_path = target.clone();
         if final_path.exists() {
@@ -1160,9 +1164,22 @@ async fn upload<R: AsyncBufRead + Unpin>(inner: &Arc<Inner>, s: &mut R, q: &Hash
             (200, Vec::new(), true)
         }
         Err(e) => {
-            let _ = std::fs::remove_file(&part);
-            if let Some(f) = inner.session.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|s| s.files.get_mut(fid)) {
-                f.busy = false;
+            {
+                // a newer session may be writing the same file by now: its part and its marks are left alone. Held while the part
+                // goes, so that none starts in between.
+                let mut g = inner.session.lock().unwrap_or_else(|e| e.into_inner());
+                match g.as_mut() {
+                    Some(sess) if &sess.id == sid => {
+                        if let Some(f) = sess.files.get_mut(fid) {
+                            f.busy = false;
+                        }
+                        let _ = std::fs::remove_file(&part);
+                    }
+                    Some(_) => {}
+                    None => {
+                        let _ = std::fs::remove_file(&part);
+                    }
+                }
             }
             log::info!("localsend: an upload failed: {e}");
             (500, message("The file could not be written"), false)
@@ -1546,6 +1563,36 @@ mod tests {
             assert_eq!(answer.0, 200);
         });
         assert_eq!(std::fs::read(tmp.path().join("big.bin")).unwrap(), b"0123456789");
+    }
+
+    #[test]
+    fn an_old_upload_that_fails_leaves_a_newer_session_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (b, _rx) = peer(tmp.path(), "b");
+        let inner = b.inner.clone();
+        let target = tmp.path().join("big.bin");
+        let session = |id: &str, busy: bool| {
+            let files = HashMap::from([("f".to_string(), SFile { target: target.clone(), token: "t".into(), busy, done: None })]);
+            Session { id: id.into(), transfer: 1, dest: tmp.path().to_path_buf(), files, total: 10, received: Arc::new(AtomicU64::new(0)), dead: Arc::new(AtomicBool::new(false)), touched: Instant::now() }
+        };
+        *inner.session.lock().unwrap() = Some(session("old", false));
+        let q: HashMap<String, String> = [("sessionId", "old"), ("fileId", "f"), ("token", "t")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (mut tx, rx) = tokio::io::duplex(64);
+            let mut body = tokio::io::BufReader::new(rx);
+            let driver = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                // the next session is on the same file when the old upload breaks off
+                *inner.session.lock().unwrap() = Some(session("new", true));
+                tx.write_all(b"01234").await.unwrap();
+                drop(tx);
+            };
+            let (answer, ()) = tokio::join!(upload(&inner, &mut body, &q, Some(10), false), driver);
+            assert_eq!(answer.0, 500);
+        });
+        assert!(part_of(&target).exists());
+        assert!(inner.session.lock().unwrap().as_ref().unwrap().files["f"].busy);
     }
 
     #[test]
