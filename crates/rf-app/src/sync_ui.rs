@@ -335,6 +335,7 @@ fn tick(at_start: bool, cx: &mut App) {
 /// need the second confirmation ends as a failed card in the Status Center, and nothing is changed.
 fn scheduled_run(job: Job, cx: &mut App) {
     let name = job.name.clone();
+    let id = job.id.clone();
     let work = cx.background_executor().spawn(async move {
         let (l, r) = job.sides()?;
         let (lf, rf) = (side_fs(&l)?, side_fs(&r)?);
@@ -349,6 +350,13 @@ fn scheduled_run(job: Job, cx: &mut App) {
             Ok(plan) => start_run(plan, cx),
             Err(e) => {
                 let text = error_text(&e);
+                // on the job too: the card is gone after a restart, and the row must not show the last good run as the latest news
+                let line = format!("{} {}: {}", t!("A scheduled run did not start"), format::datetime(leaf_sync_now()), e.message);
+                let _ = change(cx, |all| {
+                    if let Some(j) = all.jobs.iter_mut().find(|j| j.id == id) {
+                        j.last_result = line;
+                    }
+                });
                 crate::status_center::start_with_id(cx, format!("{} {name}", t!("Scheduled sync stopped:")), move |_| Err(anyhow::anyhow!(text)), None);
             }
         });
@@ -1024,8 +1032,10 @@ impl SyncView {
             let busy = self.busy.as_deref() == Some(job.id.as_str());
             let last = if job.last_run_ms > 0 {
                 format!("{} {} \u{2014} {}", t!("Last run"), format::datetime(job.last_run_ms), job.last_result)
-            } else {
+            } else if job.last_result.is_empty() {
                 t!("Never run").to_string()
+            } else {
+                format!("{} \u{2014} {}", t!("Never run"), job.last_result)
             };
             let (j1, j2, j3, j4, j5) = (job.clone(), job.clone(), job.clone(), job.clone(), job.clone());
             rows = rows.child(
