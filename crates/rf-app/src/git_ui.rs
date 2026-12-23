@@ -63,11 +63,19 @@ fn run_op(cx: &mut App, title: String, root: PathBuf, op: fn(&Path, &mut dyn FnM
         cx,
         title,
         move |t| {
-            op(&root, &mut |line: &str| (t.on_progress)(0, 0, Some(line.to_string())))?;
-            Ok(true)
+            stopped(git::cancellable(t.cancel.clone(), || op(&root, &mut |line: &str| (t.on_progress)(0, 0, Some(line.to_string())))))
         },
         Some(Box::new(move |_, cx| refresh(&view, cx))),
     );
+}
+
+/// The end of a job that can be cancelled: stopped is not failed.
+fn stopped(r: anyhow::Result<()>) -> anyhow::Result<bool> {
+    match r {
+        Ok(()) => Ok(true),
+        Err(e) if e.to_string() == git::CANCELLED => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// "Commit changes…": a message, then everything is staged and committed.
@@ -79,7 +87,8 @@ fn commit_dialog(view: View, root: PathBuf, window: &mut Window, cx: &mut App) {
         }
         let (root, view) = (root.clone(), view.clone());
         let title = format!("{} {}", t!("Committing:"), repo_name(&root));
-        crate::status_center::start_with(
+        // (no Cancel: a commit is not cut in the middle)
+        crate::status_center::start_uncancellable(
             cx,
             title,
             move |_| {
@@ -111,18 +120,20 @@ fn connect_dialog(view: View, root: PathBuf, current: Option<String>, window: &m
             }
             let (root, view) = (root.clone(), view.clone());
             let title = format!("{} {}", t!("Connecting to remote:"), repo_name(&root));
-            crate::status_center::start_with(
-                cx,
-                title,
-                move |t| {
-                    git::connect_remote(&root, &url)?;
-                    if push {
-                        git::push(&root, &mut |line: &str| (t.on_progress)(0, 0, Some(line.to_string())))?;
-                    }
-                    Ok(true)
-                },
-                Some(Box::new(move |_, cx| refresh(&view, cx))),
-            );
+            let work = move |t: std::sync::Arc<leaf_sys::fileops::Tracker>| {
+                git::connect_remote(&root, &url)?;
+                if push {
+                    return stopped(git::cancellable(t.cancel.clone(), || git::push(&root, &mut |line: &str| (t.on_progress)(0, 0, Some(line.to_string())))));
+                }
+                Ok(true)
+            };
+            let done: crate::status_center::OnDone = Box::new(move |_, cx| refresh(&view, cx));
+            // (only a push can be cancelled: setting the address is done at once)
+            if push {
+                crate::status_center::start_with(cx, title, work, Some(done));
+            } else {
+                crate::status_center::start_uncancellable(cx, title, work, Some(done));
+            }
             Ok(())
         }
     };
@@ -147,7 +158,7 @@ fn connect_dialog(view: View, root: PathBuf, current: Option<String>, window: &m
 /// "Initialize Git repository" for a folder that is not in one.
 pub fn init_repo(view: View, dir: PathBuf, cx: &mut App) {
     let title = format!("{} {}", t!("Initializing Git repository:"), repo_name(&dir));
-    crate::status_center::start_with(
+    crate::status_center::start_uncancellable(
         cx,
         title,
         move |_| {
@@ -171,8 +182,7 @@ pub fn clone_dialog(view: View, dir: PathBuf, window: &mut Window, cx: &mut App)
             cx,
             title,
             move |t| {
-                git::clone(&url, &dir, &mut |line: &str| (t.on_progress)(0, 0, Some(line.to_string())))?;
-                Ok(true)
+                stopped(git::cancellable(t.cancel.clone(), || git::clone(&url, &dir, &mut |line: &str| (t.on_progress)(0, 0, Some(line.to_string()))).map(|_| ())))
             },
             Some(Box::new(move |_, cx| {
                 if let Some(v) = view.upgrade() {

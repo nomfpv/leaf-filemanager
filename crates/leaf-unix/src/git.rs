@@ -7,6 +7,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, bail};
 
@@ -601,12 +603,49 @@ fn is_progress_line(line: &str) -> bool {
             .any(|p| l.starts_with(p))
 }
 
+thread_local! {
+    /// The cancel flag of the job running on this thread, see [`cancellable`].
+    static CANCEL: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The error of a network call that was stopped.
+pub const CANCELLED: &str = "Cancelled";
+
+/// Runs `f` (a pull, push, fetch, sync or clone on this thread) so that setting `flag` stops it: git and what it started end.
+pub fn cancellable<T>(flag: Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
+    let before = CANCEL.replace(Some(flag));
+    let out = f();
+    CANCEL.set(before);
+    out
+}
+
+fn cancel_flag() -> Option<Arc<AtomicBool>> {
+    CANCEL.with_borrow(Clone::clone)
+}
+
 /// Runs `cmd`, feeding every stderr line (split on `\r` and `\n`, so progress updates arrive
-/// live) to `on_progress`. On failure the error carries the last meaningful output lines.
-fn run_streaming(mut cmd: Command, what: &str, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
+/// live) to `on_progress`. On failure the error carries the last meaningful output lines. Stops when the job is cancelled.
+fn run_streaming(cmd: Command, what: &str, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
+    stream(cmd, what, on_progress, cancel_flag())
+}
+
+/// The step that must not be cut in the middle (the merge of a pull): not started once cancelled, never killed.
+fn run_uncut(cmd: Command, what: &str, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
+    if cancel_flag().is_some_and(|c| c.load(Ordering::Relaxed)) {
+        bail!(CANCELLED);
+    }
+    stream(cmd, what, on_progress, None)
+}
+
+fn stream(mut cmd: Command, what: &str, on_progress: &mut dyn FnMut(&str), cancel: Option<Arc<AtomicBool>>) -> Result<()> {
     use std::io::Read;
+    use std::sync::mpsc::RecvTimeoutError;
+    let stop = || cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
+    if stop() {
+        bail!(CANCELLED);
+    }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = leaf_proc::spawn_helper(&mut cmd).map_err(spawn_err)?;
+    let (mut child, tree) = leaf_proc::spawn_helper_tree(&mut cmd).map_err(spawn_err)?;
     let mut stdout = child.stdout.take().expect("stdout piped");
     let out_thread = std::thread::spawn(move || {
         let mut v = Vec::new();
@@ -614,14 +653,47 @@ fn run_streaming(mut cmd: Command, what: &str, on_progress: &mut dyn FnMut(&str)
         v
     });
     let mut stderr = child.stderr.take().expect("stderr piped");
+    // (read on a thread of its own: a git that says nothing must still be stoppable)
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match stderr.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    });
     let mut kept: Vec<String> = Vec::new();
     let mut cur: Vec<u8> = Vec::new();
-    let mut buf = [0u8; 4096];
+    let mut stopped = false;
     loop {
-        match stderr.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                for &b in &buf[..n] {
+        if stop() {
+            stopped = true;
+            // SIGTERM first: git takes its lock files with it
+            unsafe {
+                libc::killpg(child.id() as libc::pid_t, libc::SIGTERM);
+            }
+            for _ in 0..40 {
+                if !matches!(child.try_wait(), Ok(None)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            leaf_proc::kill_tree(&mut child, &tree);
+            // the pipe closes once everything git started is gone
+            while rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok() {}
+            break;
+        }
+        match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(bytes) => {
+                for b in bytes {
                     if b == b'\r' || b == b'\n' {
                         flush_line(&mut cur, &mut kept, on_progress);
                     } else {
@@ -629,16 +701,20 @@ fn run_streaming(mut cmd: Command, what: &str, on_progress: &mut dyn FnMut(&str)
                     }
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
     flush_line(&mut cur, &mut kept, on_progress);
     let status = child.wait().map_err(spawn_err)?;
-    let out_bytes = out_thread.join().unwrap_or_default();
+    // (it may have finished just before it was stopped: then it is done, and said so)
     if status.success() {
         return Ok(());
     }
+    if stopped {
+        bail!(CANCELLED);
+    }
+    let out_bytes = out_thread.join().unwrap_or_default();
     let tail = |lines: Vec<String>| -> String {
         let skip = lines.len().saturating_sub(6);
         lines[skip..].join("\n")
@@ -697,13 +773,19 @@ pub fn pull(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
     if upstream_of(root, &branch).is_none() {
         bail!("Branch '{branch}' has no upstream branch");
     }
+    // the download first, by itself: it is the long part and can be stopped; the merge after it is not cut
+    if cancel_flag().is_some() {
+        let mut f = git_cmd(root);
+        f.args(["fetch", "--progress"]);
+        run_streaming(f, "git pull", on_progress)?;
+    }
     let mut c = git_cmd(root);
     let has_rebase_cfg = run_git(root, &["config", "--get", "pull.rebase"]).map(|o| o.status.success()).unwrap_or(false);
     if !has_rebase_cfg {
         c.args(["-c", "pull.rebase=false"]);
     }
     c.args(["pull", "--no-edit", "--progress"]);
-    run_streaming(c, "git pull", on_progress)
+    run_uncut(c, "git pull", on_progress)
 }
 
 /// `git push`; a branch without upstream is pushed with `-u <remote> <branch>`
@@ -787,10 +869,49 @@ pub fn clone(url: &str, dest_parent: &Path, on_progress: &mut dyn FnMut(&str)) -
     let name = last.strip_suffix(".git").unwrap_or(last);
     let name = if name.is_empty() { "repo" } else { name };
     std::fs::create_dir_all(dest_parent).map_err(|e| anyhow::Error::new(e).context("Could not create the destination folder"))?;
+    let dest = dest_parent.join(name);
+    let before = Before::of(&dest);
     let mut c = git_cmd(dest_parent);
     c.args(["clone", "--progress", "--", url, name]);
-    run_streaming(c, "git clone", on_progress)?;
-    Ok(dest_parent.join(name))
+    let r = run_streaming(c, "git clone", on_progress);
+    if r.as_ref().is_err_and(|e| e.to_string() == CANCELLED) {
+        drop_half_clone(&dest, before)
+            .map_err(|e| anyhow::anyhow!("The clone was cancelled, but the half-finished folder could not be removed: {}: {e}", dest.display()))?;
+    }
+    r?;
+    Ok(dest)
+}
+
+/// What was at the clone's destination before it started.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Before {
+    Nothing,
+    EmptyFolder,
+    Something,
+}
+
+impl Before {
+    fn of(dest: &Path) -> Self {
+        match std::fs::symlink_metadata(dest) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Before::Nothing,
+            Ok(m) if m.is_dir() && std::fs::read_dir(dest).is_ok_and(|mut d| d.next().is_none()) => Before::EmptyFolder,
+            _ => Before::Something,
+        }
+    }
+}
+
+/// Removes what a stopped clone left: its own folder, or only its `.git` in a folder that was there (empty) before, so that
+/// nothing looks like a finished clone. A folder that held anything is not touched.
+fn drop_half_clone(dest: &Path, before: Before) -> std::io::Result<()> {
+    let gone = match before {
+        Before::Nothing => dest.to_path_buf(),
+        Before::EmptyFolder => dest.join(".git"),
+        Before::Something => return Ok(()),
+    };
+    if std::fs::symlink_metadata(&gone).is_err() {
+        return Ok(());
+    }
+    std::fs::remove_dir_all(&gone)
 }
 
 /// Latest commit touching a path (or the whole repo).
@@ -920,4 +1041,62 @@ fn rel_inside(root: &Path, dir: &Path) -> Option<String> {
         return Some(String::new());
     }
     rest.strip_prefix('/').map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stopped clone leaves nothing that looks finished, and a folder that held something stays as it was.
+    #[test]
+    fn a_stopped_clone_removes_only_what_it_made() {
+        let tmp = std::env::temp_dir().join(format!("rf-git-half-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let (new, empty, full) = (tmp.join("new"), tmp.join("empty"), tmp.join("full"));
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(full.join(".git")).unwrap();
+        let states = (Before::of(&new), Before::of(&empty), Before::of(&full));
+        assert_eq!(states, (Before::Nothing, Before::EmptyFolder, Before::Something));
+        std::fs::create_dir_all(new.join(".git")).unwrap();
+        std::fs::create_dir_all(empty.join(".git")).unwrap();
+        // (as git's object files are)
+        std::fs::write(new.join(".git/pack"), "x").unwrap();
+        let mut ro = std::fs::metadata(new.join(".git/pack")).unwrap().permissions();
+        ro.set_readonly(true);
+        std::fs::set_permissions(new.join(".git/pack"), ro).unwrap();
+        drop_half_clone(&new, states.0).unwrap();
+        drop_half_clone(&empty, states.1).unwrap();
+        drop_half_clone(&full, states.2).unwrap();
+        assert!(!new.exists());
+        assert!(empty.exists() && !empty.join(".git").exists());
+        assert!(full.join(".git").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Cancel ends a fetch that waits for its remote (here: a "remote shell" that only sleeps). Skipped without git.
+    #[test]
+    fn cancel_stops_a_fetch_that_hangs() {
+        let tmp = std::env::temp_dir().join(format!("rf-git-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let git = |args: &[&str]| git_text(&tmp, args, "git").is_ok();
+        if !git(&["init", "-q", "."]) {
+            return;
+        }
+        assert!(git(&["remote", "add", "origin", "ssh://host.invalid/repo.git"]));
+        assert!(git(&["config", "core.sshCommand", "f() { sleep 60; }; f"]));
+        assert!(git(&["config", "ssh.variant", "simple"]));
+        let flag = Arc::new(AtomicBool::new(false));
+        let later = flag.clone();
+        let press = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            later.store(true, Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        let r = cancellable(flag, || fetch(&tmp, &mut |_| {}));
+        press.join().unwrap();
+        assert_eq!(r.unwrap_err().to_string(), CANCELLED);
+        assert!(started.elapsed() < std::time::Duration::from_secs(30), "{:?}", started.elapsed());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

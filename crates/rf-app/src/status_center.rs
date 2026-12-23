@@ -71,6 +71,8 @@ pub struct OpState {
     /// Its engine waits while `paused` is set (set by the code that starts it, see [`set_pausable`]). A job that does not look at
     /// the flag cannot be held by "Pause all": it is listed as "cannot pause, finishing".
     pausable: bool,
+    /// Its engine looks at `cancel`, or may get one: a job that must not be cut has no Cancel (see [`start_uncancellable`]).
+    cancellable: bool,
     /// What the download page (`dlist`) knows about this job when it is one of the download manager's; kept after the job ends.
     dl: Option<DlMeta>,
 }
@@ -190,6 +192,7 @@ impl OpState {
             lock_paths: Vec::new(),
             note: None,
             pausable: false,
+            cancellable: true,
             dl: None,
         }
     }
@@ -461,6 +464,7 @@ impl Ops {
                 bars: Vec::new(),
                 paused: false,
                 pausable: true,
+                cancellable: true,
                 question: None,
                 stage: Stage::Hidden,
                 collapsed: false,
@@ -612,6 +616,8 @@ pub(crate) struct OpView {
     pub paused: bool,
     /// Its engine waits while paused: only then is a pause button drawn.
     pub pausable: bool,
+    /// It can be stopped: only then is a Cancel button drawn.
+    pub cancellable: bool,
     /// Names waiting for an answer: how many.
     pub question: Option<usize>,
     pub stage: Stage,
@@ -655,6 +661,7 @@ impl OpState {
             bars: if stage == Stage::Running { self.stats.bars(self.secs()) } else { Vec::new() },
             paused,
             pausable: self.pausable,
+            cancellable: self.cancellable,
             question,
             stage,
             collapsed: self.collapsed,
@@ -728,6 +735,23 @@ pub fn start_with(
     on_done: Option<OnDone>,
 ) {
     start_with_id(cx, title, work, on_done);
+}
+
+/// [`start_with`] for a job that must not be cut in the middle (a commit): it shows no Cancel.
+pub fn start_uncancellable(
+    cx: &mut App,
+    title: String,
+    work: impl FnOnce(Arc<Tracker>) -> anyhow::Result<bool> + Send + 'static,
+    on_done: Option<OnDone>,
+) {
+    let id = start_with_id(cx, title, work, on_done);
+    let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
+    entity.update(cx, |ops, cx| {
+        if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id) {
+            op.cancellable = false;
+        }
+        cx.notify();
+    });
 }
 
 /// [`start_with`] giving the operation's id (0 when there is no Status Center), for
@@ -2461,7 +2485,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette) -> AnyElement {
                     }),
             )
         })
-        .child(
+        .when(!running || op.cancellable, |d| d.child(
             div()
                 .id(("op-x", op.id as usize))
                 .size(px(24.))
@@ -2486,7 +2510,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette) -> AnyElement {
                         })
                     }
                 }),
-        )
+        ))
         .into_any_element()
 }
 
