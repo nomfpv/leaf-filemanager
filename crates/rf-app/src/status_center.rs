@@ -1249,12 +1249,14 @@ fn transfer_run(
     // a move that left originals behind: the finished card offers to remove them again
     let stayed = Arc::new(std::sync::Mutex::new(None));
     let (stayed_seen, stayed_dest) = (stayed.clone(), dest.clone());
+    // (what a second try removes joins this job's own undo step)
+    let step = crate::undo::next_job();
     let on_done: Option<OnDone> = Some(Box::new(move |ok, cx: &mut App| {
         if denied_seen.load(Ordering::Relaxed) {
             offer_admin(cx, own_id_done.get(), move |cx| crate::admin::retry_transfer(cx, kind, retry_sources.clone(), retry_dest.clone(), recorded));
         }
         if let Some(left) = stayed_seen.lock().unwrap().take() {
-            offer_removal(cx, own_id_done.get(), left, stayed_dest, recorded);
+            offer_removal(cx, own_id_done.get(), left, stayed_dest, recorded.then_some(step));
         }
         crate::tags::follow(cx, &std::mem::take(&mut *tag_moves.lock().unwrap()));
         if let Some(f) = after {
@@ -1320,7 +1322,7 @@ fn transfer_run(
         match record {
             Record::New if !pairs.is_empty() => {
                 *marker.lock().unwrap() = pairs.first().map(|(_, made)| made.clone());
-                crate::undo::push(crate::undo::transferred(kind, pairs));
+                crate::undo::push(crate::undo::of_job(crate::undo::transferred(kind, pairs), step));
             }
             Record::Replay(landed) => {
                 if let Some(said) = landed(&pairs) {
@@ -1344,30 +1346,30 @@ fn stayed_in(r: &anyhow::Result<bool>) -> Option<leaf_sys::fastcopy::Stayed> {
     r.as_ref().err().and_then(|e| e.downcast_ref::<leaf_sys::fastcopy::Stayed>()).cloned()
 }
 
-/// The card of a move that left originals behind gets "Try again". `record`: what goes then belongs to the move's undo step.
-fn offer_removal(cx: &mut App, id: u64, left: leaf_sys::fastcopy::Stayed, dest: std::path::PathBuf, record: bool) {
+/// The card of a move that left originals behind gets "Try again". `step`: what goes then belongs to that job's undo step.
+fn offer_removal(cx: &mut App, id: u64, left: leaf_sys::fastcopy::Stayed, dest: std::path::PathBuf, step: Option<u64>) {
     if id == 0 {
         return;
     }
     let again: std::rc::Rc<dyn Fn(&mut App)> = std::rc::Rc::new(move |cx: &mut App| {
         remove(cx, id);
-        remove_originals(cx, left.clone(), dest.clone(), record);
+        remove_originals(cx, left.clone(), dest.clone(), step);
     });
     set_result(cx, id, None, Some((t!("Try again").to_string(), again)));
 }
 
-fn remove_originals(cx: &mut App, left: leaf_sys::fastcopy::Stayed, dest: std::path::PathBuf, record: bool) {
+fn remove_originals(cx: &mut App, left: leaf_sys::fastcopy::Stayed, dest: std::path::PathBuf, step: Option<u64>) {
     let title = format!("{} {}", t!("Removing the originals:"), crate::i18n::items(left.files.len().max(1)));
     let stayed = Arc::new(std::sync::Mutex::new(None));
     let moved = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (stayed_seen, moved_seen, into) = (stayed.clone(), moved.clone(), dest.clone());
+    let (stayed_seen, moved_seen) = (stayed.clone(), moved.clone());
     let own_id = std::rc::Rc::new(std::cell::Cell::new(0u64));
     let own_id_done = own_id.clone();
     let id = start_with_id(cx, title, move |_| {
         let (removed, still) = leaf_sys::fastcopy::remove_left(&left);
         *moved.lock().unwrap() = removed.clone();
-        if record && !removed.is_empty() {
-            crate::undo::push_moved(&into, removed);
+        if let Some(step) = step.filter(|_| !removed.is_empty()) {
+            crate::undo::push_moved(step, removed);
         }
         match still {
             Some(still) => {
@@ -1384,7 +1386,7 @@ fn remove_originals(cx: &mut App, left: leaf_sys::fastcopy::Stayed, dest: std::p
         }
     }, Some(Box::new(move |_, cx| {
         if let Some(left) = stayed_seen.lock().unwrap().take() {
-            offer_removal(cx, own_id_done.get(), left, dest, record);
+            offer_removal(cx, own_id_done.get(), left, dest, step);
         }
         crate::tags::follow(cx, &std::mem::take(&mut *moved_seen.lock().unwrap()));
     })));
@@ -1657,6 +1659,7 @@ pub fn resume_job(cx: &mut App, job: leaf_sys::fastcopy::Interrupted) {
     let unfinished = job.clone();
     let own_id = std::rc::Rc::new(std::cell::Cell::new(0u64));
     let own_id_done = own_id.clone();
+    let step = crate::undo::next_job();
     let id = start_with_id(cx, title, move |t| {
         t.limit.store(limit, Ordering::Relaxed);
         let r = leaf_sys::fastcopy::resume(&job.journal, t.clone());
@@ -1666,7 +1669,7 @@ pub fn resume_job(cx: &mut App, job: leaf_sys::fastcopy::Interrupted) {
             *moved_out.lock().unwrap() = crate::tags::settled(pairs.clone());
         }
         if !pairs.is_empty() {
-            crate::undo::push_resumed(crate::undo::transferred(kind, pairs));
+            crate::undo::push_resumed(crate::undo::of_job(crate::undo::transferred(kind, pairs), step));
         } else if matches!(r, Ok(true)) {
             crate::undo::more::push_final(if kind == Transfer::Copy { t!("Copy") } else { t!("Move") });
         }
@@ -1674,7 +1677,7 @@ pub fn resume_job(cx: &mut App, job: leaf_sys::fastcopy::Interrupted) {
         r
     }, Some(Box::new(move |ok, cx| {
         if let Some(left) = stayed_seen.lock().unwrap().take() {
-            offer_removal(cx, own_id_done.get(), left, dest, true);
+            offer_removal(cx, own_id_done.get(), left, dest, Some(step));
         } else if !ok && unfinished.journal.exists() {
             // (the engine kept the journal: it can be carried on)
             offer_again(cx, own_id_done.get(), unfinished);

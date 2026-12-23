@@ -80,7 +80,7 @@ fn copy_marks(pairs: &[(PathBuf, PathBuf)]) -> Marks {
 /// The record of a finished copy or move. Reads the items: not on the UI thread.
 pub fn transferred(kind: Transfer, pairs: Pairs) -> UndoOp {
     let marks = if kind == Transfer::Copy { copy_marks(&pairs) } else { marks_of(pairs.iter().map(|(_, made)| made), mark_same) };
-    UndoOp::Transferred { kind, pairs, marks }
+    UndoOp::Transferred { kind, pairs, marks, job: 0 }
 }
 
 /// The record of a delete to the bin, (original, in the bin). Reads the items: not on the UI thread.
@@ -207,10 +207,10 @@ pub(super) fn uncopy(pairs: Pairs, marks: Marks, cx: &mut App) {
                 }
             }
             if !stayed.is_empty() {
-                keep(true, UndoOp::Transferred { kind: Transfer::Copy, pairs: stayed, marks });
+                keep(true, UndoOp::Transferred { kind: Transfer::Copy, pairs: stayed, marks, job: 0 });
             }
             if !removed.is_empty() {
-                keep(false, UndoOp::Transferred { kind: Transfer::Copy, pairs: removed, marks: Marks::new() });
+                keep(false, UndoOp::Transferred { kind: Transfer::Copy, pairs: removed, marks: Marks::new(), job: 0 });
             }
         }),
     };
@@ -481,10 +481,10 @@ fn record(undo: bool, s: &mut Step) {
         (done, stayed) = (swapped(done), swapped(stayed));
     }
     if !stayed.is_empty() {
-        keep(undo, UndoOp::Transferred { kind: Transfer::Move, pairs: stayed, marks: std::mem::take(&mut s.stay_marks) });
+        keep(undo, UndoOp::Transferred { kind: Transfer::Move, pairs: stayed, marks: std::mem::take(&mut s.stay_marks), job: 0 });
     }
     if !done.is_empty() {
-        keep(!undo, UndoOp::Transferred { kind: Transfer::Move, pairs: done, marks: std::mem::take(&mut s.marks) });
+        keep(!undo, UndoOp::Transferred { kind: Transfer::Move, pairs: done, marks: std::mem::take(&mut s.marks), job: 0 });
     }
 }
 
@@ -605,10 +605,10 @@ pub(super) fn recopy(pairs: Pairs, cx: &mut App) {
                 }
                 let Copied { made, marks, stayed } = std::mem::take(&mut *s);
                 if !stayed.is_empty() {
-                    keep(false, UndoOp::Transferred { kind: Transfer::Copy, pairs: stayed, marks: Marks::new() });
+                    keep(false, UndoOp::Transferred { kind: Transfer::Copy, pairs: stayed, marks: Marks::new(), job: 0 });
                 }
                 if !made.is_empty() {
-                    keep(true, UndoOp::Transferred { kind: Transfer::Copy, pairs: made, marks });
+                    keep(true, UndoOp::Transferred { kind: Transfer::Copy, pairs: made, marks, job: 0 });
                 }
             },
         );

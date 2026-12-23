@@ -381,7 +381,7 @@ mod tests {
         for (from, to) in &pairs {
             std::fs::rename(from, to).unwrap();
         }
-        let mut stack = vec![UndoOp::Created { path: folder.clone() }, UndoOp::Transferred { kind: Transfer::Move, pairs, marks: Default::default() }];
+        let mut stack = vec![UndoOp::Created { path: folder.clone() }, UndoOp::Transferred { kind: Transfer::Move, pairs, marks: Default::default(), job: 0 }];
         gather_in(&mut stack, &folder);
         let [UndoOp::Gathered { folder: made, pairs }] = stack.as_slice() else { panic!("{stack:?}") };
         let undone = ungather(made, pairs, &tracker());

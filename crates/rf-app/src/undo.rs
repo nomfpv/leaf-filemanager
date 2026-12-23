@@ -16,8 +16,9 @@ pub enum UndoOp {
     BulkRenamed { pairs: Vec<(PathBuf, PathBuf)> },
     Created { path: PathBuf },
     /// (source, result) pairs reported by the shell. `marks`: what the items were like when this was recorded, the results on
-    /// the Ctrl+Z stack, the sources on the Ctrl+Y one (see [`replay`]). Made with [`transferred`].
-    Transferred { kind: Transfer, pairs: Vec<(PathBuf, PathBuf)>, marks: replay::Marks },
+    /// the Ctrl+Z stack, the sources on the Ctrl+Y one (see [`replay`]). Made with [`transferred`]. `job`: the running job
+    /// that may still add to this record (see [`push_moved`]), 0 for none.
+    Transferred { kind: Transfer, pairs: Vec<(PathBuf, PathBuf)>, marks: replay::Marks, job: u64 },
     /// (original path, path inside the Recycle Bin), with `marks` of the items in the bin (on the Ctrl+Y stack: of the restored
     /// ones). Made with [`recycled`].
     Recycled { pairs: Vec<(PathBuf, PathBuf)>, marks: replay::Marks },
@@ -100,20 +101,40 @@ fn add_resumed(stack: &mut Vec<UndoOp>, op: UndoOp) {
     stack.push(op);
 }
 
-/// Records originals a second try removed from a finished move into `dest`: part of that move's own step when it is still the
-/// newest one.
-pub fn push_moved(dest: &std::path::Path, more: Vec<(PathBuf, PathBuf)>) {
-    let UndoOp::Transferred { pairs: new, marks: new_marks, .. } = transferred(Transfer::Move, more) else { return };
-    let mut s = STACK.lock();
-    if let Some(UndoOp::Transferred { kind: Transfer::Move, pairs, marks }) = s.last_mut()
-        && pairs.iter().all(|(_, made)| made.starts_with(dest))
-    {
-        pairs.extend(new);
-        marks.extend(new_marks);
-        return;
+/// A number for a job whose record may grow later.
+pub fn next_job() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `op` as the record of job `number`.
+pub fn of_job(mut op: UndoOp, number: u64) -> UndoOp {
+    if let UndoOp::Transferred { job, .. } = &mut op {
+        *job = number;
     }
-    drop(s);
-    push(UndoOp::Transferred { kind: Transfer::Move, pairs: new, marks: new_marks });
+    op
+}
+
+/// Records originals a second try removed from the finished move `job`: part of that move's own step when it is still the
+/// newest one, else a step of its own.
+pub fn push_moved(job: u64, more: Vec<(PathBuf, PathBuf)>) {
+    let op = of_job(transferred(Transfer::Move, more), job);
+    let merged = merge_moved(&mut STACK.lock(), &op);
+    if !merged {
+        push(op);
+    }
+}
+
+fn merge_moved(stack: &mut [UndoOp], more: &UndoOp) -> bool {
+    let UndoOp::Transferred { pairs: new, marks: new_marks, job: of, .. } = more else { return false };
+    match stack.last_mut() {
+        Some(UndoOp::Transferred { kind: Transfer::Move, pairs, marks, job }) if job == of => {
+            pairs.extend_from_slice(new);
+            marks.extend(new_marks.clone());
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Records an operation an agent asked for (see [`UndoOp::ByAgent`]).
@@ -218,13 +239,13 @@ fn top_made(stack: &[UndoOp], path: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     // (not `use super::*`: the toolkit's glob brings an attribute named `test` that shadows the real one)
-    use super::{PathBuf, Transfer, UndoOp, add_resumed, top_made};
+    use super::{PathBuf, Transfer, UndoOp, add_resumed, merge_moved, of_job, top_made};
 
     /// A resumed job is a step of its own; resumed twice, the longer record replaces the first.
     #[test]
     fn a_resumed_job_is_the_newest_step_and_is_recorded_once() {
         let pair = |n: &str| (PathBuf::from("from").join(n), PathBuf::from("to").join(n));
-        let moved = |pairs| UndoOp::Transferred { kind: Transfer::Move, pairs, marks: Default::default() };
+        let moved = |pairs| UndoOp::Transferred { kind: Transfer::Move, pairs, marks: Default::default(), job: 0 };
         let mut stack = vec![UndoOp::Created { path: PathBuf::from("older") }];
         add_resumed(&mut stack, moved(vec![pair("a")]));
         add_resumed(&mut stack, moved(vec![pair("a"), pair("b")]));
@@ -236,7 +257,7 @@ mod tests {
     fn the_undo_button_of_a_card_needs_its_own_record_on_top_of_the_stack() {
         let made = PathBuf::from(r"C:\rf-test-card\made.bin");
         let pairs = vec![(PathBuf::from(r"C:\rf-test-card\src.bin"), made.clone())];
-        let copy = UndoOp::Transferred { kind: Transfer::Copy, pairs, marks: Default::default() };
+        let copy = UndoOp::Transferred { kind: Transfer::Copy, pairs, marks: Default::default(), job: 0 };
         let pairs = vec![(PathBuf::from(r"C:\rf-test-card\gone.bin"), PathBuf::from(r"C:\$Recycle.Bin\S-1\$R123.bin"))];
         let bin = UndoOp::Recycled { pairs, marks: Default::default() };
         assert!(!top_made(&[], &made), "an empty stack");
@@ -246,6 +267,18 @@ mod tests {
         // a newer operation on top: the button would undo that one instead
         assert!(!top_made(&[copy.clone(), UndoOp::Created { path: PathBuf::from(r"C:\rf-test-card\other") }], &made));
         assert!(top_made(&[bin, copy], &made));
+    }
+
+    /// "Try again" adds to its own move's step, never to another move into the same folder.
+    #[test]
+    fn originals_removed_later_join_their_own_moves_step_only() {
+        let pair = |n: &str| (PathBuf::from("from").join(n), PathBuf::from("to").join(n));
+        let moved = |n: &str, job| of_job(UndoOp::Transferred { kind: Transfer::Move, pairs: vec![pair(n)], marks: Default::default(), job: 0 }, job);
+        let mut stack = vec![moved("a", 1)];
+        assert!(!merge_moved(&mut stack, &moved("b", 2)));
+        assert!(merge_moved(&mut stack, &moved("c", 1)));
+        let [UndoOp::Transferred { pairs, .. }] = stack.as_slice() else { panic!("{stack:?}") };
+        assert_eq!(pairs, &[pair("a"), pair("c")]);
     }
 
     /// Another file at an old place is not one the step put back: a redo must not move it.
@@ -358,8 +391,8 @@ fn undo_op(op: UndoOp, cx: &mut App) {
             run_bulk(cx, title, pairs, true);
         }
         UndoOp::Created { path } => replay::remove_again(vec![path.clone()], move |_| UndoOp::Created { path }, None, cx),
-        UndoOp::Transferred { kind: Transfer::Copy, pairs, marks } => replay::uncopy(pairs, marks, cx),
-        UndoOp::Transferred { kind: Transfer::Move, pairs, marks } => replay::move_step(true, pairs, marks, cx),
+        UndoOp::Transferred { kind: Transfer::Copy, pairs, marks, .. } => replay::uncopy(pairs, marks, cx),
+        UndoOp::Transferred { kind: Transfer::Move, pairs, marks, .. } => replay::move_step(true, pairs, marks, cx),
         UndoOp::Recycled { pairs, marks } => replay::unrecycle(pairs, marks, cx),
         // (the delete job of the list: the same bin, the same question when a drive has none)
         UndoOp::Restored { paths } => {
@@ -577,7 +610,7 @@ pub fn redo(cx: &mut App) {
         }
         UndoOp::Created { .. } => {}
         UndoOp::Transferred { kind: Transfer::Copy, pairs, .. } => replay::recopy(pairs, cx),
-        UndoOp::Transferred { kind: Transfer::Move, pairs, marks } => replay::move_step(false, pairs, marks, cx),
+        UndoOp::Transferred { kind: Transfer::Move, pairs, marks, .. } => replay::move_step(false, pairs, marks, cx),
         UndoOp::Recycled { pairs, marks } => replay::redelete(pairs, marks, cx),
         UndoOp::Restored { paths } => {
             let n = paths.len();
