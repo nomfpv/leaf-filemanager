@@ -999,9 +999,7 @@ impl Workspace {
                 }
             }
             TreeEvent::OpenTab(path) => {
-                let keep = self.active;
-                self.open_tab(Location::Path(path.clone()), window, cx);
-                self.activate(keep, window, cx);
+                self.open_tab_aside(Location::Path(path.clone()), window, cx);
             }
             TreeEvent::Menu(path) => self.sidebar_menu(path.clone(), window, cx),
             // from the keyboard: not the physical Shift key's classic menu, and next to the row, not at the mouse

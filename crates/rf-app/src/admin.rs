@@ -213,6 +213,8 @@ pub fn retry_transfer(cx: &mut App, kind: Transfer, sources: Vec<PathBuf>, dest:
         Transfer::Move => t!("Moving as administrator"),
     };
     let title = format!("{verb}: {} → {}", crate::i18n::items(sources.len()), rf_core::history::display_name(&dest));
+    let moved = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let moved_out = moved.clone();
     crate::status_center::start_with(
         cx,
         title,
@@ -226,13 +228,21 @@ pub fn retry_transfer(cx: &mut App, kind: Transfer, sources: Vec<PathBuf>, dest:
                 crate::undo::push(crate::undo::UndoOp::Transferred { kind, pairs: pairs.clone() });
             }
             *t.results.lock().unwrap() = pairs;
+            if kind == Transfer::Move {
+                // only what really left its old place, as in the normal job
+                *moved_out.lock().unwrap() = crate::tags::settled(t.results.lock().unwrap().clone());
+            }
             // (an earlier try that got part of the way: what is no longer at its old place is said, the rest was done)
             if let Some(text) = left.text() {
                 anyhow::bail!("{text}");
             }
             Ok(ok)
         },
-        Some(Box::new(|_, cx| notify_status(cx))),
+        Some(Box::new(move |_, cx| {
+            // (tags, layouts and the panes showing a moved folder go with it)
+            crate::tags::follow(cx, &std::mem::take(&mut *moved.lock().unwrap()));
+            notify_status(cx)
+        })),
     );
 }
 
@@ -279,17 +289,24 @@ pub fn retry_delete(cx: &mut App, paths: Vec<PathBuf>, permanent: bool, _record:
 /// A rename again as administrator (never over an existing name).
 pub fn retry_rename(cx: &mut App, from: PathBuf, new_name: String) {
     let title = format!("{} {}", t!("Renaming as administrator:"), rf_core::history::display_name(&from));
+    let moved = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let moved_out = moved.clone();
     crate::status_center::start_with(
         cx,
         title,
         move |t| {
             let (ok, pairs, _) = done(call(Request::Rename { path: from.clone(), new_name }, &t, true, &mut Vec::new())?)?;
             if let Some((a, b)) = pairs.into_iter().next() {
+                moved_out.lock().unwrap().push((a.clone(), b.clone()));
                 crate::undo::push(crate::undo::UndoOp::Renamed { from: a, to: b });
             }
             Ok(ok)
         },
-        Some(Box::new(|_, cx| notify_status(cx))),
+        Some(Box::new(move |_, cx| {
+            // (tags, layouts and the panes showing the folder go with it)
+            crate::tags::follow(cx, &std::mem::take(&mut *moved.lock().unwrap()));
+            notify_status(cx)
+        })),
     );
 }
 

@@ -139,6 +139,8 @@ pub struct Workspace {
     editing_address: bool,
     /// The Omnibar is in search mode (Ctrl+F / its search button) instead of showing the path.
     search_mode: bool,
+    /// The pane and place the search box was last filled for (`sync_search_box`).
+    box_place: Option<(EntityId, Location)>,
     /// (dark, system appearance) last pushed to the window frame (see render).
     frame_dark: Option<(bool, WindowAppearance)>,
     /// Background material last applied to the window.
@@ -368,7 +370,7 @@ fn update_jump_list(places: &crate::places::Places) {
         if TURN.load(Relaxed) != turn {
             return;
         }
-        let tasks = [(labels[0], leaf_sys::jumplist::NEW_WINDOW_ARG), (labels[1], "")];
+        let tasks = [(labels[0], leaf_sys::jumplist::NEW_WINDOW_ARG), (labels[1], crate::cli::NEW_TAB_ARG)];
         let cats = [(labels[2].to_string(), pins), (labels[3].to_string(), recent)];
         if let Err(e) = leaf_sys::jumplist::set(&exe, &tasks, &cats) {
             // (not written: the next look at the places writes it, even when nothing has changed by then)
@@ -488,6 +490,41 @@ pub(crate) fn first_main_window(cx: &App) -> Option<(AnyWindowHandle, Entity<Wor
     cx.try_global::<OpenWorkspaces>()?.0.iter().filter(|(h, _)| open.iter().any(|w| w.window_id() == h.window_id())).find_map(|(h, ws)| Some((*h, ws.upgrade()?)))
 }
 
+/// The main windows in the order they were last in front, the latest at the end.
+#[derive(Default)]
+struct UsedWindows(Vec<WindowId>);
+impl Global for UsedWindows {}
+
+fn window_used(id: WindowId, cx: &mut App) {
+    let used = &mut cx.default_global::<UsedWindows>().0;
+    used.retain(|w| *w != id);
+    used.push(id);
+}
+
+/// `made` (oldest first) as the user would reach for them: the one used last first, then those never in front, newest first.
+fn order_by_use<T: Copy + PartialEq>(made: &[T], used: &[T]) -> Vec<T> {
+    let mut out: Vec<T> = used.iter().rev().copied().filter(|w| made.contains(w)).collect();
+    for w in made.iter().rev() {
+        if !out.contains(w) {
+            out.push(*w);
+        }
+    }
+    out
+}
+
+/// The open main windows, the one in front (or, with another program in front, the one that was last) first.
+pub(crate) fn windows_by_use(cx: &App) -> Vec<(AnyWindowHandle, Entity<Workspace>)> {
+    let open = cx.windows();
+    let list: Vec<(AnyWindowHandle, Entity<Workspace>)> = cx
+        .try_global::<OpenWorkspaces>()
+        .map(|g| g.0.iter().filter(|(h, _)| open.iter().any(|w| w.window_id() == h.window_id())).filter_map(|(h, ws)| Some((*h, ws.upgrade()?))).collect())
+        .unwrap_or_default();
+    let made: Vec<WindowId> = list.iter().map(|(h, _)| h.window_id()).collect();
+    let mut used = cx.try_global::<UsedWindows>().map(|g| g.0.clone()).unwrap_or_default();
+    used.extend(cx.active_window().map(|w| w.window_id()).filter(|id| made.contains(id)));
+    order_by_use(&made, &used).into_iter().filter_map(|id| list.iter().find(|(h, _)| h.window_id() == id).cloned()).collect()
+}
+
 /// The open main windows (not Settings, leaf-look or popups).
 pub fn main_windows(cx: &App) -> Vec<AnyWindowHandle> {
     let open = cx.windows();
@@ -543,6 +580,12 @@ fn session_text(loc: &Location) -> String {
         Location::Remote(v) | Location::RemoteSearch { root: v, .. } if crate::remote::usable(v.scheme()) => v.to_string(),
         _ => String::new(),
     }
+}
+
+/// The place of a pane the session keeps: the one shown, and under Settings the one it showed before.
+fn kept_place(history: &rf_core::history::History) -> Location {
+    let mut places = std::iter::once(history.current()).chain(history.back_entries());
+    places.find(|l| !matches!(l, Location::Settings)).unwrap_or(history.current()).clone()
 }
 
 /// What the session keeps of the tabs: the left pane of each, and for the tabs that are split the right pane with whether it had
@@ -675,6 +718,9 @@ fn keep_session(id: WindowId, ws: WeakEntity<Workspace>, session: crate::setting
 /// A saved session waiting for the window that opens it (`open_named_session` -> `Workspace::new`).
 static PENDING_NAMED: std::sync::Mutex<Option<crate::settings::NamedSession>> = std::sync::Mutex::new(None);
 
+/// The second pane of a split tab on its way to a new window (`detach_tab` -> `Workspace::new`), and whether it had the focus.
+static PENDING_PANE: std::sync::Mutex<Option<(Location, bool)>> = std::sync::Mutex::new(None);
+
 /// Opens the session saved as `name` in a new window.
 pub fn open_named_session(name: &str, cx: &mut App) {
     let Some(session) = cx.global::<crate::settings::Settings>().saved_sessions.iter().find(|s| s.name == name).cloned() else { return };
@@ -692,16 +738,14 @@ fn remember_named(list: &mut Vec<crate::settings::NamedSession>, session: crate:
     }
 }
 
-/// Selects `file` in the newest window whose current tab shows its folder (and brings that window
+/// Selects `file` in a window whose current tab shows its folder, the one used last first (and brings that window
 /// forward); false when none does.
 pub(crate) fn select_in_open_folder(file: &std::path::Path, cx: &mut App) -> bool {
     let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else { return false };
     let key = |p: &std::path::Path| rf_core::pathkey::path_key_trimmed(p);
     let want = key(dir);
     let name = name.to_string_lossy().into_owned();
-    let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
-    for (handle, ws) in list.into_iter().rev() {
-        let Some(ws) = ws.upgrade() else { continue };
+    for (handle, ws) in windows_by_use(cx) {
         let view = ws.read(cx).active_view();
         let here = matches!(view.read(cx).location(), Location::Path(p) if key(p) == want);
         if !here {
@@ -731,10 +775,44 @@ pub(crate) fn files_changed(cx: &mut App, moves: &[(PathBuf, PathBuf)]) {
             let Some(ws) = ws.upgrade() else { continue };
             let views: Vec<_> = ws.read(cx).tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
             for v in views {
-                v.update(cx, |v, cx| v.files_changed(&moves, cx));
+                // a pane showing a renamed or moved folder, or something in it, goes with it
+                let now = location_after(v.read(cx).location(), &moves);
+                v.update(cx, |v, cx| match now {
+                    Some(now) => v.follow_rename(now, cx),
+                    None => v.files_changed(&moves, cx),
+                });
             }
         }
     });
+}
+
+/// Where `loc` is after `moves` (renames and moves, old and new path); `None`: its folder stayed where it was.
+fn location_after(loc: &Location, moves: &[(PathBuf, PathBuf)]) -> Option<Location> {
+    let after = |p: &Path| -> Option<PathBuf> {
+        moves.iter().find_map(|(from, to)| {
+            let mut parts = p.components();
+            for f in from.components() {
+                let here = parts.next()?;
+                if !rf_core::pathkey::name_eq(&here.as_os_str().to_string_lossy(), &f.as_os_str().to_string_lossy()) {
+                    return None;
+                }
+            }
+            let rest = parts.as_path();
+            // (joining nothing would add a separator)
+            Some(if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) })
+        })
+    };
+    let now = match loc {
+        Location::Path(p) => Location::Path(after(p)?),
+        Location::Search { root, query } => Location::Search { root: after(root)?, query: query.clone() },
+        Location::DiskUsage(p) => Location::DiskUsage(after(p)?),
+        Location::BuildJunk(p) => Location::BuildJunk(after(p)?),
+        Location::Changes(p) => Location::Changes(after(p)?),
+        Location::Brain(p) => Location::Brain(after(p)?),
+        Location::Duplicates(v) => Location::Duplicates(v.iter().map(|p| after(p).unwrap_or_else(|| p.clone())).collect()),
+        _ => return None,
+    };
+    (now != *loc).then_some(now)
 }
 
 /// leaf moved items on or to servers: every pane that shows the folder of one reads it again, and a search there patches its
@@ -865,15 +943,27 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
         crate::quick_search::toggle(cx);
         return true;
     }
+    // leaf started again without a folder (Win+E) while another program is in front: its window comes forward, with no new tab
+    if !force_tab {
+        let open = windows_by_use(cx);
+        let in_front = cx.active_window().is_some_and(|a| open.iter().any(|(h, _)| h.window_id() == a.window_id()));
+        let new_window = cx.global::<crate::settings::Settings>().launch_in_new_window;
+        if second_start(!msg.trim().is_empty(), in_front, new_window) == SecondStart::ComeForward {
+            for (handle, _) in open {
+                if handle.update(cx, |_, window, _| window.activate_window()).is_ok() {
+                    return true;
+                }
+            }
+        }
+    }
     let (loc, select) = parse_launch(&msg);
     // (with "open folders from other programs in a new window" on, no window takes it as a tab: issue 77)
     let list = if cx.global::<crate::settings::Settings>().launch_in_new_window && !force_tab {
         Vec::new()
     } else {
-        cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default()
+        windows_by_use(cx)
     };
-    for (handle, ws) in list.into_iter().rev() {
-        let Some(ws) = ws.upgrade() else { continue };
+    for (handle, ws) in list {
         let (target, sel) = (loc.clone(), select.clone());
         let ok = handle
             .update(cx, |_, window, cx| {
@@ -887,14 +977,95 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
     }
     *START_SELECT.lock().unwrap() = select;
     let start = launch_window_start(&msg, has_browser_window(cx), loc);
-    crate::open_main_window_made(start, None, None, cx)
+    // (a new tab was asked for and the window comes up as at a start: the tab is added to it)
+    let add_tab = force_tab && start.is_none();
+    let made = crate::open_main_window_made(start, None, None, cx);
+    if made && add_tab {
+        add_start_tab(cx);
+    }
+    made
+}
+
+/// What a second start of leaf does with the windows that are open.
+#[derive(Debug, PartialEq)]
+enum SecondStart {
+    /// What it names (a folder, or Home) opens as the settings say: a tab, or a window of its own.
+    Open,
+    /// The window comes to the front, as it is.
+    ComeForward,
+}
+
+/// Without a folder, a window that is already in front would not change by coming forward: it gets a new Home tab. With "open in
+/// a new window" chosen a window of its own opens either way.
+fn second_start(has_path: bool, in_front: bool, new_window: bool) -> SecondStart {
+    if has_path || in_front || new_window { SecondStart::Open } else { SecondStart::ComeForward }
+}
+
+/// The new Home tab asked for together with the window itself (`--new-tab` without a folder); a window that came up with
+/// nothing but Home has it already.
+pub(crate) fn add_start_tab(cx: &mut App) {
+    let Some((handle, ws)) = first_main_window(cx) else { return };
+    let _ = handle.update(cx, |_, window, cx| {
+        ws.update(cx, |w, cx| {
+            if w.tabs.len() != 1 || *w.active_tab().read(cx).location() != Location::Home {
+                w.open_tab(Location::Home, window, cx);
+            }
+        });
+    });
+}
+
+/// Whether the tab dragged from `from` and dropped on tab `to` ends up behind it: `move_tab` takes it out first, so one coming
+/// from the left lands after the tab it was dropped on. The drop marker stands on that side.
+fn lands_after(from: usize, to: usize) -> bool {
+    from < to
+}
+
+/// The words of the search `loc` shows.
+fn search_words(loc: &Location) -> Option<&str> {
+    match loc {
+        Location::Search { query, .. } | Location::RemoteSearch { query, .. } => Some(query),
+        _ => None,
+    }
+}
+
+/// What the search box holds for a pane: what narrows its list, else the words of the search it shows.
+fn box_text(loc: &Location, filter: &str) -> String {
+    if filter.is_empty() { search_words(loc).unwrap_or_default().to_string() } else { filter.to_string() }
+}
+
+/// Whether the box's text still says what is applied (a `content:` or `modified:` word narrows nothing before Enter).
+fn box_is_current(typed: &str, loc: &Location, filter: &str) -> bool {
+    rf_core::search_date::while_typing(typed) == filter || filter.is_empty() && search_words(loc) == Some(typed.trim())
+}
+
+/// What a chip's click does with the text it left in the search box.
+#[derive(Debug, PartialEq)]
+enum ChipStep {
+    /// Nothing left: the search is over, the folder is shown.
+    End,
+    /// Only the "look in contents" word: the words are still to come.
+    Wait,
+    Run,
+}
+
+fn chip_step(q: &str) -> ChipStep {
+    use rf_core::content_search::{Mode, mode_of};
+    let (mode, words) = mode_of(q);
+    if q.trim().is_empty() {
+        ChipStep::End
+    } else if mode != Mode::Names && words.is_empty() {
+        ChipStep::Wait
+    } else {
+        ChipStep::Run
+    }
 }
 
 /// The folder "Search in ..." looks through: the one shown, or the one of the search shown. `None`: nothing to walk.
 fn search_root(loc: &Location) -> Option<PathBuf> {
     match loc {
         Location::Search { root, .. } => Some(root.clone()),
-        l => l.path().map(Path::to_path_buf),
+        // (inside an archive there is no folder on the disk to walk: the box filters the names listed)
+        l => l.path().filter(|p| crate::archive_view::split(p).is_none()).map(Path::to_path_buf),
     }
 }
 
@@ -1118,6 +1289,7 @@ impl Workspace {
             }
             let focused = window.is_window_active();
             if focused {
+                window_used(window.window_handle().window_id(), cx);
                 crate::agents::came_to_front(cx);
             }
             crate::ext::emit(cx, || crate::ext::Event::WindowFocus { focused });
@@ -1141,6 +1313,7 @@ impl Workspace {
             list.retain(|(_, w)| w.upgrade().is_some());
             list.push(entry);
         }
+        window_used(window.window_handle().window_id(), cx);
         let shelf = cx.new(crate::shelf_view::ShelfView::new);
         let shelf_sub = cx.subscribe_in(&shelf, window, |this, _, ev, window, cx| this.on_shelf_event(ev, window, cx));
 
@@ -1161,6 +1334,7 @@ impl Workspace {
             address,
             editing_address: false,
             search_mode: false,
+            box_place: None,
             frame_dark: None,
             applied_backdrop: None,
             backdrop_pref_seen: None,
@@ -1226,7 +1400,15 @@ impl Workspace {
         match start {
             Some(loc) => {
                 let select = START_SELECT.lock().unwrap().take();
-                this.open_tab_selecting(loc, select, window, cx)
+                this.open_tab_selecting(loc, select, window, cx);
+                let second = PENDING_PANE.lock().unwrap().take();
+                if let Some((second, active)) = second {
+                    // ("new tabs in dual pane" may have split it already, with a copy of the left pane)
+                    this.tabs[0].right = None;
+                    this.tabs[0].right_active = false;
+                    this.open_second_pane(0, second, active, window, cx);
+                    this.activate(0, window, cx);
+                }
             }
             // a saved session asked for by name (`open_named_session`): its tabs, its split panes, its active tab
             None if PENDING_NAMED.lock().unwrap().is_some() => {
@@ -1321,8 +1503,8 @@ impl Workspace {
 
     /// The tabs as the session keeps them, now ([`session_record`]).
     fn session_now(&self, cx: &App) -> (Vec<String>, Vec<crate::settings::SessionPane>) {
-        let tabs: Vec<(Location, Option<(Location, bool)>)> =
-            self.tabs.iter().map(|t| (t.left.read(cx).location().clone(), t.right.as_ref().map(|r| (r.read(cx).location().clone(), t.right_active)))).collect();
+        let kept = |v: &Entity<FolderView>| kept_place(&v.read(cx).history);
+        let tabs: Vec<(Location, Option<(Location, bool)>)> = self.tabs.iter().map(|t| (kept(&t.left), t.right.as_ref().map(|r| (kept(r), t.right_active)))).collect();
         session_record(&tabs)
     }
 
@@ -1582,6 +1764,15 @@ impl Workspace {
         }
     }
 
+    /// A tab asked for with a middle or Ctrl click: it comes to the front only with "Always switch to the newly opened tab" on.
+    fn open_tab_aside(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
+        let keep = self.active;
+        self.open_tab(loc, window, cx);
+        if !cx.global::<crate::settings::Settings>().focus_new_tab {
+            self.activate(keep, window, cx);
+        }
+    }
+
     /// Files are being dragged; `over` tells whether the pointer is on tab `i`. Held on an
     /// inactive tab for a moment, that tab comes forward so the files can be dropped into it.
     fn drag_over_tab(&mut self, i: usize, over: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1741,6 +1932,21 @@ impl Workspace {
             self.filter_input.update(cx, |s, cx| s.set_value(q.clone(), window, cx));
         }
         self.search.update(cx, |s, cx| s.set_value(q, window, cx));
+    }
+
+    /// The search box shows what is applied to the focused pane, however that came about (a folder opened from a filtered list,
+    /// the filter strip cleared, Back). Text that still waits for Enter stays while the place is the same.
+    fn sync_search_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.active_tab().clone();
+        let v = view.read(cx);
+        let place = (view.entity_id(), v.location().clone());
+        let filter = v.filter.query.clone();
+        if self.box_place.as_ref() == Some(&place) && box_is_current(&self.search.read(cx).value(), &place.1, &filter) {
+            return;
+        }
+        let text = box_text(&place.1, &filter);
+        self.box_place = Some(place);
+        self.search.update(cx, |s, cx| s.set_value(text, window, cx));
     }
 
     /// Tells every folder view whether it is on screen (the panes of the active tab): the others do not run git for file changes.
@@ -2555,9 +2761,23 @@ impl Workspace {
         }
     }
 
-    /// Up/Down move the highlight; Escape closes the list.
-    fn address_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.editing_address || self.addr_suggest.is_empty() {
+    /// Up/Down move the highlight; Escape closes the list, and with no list ends the edit.
+    fn address_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing_address {
+            return;
+        }
+        if ev.keystroke.key == "escape" {
+            if self.addr_suggest.is_empty() {
+                // (the box shows the open folder again, and the keyboard is the list's)
+                self.editing_address = false;
+                self.focus_active(window, cx);
+            }
+            self.clear_suggestions();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.addr_suggest.is_empty() {
             return;
         }
         let n = self.addr_suggest.len();
@@ -2572,10 +2792,6 @@ impl Workspace {
                 cx.stop_propagation();
                 cx.notify();
             }
-            "escape" => {
-                self.clear_suggestions();
-                cx.notify();
-            }
             _ => {}
         }
     }
@@ -2587,10 +2803,39 @@ impl Workspace {
             Location::Remote(root) | Location::RemoteSearch { root, .. } => Some(Location::RemoteSearch { root: root.clone(), query: q.clone() }),
             l => search_root(l).map(|root| Location::Search { root, query: q.clone() }),
         };
-        let (false, Some(to)) = (q.is_empty(), to) else { return };
+        // where folders cannot be searched (an archive, a library, a tag) the words narrow the list
+        let Some(to) = to else {
+            self.with_tab(cx, |v, cx| v.set_query(q, cx));
+            return;
+        };
+        // (nothing typed, or only `content:` / `regex:`: there is nothing to look for yet)
+        if chip_step(&q) != ChipStep::Run {
+            return;
+        }
         crate::settings::update(cx, |s| remember_search(&mut s.search_history, &q));
         self.active_tab().clone().update(cx, |v, cx| v.navigate(to, cx));
         self.focus_active(window, cx);
+    }
+
+    /// A chip under the search box has written `q` into it.
+    fn apply_chip(&mut self, q: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |s, cx| s.set_value(q.clone(), window, cx));
+        match chip_step(&q) {
+            ChipStep::End => {
+                let v = self.active_tab().read(cx);
+                // (with nothing searched or filtered the box just stays, empty)
+                if matches!(v.location(), Location::Search { .. } | Location::RemoteSearch { .. }) || !v.filter.query.is_empty() {
+                    self.exit_search(window, cx);
+                }
+            }
+            // "Contents" with no words yet: the box holds the mode and takes them
+            ChipStep::Wait => {
+                self.with_tab(cx, |v, cx| v.set_query(q, cx));
+                self.search.update(cx, |s, cx| s.focus(window, cx));
+            }
+            ChipStep::Run => self.run_search(q, window, cx),
+        }
+        cx.notify();
     }
 
     /// Under the empty search box: the searches run before (a click runs one again).
@@ -2601,7 +2846,8 @@ impl Workspace {
         // where Enter cannot search, the box says so instead of offering chips and earlier searches that do nothing
         let loc = self.active_tab().read(cx).location();
         if search_root(loc).is_none() && !matches!(loc, Location::Remote(_) | Location::RemoteSearch { .. }) {
-            let filters = matches!(loc, Location::Library { .. } | Location::Tag(_) | Location::Shell { .. });
+            // (a path with no search root is an archive)
+            let filters = loc.path().is_some() || matches!(loc, Location::Library { .. } | Location::Tag(_) | Location::Shell { .. });
             let text = if filters { t!("Subfolders cannot be searched here. Typing filters this list.") } else { t!("This page cannot be searched.") };
             let note = v_flex().absolute().top(px(38.)).left_0().right_0().py_1().rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(p.border).shadow_lg();
             let note = note.child(div().px_3().py_1().text_sm().text_color(p.text_secondary).child(text)).when(!filters, |d| {
@@ -2653,10 +2899,7 @@ impl Workspace {
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            let q = rf_core::search_date::with_modified(&value, word);
-                            this.search.update(cx, |s, cx| s.set_value(q.clone(), window, cx));
-                            this.run_search(q, window, cx);
-                            cx.notify();
+                            this.apply_chip(rf_core::search_date::with_modified(&value, word), window, cx);
                         }),
                     ),
             );
@@ -2686,10 +2929,7 @@ impl Workspace {
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                let q = with_mode(&value, m);
-                                this.search.update(cx, |s, cx| s.set_value(q.clone(), window, cx));
-                                this.run_search(q, window, cx);
-                                cx.notify();
+                                this.apply_chip(with_mode(&value, m), window, cx);
                             }),
                         ),
                 );
@@ -3070,7 +3310,17 @@ impl Workspace {
                     .on_drag(drag, |d: &TabDrag, _, _, cx| cx.new(|_| d.clone()))
                     // The drop marker of a tab that carries the glass lens must not change its box: the lens is measured from the box, and a
                     // 2 px left border made the pill jump and narrow while a dragged tab hovered the selected one. It gets a tint instead.
-                    .drag_over::<TabDrag>(move |s, _, _, _| if lens_tab { s.bg(accent.opacity(0.22)) } else { s.border_l_2().border_color(accent) })
+                    .drag_over::<TabDrag>(move |s, d, _, _| {
+                        if d.ix == i {
+                            s
+                        } else if lens_tab {
+                            s.bg(accent.opacity(0.22))
+                        } else if lands_after(d.ix, i) {
+                            s.border_r_2().border_color(accent)
+                        } else {
+                            s.border_l_2().border_color(accent)
+                        }
+                    })
                     .on_drop(cx.listener(move |this, d: &TabDrag, window, cx| this.move_tab(d.ix, i, window, cx)))
                     .when_some(tab_dir, |d, dir| {
                         d.drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
@@ -3651,24 +3901,13 @@ impl Workspace {
         );
     }
 
-    /// After a sidebar folder was renamed: its pin follows it, and so does every tab that showed it or a folder inside it.
+    /// After a sidebar folder was renamed: its pin follows it (the tabs that showed it follow with `files_changed`).
     fn place_renamed(&mut self, from: &std::path::Path, to: &std::path::Path, cx: &mut Context<Self>) {
         let pins = self.current_pins(cx);
         if let Some(list) = crate::places::pins_after(&pins, from, Some(to)) {
             crate::settings::update(cx, |s| s.pinned = Some(list));
         }
         self.places.update(cx, |p, cx| p.refresh(cx));
-        for t in &self.tabs {
-            for v in std::iter::once(&t.left).chain(t.right.as_ref()) {
-                let moved = match v.read(cx).location() {
-                    Location::Path(p) => p.strip_prefix(from).ok().map(|rest| to.join(rest)),
-                    _ => None,
-                };
-                if let Some(now) = moved {
-                    v.update(cx, |v, cx| v.navigate(Location::Path(now), cx));
-                }
-            }
-        }
     }
 
     /// Folders dropped on the sidebar's pin area get pinned (files are ignored, as in Explorer).
@@ -3721,12 +3960,20 @@ impl Workspace {
         if self.tabs.len() < 2 || ix >= self.tabs.len() {
             return;
         }
-        let loc = self.tabs[ix].left.read(cx).location().clone();
+        let tab = &self.tabs[ix];
+        let loc = tab.left.read(cx).location().clone();
+        // (a split tab goes with both panes, and the focus where it was)
+        let second = tab.right.as_ref().map(|r| (r.read(cx).location().clone(), tab.right_active));
         self.close_tab(ix, window, cx);
         let mut b = window.bounds();
         b.origin.x += px(48.);
         b.origin.y += px(48.);
-        cx.defer(move |cx| crate::open_main_window(Some(loc), None, Some(WindowBounds::Windowed(b)), cx));
+        cx.defer(move |cx| {
+            *PENDING_PANE.lock().unwrap() = second;
+            crate::open_main_window(Some(loc), None, Some(WindowBounds::Windowed(b)), cx);
+            // (a window that could not open leaves nothing waiting for the next one)
+            PENDING_PANE.lock().unwrap().take();
+        });
     }
 
     /// Right-click on Back/Forward: the history as a menu.
@@ -3897,7 +4144,7 @@ impl Workspace {
             .relative()
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if this.search_mode && ev.keystroke.key == "escape" {
-                    this.exit_search(window, cx);
+                    this.escape_search(window, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -4059,6 +4306,7 @@ impl Workspace {
     /// "Search in file contents": the search box with `content:` already in it, for the text to be typed after it.
     fn enter_content_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_search(window, cx);
+        self.with_tab(cx, |v, cx| v.set_query(String::new(), cx));
         self.search.update(cx, |s, cx| s.set_value("content:", window, cx));
     }
 
@@ -4079,8 +4327,27 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Escape in the search box: empties it first (and ends what it searched or filtered), then gives the keyboard back.
+    fn escape_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.read(cx).value().is_empty() {
+            self.search_mode = false;
+            // (a box emptied by hand over a search's results gets the search's words back)
+            self.box_place = None;
+            self.focus_active(window, cx);
+            cx.notify();
+        } else {
+            self.drop_search(window, cx);
+        }
+    }
+
     fn exit_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_mode = false;
+        self.drop_search(window, cx);
+        self.focus_active(window, cx);
+    }
+
+    /// Empties the search box, takes the name filter off and leaves a search's results for its folder.
+    fn drop_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.update(cx, |s, cx| s.set_value("", window, cx));
         if let Some(tab) = self.tabs.get(self.active).map(|t| t.view().clone()) {
             tab.update(cx, |v, cx| {
@@ -4093,7 +4360,6 @@ impl Workspace {
                 }
             });
         }
-        self.focus_active(window, cx);
         cx.notify();
     }
 
@@ -4273,7 +4539,7 @@ impl Workspace {
             .children(history)
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if this.search_mode && ev.keystroke.key == "escape" {
-                    this.exit_search(window, cx);
+                    this.escape_search(window, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -5003,9 +5269,7 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                    let keep = this.active;
-                    this.open_tab(target2.clone(), window, cx);
-                    this.activate(keep, window, cx);
+                    this.open_tab_aside(target2.clone(), window, cx);
                 }),
             )
             .when_some(drop_dir, |d, dir| {
@@ -6532,6 +6796,7 @@ impl Drop for Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_search_box(window, cx);
         {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| crate::start_mark("first render"));
@@ -7811,5 +8076,114 @@ mod hidden_places_tests {
         let paths: Vec<_> = shown.iter().map(|p| p.path.to_string_lossy().into_owned()).collect();
         assert_eq!(paths, [os(r"C:\Users\user\Proton Drive"), os(r"\wsl.localhost\Ubuntu")], "only the hidden one is gone");
         assert_eq!(visible_places(all, &[]).len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod tab_drop_tests {
+    use super::lands_after;
+
+    #[test]
+    fn the_marker_stands_on_the_side_the_tab_lands() {
+        for from in 0..4 {
+            for to in (0..4).filter(|to| *to != from) {
+                // (as `move_tab` does it)
+                let mut tabs = vec![0, 1, 2, 3];
+                let t = tabs.remove(from);
+                tabs.insert(to, t);
+                let at = |x: usize| tabs.iter().position(|v| *v == x).unwrap();
+                assert_eq!(at(from) > at(to), lands_after(from, to), "{from} -> {to}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod follow_rename_tests {
+    use super::location_after;
+    use rf_core::history::Location;
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_pane_follows_its_folder_and_no_other() {
+        let at = |p: &[&str]| p.iter().collect::<PathBuf>();
+        let moves = [(at(&["top", "old"]), at(&["top", "new"]))];
+        let path = |p: &[&str]| Location::Path(at(p));
+        assert_eq!(location_after(&path(&["top", "old"]), &moves), Some(path(&["top", "new"])));
+        assert_eq!(location_after(&path(&["top", "old", "in"]), &moves), Some(path(&["top", "new", "in"])));
+        let search = |p: &[&str]| Location::Search { root: at(p), query: "x".into() };
+        assert_eq!(location_after(&search(&["top", "old"]), &moves), Some(search(&["top", "new"])));
+        for stays in [path(&["top"]), path(&["top", "older"]), path(&["top", "new"]), Location::Home] {
+            assert_eq!(location_after(&stays, &moves), None, "{stays:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod window_order_tests {
+    use super::order_by_use;
+
+    #[test]
+    fn the_window_used_last_comes_first_and_else_the_newest() {
+        assert_eq!(order_by_use(&[1, 2, 3], &[3, 2, 1]), [1, 2, 3]);
+        // (a closed window is no choice; one never in front comes after those that were, newest first)
+        assert_eq!(order_by_use(&[1, 2, 3, 4], &[2, 9]), [2, 4, 3, 1]);
+        assert_eq!(order_by_use(&[1, 2], &[]), [2, 1]);
+    }
+}
+
+#[cfg(test)]
+mod search_chip_tests {
+    use super::{ChipStep, chip_step};
+    use rf_core::content_search::{Mode, with_mode};
+    use rf_core::search_date::with_modified;
+
+    #[test]
+    fn a_chip_that_leaves_the_box_empty_ends_the_search() {
+        assert_eq!(chip_step(&with_modified("modified:today", None)), ChipStep::End);
+        assert_eq!(chip_step(&with_modified("trip modified:today", None)), ChipStep::Run);
+        assert_eq!(chip_step(&with_modified("", Some("week"))), ChipStep::Run);
+    }
+
+    #[test]
+    fn contents_waits_for_words() {
+        for mode in [Mode::Text, Mode::Regex] {
+            assert_eq!(chip_step(&with_mode("", mode)), ChipStep::Wait);
+            assert_eq!(chip_step(&with_mode("word", mode)), ChipStep::Run);
+        }
+        assert_eq!(chip_step(&with_mode("content:", Mode::Names)), ChipStep::End);
+    }
+}
+
+#[cfg(test)]
+mod search_box_tests {
+    use super::{box_is_current, box_text};
+    use rf_core::history::Location;
+
+    #[test]
+    fn the_box_shows_what_is_applied() {
+        let folder = Location::Path("top".into());
+        let search = Location::Search { root: "top".into(), query: "*.txt".into() };
+        assert_eq!((box_text(&folder, ""), box_text(&folder, "ab"), box_text(&search, "")), (String::new(), "ab".into(), "*.txt".into()));
+        assert!(!box_is_current("ab", &folder, ""), "the filter was taken off");
+        assert!(box_is_current("content:ab", &folder, ""), "waits for Enter");
+        assert!(box_is_current("*.txt", &search, ""));
+        assert!(!box_is_current("", &folder, "ab"));
+    }
+}
+
+#[cfg(test)]
+mod second_start_tests {
+    use super::{SecondStart, second_start};
+
+    #[test]
+    fn only_a_window_behind_comes_forward_without_opening_anything() {
+        for in_front in [false, true] {
+            for new_window in [false, true] {
+                assert_eq!(second_start(true, in_front, new_window), SecondStart::Open);
+                let want = if !in_front && !new_window { SecondStart::ComeForward } else { SecondStart::Open };
+                assert_eq!(second_start(false, in_front, new_window), want, "{in_front} {new_window}");
+            }
+        }
     }
 }

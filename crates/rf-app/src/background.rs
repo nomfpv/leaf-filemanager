@@ -86,9 +86,9 @@ fn on_tray(e: leaf_sys::tray::TrayEvent, cx: &mut App) {
         TrayEvent::Open => {
             // bring an open main window forward (not whichever window comes first: that can be a pop-up), or open one (restoring
             // the last session)
-            let first = crate::workspace::main_windows(cx).into_iter().next();
-            match first {
-                Some(w) => {
+            let last_used = crate::workspace::windows_by_use(cx).into_iter().next();
+            match last_used {
+                Some((w, _)) => {
                     let _ = w.update(cx, |_, window, _| window.activate_window());
                 }
                 None => crate::open_main_window(None, None, None, cx),

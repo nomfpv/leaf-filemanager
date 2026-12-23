@@ -8,6 +8,9 @@ use std::path::Path;
 /// "open folders from other programs in a new window" says.
 pub const NEW_TAB_PREFIX: &str = "\u{1}new-tab:";
 
+/// The argument itself (the jump list's "New tab" task passes it).
+pub const NEW_TAB_ARG: &str = "--new-tab";
+
 /// The command line after normalising: the arguments (the program's name first, as `std::env::args` gives them) and whether
 /// `--new-tab` was asked for.
 pub struct Cli {
@@ -38,7 +41,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Cli {
     let mut reveal_next = false;
     let mut first_positional = true;
     for a in it {
-        if a == "--new-tab" {
+        if a == NEW_TAB_ARG {
             new_tab = true;
             continue;
         }

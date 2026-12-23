@@ -253,6 +253,19 @@ struct Marquee {
     base: HashSet<u32>,
 }
 
+/// The lists of items a name filter narrows: folders, search results, servers, libraries, tags and shell folders.
+fn typing_can_filter(loc: &Location) -> bool {
+    loc.path().is_some() || matches!(loc, Location::Remote(_) | Location::RemoteSearch { .. } | Location::Library { .. } | Location::Tag(_) | Location::Shell { .. })
+}
+
+/// What F5 keeps of a list that is loaded from the start (a search, a tag, a library, a phone folder): the selected items and the
+/// cursor, each by its folder and name, and how far the list was scrolled.
+struct KeptPlace {
+    selected: HashSet<(String, String)>,
+    cursor: Option<(String, String)>,
+    offset: Point<Pixels>,
+}
+
 pub enum FolderEvent {
     OpenInNewTab(Location),
     BulkRename(Vec<PathBuf>),
@@ -597,6 +610,8 @@ pub struct FolderView {
     pub focus: FocusHandle,
     /// Re-select this name after the next load (e.g. after going up a level).
     reselect: Option<String>,
+    /// Put back once the list F5 is reading is complete (`refresh`).
+    kept_place: Option<KeptPlace>,
     /// A rename that is under way: the item's name on disk until now, and the name it is getting. Its row shows the NEW name from
     /// the moment the rename box closes. WHY (the user: "isim değiştikten sonra çok kısa eski ismi gösterip sonra yeni isim oluyor
     /// ya, o olmasın"): the rename itself is done off this thread and the list learns of it from the folder's watcher, so for a
@@ -916,6 +931,7 @@ impl FolderView {
             settings_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             reselect: None,
+            kept_place: None,
             renamed: None,
             rename_after_load: false,
             reselect_many: check_select(),
@@ -1115,11 +1131,19 @@ impl FolderView {
             && to.clone().cleaned() == *self.location()
     }
 
+    /// leaf renamed or moved the folder shown (or one above it): the same place under its new name, no new step in the history.
+    pub(crate) fn follow_rename(&mut self, to: Location, cx: &mut Context<Self>) {
+        self.history.replace(to);
+        self.forget_pending_selection();
+        self.load(cx);
+    }
+
     /// Leaving a folder: a rename box that waits for its new item, and pasted files still to be selected, stay behind.
     fn forget_pending_selection(&mut self) {
         self.rename_after_load = false;
         self.pending_rename = false;
         self.reselect_many = None;
+        self.kept_place = None;
     }
 
     pub fn back(&mut self, cx: &mut Context<Self>) {
@@ -1404,7 +1428,11 @@ impl FolderView {
             self.load_inner(true, cx);
             self.start_watch(cx);
         } else {
+            // (a second F5 while the first still reads: what was to be put back stays)
+            let listed = matches!(self.location(), Location::Search { .. } | Location::RemoteSearch { .. } | Location::Tag(_) | Location::Library { .. } | Location::Shell { .. });
+            let kept = listed.then(|| if self.loading { self.kept_place.take() } else { Some(self.place_now()) }).flatten();
             self.load(cx);
+            self.kept_place = kept;
         }
         for p in measured {
             self.folder_size(p, cx);
@@ -2631,6 +2659,47 @@ impl FolderView {
         cx.notify();
     }
 
+    /// What tells item `i` from the others of a list gathered from many folders.
+    fn item_key(&self, i: usize) -> (String, String) {
+        let folder = self.parents.get(i).map(|p| p.to_string_lossy().into_owned()).or_else(|| self.remote_parents.get(i).map(|p| p.to_string()));
+        (folder.unwrap_or_default(), self.entries.get(i).map(|e| e.name.to_string()).unwrap_or_default())
+    }
+
+    fn place_now(&self) -> KeptPlace {
+        KeptPlace {
+            selected: self.selected.iter().map(|&i| self.item_key(i as usize)).collect(),
+            cursor: self.cursor.and_then(|vi| self.visible.get(vi)).map(|&i| self.item_key(i as usize)),
+            offset: self.scroll.0.borrow().base_handle.offset(),
+        }
+    }
+
+    /// The selection, the cursor and the scroll of before F5, on the list that was read again. What the user has selected or
+    /// scrolled in the meantime stays.
+    fn put_back_place(&mut self) {
+        if self.loading {
+            return;
+        }
+        let Some(kept) = self.kept_place.take() else { return };
+        if self.selected.is_empty() {
+            for (vi, &i) in self.visible.iter().enumerate() {
+                let key = self.item_key(i as usize);
+                if kept.cursor.as_ref() == Some(&key) {
+                    self.cursor = Some(vi);
+                    self.anchor = Some(vi);
+                }
+                if kept.selected.contains(&key) {
+                    self.selected.insert(i);
+                }
+            }
+        }
+        let mut state = self.scroll.0.borrow_mut();
+        if state.base_handle.offset().y == px(0.) {
+            // (the new listing's own "scroll to the top" may still be waiting)
+            state.deferred_scroll_to_item = None;
+            state.base_handle.set_offset(kept.offset);
+        }
+    }
+
     /// The selected names, sorted: what stays the same when the listing is read again.
     fn selected_names(&self) -> Vec<Arc<str>> {
         let mut names: Vec<Arc<str>> = self.selected.iter().filter_map(|&i| self.entries.get(i as usize)).map(|e| e.name.clone()).collect();
@@ -2648,6 +2717,7 @@ impl FolderView {
         if self.jobs.busy() {
             return;
         }
+        self.put_back_place();
         if let Some((names, until, seen)) = self.reselect_many.take()
             && seen == self.selected_names()
         {
@@ -4353,7 +4423,7 @@ impl FolderView {
         }
         let Some(ch) = ev.keystroke.key_char.as_ref().filter(|c| !c.chars().any(|c| c.is_control())) else { return };
         // Settings → "Typing filters this folder" (OneCommander's way, issue 106): the letters go to the filter bar instead
-        if !ch.is_empty() && cx.global::<crate::settings::Settings>().type_to_filter && self.location().path().is_some() {
+        if !ch.is_empty() && cx.global::<crate::settings::Settings>().type_to_filter && typing_can_filter(self.location()) {
             cx.emit(FolderEvent::StartFilter(ch.clone()));
             cx.stop_propagation();
             return;
