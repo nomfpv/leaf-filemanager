@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, bail};
 
@@ -743,12 +745,49 @@ fn is_progress_line(line: &str) -> bool {
             .any(|p| l.starts_with(p))
 }
 
+thread_local! {
+    /// The cancel flag of the job running on this thread, see [`cancellable`].
+    static CANCEL: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The error of a network call that was stopped.
+pub const CANCELLED: &str = "Cancelled";
+
+/// Runs `f` (a pull, push, fetch, sync or clone on this thread) so that setting `flag` stops it: git and what it started end.
+pub fn cancellable<T>(flag: Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
+    let before = CANCEL.replace(Some(flag));
+    let out = f();
+    CANCEL.set(before);
+    out
+}
+
+fn cancel_flag() -> Option<Arc<AtomicBool>> {
+    CANCEL.with_borrow(Clone::clone)
+}
+
 /// Runs `cmd`, feeding every stderr line (split on `\r` and `\n`, so progress updates arrive
-/// live) to `on_progress`. On failure the error carries the last meaningful output lines.
-fn run_streaming(mut cmd: Command, what: &str, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
+/// live) to `on_progress`. On failure the error carries the last meaningful output lines. Stops when the job is cancelled.
+fn run_streaming(cmd: Command, what: &str, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
+    stream(cmd, what, on_progress, cancel_flag())
+}
+
+/// The step that must not be cut in the middle (the merge of a pull): not started once cancelled, never killed.
+fn run_uncut(cmd: Command, what: &str, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
+    if cancel_flag().is_some_and(|c| c.load(Ordering::Relaxed)) {
+        bail!(CANCELLED);
+    }
+    stream(cmd, what, on_progress, None)
+}
+
+fn stream(mut cmd: Command, what: &str, on_progress: &mut dyn FnMut(&str), cancel: Option<Arc<AtomicBool>>) -> Result<()> {
     use std::io::Read;
+    use std::sync::mpsc::RecvTimeoutError;
+    let stop = || cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
+    if stop() {
+        bail!(CANCELLED);
+    }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = leaf_proc::spawn_helper(&mut cmd).map_err(spawn_err)?;
+    let (mut child, tree) = leaf_proc::spawn_helper_tree(&mut cmd).map_err(spawn_err)?;
     let mut stdout = child.stdout.take().expect("stdout piped");
     let out_thread = std::thread::spawn(move || {
         let mut v = Vec::new();
@@ -756,14 +795,37 @@ fn run_streaming(mut cmd: Command, what: &str, on_progress: &mut dyn FnMut(&str)
         v
     });
     let mut stderr = child.stderr.take().expect("stderr piped");
+    // (read on a thread of its own: a git that says nothing must still be stoppable)
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match stderr.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    });
     let mut kept: Vec<String> = Vec::new();
     let mut cur: Vec<u8> = Vec::new();
-    let mut buf = [0u8; 4096];
+    let mut stopped = false;
     loop {
-        match stderr.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                for &b in &buf[..n] {
+        if stop() {
+            stopped = true;
+            leaf_proc::kill_tree(&mut child, &tree);
+            // the pipe closes once everything git started is gone
+            while rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok() {}
+            break;
+        }
+        match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(bytes) => {
+                for b in bytes {
                     if b == b'\r' || b == b'\n' {
                         flush_line(&mut cur, &mut kept, on_progress);
                     } else {
@@ -771,16 +833,20 @@ fn run_streaming(mut cmd: Command, what: &str, on_progress: &mut dyn FnMut(&str)
                     }
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
     flush_line(&mut cur, &mut kept, on_progress);
     let status = child.wait().map_err(spawn_err)?;
-    let out_bytes = out_thread.join().unwrap_or_default();
+    // (it may have finished just before it was stopped: then it is done, and said so)
     if status.success() {
         return Ok(());
     }
+    if stopped {
+        bail!(CANCELLED);
+    }
+    let out_bytes = out_thread.join().unwrap_or_default();
     let tail = |lines: Vec<String>| -> String {
         let skip = lines.len().saturating_sub(6);
         lines[skip..].join("\n")
@@ -822,6 +888,17 @@ fn upstream_of(root: &Path, branch: &str) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+fn upstream_ref(root: &Path, branch: &str) -> Option<String> {
+    let out = run_git(root, &["for-each-ref", "--format=%(upstream)", &format!("refs/heads/{branch}")]).ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+fn git_config(root: &Path, key: &str) -> Option<String> {
+    let out = run_git(root, &["config", "--get", key]).ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
 /// `git fetch --all --prune` with live progress lines.
 pub fn fetch(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
     require_remote(root)?;
@@ -829,14 +906,31 @@ pub fn fetch(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
     run_streaming(c, "git fetch", on_progress)
 }
 
-/// `git pull --no-edit` (merge strategy unless the user configured `pull.rebase`).
+/// `git pull --no-edit` (merge strategy unless the user configured `pull.rebase` or `branch.<name>.rebase`).
 pub fn pull(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
     require_remote(root)?;
     let Some(branch) = current_branch(root) else {
         bail!("Can't pull with a detached HEAD");
     };
-    if upstream_of(root, &branch).is_none() {
+    let Some(upstream) = upstream_ref(root, &branch) else {
         bail!("Branch '{branch}' has no upstream branch");
+    };
+    // the download first, by itself: it is the long part and can be stopped; then integrate locally without touching the remote again
+    if cancel_flag().is_some() {
+        let f = git_with(root, &["fetch", "--progress"])?;
+        run_streaming(f, "git pull", on_progress)?;
+        let rebase_cfg = git_config(root, &format!("branch.{branch}.rebase"))
+            .or_else(|| git_config(root, "pull.rebase"));
+        let mut args: Vec<&str> = match rebase_cfg.as_deref() {
+            None => vec!["-c", "pull.rebase=false", "pull", "--no-edit", "--progress"],
+            // (no terminal/editor is attached, so interactive, "i" in git's short form, counts as a plain rebase)
+            Some(v) if v.eq_ignore_ascii_case("interactive") || v.eq_ignore_ascii_case("i") => vec!["pull", "--no-edit", "--rebase=true", "--progress"],
+            Some(_) => vec!["pull", "--no-edit", "--progress"],
+        };
+        args.extend([".", upstream.as_str()]);
+        // (writes, and merges: the repository's filters and merge drivers need the user's leave)
+        let c = git_with(root, &args)?;
+        return run_uncut(c, "git pull", on_progress);
     }
     let has_rebase_cfg = run_git(root, &["config", "--get", "pull.rebase"]).map(|o| o.status.success()).unwrap_or(false);
     let mut args: Vec<&str> = Vec::new();
@@ -845,7 +939,7 @@ pub fn pull(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
     }
     args.extend(["pull", "--no-edit", "--progress"]);
     let c = git_with(root, &args)?;
-    run_streaming(c, "git pull", on_progress)
+    run_uncut(c, "git pull", on_progress)
 }
 
 /// `git push`; a branch without upstream is pushed with `-u <remote> <branch>`
@@ -877,11 +971,18 @@ pub fn sync(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
 
 /// URL of `origin` (or the first remote); `None` when there is no remote.
 pub fn remote_url(root: &Path) -> Option<String> {
-    let r = remotes(root).ok()?;
-    let name = r.iter().find(|n| *n == "origin").or_else(|| r.first())?;
-    let out = run_git(root, &["remote", "get-url", name]).ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && !s.is_empty()).then_some(s)
+    // (the Pull / Push menu waits for this: two reads of the config, which take no turn behind the long gits)
+    let ask = |args: &[&str]| {
+        let mut c = git_with(root, args).ok()?;
+        let out = leaf_proc::output_helper(&mut c, Some(RUN_LIMIT)).ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let list = ask(&["remote"])?;
+    let mut r = list.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = r.next()?;
+    let name = if first == "origin" || r.any(|n| n == "origin") { "origin" } else { first };
+    let s = ask(&["remote", "get-url", name])?.trim().to_string();
+    (!s.is_empty()).then_some(s)
 }
 
 /// Points `origin` at `url` (adds it, or changes its address).
@@ -978,9 +1079,73 @@ pub fn clone(url: &str, dest_parent: &Path, on_progress: &mut dyn FnMut(&str)) -
     let name = last.strip_suffix(".git").unwrap_or(last);
     let name = if name.is_empty() { "repo" } else { name };
     std::fs::create_dir_all(dest_parent).map_err(|e| anyhow::Error::new(e).context("Could not create the destination folder"))?;
+    let dest = dest_parent.join(name);
+    let before = Before::of(&dest);
     let c = git_with(dest_parent, &["clone", "--progress", "--", url, name])?;
-    run_streaming(c, "git clone", on_progress)?;
-    Ok(dest_parent.join(name))
+    let r = run_streaming(c, "git clone", on_progress);
+    if r.as_ref().is_err_and(|e| e.to_string() == CANCELLED) {
+        cleanup_cancelled_clone(&dest, before)?;
+    }
+    r?;
+    Ok(dest)
+}
+
+/// Cleans up after a cancelled clone. Returns `Ok(())` for a plain quiet cancel, or an error
+/// when removal failed or an already-existing empty folder still holds files git had checked out.
+fn cleanup_cancelled_clone(dest: &Path, before: Before) -> Result<()> {
+    drop_half_clone(dest, before)
+        .map_err(|e| anyhow::anyhow!("The clone was cancelled, but the half-finished folder could not be removed: {}: {e}", dest.display()))?;
+    if before == Before::EmptyFolder && std::fs::read_dir(dest).is_ok_and(|mut d| d.next().is_some()) {
+        bail!("The clone was cancelled; files already written are still in {}", dest.display());
+    }
+    Ok(())
+}
+
+/// git writes its objects read-only, and Windows does not delete such a file.
+fn make_writable(dir: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(m) = e.metadata() else { continue };
+        if m.is_dir() {
+            make_writable(&e.path());
+        } else if m.permissions().readonly() {
+            let mut p = m.permissions();
+            p.set_readonly(false);
+            let _ = std::fs::set_permissions(e.path(), p);
+        }
+    }
+}
+
+/// What was at the clone's destination before it started.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Before {
+    Nothing,
+    EmptyFolder,
+    Something,
+}
+
+impl Before {
+    fn of(dest: &Path) -> Self {
+        match std::fs::symlink_metadata(dest) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Before::Nothing,
+            Ok(m) if m.is_dir() && std::fs::read_dir(dest).is_ok_and(|mut d| d.next().is_none()) => Before::EmptyFolder,
+            _ => Before::Something,
+        }
+    }
+}
+
+/// Removes what a stopped clone left: its own folder, or only its `.git` in a folder that was there (empty) before, so that
+/// nothing looks like a finished clone. A folder that held anything is not touched.
+fn drop_half_clone(dest: &Path, before: Before) -> std::io::Result<()> {
+    let gone = match before {
+        Before::Nothing => dest.to_path_buf(),
+        Before::EmptyFolder => dest.join(".git"),
+        Before::Something => return Ok(()),
+    };
+    if std::fs::symlink_metadata(&gone).is_err() {
+        return Ok(());
+    }
+    make_writable(&gone);
+    std::fs::remove_dir_all(&gone)
 }
 
 /// Latest commit touching a path (or the whole repo).
@@ -1145,6 +1310,69 @@ mod tests {
         assert!(git(&["config", "filter.leaftestup.clean", "cat"]).unwrap().status.success());
         assert_eq!(leaf_proc::git::filter_question(&dir).len(), 1);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A stopped clone leaves nothing that looks finished, and a folder that held something stays as it was.
+    #[test]
+    fn a_stopped_clone_removes_only_what_it_made() {
+        let tmp = std::env::temp_dir().join(format!("rf-git-half-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let (new, empty, full) = (tmp.join("new"), tmp.join("empty"), tmp.join("full"));
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(full.join(".git")).unwrap();
+        let states = (Before::of(&new), Before::of(&empty), Before::of(&full));
+        assert_eq!(states, (Before::Nothing, Before::EmptyFolder, Before::Something));
+        std::fs::create_dir_all(new.join(".git")).unwrap();
+        std::fs::create_dir_all(empty.join(".git")).unwrap();
+        // (as git's object files are)
+        std::fs::write(new.join(".git/pack"), "x").unwrap();
+        let mut ro = std::fs::metadata(new.join(".git/pack")).unwrap().permissions();
+        ro.set_readonly(true);
+        std::fs::set_permissions(new.join(".git/pack"), ro).unwrap();
+        cleanup_cancelled_clone(&new, states.0).unwrap();
+        cleanup_cancelled_clone(&empty, states.1).unwrap();
+        cleanup_cancelled_clone(&full, states.2).unwrap();
+        assert!(!new.exists());
+        assert!(empty.exists() && !empty.join(".git").exists());
+        assert!(full.join(".git").exists());
+        // an empty folder that received checked-out files before Cancel keeps them and says so
+        let leftover = tmp.join("leftover");
+        std::fs::create_dir_all(&leftover).unwrap();
+        let before = Before::of(&leftover);
+        assert_eq!(before, Before::EmptyFolder);
+        std::fs::create_dir_all(leftover.join(".git")).unwrap();
+        std::fs::write(leftover.join("readme.txt"), "hi").unwrap();
+        let err = cleanup_cancelled_clone(&leftover, before).unwrap_err().to_string();
+        assert_eq!(err, format!("The clone was cancelled; files already written are still in {}", leftover.display()));
+        assert!(!leftover.join(".git").exists() && leftover.join("readme.txt").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Cancel ends a fetch that waits for its remote (here: a "remote shell" that only sleeps). Skipped without git.
+    #[test]
+    fn cancel_stops_a_fetch_that_hangs() {
+        let tmp = std::env::temp_dir().join(format!("rf-git-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let git = |args: &[&str]| git_text(&tmp, args, "git").is_ok();
+        if !git(&["init", "-q", "."]) {
+            return;
+        }
+        assert!(git(&["remote", "add", "origin", "ssh://host.invalid/repo.git"]));
+        assert!(git(&["config", "core.sshCommand", "f() { sleep 60; }; f"]));
+        assert!(git(&["config", "ssh.variant", "simple"]));
+        let flag = Arc::new(AtomicBool::new(false));
+        let later = flag.clone();
+        let press = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            later.store(true, Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        let r = cancellable(flag, || fetch(&tmp, &mut |_| {}));
+        press.join().unwrap();
+        assert_eq!(r.unwrap_err().to_string(), CANCELLED);
+        assert!(started.elapsed() < std::time::Duration::from_secs(30), "{:?}", started.elapsed());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// A repository whose own config runs programs (a clean filter, a file monitor): reading its
@@ -1617,6 +1845,44 @@ u UU N... 100644 100644 100644 100644 a b c conflict.txt\0\
         assert_eq!((main.ahead, main.behind), (0, 0));
 
         assert_eq!(remote_url(repo).as_deref(), fx.remote.to_str());
+    }
+
+    #[test]
+    fn cancellable_pull_integrates_locally_and_respects_config() {
+        let Some(fx) = fixture("pull-local") else { return };
+        let repo = &fx.repo;
+        let other = second_clone(&fx);
+        let diverge = |tag: &str| {
+            std::fs::write(other.join(format!("r_{tag}.txt")), format!("{tag}\n")).unwrap();
+            assert!(git(&other, &["add", "-A"]));
+            assert!(git(&other, &["commit", "-q", "-m", &format!("remote {tag}")]));
+            assert!(git(&other, &["push", "-q", "origin", "main"]));
+            std::fs::write(repo.join(format!("l_{tag}.txt")), format!("{tag}\n")).unwrap();
+            assert!(git(repo, &["add", "-A"]));
+            assert!(git(repo, &["commit", "-q", "-m", &format!("local {tag}")]));
+        };
+        let parent_count = || git_out(repo, &["rev-list", "--parents", "-n", "1", "HEAD"]).split_whitespace().count() - 1;
+        let run_pull = || cancellable(Arc::new(AtomicBool::new(false)), || pull(repo, &mut |_| {}));
+
+        // pull.ff=only rejects diverged histories
+        diverge("ff");
+        assert!(git(repo, &["config", "pull.ff", "only"]));
+        assert!(run_pull().is_err());
+        assert!(git(repo, &["config", "--unset", "pull.ff"]));
+
+        // pull.rebase=interactive counts as a non-interactive rebase (1 parent)
+        assert!(git(repo, &["config", "pull.rebase", "interactive"]));
+        run_pull().unwrap();
+        assert_eq!(parent_count(), 1);
+        assert!(repo.join("r_ff.txt").exists() && repo.join("l_ff.txt").exists());
+
+        // branch.<name>.rebase=false overrides pull.rebase=true (merge commit, 2 parents)
+        diverge("merge");
+        assert!(git(repo, &["config", "pull.rebase", "true"]));
+        assert!(git(repo, &["config", "branch.main.rebase", "false"]));
+        run_pull().unwrap();
+        assert_eq!(parent_count(), 2);
+        assert!(repo.join("r_merge.txt").exists() && repo.join("l_merge.txt").exists());
     }
 
     #[test]

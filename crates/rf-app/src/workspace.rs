@@ -2344,6 +2344,36 @@ impl Workspace {
         cx.notify();
     }
 
+    /// What the palette's commands have to act on in the pane that has the keyboard.
+    fn palette_now(&self, cx: &App) -> crate::command_palette::Now {
+        let (undo, redo) = crate::undo::next_labels();
+        // Ask only which formats are on the clipboard so a large picture or slow app does not stall the window;
+        // on Linux even checking spawns a clipboard tool, so leave Paste enabled there.
+        #[cfg(windows)]
+        let (paste_files, paste) = (
+            leaf_sys::clipboard::has_files(),
+            leaf_sys::clipboard::can_paste() || leaf_sys::clipboard::has_text_or_image(),
+        );
+        #[cfg(not(windows))]
+        let (paste_files, paste) = (true, leaf_sys::clipboard::has_text_or_image());
+        let v = self.active_tab().read(cx);
+        let list = matches!(
+            v.location(),
+            Location::Home | Location::Path(_) | Location::Search { .. } | Location::Tag(_) | Location::Library { .. } | Location::Shell { .. } | Location::Remote(_) | Location::RemoteSearch { .. }
+        );
+        crate::command_palette::Now {
+            undo: undo.is_some(),
+            redo: redo.is_some(),
+            list,
+            items: v.item_count() > 0,
+            selected: !v.selected.is_empty(),
+            renamable: v.cursor_entry().is_some() || v.selected.len() > 1,
+            dual: v.dual,
+            paste,
+            paste_files,
+        }
+    }
+
     /// The command palette (Ctrl+Shift+P), with past folders among the commands unless the setting turned that off.
     fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let with_folders = cx.global::<crate::settings::Settings>().palette_folder_history;
@@ -2382,7 +2412,8 @@ impl Workspace {
             Vec::new()
         };
         let tabs = if mode == PaletteMode::Worktrees { self.wt_entries() } else { tabs };
-        let pal = cx.new(|cx| CommandPalette::new(mode, folders, tabs, window, cx));
+        let now = if matches!(mode, PaletteMode::Commands { .. }) { self.palette_now(cx) } else { Default::default() };
+        let pal = cx.new(|cx| CommandPalette::new(mode, folders, tabs, now, window, cx));
         self._palette_sub = Some(cx.subscribe_in(&pal, window, |this, _, ev: &PaletteEvent, window, cx| {
             this.palette = None;
             this._palette_sub = None;
@@ -3357,7 +3388,7 @@ impl Workspace {
                 .id("new-tab")
                 .flex_shrink_0()
                 .ml_1()
-                .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("New tab  (Ctrl+T)")).build(w, cx))
+                .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::registry::keyed_tip(t!("New tab  (Ctrl+T)"))).build(w, cx))
                 .size(px(if pill { 32. } else { 28. }))
                 .when(!pill, |d| d.mb(px(2.)))
                 .flex()
@@ -4088,7 +4119,7 @@ impl Workspace {
     ) -> AnyElement {
         div()
             .id(id)
-            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tooltip_text(id)).build(w, cx))
+            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::registry::keyed_tip(tooltip_text(id))).build(w, cx))
             .size(px(32.))
             .flex_shrink_0()
             .flex()
@@ -4185,7 +4216,7 @@ impl Workspace {
                 .text_color(if on { p.accent } else { p.text_secondary })
                 .when(on, |d| d.bg(p.selection))
                 .hover(|s| s.bg(p.hover))
-                .when(!popups_open, |d| d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::i18n::t(tip)).build(w, cx)))
+                .when(!popups_open, |d| d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::registry::keyed_tip(crate::i18n::t(tip))).build(w, cx)))
                 .child(Icon::new(icon).size(px(15.)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, window, cx| f(this, window, cx)))
@@ -4487,7 +4518,7 @@ impl Workspace {
                 .rounded(px(p.control_radius))
                 .whitespace_nowrap()
                 .text_color(if enabled { p.text_secondary } else { p.text_disabled })
-                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::i18n::t(tip)).build(w, cx))
+                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::registry::keyed_tip(crate::i18n::t(tip))).build(w, cx))
                 .when(enabled, |d| {
                     d.hover(|s| s.bg(p.hover).text_color(p.text))
                         .active(|s| s.bg(p.pressed))
@@ -4508,7 +4539,7 @@ impl Workspace {
                 .rounded(px(p.control_radius))
                 .whitespace_nowrap()
                 .text_color(if enabled { p.text_secondary } else { p.text_disabled })
-                .when(!popups_open, |d| d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::i18n::t(tip)).build(w, cx)))
+                .when(!popups_open, |d| d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::registry::keyed_tip(crate::i18n::t(tip))).build(w, cx)))
                 .child(Icon::new(icon).size(px(16.)))
                 .children(label.map(|l| div().child(crate::i18n::t(l))))
                 .child(Icon::new(L::ChevronDown).size(px(12.)).text_color(p.text_tertiary))
@@ -4785,7 +4816,7 @@ impl Workspace {
                         .text_color(if chosen { p.text } else { p.text_tertiary })
                         .when(chosen, |d| d.bg(p.seg_on))
                         .when(!chosen, |d| d.hover(|s| s.text_color(p.text)))
-                        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tooltip_text(id)).build(w, cx))
+                        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::registry::keyed_tip(tooltip_text(id))).build(w, cx))
                         .child(Icon::new(icon).size(px(16.)))
                         .on_click(move |_, w, cx| run(w, cx))
                 };
@@ -4833,7 +4864,7 @@ impl Workspace {
                     .items_center()
                     .rounded(px(p.control_radius))
                     .whitespace_nowrap()
-                    .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Preview pane  (Alt+P)")).build(w, cx))
+                    .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::registry::keyed_tip(t!("Preview pane  (Alt+P)"))).build(w, cx))
                     .text_color(if preview_open { p.text } else { p.text_secondary })
                     .when(preview_open, |d| d.bg(p.selection))
                     .when(!preview_open, |d| d.hover(|s| s.bg(p.hover).text_color(p.text)))
@@ -4886,7 +4917,7 @@ impl Workspace {
                 .rounded(px(p.control_radius))
                 .whitespace_nowrap()
                 .text_color(p.text_secondary)
-                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::i18n::t(tip)).build(w, cx))
+                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::registry::keyed_tip(crate::i18n::t(tip))).build(w, cx))
                 .hover(|s| s.bg(p.hover).text_color(p.text))
                 .active(|s| s.bg(p.pressed))
                 .on_click(cx.listener(move |this, _, window, cx| run(this, window, cx)))
@@ -5993,6 +6024,7 @@ impl Workspace {
         let ms = tab.load_ms;
         let in_folder = tab.location().path().is_some() || matches!(tab.location(), Location::Tag(_) | Location::Library { .. } | Location::Remote(_) | Location::RemoteSearch { .. });
         let git = tab.git.clone();
+        let git_count = tab.git_count;
         // Settings → Developer tools → "Open in editor" button
         let ide_button = {
             let prefs = cx.global::<crate::settings::Settings>();
@@ -6221,7 +6253,7 @@ impl Workspace {
                         };
                         let (v1, r1) = (view.clone(), root.clone());
                         let changes = (!g.is_clean()).then(|| {
-                            div().text_color(p.text_tertiary).child(format!("{} {}", g.files.len(), t!("changes")))
+                            div().text_color(p.text_tertiary).child(crate::git_ui::changes_label(git_count))
                         });
                         h_flex()
                             .gap_1()

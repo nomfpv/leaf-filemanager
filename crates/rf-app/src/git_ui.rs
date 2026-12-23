@@ -2,11 +2,12 @@
 //! button offers Pull / Push / Sync / Fetch, the branch button switches or creates branches.
 //! Network operations run in the Status Center with git's progress lines.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName as L;
 use gpui_kit::*;
-use leaf_sys::git::{self, CheckoutMode};
+use leaf_sys::git::{self, CheckoutMode, FileState};
 
 use crate::fluent_menu::{self, Item, Menu, MenuIcon};
 use crate::folder_view::FolderView;
@@ -62,8 +63,22 @@ pub(crate) fn with_filters(root: PathBuf, cx: &mut App, then: impl FnOnce(&mut A
     .detach();
 }
 
-/// Pull / Push / Sync / Fetch menu.
+/// Pull / Push / Sync / Fetch menu. The remote is asked off the window's thread first.
 pub fn sync_menu(view: View, root: PathBuf, ahead: u32, behind: u32, pos: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    let handle = window.window_handle();
+    let task = cx.background_executor().spawn({
+        let root = root.clone();
+        async move { git::remote_url(&root) }
+    });
+    cx.spawn(async move |cx| {
+        let remote = task.await;
+        let _ = cx.update_window(handle, |_, window, cx| show_sync_menu(view, root, remote, ahead, behind, pos, window, cx));
+    })
+    .detach();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_sync_menu(view: View, root: PathBuf, remote: Option<String>, ahead: u32, behind: u32, pos: Point<Pixels>, window: &mut Window, cx: &mut App) {
     type Op = fn(&Path, &mut dyn FnMut(&str)) -> anyhow::Result<()>;
     let item = |label: &str, icon: L, hint: Option<String>, title: &'static str, op: Op| {
         let (view, root) = (view.clone(), root.clone());
@@ -82,7 +97,6 @@ pub fn sync_menu(view: View, root: PathBuf, ahead: u32, behind: u32, pos: Point<
         }
         it
     };
-    let remote = git::remote_url(&root);
     let mut items = Vec::new();
     if remote.is_some() {
         items.extend([
@@ -115,11 +129,41 @@ fn run_op(cx: &mut App, title: String, root: PathBuf, op: fn(&Path, &mut dyn FnM
         cx,
         title,
         move |t| {
-            op(&root, &mut |line: &str| (t.on_progress)(0, 0, Some(line.to_string())))?;
-            Ok(true)
+            stopped(git::cancellable(t.cancel.clone(), || op(&root, &mut |line: &str| (t.on_progress)(0, 0, Some(line.to_string())))))
         },
         Some(Box::new(move |_, cx| refresh(&view, cx))),
     );
+}
+
+/// A path as git writes it (`/`), with this system's separator.
+pub(crate) fn shown_path(path: &str) -> String {
+    path.replace('/', std::path::MAIN_SEPARATOR_STR)
+}
+
+/// The number of changed files the Changes page lists, from git's folder marks: ignored entries are not changes. The marks
+/// hold an untracked folder as one entry, so with one there the page's own list (`listed`) is counted.
+pub(crate) fn change_count(files: &HashMap<PathBuf, FileState>, is_folder: impl Fn(&Path) -> bool, listed: impl FnOnce() -> Option<usize>) -> usize {
+    let changed = || files.iter().filter(|(_, s)| **s != FileState::Ignored);
+    if changed().any(|(p, s)| *s == FileState::Untracked && is_folder(p))
+        && let Some(n) = listed()
+    {
+        return n;
+    }
+    changed().count()
+}
+
+/// "1 change", "3 changes".
+pub(crate) fn changes_label(n: usize) -> String {
+    format!("{n} {}", if n == 1 { t!("change") } else { t!("changes") })
+}
+
+/// The end of a job that can be cancelled: stopped is not failed.
+fn stopped(r: anyhow::Result<()>) -> anyhow::Result<bool> {
+    match r {
+        Ok(()) => Ok(true),
+        Err(e) if e.to_string() == git::CANCELLED => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// "Commit changes…": a message, then everything is staged and committed.
@@ -135,7 +179,8 @@ fn commit_dialog(view: View, root: PathBuf, window: &mut Window, cx: &mut App) {
             // (a refusal over merge conflicts names the files: shown as a dialog, a Status Center line cannot hold the list)
             let refused = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
             let said = refused.clone();
-            crate::status_center::start_with(
+            // (no Cancel: a commit is not cut in the middle)
+            crate::status_center::start_uncancellable(
                 cx,
                 title,
                 move |_| {
@@ -178,18 +223,20 @@ fn connect_dialog(view: View, root: PathBuf, current: Option<String>, window: &m
             }
             let (root, view) = (root.clone(), view.clone());
             let title = format!("{} {}", t!("Connecting to remote:"), repo_name(&root));
-            crate::status_center::start_with(
-                cx,
-                title,
-                move |t| {
-                    git::connect_remote(&root, &url)?;
-                    if push {
-                        git::push(&root, &mut |line: &str| (t.on_progress)(0, 0, Some(line.to_string())))?;
-                    }
-                    Ok(true)
-                },
-                Some(Box::new(move |_, cx| refresh(&view, cx))),
-            );
+            let work = move |t: std::sync::Arc<leaf_sys::fileops::Tracker>| {
+                git::connect_remote(&root, &url)?;
+                if push {
+                    return stopped(git::cancellable(t.cancel.clone(), || git::push(&root, &mut |line: &str| (t.on_progress)(0, 0, Some(line.to_string())))));
+                }
+                Ok(true)
+            };
+            let done: crate::status_center::OnDone = Box::new(move |_, cx| refresh(&view, cx));
+            // (only a push can be cancelled: setting the address is done at once)
+            if push {
+                crate::status_center::start_with(cx, title, work, Some(done));
+            } else {
+                crate::status_center::start_uncancellable(cx, title, work, Some(done));
+            }
             Ok(())
         }
     };
@@ -214,7 +261,7 @@ fn connect_dialog(view: View, root: PathBuf, current: Option<String>, window: &m
 /// "Initialize Git repository" for a folder that is not in one.
 pub fn init_repo(view: View, dir: PathBuf, cx: &mut App) {
     let title = format!("{} {}", t!("Initializing Git repository:"), repo_name(&dir));
-    crate::status_center::start_with(
+    crate::status_center::start_uncancellable(
         cx,
         title,
         move |_| {
@@ -239,8 +286,7 @@ pub fn clone_dialog(view: View, dir: PathBuf, window: &mut Window, cx: &mut App)
             cx,
             title,
             move |t| {
-                git::clone(&url, &dir, &mut |line: &str| (t.on_progress)(0, 0, Some(line.to_string())))?;
-                Ok(true)
+                stopped(git::cancellable(t.cancel.clone(), || git::clone(&url, &dir, &mut |line: &str| (t.on_progress)(0, 0, Some(line.to_string()))).map(|_| ())))
             },
             Some(Box::new(move |_, cx| {
                 if let Some(v) = view.upgrade() {
@@ -498,4 +544,21 @@ fn new_branch_dialog(view: View, root: PathBuf, window: &mut Window, cx: &mut Ap
         window,
         cx,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    // (not `use super::*`: the toolkit's glob brings an attribute named `test` that shadows the real one)
+    use super::{FileState, HashMap, PathBuf, change_count};
+
+    #[test]
+    fn ignored_entries_are_no_changes_and_an_untracked_folder_counts_its_files() {
+        let files = |list: &[(&str, FileState)]| list.iter().map(|(p, s)| (PathBuf::from(p), *s)).collect::<HashMap<_, _>>();
+        let one = files(&[("src/main.rs", FileState::Modified), ("target", FileState::Ignored), ("a.log", FileState::Ignored)]);
+        assert_eq!(change_count(&one, |_| false, || None), 1);
+        let folder = files(&[("src/main.rs", FileState::Modified), ("new", FileState::Untracked)]);
+        assert_eq!(change_count(&folder, |p| p.ends_with("new"), || Some(4)), 4);
+        // (no list: what the marks say)
+        assert_eq!(change_count(&folder, |p| p.ends_with("new"), || None), 2);
+    }
 }

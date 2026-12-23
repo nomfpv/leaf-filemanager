@@ -71,7 +71,6 @@ impl Workspace {
 
     /// The command "New lane…".
     pub(super) fn new_lane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        use crate::prompt::{Button, Choice, Kind};
         if !crate::lanes::on(cx) {
             return off_notice(window, cx);
         }
@@ -80,56 +79,18 @@ impl Workspace {
             crate::prompt::notice(t!("Not in a git repository"), t!("A lane is a new worktree of a git repository. This folder is not in one.").to_string(), window, cx);
             return;
         };
-        let list = gitread::worktrees(&root).unwrap_or_default();
-        let main = list.first().map_or_else(|| root.clone(), |w| w.path.clone());
-        // the head of the folder shown: its branch, else its commit
-        // (never the word HEAD: it would branch from the main worktree's head and make the lane its own base)
-        let head = gitread::current_branch(&root).or_else(|| list.iter().find(|w| leaf_dev::lanes::same_path(&w.path, &root)).map(|w| w.head.clone()).filter(|h| h.len() >= 7));
-        let Some(head) = head else {
-            crate::prompt::notice(t!("No head to start from"), t!("The branch or commit of this folder could not be read (a repository without a commit yet?). Make a first commit, then start the lane.").to_string(), window, cx);
-            return;
-        };
-        let presets = agent_presets(cx);
-        let pattern = cx.global::<crate::settings::Settings>().lane_folder.clone();
-        let base_sel = std::rc::Rc::new(std::cell::Cell::new(0usize));
-        let agent_sel = std::rc::Rc::new(std::cell::Cell::new(0usize));
-        let head_label: String = if head.len() == 40 { head.chars().take(7).collect() } else { head.clone() };
-        let choices = vec![
-            Choice { label: t!("Base").into(), options: vec![format!("{} ({head_label})", t!("Current head")).into(), t!("Other branch…").into()], selected: base_sel.clone() },
-            Choice { label: t!("Agent").into(), options: presets.iter().map(|(n, _)| n.clone().into()).collect(), selected: agent_sel.clone() },
-        ];
-        let message = format!(
-            "{}\n{} {}",
-            t!("A lane is a new worktree on a branch of its own, for one piece of work. Nothing that exists is changed."),
-            t!("Folder:"),
-            pattern.replace("<repo>", &main.to_string_lossy())
-        );
         let me = cx.entity().downgrade();
-        let create = Button::new(t!("Create"), Kind::Primary, move |text, window, cx| {
-            let name = text.unwrap_or_default().trim().to_string();
-            if let Some(why) = crate::lanes::name_problem(&name) {
-                return Err(why.to_string());
-            }
-            if !leaf_dev::lanes::valid_branch(&main, &name) {
-                return Err(t!("git does not accept this as a branch name").to_string());
-            }
-            if gitread::local_branches(&main).unwrap_or_default().iter().any(|b| *b == name) {
-                return Err(t!("A branch with this name exists already").to_string());
-            }
-            let folder = crate::lanes::folder_for(&pattern, &main, &name);
-            if folder.exists() && folder.read_dir().map(|mut d| d.next().is_some()).unwrap_or(true) {
-                return Err(format!("{} {}", t!("The folder exists and is not empty:"), folder.display()));
-            }
-            let agent = presets.get(agent_sel.get()).and_then(|(_, a)| a.clone());
-            let (main, me, head) = (main.clone(), me.clone(), head.clone());
-            if base_sel.get() == 1 {
-                window.defer(cx, move |window, cx| base_dialog(main, name, folder, agent, me, window, cx));
-            } else {
-                create_lane(main, name, head, folder, agent, me, window, cx);
-            }
-            Ok(())
+        // (git is asked off the interface's thread; the question follows its answer)
+        let work = cx.background_spawn({
+            let root = root.clone();
+            async move { (gitread::worktrees(&root).unwrap_or_default(), gitread::current_branch(&root), gitread::local_branches(&root).unwrap_or_default()) }
         });
-        crate::prompt::show_with(t!("New lane"), Some(message), Some((String::new(), t!("Lane name").to_string())), choices, vec![create, Button::cancel()], window, cx);
+        window
+            .spawn(cx, async move |cx| {
+                let (list, branch, branches) = work.await;
+                let _ = cx.update(|window, cx| new_lane_dialog(root, list, branch, branches, me, window, cx));
+            })
+            .detach();
     }
 
     /// The command "End lane…": for the lane the shown folder is in.
@@ -271,10 +232,64 @@ impl Workspace {
     }
 }
 
+/// The question of "New lane…", with what git said about the repository.
+#[allow(clippy::too_many_arguments)]
+fn new_lane_dialog(root: PathBuf, list: Vec<gitread::Worktree>, branch: Option<String>, branches: Vec<String>, me: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
+    use crate::prompt::{Button, Choice, Kind};
+    let main = list.first().map_or_else(|| root.clone(), |w| w.path.clone());
+    // the head of the folder shown: its branch, else its commit
+    // (never the word HEAD: it would branch from the main worktree's head and make the lane its own base)
+    let head = branch.or_else(|| list.iter().find(|w| leaf_dev::lanes::same_path(&w.path, &root)).map(|w| w.head.clone()).filter(|h| h.len() >= 7));
+    let Some(head) = head else {
+        crate::prompt::notice(t!("No head to start from"), t!("The branch or commit of this folder could not be read (a repository without a commit yet?). Make a first commit, then start the lane.").to_string(), window, cx);
+        return;
+    };
+    let presets = agent_presets(cx);
+    let pattern = cx.global::<crate::settings::Settings>().lane_folder.clone();
+    let base_sel = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let agent_sel = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let head_label: String = if head.len() == 40 { head.chars().take(7).collect() } else { head.clone() };
+    let choices = vec![
+        Choice { label: t!("Base").into(), options: vec![format!("{} ({head_label})", t!("Current head")).into(), t!("Other branch…").into()], selected: base_sel.clone() },
+        Choice { label: t!("Agent").into(), options: presets.iter().map(|(n, _)| n.clone().into()).collect(), selected: agent_sel.clone() },
+    ];
+    let message = format!(
+        "{}\n{} {}",
+        t!("A lane is a new worktree on a branch of its own, for one piece of work. Nothing that exists is changed."),
+        t!("Folder:"),
+        pattern.replace("<repo>", &main.to_string_lossy())
+    );
+    let create = Button::new(t!("Create"), Kind::Primary, move |text, window, cx| {
+        let name = text.unwrap_or_default().trim().to_string();
+        if let Some(why) = crate::lanes::name_problem(&name) {
+            return Err(why.to_string());
+        }
+        // (git's rules, checked without starting git)
+        if !leaf_sys::git::is_valid_branch_name(&name) {
+            return Err(t!("git does not accept this as a branch name").to_string());
+        }
+        if branches.iter().any(|b| *b == name) {
+            return Err(t!("A branch with this name exists already").to_string());
+        }
+        let folder = crate::lanes::folder_for(&pattern, &main, &name);
+        if folder.exists() && folder.read_dir().map(|mut d| d.next().is_some()).unwrap_or(true) {
+            return Err(format!("{} {}", t!("The folder exists and is not empty:"), folder.display()));
+        }
+        let agent = presets.get(agent_sel.get()).and_then(|(_, a)| a.clone());
+        let (main, me, head, branches) = (main.clone(), me.clone(), head.clone(), branches.clone());
+        if base_sel.get() == 1 {
+            window.defer(cx, move |window, cx| base_dialog(main, name, folder, agent, branches, me, window, cx));
+        } else {
+            create_lane(main, name, head, folder, agent, me, window, cx);
+        }
+        Ok(())
+    });
+    crate::prompt::show_with(t!("New lane"), Some(message), Some((String::new(), t!("Lane name").to_string())), choices, vec![create, Button::cancel()], window, cx);
+}
+
 /// "Other branch…": the base to start the lane from.
-fn base_dialog(main: PathBuf, name: String, folder: PathBuf, agent: Option<CustomAction>, me: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
+fn base_dialog(main: PathBuf, name: String, folder: PathBuf, agent: Option<CustomAction>, branches: Vec<String>, me: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
     use crate::prompt::{Button, Kind};
-    let branches = gitread::local_branches(&main).unwrap_or_default();
     let shown: Vec<&str> = branches.iter().take(12).map(String::as_str).collect();
     let message = format!("{}{}", t!("Local branches: "), if branches.is_empty() { "-".to_string() } else { format!("{}{}", shown.join(", "), if branches.len() > 12 { ", ..." } else { "" }) });
     let go = Button::new(t!("Create"), Kind::Primary, move |text, window, cx| {

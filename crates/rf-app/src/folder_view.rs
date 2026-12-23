@@ -696,6 +696,8 @@ pub struct FolderView {
     _ignore_task: Option<Task<()>>,
     /// Git status of the repository containing this folder (if any).
     pub git: Option<Arc<leaf_sys::git::GitStatus>>,
+    /// How many files that repository has changed, as the Changes page counts them (read with `git`).
+    pub git_count: usize,
     /// Ghost rows (files deleted since the last commit) the user dismissed in this tab, by full path; and the last restore's answer.
     ghost_dismissed: HashSet<PathBuf>,
     ghost_note: Option<String>,
@@ -984,6 +986,7 @@ impl FolderView {
             dup_selected: None,
             changes: None,
             git: None,
+            git_count: 0,
             ghost_dismissed: HashSet::new(),
             ghost_note: None,
             git_commits: None,
@@ -1528,12 +1531,17 @@ impl FolderView {
         let d = dir.clone();
         let work = cx.background_spawn(async move {
             let root = leaf_sys::git::repo_root(&d)?;
-            Some((crate::git_share::status(&root, fresh)?, root))
+            let st = crate::git_share::status(&root, fresh)?;
+            let count = crate::git_ui::change_count(&st.files, |p| st.root.join(p).is_dir(), || crate::git_share::changes(&root, fresh).map(|c| c.len()));
+            Some((st, root, count))
         });
         self._git_task = Some(cx.spawn(async move |this, cx| {
             let got = work.await;
             let Ok(Some(log)) = this.update(cx, |v, cx| {
-                let (st, root) = got.map_or((None, None), |(s, r)| (Some(s), Some(r)));
+                let (st, root) = got.map_or((None, None), |(s, r, n)| {
+                    v.git_count = n;
+                    (Some(s), Some(r))
+                });
                 v.git = st.clone();
                 cx.notify();
                 // the status shows first; the commit columns follow from a slower `git log`
@@ -7521,6 +7529,9 @@ impl Render for FolderView {
             .key_context(FOLDER_CTX)
             .track_focus(&self.focus)
             .size_full()
+            // on the Settings page Tab walks its controls; elsewhere the window moves on to its next part
+            .on_action(cx.listener(|this, _: &FocusNextPane, window, cx| if matches!(this.location(), Location::Settings) { window.focus_next(cx) } else { cx.propagate() }))
+            .on_action(cx.listener(|this, _: &FocusPrevPane, window, cx| if matches!(this.location(), Location::Settings) { window.focus_prev(cx) } else { cx.propagate() }))
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.move_cursor(this.row_step(), false, cx)))
             .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.move_cursor(-this.row_step(), false, cx)))
             .on_action(cx.listener(|this, _: &ExtendNext, _, cx| this.move_cursor(this.row_step(), true, cx)))

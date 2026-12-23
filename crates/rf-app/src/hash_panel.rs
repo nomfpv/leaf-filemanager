@@ -41,6 +41,33 @@ enum Ev {
     Done(Result<Hashes, String>, bool, Option<String>),
 }
 
+/// A hash on its way into the SHA-256 compare field.
+enum Offer {
+    /// From the `.sha256` file beside the file (`None` when there is no sidecar): only offered.
+    Sidecar(Option<String>),
+    /// From the server the user just asked.
+    Server(String),
+}
+
+/// What goes into a compare field that holds `typed` (with `from_sidecar` being what the `.sha256` file last put there).
+/// Returns `(next_field_value, next_from_sidecar)`: a value still equal to `from_sidecar` counts as empty so a renewed or
+/// removed sidecar updates it, while anything the user typed or pasted stays.
+fn filled(fill: Offer, typed: &str, from_sidecar: Option<&str>) -> (Option<String>, Option<String>) {
+    match fill {
+        Offer::Server(h) => (Some(h), None),
+        Offer::Sidecar(side) => {
+            let is_auto = from_sidecar.is_some_and(|s| typed == s);
+            if !typed.trim().is_empty() && !is_auto {
+                return (None, None);
+            }
+            match side {
+                Some(h) => (Some(h.clone()), Some(h)),
+                None => (is_auto.then(String::new), None),
+            }
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 enum HostCheck {
     Idle,
@@ -58,8 +85,10 @@ pub struct HashPanel {
     cancel: Arc<AtomicBool>,
     compare: Vec<Entity<InputState>>,
     copied: Option<usize>,
-    /// The SHA-256 a `.sha256` file beside the file holds, put into the compare field of SHA-256 once.
-    fill: Option<String>,
+    /// Put into the compare field of SHA-256 once.
+    fill: Option<Offer>,
+    /// The value the `.sha256` file last put into the SHA-256 compare field.
+    from_sidecar: Option<String>,
     host_input: Option<Entity<InputState>>,
     host: HostCheck,
     /// What saving the `.sha256` file said.
@@ -88,6 +117,7 @@ impl HashPanel {
             compare: Vec::new(),
             copied: None,
             fill: None,
+            from_sidecar: None,
             host_input: None,
             host: HostCheck::Idle,
             saved: None,
@@ -109,6 +139,12 @@ impl HashPanel {
         self.cancel.store(true, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = cancel.clone();
+        // the same file calculated again keeps what was typed into the compare fields
+        if path != self.path {
+            self.compare.clear();
+            self._subs.clear();
+            self.from_sidecar = None;
+        }
         self.path = path.clone();
         self.phase = Phase::Running;
         self.done = 0;
@@ -119,9 +155,6 @@ impl HashPanel {
         self.host = HostCheck::Idle;
         self._host_task = None;
         self.saved = None;
-        // Reset compare fields (created lazily on first render).
-        self.compare.clear();
-        self._subs.clear();
 
         let (tx, mut rx) = mpsc::unbounded::<Ev>();
         std::thread::Builder::new()
@@ -167,9 +200,9 @@ impl HashPanel {
                                 }
                                 Ev::Done(r, cancelled, side) => {
                                     finished = true;
-                                    v.fill = side.or(v.fill.take());
                                     match r {
                                         Ok(h) => {
+                                            v.fill = v.fill.take().or(Some(Offer::Sidecar(side)));
                                             v.done = h.size;
                                             v.total = h.size;
                                             v.hashes = Some(h);
@@ -247,7 +280,7 @@ impl HashPanel {
             let _ = this.update(cx, |v, cx| {
                 match r {
                     Ok(h) => {
-                        v.fill = Some(h);
+                        v.fill = Some(Offer::Server(h));
                         v.host = HostCheck::Done;
                     }
                     Err(m) => v.host = HostCheck::Failed(m),
@@ -387,13 +420,38 @@ impl Render for HashPanel {
                 .text_color(p.danger)
                 .child(Icon::new(L::TriangleAlert).size(px(13.)))
                 .child(div().flex_1().min_w_0().child(crate::i18n::td(m)))
+                .child(
+                    div()
+                        .id("hp-again")
+                        .px_2()
+                        .py_0p5()
+                        .flex_shrink_0()
+                        .rounded(theme::RADIUS_SM)
+                        .bg(p.hover)
+                        .text_color(p.text)
+                        .cursor_pointer()
+                        .tab_index(0)
+                        .hover(|s| s.bg(p.pressed))
+                        .child(t!("Try again"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let path = this.path.clone();
+                            this.set_path(path, cx);
+                        })),
+                )
                 .into_any_element(),
             Phase::Done => div().into_any_element(),
         };
 
         // a hash from the `.sha256` file or from the server goes into the SHA-256 compare field (once)
-        if let Some(h) = self.fill.take() {
-            self.compare[2].update(cx, |s, cx| s.set_value(h, window, cx));
+        if let Some(offer) = self.fill.take() {
+            let (next, remembered) = {
+                let cur = self.compare[2].read(cx).value();
+                filled(offer, &cur, self.from_sidecar.as_deref())
+            };
+            self.from_sidecar = remembered;
+            if let Some(h) = next {
+                self.compare[2].update(cx, |s, cx| s.set_value(h, window, cx));
+            }
         }
         let values = self.values();
         let mut rows = v_flex().gap_2();
@@ -496,5 +554,30 @@ impl Render for HashPanel {
             );
 
         v_flex().w_full().gap_3().p_3().child(header).child(status).child(rows).child(extras)
+    }
+}
+
+#[cfg(test)]
+mod fill_tests {
+    use super::{Offer, filled};
+
+    #[test]
+    fn a_pasted_hash_is_not_replaced_by_the_sha256_file() {
+        assert_eq!(filled(Offer::Sidecar(Some("aa".into())), "bb", None), (None, None));
+        assert_eq!(filled(Offer::Sidecar(Some("aa".into())), "  ", None), (Some("aa".into()), Some("aa".into())));
+        assert_eq!(filled(Offer::Server("aa".into()), "bb", Some("bb")), (Some("aa".into()), None));
+    }
+
+    #[test]
+    fn a_renewed_or_removed_sidecar_replaces_only_its_own_value() {
+        // old sidecar value still in the field: replaced by the renewed sidecar
+        assert_eq!(filled(Offer::Sidecar(Some("bb".into())), "aa", Some("aa")), (Some("bb".into()), Some("bb".into())));
+        // old sidecar value still in the field, sidecar gone: field cleared
+        assert_eq!(filled(Offer::Sidecar(None), "aa", Some("aa")), (Some(String::new()), None));
+        // empty field with no sidecar: nothing to write
+        assert_eq!(filled(Offer::Sidecar(None), "", None), (None, None));
+        // user replaced the sidecar value with their own: kept on both renewal and removal
+        assert_eq!(filled(Offer::Sidecar(Some("bb".into())), "cc", Some("aa")), (None, None));
+        assert_eq!(filled(Offer::Sidecar(None), "cc", Some("aa")), (None, None));
     }
 }

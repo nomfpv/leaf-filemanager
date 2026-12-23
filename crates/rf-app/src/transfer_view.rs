@@ -436,10 +436,10 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, wide: bool, cx: 
 
     // the copy waits for an answer
     if v.question.is_some() {
-        let cancel = {
+        let cancel = v.cancellable.then(|| {
             let ops = ops.clone();
             icon_button(("strip-cancel", id as usize), p, L::X, t!("Cancel"), move |_, cx| ops.update(cx, |o, cx| o.cancel_op(id, cx)))
-        };
+        });
         // the copy stands still until this is answered: an accent-tinted bar, not a status line like the others (issue 95: the
         // question went unseen and the copy "would not begin")
         return Some(
@@ -454,7 +454,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, wide: bool, cx: 
                         .child(words(question_text(v), p.text)),
                 )
                 .children(answer_buttons(ops, p, v))
-                .child(cancel)
+                .children(cancel)
                 .into_any_element(),
         );
     }
@@ -492,10 +492,10 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, wide: bool, cx: 
             })
             .into_any_element()
     };
-    let cancel = {
+    let cancel = v.cancellable.then(|| {
         let ops = ops.clone();
         icon_button(("strip-cancel", id as usize), p, L::X, t!("Cancel"), move |_, cx| ops.update(cx, |o, cx| o.cancel_op(id, cx)))
-    };
+    });
     let chip = {
         let ops = ops.clone();
         div()
@@ -534,7 +534,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, wide: bool, cx: 
                     .children(pace.map(|s| div().flex_shrink_0().whitespace_nowrap().child(s))),
             )
             // (the pause button; cancelling is a hover away, and in the Status Center)
-            .when(fit.buttons, |d| d.children(v.pausable.then_some(pause)).child(div().flex_shrink_0().invisible().group_hover("strip", |s| s.visible()).child(cancel)))
+            .when(fit.buttons, |d| d.children(v.pausable.then_some(pause)).children(cancel.map(|c| div().flex_shrink_0().invisible().group_hover("strip", |s| s.visible()).child(c))))
             .when(fit.chip, |d| d.child(chip))
             .into_any_element(),
     )
@@ -620,10 +620,13 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Stateful<Div> {
         let vid = v.id;
         icon_button(("card-dismiss", id), p, L::X, t!("Close"), move |_, cx| ops.update(cx, |o, cx| o.dismiss(vid, cx)))
     };
-    let cancel = {
+    // (nothing where a job cannot be stopped)
+    let cancel = if v.cancellable {
         let ops = ops.clone();
         let vid = v.id;
         icon_button(("card-cancel", id), p, L::X, t!("Cancel"), move |_, cx| ops.update(cx, |o, cx| o.cancel_op(vid, cx)))
+    } else {
+        div().into_any_element()
     };
     let green: Hsla = gpui_kit::rgb(0x30D158).into();
     match v.stage {

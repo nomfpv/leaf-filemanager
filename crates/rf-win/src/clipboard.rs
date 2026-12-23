@@ -98,6 +98,20 @@ pub fn has_files() -> bool {
     unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() }
 }
 
+/// Whether the clipboard offers text or a picture, without reading its data (so a large picture
+/// or a slow delayed-rendering program cannot hold the window).
+pub fn has_text_or_image() -> bool {
+    use windows::Win32::System::Ole::{CF_BITMAP, CF_DIB, CF_DIBV5, CF_TEXT, CF_UNICODETEXT};
+    let formats = [CF_UNICODETEXT, CF_TEXT, CF_DIB, CF_DIBV5, CF_BITMAP];
+    unsafe {
+        if formats.iter().any(|f| IsClipboardFormatAvailable(f.0 as u32).is_ok()) {
+            return true;
+        }
+        let png = RegisterClipboardFormatW(w!("PNG"));
+        png != 0 && IsClipboardFormatAvailable(png).is_ok()
+    }
+}
+
 /// Is there something Paste can bring into a folder: files with paths, or files that live only in another program (a remote
 /// desktop session, a tool that carries the clipboard between PCs: `crate::vfiles`)?
 pub fn can_paste() -> bool {

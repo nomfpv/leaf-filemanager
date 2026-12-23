@@ -118,7 +118,13 @@ pub struct ChangesView {
     hover: Option<usize>,
     /// Set by the watcher thread when files in the repository changed.
     dirty: Arc<AtomicBool>,
+    /// Set by it when only git's own files did (a commit, a checkout): read too, but not at once.
+    git_dirty: Arc<AtomicBool>,
+    /// When git was last asked.
+    read_at: std::time::Instant,
     _watch: Option<leaf_sys::tree_watch::TreeWatch>,
+    /// A linked worktree's git folder lies outside it: its commits show only there.
+    _watch_git: Option<leaf_sys::tree_watch::TreeWatch>,
     _task: Option<Task<()>>,
     _poll: Option<Task<()>>,
 }
@@ -127,6 +133,45 @@ impl Drop for ChangesView {
     fn drop(&mut self) {
         crate::diff_view::forget_hints();
     }
+}
+
+/// Least time between two reads that only git's own files asked for.
+const GIT_GAP: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What a burst from the tree watcher means for the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Burst {
+    /// Files changed: read now.
+    Files,
+    /// Only what git has committed or staged: read, at most every [`GIT_GAP`].
+    Git,
+    Nothing,
+}
+
+fn burst(paths: &[PathBuf], rescan: bool, ignored: impl Fn(&Path) -> bool) -> Burst {
+    if rescan || paths.is_empty() {
+        return Burst::Files;
+    }
+    let in_git = |p: &Path| p.components().any(|c| c.as_os_str() == ".git");
+    // (build output and other ignored files are not changes)
+    if paths.iter().any(|p| !in_git(p) && !ignored(p)) {
+        return Burst::Files;
+    }
+    if paths.iter().any(|p| in_git(p) && git_state(p)) { Burst::Git } else { Burst::Nothing }
+}
+
+/// A file inside `.git` that says what is committed or staged. Not objects, logs or lock files; our own `git status` writes
+/// none of these (optional locks are off), so reading cannot ask for the next read.
+fn git_state(p: &Path) -> bool {
+    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    !name.ends_with(".lock") && (matches!(name, "index" | "HEAD" | "packed-refs" | "MERGE_HEAD" | "ORIG_HEAD") || p.components().any(|c| c.as_os_str() == "refs"))
+}
+
+/// The git folder of a linked worktree or a submodule, where `.git` is a file that names it.
+fn linked_git_dir(root: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(root.join(".git")).ok()?;
+    let dir = root.join(text.strip_prefix("gitdir:")?.trim());
+    dir.is_dir().then_some(dir)
 }
 
 fn meta_of(p: &Path) -> (u64, i64) {
@@ -159,7 +204,10 @@ impl ChangesView {
             selected: None,
             hover: None,
             dirty: Arc::new(AtomicBool::new(false)),
+            git_dirty: Arc::new(AtomicBool::new(false)),
+            read_at: std::time::Instant::now(),
             _watch: None,
+            _watch_git: None,
             _task: None,
             _poll: None,
         };
@@ -173,7 +221,16 @@ impl ChangesView {
                 cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
                 // (a page whose tab is not shown keeps its flag and reads again when the tab comes back)
                 // (minimised or in the tray: nobody sees the list, so no git; the flag stays and the list is read when the window is back)
-                if this.update(cx, |v, cx| (v.tab_shown(cx) && !leaf_sys::window::app_hidden() && v.dirty.swap(false, Ordering::AcqRel)).then(|| v.refresh(cx))).is_err() {
+                let tick = this.update(cx, |v, cx| {
+                    if !v.tab_shown(cx) || leaf_sys::window::app_hidden() {
+                        return;
+                    }
+                    let git = v.read_at.elapsed() >= GIT_GAP && v.git_dirty.load(Ordering::Acquire);
+                    if v.dirty.swap(false, Ordering::AcqRel) || git {
+                        v.refresh(cx);
+                    }
+                });
+                if tick.is_err() {
                     return;
                 }
             }
@@ -222,6 +279,9 @@ impl ChangesView {
         {
             r.update(cx, |r, cx| r.refresh(cx));
         }
+        // (this read answers whatever git's own files announced until now)
+        self.git_dirty.store(false, Ordering::Release);
+        self.read_at = std::time::Instant::now();
         let dir = self.dir.clone();
         // (the review page asks for a new answer itself just above: this one joins its run instead of starting another)
         let fresh = self.mode != Mode::Review || self.review.is_none();
@@ -273,19 +333,20 @@ impl ChangesView {
     }
 
     fn watch(&mut self, root: &Path) {
-        let dirty = self.dirty.clone();
         let ignore = leaf_dev::gitignore::matcher_for(root);
-        self._watch = leaf_sys::tree_watch::watch_tree(root, std::time::Duration::from_millis(900), move |c| {
-            // git's own bookkeeping inside .git is not a change of the files
-            let only_git = !c.rescan && !c.paths.is_empty() && c.paths.iter().all(|p| p.components().any(|x| x.as_os_str() == ".git"));
-            // (build output and other ignored files are not changes either)
-            let only_ignored = !c.rescan && !c.paths.is_empty() && ignore.as_ref().is_some_and(|m| c.paths.iter().all(|p| m.is_ignored(p, p.is_dir())));
-            if !only_git && !only_ignored {
-                dirty.store(true, Ordering::Release);
-            }
+        self._watch = self.watch_dir(root, move |p| ignore.as_ref().is_some_and(|m| m.is_ignored(p, p.is_dir())));
+        self._watch_git = linked_git_dir(root).and_then(|d| self.watch_dir(&d, |_| false));
+    }
+
+    fn watch_dir(&self, dir: &Path, ignored: impl Fn(&Path) -> bool + Send + Sync + 'static) -> Option<leaf_sys::tree_watch::TreeWatch> {
+        let (dirty, git_dirty) = (self.dirty.clone(), self.git_dirty.clone());
+        leaf_sys::tree_watch::watch_tree(dir, std::time::Duration::from_millis(900), move |c| match burst(&c.paths, c.rescan, &ignored) {
+            Burst::Files => dirty.store(true, Ordering::Release),
+            Burst::Git => git_dirty.store(true, Ordering::Release),
+            Burst::Nothing => {}
         })
-        .map_err(|e| log::warn!("changes: cannot watch {}: {e:#}", root.display()))
-        .ok();
+        .map_err(|e| log::warn!("changes: cannot watch {}: {e:#}", dir.display()))
+        .ok()
     }
 
     /// Sorts the items by folder then name, builds the rows with their folder headers, and hands the pane its hints.
@@ -483,7 +544,7 @@ impl ChangesView {
     fn render_row(&self, i: usize, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         match &self.rows[i] {
             Row::Group(dir, n) => {
-                let name = if dir.is_empty() { t!("(top of the repository)").to_string() } else { dir.replace('/', "\\") };
+                let name = if dir.is_empty() { t!("(top of the repository)").to_string() } else { crate::git_ui::shown_path(dir) };
                 h_flex()
                     .id(("changes-row", i))
                     .w_full()
@@ -507,7 +568,7 @@ impl ChangesView {
                 let name = c.path.rsplit('/').next().unwrap_or(&c.path).to_string();
                 let color = kind_color(c.kind, p);
                 let state = format!("{}{}", crate::i18n::t(c.kind.label()), if c.staged { format!(" ({})", t!("staged")) } else { String::new() });
-                let was = c.from.as_ref().map(|f| format!("\u{2190} {}", f.replace('/', "\\")));
+                let was = c.from.as_ref().map(|f| format!("\u{2190} {}", crate::git_ui::shown_path(f)));
                 let size = if c.kind == Kind::Deleted { String::new() } else { format::size(it.size) };
                 let when = if it.modified_ms > 0 { format::datetime(it.modified_ms) } else { String::new() };
                 let p2 = it.path.clone();
@@ -1067,7 +1128,7 @@ impl ChangesView {
                                 C::Added if tick => ("\u{2212}", t!("To the Trash"), p.danger),
                                 C::Added => ("?", t!("Added since: stays"), p.text_tertiary),
                             };
-                            let (dir, name) = rel.rsplit_once('/').map_or((String::new(), rel.clone()), |(d, n)| (d.replace('/', "\\"), n.to_string()));
+                            let (dir, name) = rel.rsplit_once('/').map_or((String::new(), rel.clone()), |(d, n)| (crate::git_ui::shown_path(d), n.to_string()));
                             h_flex()
                                 .id(("checkpoint-plan-row", i))
                                 .w_full()
@@ -1097,5 +1158,29 @@ impl ChangesView {
             .into_any_element()
         };
         v_flex().flex_1().min_h_0().child(head).child(body).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // (not `use super::*`: the toolkit's glob brings an attribute named `test` that shadows the real one)
+    use super::{Burst, burst};
+    use std::path::PathBuf;
+
+    fn of(paths: &[&str]) -> Burst {
+        let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        burst(&paths, false, |p| p.starts_with("repo/target"))
+    }
+
+    #[test]
+    fn a_commit_reads_the_list_again_and_noise_inside_git_does_not() {
+        // what a commit in a terminal writes
+        assert_eq!(of(&["repo/.git/index.lock", "repo/.git/index", "repo/.git/refs/heads/main", "repo/.git/COMMIT_EDITMSG"]), Burst::Git);
+        // a checkout that touched no file
+        assert_eq!(of(&["repo/.git/HEAD"]), Burst::Git);
+        assert_eq!(of(&["repo/.git", "repo/.git/index.lock", "repo/.git/objects/ab/cdef", "repo/.git/FETCH_HEAD"]), Burst::Nothing);
+        assert_eq!(of(&["repo/target/debug/a.o"]), Burst::Nothing);
+        assert_eq!(of(&["repo/.git/index", "repo/src/main.rs"]), Burst::Files);
+        assert_eq!(burst(&[], true, |_| false), Burst::Files);
     }
 }

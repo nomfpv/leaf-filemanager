@@ -1073,12 +1073,10 @@ impl BulkRename {
                     })))
                     .into_any_element()
             }
-            Field::Modified | Field::Created => h_flex().gap_2().items_center().child(boxed(60., &c.text, p)).child(word(p, t!("days ago:"))).into_any_element(),
+            Field::Modified | Field::Created => h_flex().gap_2().items_center().child(boxed(60., &c.text, p)).child(word(p, t!("days"))).into_any_element(),
             Field::Name | Field::Extension => boxed(150., &c.text, p).into_any_element(),
         };
-        let is_age = matches!(field, Field::Modified | Field::Created);
-        let mut line = h_flex().gap_2().items_center().child(word(p, t!("Only if"))).child(div().w(px(150.)).flex_shrink_0().child(field_box));
-        line = if is_age { line.child(value).child(div().flex_shrink_0().child(op_box)) } else { line.child(div().flex_shrink_0().child(op_box)).child(value) };
+        let line = h_flex().gap_2().items_center().child(word(p, t!("Only if"))).child(div().w(px(150.)).flex_shrink_0().child(field_box)).child(div().flex_shrink_0().child(op_box)).child(value);
         line.child(icon_button(SharedString::from(format!("br-cdel-{i}")), L::X, t!("Remove condition"), true, p).on_click(cx.listener(move |v, _, _, cx| {
             if let Some(s) = v.steps.get_mut(i) {
                 s.cond = None;
