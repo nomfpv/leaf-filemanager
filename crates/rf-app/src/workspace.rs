@@ -2209,12 +2209,28 @@ impl Workspace {
                     }
                     _ => None,
                 };
+                let moving = *kind == leaf_sys::fileops::Transfer::Move;
+                let server = self.active_tab().read(cx).remote_writable_dir().filter(|_| !moving);
                 if let Some(dest) = dest {
-                    crate::status_center::transfer(cx, *kind, items.clone(), dest);
-                    if *kind == leaf_sys::fileops::Transfer::Move {
-                        // moved items leave their old place; the shelf is done with them
-                        self.shelf.update(cx, |s, cx| s.clear(cx));
+                    if moving {
+                        // what was moved leaves the shelf when it has left its old place: a job that failed or was cancelled keeps it
+                        let shelf = self.shelf.downgrade();
+                        crate::status_center::transfer_ended(cx, *kind, items.clone(), dest, move |_, _, cx| {
+                            let _ = shelf.update(cx, |s, cx| s.prune(cx));
+                        });
+                    } else {
+                        crate::status_center::transfer(cx, *kind, items.clone(), dest);
                     }
+                } else if let Some(v) = server {
+                    let view = self.active_tab().downgrade();
+                    crate::remote::upload(cx, items.clone(), v, Some(crate::remote::refresh_when_done(view)));
+                } else {
+                    let text = if moving {
+                        t!("The shelf's items can be moved into a folder on this PC. Open one first.")
+                    } else {
+                        t!("Open a folder first: the shelf's items are copied into the one you see.")
+                    };
+                    crate::prompt::notice(t!("Shelf"), text.to_string(), window, cx);
                 }
             }
             ShelfEvent::Reveal(p) => {

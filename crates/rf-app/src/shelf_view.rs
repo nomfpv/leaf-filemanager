@@ -54,11 +54,6 @@ impl ShelfView {
         n
     }
 
-    pub fn clear(&mut self, cx: &mut Context<Self>) {
-        self.shelf.clear();
-        cx.notify();
-    }
-
     /// Drops items that were deleted/moved elsewhere (stats on a background thread).
     pub fn prune(&mut self, cx: &mut Context<Self>) {
         let items = self.shelf.items().to_vec();

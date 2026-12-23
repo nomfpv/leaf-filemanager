@@ -53,31 +53,46 @@ pub enum Page {
     Ext,
 }
 
+/// The pages in the order of the list, which shows them under the headings of [`group_of`].
 const PAGES: [(Page, L, &str); 23] = [
     (Page::General, L::Settings, "General"),
     (Page::Appearance, L::Palette, "Appearance"),
     (Page::Layout, L::LayoutGrid, "Layout"),
+    (Page::Look, L::Eye, "Preview"),
     (Page::Files, L::Folder, "Files and folders"),
     (Page::FileTypes, L::FileType, "File types"),
+    (Page::Tags, L::Tag, "Tags"),
+    (Page::Organizer, L::WandSparkles, "File organizer"),
+    (Page::Hosts, L::Server, "Hosts"),
+    (Page::Nearby, L::Send, "Nearby"),
+    (Page::Vpn, L::ShieldCheck, "VPN"),
+    (Page::Search, L::Search, "HyperSearch"),
     (Page::Actions, L::Keyboard, "Actions"),
     (Page::YourActions, L::Zap, "Your actions"),
-    (Page::Tags, L::Tag, "Tags"),
-    (Page::Hosts, L::Server, "Hosts"),
-    (Page::Vpn, L::ShieldCheck, "VPN"),
-    (Page::Look, L::Eye, "Preview"),
-    (Page::Search, L::Search, "HyperSearch"),
-    (Page::Nearby, L::Send, "Nearby"),
+    (Page::Modules, L::ToggleRight, "Features"),
     (Page::Advanced, L::Wrench, "Advanced"),
     (Page::Speed, L::Gauge, "Speed test"),
-    (Page::Organizer, L::WandSparkles, "File organizer"),
-    (Page::Numbers, L::Activity, "Your numbers"),
-    (Page::Modules, L::ToggleRight, "Features"),
-    (Page::Features, L::Sparkles, "What leaf can do"),
     (Page::Guide, L::BookOpen, "Guide"),
+    (Page::Features, L::Sparkles, "What leaf can do"),
     (Page::WhatsNew, L::Bell, "What's new"),
+    (Page::Numbers, L::Activity, "Your numbers"),
     (Page::About, L::Info, "About"),
     (Page::ThisPc, L::Monitor, "About this PC"),
 ];
+
+/// The heading a page stands under in the list; the first ones have none. Written out for every page, so that a new one gets a place.
+fn group_of(page: Page) -> Option<&'static str> {
+    Some(match page {
+        Page::General => return None,
+        Page::Appearance | Page::Layout | Page::Look => t!("Look"),
+        Page::Files | Page::FileTypes | Page::Tags | Page::Organizer => t!("Files"),
+        Page::Hosts | Page::Nearby | Page::Vpn => t!("Servers and devices"),
+        Page::Search | Page::Actions | Page::YourActions => t!("Search and commands"),
+        Page::Modules | Page::Advanced | Page::Speed => t!("leaf itself"),
+        Page::Guide | Page::Features | Page::WhatsNew | Page::Numbers | Page::About | Page::ThisPc => t!("Help and about"),
+        Page::Ext => t!("Extensions"),
+    })
+}
 
 /// The pages that are experimental: marked with a small "Deneysel" pill in the page list and "(deneysel)" in their title. The mark is
 /// NOT part of the page name in [`PAGES`], so the search and the translations still know the pages as "Dock" and "Masaüstü".
@@ -647,12 +662,27 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     // reports the row's place on every paint instead. The page is only built for the active tab; the workspace names the one pane that
     // owns the lens and takes the lens out when no pane does.
     let lens = lens_owner && crate::glass::shown(crate::look::window::hwnd_of(window));
+    // (the heading of a group in the full list, a thin line in the strip)
+    let heading = |name: &'static str| {
+        if strip {
+            div().mx_2().my_1().h(px(1.)).flex_shrink_0().bg(p.divider)
+        } else {
+            div().px_3().pt_3().pb_1().flex_shrink_0().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text_tertiary).child(name)
+        }
+    };
+    let mut group = None;
     for (i, (pg, icon, label)) in PAGES.iter().copied().enumerate() {
         let on = pg == page;
+        let of = group_of(pg);
+        if of != group {
+            group = of;
+            nav = nav.children(of.map(heading));
+        }
         nav = nav.child(
             h_flex()
                 .id(("set-nav", i))
-                .h(px(36.))
+                .h(px(32.))
+                .flex_shrink_0()
                 .when(!strip, |d| d.px_3())
                 .when(strip, |d| {
                     let tip: SharedString = crate::i18n::t(label).into();
@@ -665,13 +695,13 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                 .text_sm()
                 .when(on && !lens, |d| d.bg(p.selection).child(theme::selection_pill(p)))
                 .when(on && lens && crate::glass::lens_phase(crate::look::window::hwnd_of(window), crate::glass::SLOT_SETTINGS) != crate::glass::LensPhase::Rest, |d| {
-                    d.child(crate::glass::lens_stand_in(p.dark, 36.))
+                    d.child(crate::glass::lens_stand_in(p.dark, 32.))
                 })
                 .when(on && lens, |d| d.child(crate::glass::lens_probe(crate::glass::SLOT_SETTINGS, crate::glass::key_of(&i))))
                 .when(!on, |d| d.hover(|s| s.bg(p.hover)))
                 .child(Icon::new(icon).size(px(16.)).text_color(if on { p.accent } else { p.text_secondary }))
                 // a small "new" dot until the page has been opened once after an update
-                .when(pg == Page::WhatsNew && !on && crate::whats_new_page::unseen(&s), |d| d.child(div().absolute().right(px(strip.then_some(14.).unwrap_or(12.))).top(px(14.)).size(px(7.)).rounded_full().bg(p.accent)))
+                .when(pg == Page::WhatsNew && !on && crate::whats_new_page::unseen(&s), |d| d.child(div().absolute().right(px(strip.then_some(14.).unwrap_or(12.))).top(px(12.)).size(px(7.)).rounded_full().bg(p.accent)))
                 .when(!strip, |d| d.child(h_flex().gap_2().items_center().child(crate::i18n::t(label)).when(experimental(pg), |d| d.child(experimental_pill(p)))))
                 .on_click({
                     let search = search.clone();
@@ -686,12 +716,16 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     }
     // the sections extensions registered, after leaf's own pages
     for (k, (ext_ix, label, icon)) in crate::ext::settings_entries().into_iter().enumerate() {
+        if k == 0 {
+            nav = nav.children(group_of(Page::Ext).map(heading));
+        }
         let on = page == Page::Ext && ext_ui_ix == ext_ix;
         let tip: SharedString = label.clone().into();
         nav = nav.child(
             h_flex()
                 .id(("set-nav-ext", k))
-                .h(px(36.))
+                .h(px(32.))
+                .flex_shrink_0()
                 .when(!strip, |d| d.px_3())
                 .when(strip, |d| d.justify_center().tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx)))
                 .gap_3()
