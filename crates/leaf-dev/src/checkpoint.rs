@@ -653,6 +653,7 @@ fn snapshot_tree(root: &Path, git_dir: &Path, empty_tree: &str) -> Result<String
     let once = || -> Result<String, Error> {
         run(with_args(store_git(root, git_dir, empty_tree, true), &["add", "-A", "--", ":/"]), &[0], LONG)
             .map_err(|e| Error::new("The files could not be read into the checkpoint", e.details))?;
+        add_tracked_ignored(root, git_dir, empty_tree).map_err(|e| Error::new("The files could not be read into the checkpoint", e.details))?;
         let tree = text(run(with_args(store_git(root, git_dir, empty_tree, true), &["write-tree"]), &[0], LONG).map_err(|e| Error::new("The checkpoint could not be written", e.details))?);
         if tree.is_empty() {
             return Err(Error::new("The checkpoint could not be written", "write-tree gave nothing"));
@@ -664,6 +665,37 @@ fn snapshot_tree(root: &Path, git_dir: &Path, empty_tree: &str) -> Result<String
         let _ = std::fs::remove_file(&index);
         once()
     })
+}
+
+/// The files the repository tracks although .gitignore names them (`add -f`, or tracked before the rule): leaf's own index starts
+/// empty, so `add -A` leaves them out and they are added by name.
+fn add_tracked_ignored(root: &Path, git_dir: &Path, empty_tree: &str) -> Result<(), Error> {
+    // (the repository's own index says what is tracked)
+    let raw = run(with_args(store_git(root, git_dir, empty_tree, false), &["ls-files", "-c", "-i", "--exclude-standard", "-z"]), &[0], LONG)?;
+    let there: Vec<std::ffi::OsString> = raw
+        .split(|&b| b == 0)
+        .filter(|r| !r.is_empty())
+        .filter_map(|r| {
+            #[cfg(unix)]
+            let name = {
+                use std::os::unix::ffi::OsStrExt;
+                std::ffi::OsStr::from_bytes(r).to_os_string()
+            };
+            #[cfg(not(unix))]
+            let name = std::ffi::OsString::from(String::from_utf8_lossy(r).into_owned());
+            // (one that is deleted is simply not in the checkpoint; git refuses a path behind a link)
+            let rel = name.to_string_lossy();
+            let file = std::fs::symlink_metadata(root.join(&name)).is_ok_and(|m| !m.is_dir());
+            (file && no_link_on_the_way(root, &rel, false).is_ok()).then_some(name)
+        })
+        .collect();
+    // (a command line has a limit)
+    for some in there.chunks(50) {
+        let mut c = store_git(root, git_dir, empty_tree, true);
+        c.args(["--literal-pathspecs", "add", "-f", "--"]).args(some);
+        run(c, &[0], LONG)?;
+    }
+    Ok(())
 }
 
 /// (files, bytes) of a tree: its blobs, not counting submodules.
@@ -1320,6 +1352,29 @@ mod tests {
             assert_eq!(undo.trashed, vec!["src/b.rs".to_string()]);
             let _ = std::fs::remove_dir_all(&d);
         }
+    }
+
+    #[test]
+    fn a_tracked_file_that_gitignore_names_is_in_the_checkpoint() {
+        if !git_ok() {
+            return;
+        }
+        let d = repo("tracked-ignored");
+        write(&d, ".gitignore", b"*.env\n");
+        write(&d, "local.env", b"as committed");
+        write(&d, "gone.env", b"deleted later");
+        let ok = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&d).args(args).stdout(Stdio::null()).status().unwrap().success());
+        ok(&["add", "-f", "local.env", "gone.env"]);
+        write(&d, "local.env", b"changed, not committed");
+        let store = store_for(&d, &temp("tracked-ignored-data")).unwrap();
+        let cp = create(&store, "", false, None).unwrap();
+        write(&d, "local.env", b"an agent wrote this");
+        std::fs::remove_file(d.join("gone.env")).unwrap();
+        let done = restore(&store, &cp, None, &|_: &[PathBuf]| Ok(())).unwrap();
+        assert!(done.failed.is_empty(), "{:?}", done.failed);
+        assert_eq!(std::fs::read(d.join("local.env")).unwrap(), b"changed, not committed");
+        assert_eq!(std::fs::read(d.join("gone.env")).unwrap(), b"deleted later");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
