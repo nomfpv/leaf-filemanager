@@ -36,7 +36,7 @@ pub fn is_torrent(p: &Path) -> bool {
 pub fn magnet_in(text: &str) -> Option<String> {
     text.split_whitespace()
         .map(|w| w.trim_matches(|c: char| matches!(c, '<' | '>' | '"' | '\'' | '(' | ')' | '[' | ']')))
-        .find(|w| w.len() > 20 && w[..8].eq_ignore_ascii_case("magnet:?") && w.contains("xt=urn:btih:"))
+        .find(|w| w.len() > 20 && w.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("magnet:?")) && w.contains("xt=urn:btih:"))
         .map(str::to_string)
 }
 
@@ -628,5 +628,7 @@ mod tests {
         assert_eq!(magnet_in(&format!("look: <{m}> ok")).as_deref(), Some(m));
         assert_eq!(magnet_in("https://example.com/a.torrent"), None);
         assert_eq!(magnet_in("magnet:?dn=only-a-name-and-nothing-else"), None);
+        // (a clipboard word of three-byte letters: the eighth byte is inside one of them)
+        assert_eq!(magnet_in("ああああああああ"), None);
     }
 }
