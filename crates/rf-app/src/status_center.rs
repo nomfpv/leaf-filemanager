@@ -73,6 +73,8 @@ pub struct OpState {
     pausable: bool,
     /// A cut-off copy or move that waits to be resumed: "Clear" and the history limit leave its row.
     resumable: bool,
+    /// The journal of the cut-off job this row offers or carries on: it is not listed a second time.
+    journal: Option<std::path::PathBuf>,
     /// What the download page (`dlist`) knows about this job when it is one of the download manager's; kept after the job ends.
     dl: Option<DlMeta>,
 }
@@ -193,6 +195,7 @@ impl OpState {
             note: None,
             pausable: false,
             resumable: false,
+            journal: None,
             dl: None,
         }
     }
@@ -1363,6 +1366,7 @@ fn remove_originals(cx: &mut App, left: leaf_sys::fastcopy::Stayed, dest: std::p
     let stayed = Arc::new(std::sync::Mutex::new(None));
     let moved = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (stayed_seen, moved_seen) = (stayed.clone(), moved.clone());
+    let journal = left.journal.clone();
     let own_id = std::rc::Rc::new(std::cell::Cell::new(0u64));
     let own_id_done = own_id.clone();
     let id = start_with_id(cx, title, move |_| {
@@ -1391,6 +1395,9 @@ fn remove_originals(cx: &mut App, left: leaf_sys::fastcopy::Stayed, dest: std::p
         crate::tags::follow(cx, &std::mem::take(&mut *moved_seen.lock().unwrap()));
     })));
     own_id.set(id);
+    if let Some(journal) = journal {
+        set_journal(cx, id, journal);
+    }
 }
 
 /// A failed operation's card gets "Retry as administrator" (the click starts the helper, or uses the one that runs).
@@ -1555,8 +1562,9 @@ pub fn offer_resume(cx: &mut App) {
     });
     cx.spawn(async move |cx| {
         let list = found.await;
-        let Some(job) = list.into_iter().next() else { return };
         cx.update(|cx| {
+            // (one that waits in a row already is resumed from there)
+            let Some(job) = list.into_iter().find(|j| !has_row(cx, &j.journal)) else { return };
             let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) else { return };
             let _ = w.update(cx, |_, window, cx| ask_resume(job, window, cx));
         });
@@ -1612,6 +1620,10 @@ fn list_for_later(cx: &mut App) {
         let list = found.await;
         cx.update(|cx| {
             for job in list {
+                if has_row(cx, &job.journal) {
+                    continue;
+                }
+                let journal = job.journal.clone();
                 let what = match job.kind {
                     Transfer::Copy => t!("A copy was cut off"),
                     Transfer::Move => t!("A move was cut off"),
@@ -1622,10 +1634,25 @@ fn list_for_later(cx: &mut App) {
                 let waiting = t!("Not finished. Resume it here when you are ready.");
                 let id = start_with_id(cx, title, move |_| Err(anyhow::anyhow!(waiting)), Some(Box::new(move |_, cx| offer_again(cx, own_id_done.get(), job))));
                 own_id.set(id);
+                set_journal(cx, id, journal);
             }
         });
     })
     .detach();
+}
+
+/// Whether a row already offers, or carries on, the job of this journal: two would finish it twice.
+fn has_row(cx: &App, journal: &std::path::Path) -> bool {
+    cx.try_global::<OpsGlobal>().is_some_and(|g| g.0.read(cx).ops.iter().any(|o| o.journal.as_deref() == Some(journal)))
+}
+
+fn set_journal(cx: &mut App, id: u64, journal: std::path::PathBuf) {
+    let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
+    entity.update(cx, |ops, _| {
+        if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id) {
+            op.journal = Some(journal);
+        }
+    });
 }
 
 /// The row of a cut-off job gets "Resume", and stays until that is used.
@@ -1657,11 +1684,16 @@ pub fn resume_job(cx: &mut App, job: leaf_sys::fastcopy::Interrupted) {
     let stayed = Arc::new(std::sync::Mutex::new(None));
     let (stayed_seen, dest) = (stayed.clone(), job.dest.clone());
     let unfinished = job.clone();
+    let journal = job.journal.clone();
     let own_id = std::rc::Rc::new(std::cell::Cell::new(0u64));
     let own_id_done = own_id.clone();
     let step = crate::undo::next_job();
     let id = start_with_id(cx, title, move |t| {
         t.limit.store(limit, Ordering::Relaxed);
+        // (finished or discarded by now: there is nothing to do, and nothing to record over what can be redone)
+        if !job.journal.exists() {
+            return Ok(true);
+        }
         let r = leaf_sys::fastcopy::resume(&job.journal, t.clone());
         // Ctrl+Z takes back what this job did, not something older
         let pairs = t.results.lock().unwrap().clone();
@@ -1685,6 +1717,7 @@ pub fn resume_job(cx: &mut App, job: leaf_sys::fastcopy::Interrupted) {
         crate::tags::follow(cx, &std::mem::take(&mut *moved.lock().unwrap()));
     })));
     own_id.set(id);
+    set_journal(cx, id, journal);
     set_pausable(cx, id);
 }
 
