@@ -161,6 +161,15 @@ fn path_text(mut selected: Vec<String>, folder: Option<String>, quoted: bool) ->
     (!selected.is_empty()).then(|| selected.join("\r\n"))
 }
 
+/// What a rename that failed says, in the list and in the sidebar.
+pub(crate) fn rename_failure_text(from: &std::path::Path, to: &str, why: &str) -> String {
+    format!(
+        "\"{}\" {} \"{to}\".\n\n{why}",
+        rf_core::history::display_name(from),
+        crate::t!("could not be renamed to")
+    )
+}
+
 /// The paths grouped by the folder each lies in (a drive's root has none and is left out).
 fn by_parent(paths: Vec<PathBuf>) -> std::collections::BTreeMap<PathBuf, Vec<PathBuf>> {
     let mut groups: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> = Default::default();
@@ -823,7 +832,13 @@ impl FolderView {
                         });
                     }
                 }
-                Err(e) => log::warn!("new item: {e:#}"),
+                Err(e) => {
+                    log::warn!("new item: {e:#}");
+                    let title = if folder { t!("New folder") } else { t!("New text document") };
+                    let lead = if folder { t!("A new folder could not be made here.") } else { t!("A new text document could not be made here.") };
+                    let what = format!("{lead}\n{}\n\n{}", retry_dir.display(), crate::shellless::op_failure_text(&e));
+                    let _ = cx.update(|cx| crate::ask_window::front(cx, move |window, cx| crate::prompt::notice(title, what, window, cx)));
+                }
             }
         })
         .detach();
@@ -1047,12 +1062,15 @@ impl FolderView {
                             });
                         }
                         other => {
-                            let failed = matches!(other, Ok(Err(_)));
                             let n2c = n2_for_notice;
                             let denied = matches!(&other, Ok(Err(e)) if crate::admin::denied(e));
-                            if let Ok(Err(e)) = other {
-                                log::warn!("rename: {e:#}");
-                            }
+                            let why = match other {
+                                Ok(Err(e)) => {
+                                    log::warn!("rename: {e:#}");
+                                    Some(crate::shellless::op_failure_text(&e))
+                                }
+                                _ => None,
+                            };
                             // nothing to wait for
                             let _ = this.update(cx, |v, cx| v.rename_failed(cx));
                             // refused with "access denied": offered again as administrator (only on that click)
@@ -1065,14 +1083,16 @@ impl FolderView {
                                 });
                                 return;
                             }
-                            // the system refused: if a program has the file open, say which (looked up here, off the UI thread)
-                            if failed {
+                            // the system refused: why, and which program has the file open (looked up here, off the UI thread)
+                            if let Some(why) = why {
                                 let held = from.clone();
                                 let found = cx.background_spawn(async move { leaf_sys::locks::who_locks(&[held]) }).await;
+                                let mut msg = rename_failure_text(&from, &n2c, &why);
                                 if !found.is_empty() {
-                                    let msg = format!("{}\n\n{}", n2c, crate::status_center::in_use_line(&found));
-                                    let _ = handle.update(cx, |_, window, cx| crate::prompt::notice(crate::t!("Rename"), msg, window, cx));
+                                    msg.push('\n');
+                                    msg.push_str(&crate::status_center::in_use_line(&found));
                                 }
+                                let _ = handle.update(cx, |_, window, cx| crate::prompt::notice(crate::t!("Rename"), msg, window, cx));
                             }
                         }
                     }
