@@ -1032,7 +1032,8 @@ fn chip_step(q: &str) -> ChipStep {
 fn search_root(loc: &Location) -> Option<PathBuf> {
     match loc {
         Location::Search { root, .. } => Some(root.clone()),
-        l => l.path().map(Path::to_path_buf),
+        // (inside an archive there is no folder on the disk to walk: the box filters the names listed)
+        l => l.path().filter(|p| crate::archive_view::split(p).is_none()).map(Path::to_path_buf),
     }
 }
 
@@ -2757,7 +2758,11 @@ impl Workspace {
             Location::Remote(root) | Location::RemoteSearch { root, .. } => Some(Location::RemoteSearch { root: root.clone(), query: q.clone() }),
             l => search_root(l).map(|root| Location::Search { root, query: q.clone() }),
         };
-        let Some(to) = to else { return };
+        // where folders cannot be searched (an archive, a library, a tag) the words narrow the list
+        let Some(to) = to else {
+            self.with_tab(cx, |v, cx| v.set_query(q, cx));
+            return;
+        };
         // (nothing typed, or only `content:` / `regex:`: there is nothing to look for yet)
         if chip_step(&q) != ChipStep::Run {
             return;
@@ -2796,7 +2801,8 @@ impl Workspace {
         // where Enter cannot search, the box says so instead of offering chips and earlier searches that do nothing
         let loc = self.active_tab().read(cx).location();
         if search_root(loc).is_none() && !matches!(loc, Location::Remote(_) | Location::RemoteSearch { .. }) {
-            let filters = matches!(loc, Location::Library { .. } | Location::Tag(_) | Location::Shell { .. });
+            // (a path with no search root is an archive)
+            let filters = loc.path().is_some() || matches!(loc, Location::Library { .. } | Location::Tag(_) | Location::Shell { .. });
             let text = if filters { t!("Subfolders cannot be searched here. Typing filters this list.") } else { t!("This page cannot be searched.") };
             let note = v_flex().absolute().top(px(38.)).left_0().right_0().py_1().rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(p.border).shadow_lg();
             let note = note.child(div().px_3().py_1().text_sm().text_color(p.text_secondary).child(text)).when(!filters, |d| {
