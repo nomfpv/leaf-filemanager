@@ -17,8 +17,14 @@ use crate::theme::{self, Palette};
 #[derive(Default)]
 struct FeaturesUi {
     search: Option<Entity<InputState>>,
+    /// The search box of the Keyboard shortcuts list.
+    keys: Option<Entity<InputState>>,
 }
 impl Global for FeaturesUi {}
+
+pub(crate) fn keys_search(cx: &App) -> Option<Entity<InputState>> {
+    cx.try_global::<FeaturesUi>().and_then(|u| u.keys.clone())
+}
 
 /// `ShowFeatures` opens Settings on this page, in the window the command came from.
 pub fn init(cx: &mut App) {
@@ -40,11 +46,13 @@ pub fn ensure_search(window: &mut Window, cx: &mut App) {
     let e = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Search commands")));
     // typing redraws the page (the box is not part of a view of its own)
     cx.observe(&e, |_, cx| cx.refresh_windows()).detach();
-    cx.set_global(FeaturesUi { search: Some(e) });
+    let keys = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Search commands")));
+    cx.observe(&keys, |_, cx| cx.refresh_windows()).detach();
+    cx.set_global(FeaturesUi { search: Some(e), keys: Some(keys) });
 }
 
 /// Whether `c` has every word of the (folded) query in its title, description, keywords or group.
-fn matches(c: &CommandSpec, words: &[String]) -> bool {
+pub(crate) fn matches(c: &CommandSpec, words: &[String]) -> bool {
     if words.is_empty() {
         return true;
     }

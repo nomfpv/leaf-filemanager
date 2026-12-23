@@ -819,6 +819,8 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
         (t!("Search results").to_string(), rows)
     };
     h_flex()
+        // (Enter and Space press the focused control here, not the file list's commands)
+        .key_context(crate::actions::SETTINGS_CTX)
         .size_full()
         .relative()
         // a click anywhere ends a shortcut recording (a click on a shortcut then starts its own)
@@ -892,6 +894,9 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
     let warn = s.quick_search && crate::quick_search::problem().is_some();
     let pill = div()
         .id("qs-keys")
+        // Tab reaches it, Enter / Space records a new shortcut
+        .tab_index(0)
+        .focus(|d| d.bg(p.selection))
         .px_3()
         .py_1()
         .rounded(px(4.))
@@ -2617,13 +2622,71 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     v
 }
 
+/// The keyboard's stops in the shortcut list (one per command and one per ↺), and the one last scrolled into view.
+#[derive(Default)]
+struct ShortcutStops {
+    rows: std::collections::HashMap<String, FocusHandle>,
+    seen: Option<FocusHandle>,
+}
+impl Global for ShortcutStops {}
+
+fn shortcut_stop(key: String, cx: &mut App) -> FocusHandle {
+    if let Some(h) = cx.default_global::<ShortcutStops>().rows.get(&key) {
+        return h.clone();
+    }
+    let h = cx.focus_handle().tab_index(0).tab_stop(true);
+    cx.default_global::<ShortcutStops>().rows.insert(key, h.clone());
+    h
+}
+
+/// Scrolls the page to the row the keyboard just came to: Tab goes on past the bottom edge.
+fn keep_in_view(stop: FocusHandle) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, cx| {
+            if !stop.is_focused(window) || cx.default_global::<ShortcutStops>().seen.as_ref() == Some(&stop) {
+                return;
+            }
+            cx.default_global::<ShortcutStops>().seen = Some(stop.clone());
+            let Some(scroll) = PAGE_SCROLL.with(|s| s.borrow().clone()) else { return };
+            let (view, offset) = (scroll.bounds(), scroll.offset());
+            let by = if bounds.top() < view.top() {
+                view.top() - bounds.top() + px(8.)
+            } else if bounds.bottom() > view.bottom() {
+                view.bottom() - bounds.bottom() - px(8.)
+            } else {
+                return;
+            };
+            scroll.set_offset(point(offset.x, (offset.y + by).min(px(0.))));
+            window.refresh();
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
 fn actions(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let mut grid = div().px_4().py_3().flex().flex_wrap().gap_x_6().gap_y_0p5();
     let capturing = crate::keymap_editor::capturing(cx);
     let entries = crate::registry::shortcut_entries();
     let conflicts = crate::keymap_editor::conflicts(&entries, &|a| crate::keymap_editor::custom_keys(a, cx).or_else(|| crate::custom_actions::file_shortcut(a, cx)));
+    let search = crate::features_page::keys_search(cx);
+    let words: Vec<String> = search.as_ref().map(|e| e.read(cx).value().split_whitespace().map(rf_core::entry::fold_case).collect()).unwrap_or_default();
+    let mut any = false;
     for (i, (label, keys, action)) in entries.into_iter().enumerate() {
         let custom = crate::keymap_editor::custom_keys(&action, cx).or_else(|| crate::custom_actions::file_shortcut(&action, cx));
+        // by its name, its search words or the keys it has
+        if !words.is_empty() && !crate::registry::by_id(&action).is_some_and(|c| crate::features_page::matches(c, &words)) {
+            let has = custom.as_deref().map(crate::keymap_editor::pretty).unwrap_or_else(|| keys.clone());
+            let text = rf_core::entry::fold_case(&format!("{} {has}", crate::i18n::t(label)));
+            if !words.iter().all(|w| text.contains(w.as_str())) {
+                continue;
+            }
+        }
+        any = true;
+        let stop = shortcut_stop(action.clone(), cx);
         // another command has the same keys: both are marked, hovering says which
         let clash = conflicts.get(&action).map(|other| format!("{} {}", t!("Same shortcut:"), crate::i18n::t(other)));
         let waiting = capturing.as_deref() == Some(action.as_str());
@@ -2641,6 +2704,11 @@ fn actions(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         grid = grid.child(
             h_flex()
                 .id(("kb", i))
+                // Tab reaches the row, Enter / Space records a new shortcut
+                .track_focus(&stop)
+                .focus(|s| s.bg(p.selection))
+                .relative()
+                .child(keep_in_view(stop.clone()))
                 .w(px(380.))
                 .h(px(32.))
                 .px_2()
@@ -2684,9 +2752,14 @@ fn actions(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                         })
                         // (a shortcut that came from actions.toml is changed there: nothing here to reset)
                         .when(crate::keymap_editor::custom_keys(&reset_act, cx).is_some() && !waiting, |d| {
+                            let stop = shortcut_stop(format!("reset {reset_act}"), cx);
                             d.child(
                                 div()
                                     .id(("kb-reset", i))
+                                    .track_focus(&stop)
+                                    .focus(|s| s.bg(p.selection))
+                                    .relative()
+                                    .child(keep_in_view(stop.clone()))
                                     .px_1()
                                     .rounded(theme::RADIUS_SM)
                                     .text_xs()
@@ -2727,7 +2800,25 @@ fn actions(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 None,
             ))
             .child(div().h(px(1.)).bg(p.divider))
+            .when_some(search, |d, search| {
+                d.child(
+                    h_flex()
+                        .mx_4()
+                        .mt_3()
+                        .h(px(34.))
+                        .px_2()
+                        .gap_1()
+                        .items_center()
+                        .rounded(theme::RADIUS_SM)
+                        .bg(p.hover)
+                        .border_1()
+                        .border_color(p.border)
+                        .child(Icon::new(L::Search).size(px(14.)).flex_shrink_0().text_color(p.text_secondary))
+                        .child(gpui_kit::component::input::Input::new(&search).appearance(false).cleanable(true)),
+                )
+            })
             .child(grid)
+            .when(!any, |d| d.child(div().px_4().pb_3().text_sm().text_color(p.text_secondary).child(t!("No matching commands"))))
             .into_any_element()),
     ]
 }

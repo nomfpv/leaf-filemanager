@@ -7297,6 +7297,9 @@ impl Render for FolderView {
             .key_context(FOLDER_CTX)
             .track_focus(&self.focus)
             .size_full()
+            // on the Settings page Tab walks its controls; elsewhere the window moves on to its next part
+            .on_action(cx.listener(|this, _: &FocusNextPane, window, cx| if matches!(this.location(), Location::Settings) { window.focus_next(cx) } else { cx.propagate() }))
+            .on_action(cx.listener(|this, _: &FocusPrevPane, window, cx| if matches!(this.location(), Location::Settings) { window.focus_prev(cx) } else { cx.propagate() }))
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.move_cursor(this.row_step(), false, cx)))
             .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.move_cursor(-this.row_step(), false, cx)))
             .on_action(cx.listener(|this, _: &ExtendNext, _, cx| this.move_cursor(this.row_step(), true, cx)))
