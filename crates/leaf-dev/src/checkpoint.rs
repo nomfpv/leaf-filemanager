@@ -234,7 +234,8 @@ pub(crate) fn clean_env(c: &mut Command) {
 fn plain_git(dir: &Path) -> Command {
     let mut c = Command::new("git");
     clean_env(&mut c);
-    c.arg("-C").arg(dir).arg("--no-pager");
+    // (no program a repository names runs for a listing)
+    c.arg("-C").arg(dir).args(["--no-pager", "-c", "core.fsmonitor=false"]);
     c.env("GIT_TERMINAL_PROMPT", "0").env("GIT_OPTIONAL_LOCKS", "0");
     no_window(&mut c);
     c

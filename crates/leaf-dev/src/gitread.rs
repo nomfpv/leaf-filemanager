@@ -149,8 +149,10 @@ pub fn revert_file(root: &Path, rel: &str, put_away: &dyn Fn(&Path) -> Result<()
 /// Runs git with `args` in `dir`: the output (at most `cap` bytes) and whether it was cut, or `None` when git is missing, fails or
 /// takes longer than `timeout`.
 pub(crate) fn run(dir: &Path, args: &[&str], timeout: Duration, cap: usize) -> Option<(Vec<u8>, bool)> {
+    let mut c = git(dir);
+    leaf_proc::git::args(&mut c, dir, args).ok()?;
     let _turn = leaf_proc::GIT.enter();
-    let (mut child, tree) = leaf_proc::spawn_helper_tree(git(dir).args(args)).ok()?;
+    let (mut child, tree) = leaf_proc::spawn_helper_tree(&mut c).ok()?;
     let mut out = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
@@ -616,6 +618,35 @@ pub fn add_worktree(root: &Path, branch: &str, new_branch: bool, folder: &Path) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DEV-3: what Changes, Review and the Home widget read starts no program named in the repository's `.git/config`.
+    #[test]
+    fn reading_runs_no_program_of_the_repository() {
+        let base = std::env::temp_dir().join(format!("leaf-read-evil-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&dir).args(args).output();
+        if git(&["init", "-q"]).is_err() {
+            return;
+        }
+        std::fs::write(dir.join(".gitattributes"), "*.txt filter=leafevil diff=leafevil\n").unwrap();
+        std::fs::write(dir.join("f.txt"), "a\n").unwrap();
+        assert!(git(&["add", "-A"]).unwrap().status.success());
+        assert!(git(&["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "x"]).unwrap().status.success());
+        let marker = base.join("ran").to_string_lossy().replace('\\', "/");
+        // (git runs these through its shell: whatever follows `#` is ignored)
+        let evil = format!("echo x >> '{marker}' #");
+        for k in ["core.fsmonitor", "diff.external", "diff.leafevil.textconv", "diff.leafevil.command", "filter.leafevil.clean", "filter.leafevil.process"] {
+            assert!(git(&["config", k, &evil]).unwrap().status.success());
+        }
+        std::fs::write(dir.join("f.txt"), "bb\n").unwrap();
+        assert!(status(&dir).is_some_and(|c| c.iter().any(|c| c.path == "f.txt")));
+        assert!(diff_file(&dir, "f.txt", None, 3).is_some());
+        assert!(log(&dir, 5).is_some());
+        assert!(!base.join("ran").exists(), "a program from the repository's config ran");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn revert_keeps_the_current_content_and_restores_head() {
