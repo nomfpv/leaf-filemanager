@@ -346,6 +346,10 @@ impl Render for ServersView {
                 );
             }
             body = body.child(Self::section(&p, t!("Found on your network").to_string())).child(g);
+        } else if DISCOVERING.load(Ordering::Acquire) {
+            body = body
+                .child(Self::section(&p, t!("Found on your network").to_string()))
+                .child(div().text_sm().text_color(p.text_tertiary).child(t!("Looking for computers on your network…")));
         }
 
         let running = cx.try_global::<crate::status_center::OpsGlobal>().map(|g| g.0.read(cx).server_transfers()).unwrap_or_default();

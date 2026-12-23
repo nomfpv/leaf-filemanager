@@ -3954,7 +3954,9 @@ impl Workspace {
         }
         let view = self.active_tab().clone();
         let v = view.read(cx);
-        v.location().path()?;
+        if !matches!(v.location(), Location::Remote(_)) {
+            v.location().path()?;
+        }
         let sums = v.type_summary();
         let on = v.type_filter();
         let total: u32 = sums.iter().map(|s| s.0).sum();

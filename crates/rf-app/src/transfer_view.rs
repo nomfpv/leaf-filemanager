@@ -363,6 +363,8 @@ fn question_text(v: &OpView) -> String {
 
 fn failure_text(v: &OpView) -> String {
     match &v.phase {
+        // (which job it was: "Access denied" alone says nothing)
+        OpPhase::Failed(e) if !v.title.is_empty() => format!("{}: {}", v.title.trim_end_matches(':'), crate::i18n::td(e)),
         OpPhase::Failed(e) => format!("{} {}", t!("Error:"), crate::i18n::td(e)),
         _ => String::new(),
     }

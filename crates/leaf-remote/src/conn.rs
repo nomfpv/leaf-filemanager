@@ -681,6 +681,9 @@ async fn dial(cfg: &Config, t: &Target) -> Result<leaf_vpn::Stream, FsError> {
     Ok(leaf_vpn::Stream::Direct(dial_direct(cfg, t).await?))
 }
 
+/// A small router computes its key exchange in a few seconds.
+const HANDSHAKE: Duration = Duration::from_secs(20);
+
 async fn dial_direct(cfg: &Config, t: &Target) -> Result<tokio::net::TcpStream, FsError> {
     let addrs: Vec<SocketAddr> = step(cfg.connect_timeout, tokio::net::lookup_host((t.host.as_str(), t.port))).await?.collect();
     if addrs.is_empty() {
@@ -724,9 +727,9 @@ where
         asking: asking.clone(),
     };
     let why = |e: russh::Error| lock(&refusal).take().unwrap_or_else(|| offline(e));
-    // the version exchange and the key exchange get the request timeout, not counting the time the user looks at the
-    // host-key dialog
-    let handshake = paused_timeout(cfg.op_timeout, &asking, client::connect_stream(ssh_cfg, stream, handler));
+    // the version exchange and the key exchange get their own limit, not counting the time the user looks at the host-key
+    // dialog (something that takes the connection and never speaks SSH is told apart from a slow machine by it)
+    let handshake = paused_timeout(cfg.op_timeout.min(HANDSHAKE), &asking, client::connect_stream(ssh_cfg, stream, handler));
     let mut handle = handshake.await.ok_or_else(|| offline("the server did not finish the handshake in time"))?.map_err(why)?;
     // (connect_stream returns only after the key exchange, which called check_server_key)
     let (host_fp, host_known) = lock(&accepted).clone().ok_or_else(|| offline("the server's key was not checked"))?;

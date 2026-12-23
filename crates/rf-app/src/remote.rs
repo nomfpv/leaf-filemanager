@@ -1533,6 +1533,7 @@ pub(crate) fn make_new(dir: &VPath, folder: bool) -> Result<String, String> {
         match fs.stat(&to) {
             Ok(_) => continue,
             Err(FsError::NotFound) => {}
+            Err(FsError::Denied) => return Err(format!("{} ({})", t!("the server does not let you create anything in this folder"), dir.host())),
             Err(e) => return Err(crate::i18n::td(&e.to_string())),
         }
         let made = if folder { fs.mkdir(&to) } else { fs.open_write(&to, leaf_vfs::WriteOpts::CREATE_NEW).and_then(|w| w.finish()) };
@@ -1542,6 +1543,7 @@ pub(crate) fn make_new(dir: &VPath, folder: bool) -> Result<String, String> {
                 return Ok(name);
             }
             Err(FsError::Exists) => continue,
+            Err(FsError::Denied) => return Err(format!("{} ({})", t!("the server does not let you create anything in this folder"), dir.host())),
             Err(e) => return Err(crate::i18n::td(&e.to_string())),
         }
     }
