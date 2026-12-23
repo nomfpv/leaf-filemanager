@@ -1858,11 +1858,12 @@ fn trash_now(items: Vec<(VPath, bool)>, view: WeakEntity<crate::folder_view::Fol
 }
 
 /// Ctrl+Z of a delete into a server's trash: every item back where it was (never over something that took its place).
-pub fn undo_trashed(home: VPath, items: Vec<leaf_remote::trash::Trashed>, cx: &mut App) {
+pub(crate) fn undo_trashed(home: VPath, items: Vec<leaf_remote::trash::Trashed>, turn: crate::undo::Held, cx: &mut App) {
     let title = format!("{} {}", t!("Restoring from the server's trash:"), crate::i18n::items(items.len()));
     let done = touch_when_done(&home);
     let work = move |_| {
         use crate::undo::UndoOp::RemoteTrashed;
+        let _turn = turn;
         let fs = match leaf_vfs::fs_for(home.scheme()) {
             Ok(fs) => fs,
             Err(e) => {
@@ -1898,11 +1899,12 @@ pub fn undo_trashed(home: VPath, items: Vec<leaf_remote::trash::Trashed>, cx: &m
 }
 
 /// Ctrl+Y of it: the same items into the same places of the trash again.
-pub fn redo_trashed(home: VPath, items: Vec<leaf_remote::trash::Trashed>, cx: &mut App) {
+pub(crate) fn redo_trashed(home: VPath, items: Vec<leaf_remote::trash::Trashed>, turn: crate::undo::Held, cx: &mut App) {
     let title = format!("{} {}", t!("Moving to the server's trash:"), crate::i18n::items(items.len()));
     let done = touch_when_done(&home);
     let work = move |_| {
         use crate::undo::UndoOp::RemoteTrashed;
+        let _turn = turn;
         let fs = match leaf_vfs::fs_for(home.scheme()) {
             Ok(fs) => fs,
             Err(e) => {

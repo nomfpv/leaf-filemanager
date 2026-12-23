@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use gpui_kit::*;
 use leaf_sys::fileops::{self, Transfer};
 
-use super::{UndoOp, keep};
+use super::{Held, UndoOp, keep};
 use crate::t;
 
 /// What each item of a record was like when the record was made, keyed by the path the next step acts on.
@@ -185,7 +185,7 @@ fn pick_unchanged(paths: &[PathBuf], marks: &Marks, mark: fn(&Path) -> Option<u6
 }
 
 /// Undo of a copy: the copies that are still as they were made go to the bin.
-pub(super) fn uncopy(pairs: Pairs, marks: Marks, cx: &mut App) {
+pub(super) fn uncopy(pairs: Pairs, marks: Marks, turn: Held, cx: &mut App) {
     let paths = pairs.iter().map(|(_, made)| made.clone()).collect();
     let retry = Arc::new(Mutex::new(Vec::new()));
     let retry_done = retry.clone();
@@ -197,6 +197,7 @@ pub(super) fn uncopy(pairs: Pairs, marks: Marks, cx: &mut App) {
             (go, said.text())
         }),
         done: Box::new(move |went, _| {
+            let _turn = turn;
             let retry = retry_done.lock().unwrap().clone();
             let (mut removed, mut stayed) = (Vec::new(), Vec::new());
             for (src, made) in pairs {
@@ -223,11 +224,13 @@ pub(super) fn remove_again(
     paths: Vec<PathBuf>,
     stays: impl FnOnce(Vec<PathBuf>) -> UndoOp + Send + 'static,
     redo: Option<fn(Vec<PathBuf>) -> UndoOp>,
+    turn: Held,
     cx: &mut App,
 ) {
     let replay = crate::status_center::DeleteReplay {
         pick: Box::new(|paths| (paths.iter().filter(|p| !gone(p)).cloned().collect(), None)),
         done: Box::new(move |went, _| {
+            let _turn = turn;
             let (removed, stayed): (Vec<PathBuf>, Vec<PathBuf>) = went.iter().cloned().partition(|p| gone(p));
             if !stayed.is_empty() {
                 keep(true, stays(stayed));
@@ -241,7 +244,7 @@ pub(super) fn remove_again(
 }
 
 /// Redo of a delete: the items the undo put back go again, and the record holds where the bin has them now (new names there).
-pub(super) fn redelete(pairs: Pairs, marks: Marks, cx: &mut App) {
+pub(super) fn redelete(pairs: Pairs, marks: Marks, turn: Held, cx: &mut App) {
     let paths = pairs.iter().map(|(orig, _)| orig.clone()).collect();
     let retry = Arc::new(Mutex::new(Vec::new()));
     let retry_done = retry.clone();
@@ -253,6 +256,7 @@ pub(super) fn redelete(pairs: Pairs, marks: Marks, cx: &mut App) {
             (go, said.text())
         }),
         done: Box::new(move |went, results| {
+            let _turn = turn;
             let retry = retry_done.lock().unwrap().clone();
             let binned: Pairs = results.iter().filter(|(orig, _)| went.contains(orig)).cloned().collect();
             if !binned.is_empty() {
@@ -278,9 +282,10 @@ fn drive_there(bin: &Path) -> bool {
 }
 
 /// Undo of a delete: the very items come back from the bin.
-pub(super) fn unrecycle(pairs: Pairs, marks: Marks, cx: &mut App) {
+pub(super) fn unrecycle(pairs: Pairs, marks: Marks, turn: Held, cx: &mut App) {
     let title = format!("{} {}", t!("Restoring from Trash:"), crate::i18n::items(pairs.len()));
     crate::status_center::start(cx, title, move |_| {
+        let _turn = turn;
         let listed = match leaf_sys::recycle::list() {
             Ok(l) => l,
             Err(e) => {
@@ -489,7 +494,7 @@ fn record(undo: bool, s: &mut Step) {
 }
 
 /// Undo (`undo`) or redo of a move: `pairs` are (source, result) as the record has them.
-pub(super) fn move_step(undo: bool, pairs: Pairs, marks: Marks, cx: &mut App) {
+pub(super) fn move_step(undo: bool, pairs: Pairs, marks: Marks, turn: Held, cx: &mut App) {
     let items = if undo { swapped(pairs) } else { pairs };
     let title = format!("{} {}", if undo { t!("Undoing move:") } else { t!("Redoing move:") }, crate::i18n::items(items.len()));
     let state = Arc::new(Mutex::new(Step::default()));
@@ -509,12 +514,12 @@ pub(super) fn move_step(undo: bool, pairs: Pairs, marks: Marks, cx: &mut App) {
             *filled.lock().unwrap() = step;
             end
         },
-        Some(Box::new(move |_, cx| move_rest(undo, state, cx))),
+        Some(Box::new(move |_, cx| move_rest(undo, state, turn, cx))),
     );
 }
 
 /// The items the engine has to move, one job per folder they go to; then the records.
-fn move_rest(undo: bool, state: Arc<Mutex<Step>>, cx: &mut App) {
+fn move_rest(undo: bool, state: Arc<Mutex<Step>>, turn: Held, cx: &mut App) {
     let across = std::mem::take(&mut state.lock().unwrap().across);
     let mut groups: BTreeMap<PathBuf, Pairs> = Default::default();
     for (from, to) in across {
@@ -536,6 +541,7 @@ fn move_rest(undo: bool, state: Arc<Mutex<Step>>, cx: &mut App) {
         let sources = group.iter().map(|(from, _)| from.clone()).collect();
         let slot = Arc::new(Mutex::new(Some(group)));
         let (in_job, filled, state, running) = (slot.clone(), state.clone(), state.clone(), running.clone());
+        let held = turn.clone();
         crate::status_center::transfer_replay(
             cx,
             Transfer::Move,
@@ -549,6 +555,7 @@ fn move_rest(undo: bool, state: Arc<Mutex<Step>>, cx: &mut App) {
                 s.said.text()
             },
             move |_, cx| {
+                let _held = held;
                 // (never run: refused for lack of room, or cancelled before it began)
                 if let Some(group) = slot.lock().unwrap().take() {
                     state.lock().unwrap().stayed.extend(group);
@@ -563,7 +570,7 @@ fn move_rest(undo: bool, state: Arc<Mutex<Step>>, cx: &mut App) {
 }
 
 /// Redo of a copy: copied again, and the record holds what this run made (a clash may be answered differently).
-pub(super) fn recopy(pairs: Pairs, cx: &mut App) {
+pub(super) fn recopy(pairs: Pairs, turn: Held, cx: &mut App) {
     let mut groups: BTreeMap<PathBuf, Pairs> = Default::default();
     for (src, dst) in pairs {
         if let Some(dir) = dst.parent() {
@@ -581,6 +588,7 @@ pub(super) fn recopy(pairs: Pairs, cx: &mut App) {
     for (dir, group) in groups {
         let sources = group.iter().map(|(src, _)| src.clone()).collect();
         let (filled, state, running) = (state.clone(), state.clone(), running.clone());
+        let held = turn.clone();
         crate::status_center::transfer_replay(
             cx,
             Transfer::Copy,
@@ -594,6 +602,7 @@ pub(super) fn recopy(pairs: Pairs, cx: &mut App) {
                 None
             },
             move |ok, _| {
+                let _held = held;
                 let mut s = state.lock().unwrap();
                 if !ok {
                     let left: Pairs = group.into_iter().filter(|(src, _)| !s.made.iter().any(|(a, _)| a.starts_with(src))).collect();

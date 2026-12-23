@@ -67,10 +67,42 @@ static STACK: Mutex<Vec<UndoOp>> = Mutex::new(Vec::new());
 static REDO: Mutex<Vec<UndoOp>> = Mutex::new(Vec::new());
 const MAX: usize = 50;
 
+/// The undo or redo that is running: how many newer operations were recorded since it began.
+/// (Locked after `STACK`, never before it.)
+static RUNNING: Mutex<Option<usize>> = Mutex::new(None);
+
+/// Held by everything an undo or redo still has to do; the next one can start when the last holder drops it.
+pub(crate) struct Turn(());
+pub(crate) type Held = std::sync::Arc<Turn>;
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *RUNNING.lock() = None;
+    }
+}
+
+/// One undo or redo at a time: two side by side lose what the first has not brought back yet. `None` while one runs.
+fn take_turn() -> Option<Held> {
+    let mut running = RUNNING.lock();
+    if running.is_some() {
+        return None;
+    }
+    *running = Some(0);
+    Some(std::sync::Arc::new(Turn(())))
+}
+
+fn busy(cx: &mut App) {
+    let why = t!("The last undo or redo is still running. Try again when it is done.");
+    crate::status_center::start(cx, t!("Undo").to_string(), move |_| Err(anyhow::anyhow!(why)));
+}
+
 /// Records a new user operation (a new operation drops whatever could be redone).
 pub fn push(op: UndoOp) {
     REDO.lock().clear();
     let mut s = STACK.lock();
+    if let Some(newer) = RUNNING.lock().as_mut() {
+        *newer += 1;
+    }
     s.push(op);
     if s.len() > MAX {
         s.remove(0);
@@ -80,7 +112,20 @@ pub fn push(op: UndoOp) {
 /// Puts a record on the Ctrl+Z stack (`undo`) or the Ctrl+Y one without touching the other: a step that is being undone or
 /// redone, not a new operation.
 fn keep(undo: bool, op: UndoOp) {
-    if undo { &STACK } else { &REDO }.lock().push(op);
+    let mut s = STACK.lock();
+    let newer = RUNNING.lock().unwrap_or(0);
+    put_back(&mut s, &mut REDO.lock(), newer, undo, op);
+}
+
+/// A step that ends after `newer` operations were recorded is older than them: it goes below them, and nothing of it onto
+/// Redo, which the newer operation emptied.
+fn put_back(undo_list: &mut Vec<UndoOp>, redo_list: &mut Vec<UndoOp>, newer: usize, undo: bool, op: UndoOp) {
+    if undo {
+        let at = undo_list.len() - newer.min(undo_list.len());
+        undo_list.insert(at, op);
+    } else if newer == 0 {
+        redo_list.push(op);
+    }
 }
 
 /// [`keep`] for the steps that run outside this module (the server's trash).
@@ -91,7 +136,11 @@ pub(crate) fn keep_step(undo: bool, op: UndoOp) {
 /// Records what a resumed job did. A second resume reports the first one's items again: that older record goes.
 pub fn push_resumed(op: UndoOp) {
     REDO.lock().clear();
-    add_resumed(&mut STACK.lock(), op);
+    let mut s = STACK.lock();
+    if let Some(newer) = RUNNING.lock().as_mut() {
+        *newer += 1;
+    }
+    add_resumed(&mut s, op);
 }
 
 fn add_resumed(stack: &mut Vec<UndoOp>, op: UndoOp) {
@@ -189,6 +238,7 @@ pub fn next_labels() -> (Option<String>, Option<String>) {
 
 /// Reverses the most recent operation (in the background, through the Status Center).
 pub fn undo(cx: &mut App) {
+    let Some(turn) = take_turn() else { return busy(cx) };
     let Some((op, older)) = more::pop_next(&mut STACK.lock()) else { return };
     match op {
         UndoOp::Final { what } => more::refuse(what, older, cx),
@@ -196,25 +246,26 @@ pub fn undo(cx: &mut App) {
         // (deferred: Ctrl+Z comes from inside the window the question is asked in)
         UndoOp::ByAgent { agent, op } => cx.defer(move |cx| {
             let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) else {
-                STACK.lock().push(UndoOp::ByAgent { agent, op });
+                keep(true, UndoOp::ByAgent { agent, op });
                 return;
             };
             let question = t!("Undo what {agent} did: {what}?").replace("{agent}", &agent).replace("{what}", label(&op));
             let asked = window.update(cx, |_, window, cx| crate::prompt::ask(t!("Undo an agent's change"), question, window, cx));
             let Ok(rx) = asked else {
-                STACK.lock().push(UndoOp::ByAgent { agent, op });
+                keep(true, UndoOp::ByAgent { agent, op });
                 return;
             };
             cx.spawn(async move |cx| {
                 if rx.await.unwrap_or(false) {
-                    cx.update(|cx| undo_op(*op, cx));
+                    cx.update(|cx| undo_op(*op, turn, cx));
                 } else {
-                    STACK.lock().push(UndoOp::ByAgent { agent, op });
+                    keep(true, UndoOp::ByAgent { agent, op });
+                    drop(turn);
                 }
             })
             .detach();
         }),
-        op => undo_op(op, cx),
+        op => undo_op(op, turn, cx),
     }
 }
 
@@ -239,7 +290,28 @@ fn top_made(stack: &[UndoOp], path: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     // (not `use super::*`: the toolkit's glob brings an attribute named `test` that shadows the real one)
-    use super::{PathBuf, Transfer, UndoOp, add_resumed, merge_moved, of_job, top_made};
+    use super::{PathBuf, Transfer, UndoOp, add_resumed, merge_moved, of_job, put_back, take_turn, top_made};
+
+    /// What a step that ends late records is older than what was done meanwhile.
+    #[test]
+    fn a_late_record_goes_below_the_newer_step_and_not_onto_redo() {
+        let made = |n: &str| UndoOp::Created { path: PathBuf::from(n) };
+        let (mut undo_list, mut redo_list) = (vec![made("old"), made("newer")], Vec::new());
+        put_back(&mut undo_list, &mut redo_list, 1, true, made("late"));
+        put_back(&mut undo_list, &mut redo_list, 1, false, made("done"));
+        assert!(redo_list.is_empty());
+        let names: Vec<_> = undo_list.iter().map(|o| if let UndoOp::Created { path } = o { path.clone() } else { PathBuf::new() }).collect();
+        assert_eq!(names, ["old", "late", "newer"].map(PathBuf::from));
+        put_back(&mut undo_list, &mut redo_list, 0, false, made("done"));
+        assert_eq!(redo_list.len(), 1);
+        // and only one step runs at a time
+        let first = take_turn().unwrap();
+        let held = first.clone();
+        drop(first);
+        assert!(take_turn().is_none());
+        drop(held);
+        assert!(take_turn().is_some());
+    }
 
     /// A resumed job is a step of its own; resumed twice, the longer record replaces the first.
     #[test]
@@ -375,39 +447,40 @@ pub fn update_organized(token: u64, change: impl FnOnce(&mut crate::organizer::R
     }
 }
 
-fn undo_op(op: UndoOp, cx: &mut App) {
+fn undo_op(op: UndoOp, turn: Held, cx: &mut App) {
     let op = match op {
         UndoOp::ByAgent { op, .. } => *op,
         op => op,
     };
-    let Some(op) = more::undo(op, cx) else { return };
+    let Some(op) = more::undo(op, &turn, cx) else { return };
     // every step records for Redo what it really undid, when it is done; what failed stays here
     match op {
         // (unwrapped before: an agent's record holds the operation itself; the redo stack gets the bare operation)
         UndoOp::ByAgent { .. } => {}
-        UndoOp::Renamed { from, to } => rename_step(true, from, to, cx),
+        UndoOp::Renamed { from, to } => rename_step(true, from, to, turn, cx),
         UndoOp::BulkRenamed { pairs } => {
             let title = format!("{} {}", t!("Undoing bulk rename:"), crate::i18n::items(pairs.len()));
-            run_bulk(cx, title, pairs, true);
+            run_bulk(cx, title, pairs, true, turn);
         }
-        UndoOp::Created { path } => replay::remove_again(vec![path.clone()], move |_| UndoOp::Created { path }, None, cx),
-        UndoOp::Transferred { kind: Transfer::Copy, pairs, marks, .. } => replay::uncopy(pairs, marks, cx),
-        UndoOp::Transferred { kind: Transfer::Move, pairs, marks, .. } => replay::move_step(true, pairs, marks, cx),
-        UndoOp::Recycled { pairs, marks } => replay::unrecycle(pairs, marks, cx),
+        UndoOp::Created { path } => replay::remove_again(vec![path.clone()], move |_| UndoOp::Created { path }, None, turn, cx),
+        UndoOp::Transferred { kind: Transfer::Copy, pairs, marks, .. } => replay::uncopy(pairs, marks, turn, cx),
+        UndoOp::Transferred { kind: Transfer::Move, pairs, marks, .. } => replay::move_step(true, pairs, marks, turn, cx),
+        UndoOp::Recycled { pairs, marks } => replay::unrecycle(pairs, marks, turn, cx),
         // (the delete job of the list: the same bin, the same question when a drive has none)
         UndoOp::Restored { paths } => {
-            replay::remove_again(paths, |paths| UndoOp::Restored { paths }, Some(|paths| UndoOp::Restored { paths }), cx)
+            replay::remove_again(paths, |paths| UndoOp::Restored { paths }, Some(|paths| UndoOp::Restored { paths }), turn, cx)
         }
-        UndoOp::Flattened { dir, rec } => flatten_step(true, dir, rec, cx),
+        UndoOp::Flattened { dir, rec } => flatten_step(true, dir, rec, turn, cx),
         UndoOp::Organized { rec } => {
             // (the run keeps its record up to date itself: what a redo touches is only what this undo put back)
             REDO.lock().push(UndoOp::Organized { rec: rec.clone() });
-            crate::organizer::undo_run(rec, None, cx);
+            crate::organizer::undo_run(rec, Some(Box::new(move |_, _| drop(turn))), cx);
         }
-        UndoOp::RemoteTrashed { home, items } => crate::remote::undo_trashed(home, items, cx),
+        UndoOp::RemoteTrashed { home, items } => crate::remote::undo_trashed(home, items, turn, cx),
         UndoOp::Reverted { path, bin, wrote } => {
             let name = rf_core::history::display_name(&path);
             crate::status_center::start(cx, format!("{} {name}", t!("Undoing revert:")), move |t| {
+                let _turn = turn;
                 let changed = !still_reverted(&path, wrote);
                 let r = undo_replaced(&path, &bin, wrote, t);
                 if r.is_err() && !changed {
@@ -421,6 +494,7 @@ fn undo_op(op: UndoOp, cx: &mut App) {
         }
         UndoOp::Scrubbed { items } => {
             crate::status_center::start(cx, format!("{} {}", t!("Undoing: remove metadata"), crate::i18n::items(items.len())), move |t| {
+                let _turn = turn;
                 let mut failed = Vec::new();
                 let mut again = Vec::new();
                 let mut cancelled = false;
@@ -468,7 +542,7 @@ fn retry_stamp(path: &std::path::Path, wrote: Option<leaf_dev::review::Stamp>) -
 }
 
 /// Undo (`undo`) or redo of a rename: recorded for the other direction only when it happened.
-fn rename_step(undo: bool, from: PathBuf, to: PathBuf, cx: &mut App) {
+fn rename_step(undo: bool, from: PathBuf, to: PathBuf, turn: Held, cx: &mut App) {
     let (at, back) = if undo { (to.clone(), from.clone()) } else { (from.clone(), to.clone()) };
     let name = back.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let title = format!("{} {name}", if undo { t!("Undoing rename →") } else { t!("Redoing: rename →") });
@@ -482,6 +556,7 @@ fn rename_step(undo: bool, from: PathBuf, to: PathBuf, cx: &mut App) {
         }
         r
     }, Some(Box::new(move |ok, cx| {
+        let _turn = turn;
         if ok {
             crate::tags::follow(cx, &[(at, back)]);
         }
@@ -489,7 +564,7 @@ fn rename_step(undo: bool, from: PathBuf, to: PathBuf, cx: &mut App) {
 }
 
 /// Undo or redo of a flatten. What could not be moved stays for another try.
-fn flatten_step(undo: bool, dir: PathBuf, rec: crate::ops::Flattened, cx: &mut App) {
+fn flatten_step(undo: bool, dir: PathBuf, rec: crate::ops::Flattened, turn: Held, cx: &mut App) {
     let name = rf_core::history::display_name(&dir);
     let title = format!("{} {name}", if undo { t!("Undoing: flatten →") } else { t!("Redoing: flatten →") });
     let moves: Vec<(PathBuf, PathBuf)> = if undo {
@@ -515,7 +590,10 @@ fn flatten_step(undo: bool, dir: PathBuf, rec: crate::ops::Flattened, cx: &mut A
             }
         }
         r
-    }, Some(Box::new(move |_, cx| crate::tags::follow(cx, &std::mem::take(&mut *done.lock().unwrap())))));
+    }, Some(Box::new(move |_, cx| {
+        let _turn = turn;
+        crate::tags::follow(cx, &std::mem::take(&mut *done.lock().unwrap()));
+    })));
 }
 
 /// A flatten step that failed in part: what it really renamed (`did`), and what still waits where the step found it.
@@ -567,7 +645,7 @@ fn newest_in_bin(bin: Vec<leaf_sys::recycle::RecycleItem>, paths: &[PathBuf]) ->
 
 /// Renames a bulk rename back (`undo`) or again as one batch in the Status Center; the tags follow what was done, what could not
 /// be done is the job's error and stays for another try.
-fn run_bulk(cx: &mut App, title: String, record: Vec<(PathBuf, PathBuf)>, undo: bool) {
+fn run_bulk(cx: &mut App, title: String, record: Vec<(PathBuf, PathBuf)>, undo: bool, turn: Held) {
     let flip = move |list: Vec<(PathBuf, PathBuf)>| -> Vec<(PathBuf, PathBuf)> {
         if undo { list.into_iter().map(|(a, b)| (b, a)).collect() } else { list }
     };
@@ -590,11 +668,15 @@ fn run_bulk(cx: &mut App, title: String, record: Vec<(PathBuf, PathBuf)>, undo: 
             let lines: Vec<String> = out.failed.iter().take(8).map(|f| f.line()).collect();
             anyhow::bail!("{} {}: {}", crate::i18n::items(out.failed.len()), t!("could not be renamed"), lines.join("; "))
         }
-    }, Some(Box::new(move |_, cx| crate::tags::follow(cx, &std::mem::take(&mut *done.lock().unwrap())))));
+    }, Some(Box::new(move |_, cx| {
+        let _turn = turn;
+        crate::tags::follow(cx, &std::mem::take(&mut *done.lock().unwrap()));
+    })));
 }
 
 /// Repeats the last undone operation.
 pub fn redo(cx: &mut App) {
+    let Some(turn) = take_turn() else { return busy(cx) };
     let Some(op) = REDO.lock().pop() else { return };
     // every step records for Ctrl+Z what it really did, when it is done (the organizer keeps its own record up to date)
     if matches!(op, UndoOp::Organized { .. }) {
@@ -603,18 +685,19 @@ pub fn redo(cx: &mut App) {
     match op {
         // (unwrapped before: an agent's record holds the operation itself; the redo stack gets the bare operation)
         UndoOp::ByAgent { .. } => {}
-        UndoOp::Renamed { from, to } => rename_step(false, from, to, cx),
+        UndoOp::Renamed { from, to } => rename_step(false, from, to, turn, cx),
         UndoOp::BulkRenamed { pairs } => {
             let title = format!("{} {}", t!("Redoing bulk rename:"), crate::i18n::items(pairs.len()));
-            run_bulk(cx, title, pairs, false);
+            run_bulk(cx, title, pairs, false, turn);
         }
         UndoOp::Created { .. } => {}
-        UndoOp::Transferred { kind: Transfer::Copy, pairs, .. } => replay::recopy(pairs, cx),
-        UndoOp::Transferred { kind: Transfer::Move, pairs, marks, .. } => replay::move_step(false, pairs, marks, cx),
-        UndoOp::Recycled { pairs, marks } => replay::redelete(pairs, marks, cx),
+        UndoOp::Transferred { kind: Transfer::Copy, pairs, .. } => replay::recopy(pairs, turn, cx),
+        UndoOp::Transferred { kind: Transfer::Move, pairs, marks, .. } => replay::move_step(false, pairs, marks, turn, cx),
+        UndoOp::Recycled { pairs, marks } => replay::redelete(pairs, marks, turn, cx),
         UndoOp::Restored { paths } => {
             let n = paths.len();
             crate::status_center::start(cx, format!("{} {}", t!("Restoring from Trash:"), crate::i18n::items(n)), move |_| {
+                let _turn = turn;
                 let listed = match leaf_sys::recycle::list() {
                     Ok(l) => l,
                     Err(e) => {
@@ -641,12 +724,12 @@ pub fn redo(cx: &mut App) {
                 Ok(true)
             });
         }
-        UndoOp::Flattened { dir, rec } => flatten_step(false, dir, rec, cx),
-        UndoOp::Organized { rec } => crate::organizer::redo_run(rec, cx),
-        UndoOp::RemoteTrashed { home, items } => crate::remote::redo_trashed(home, items, cx),
+        UndoOp::Flattened { dir, rec } => flatten_step(false, dir, rec, turn, cx),
+        UndoOp::Organized { rec } => crate::organizer::redo_run(rec, turn, cx),
+        UndoOp::RemoteTrashed { home, items } => crate::remote::redo_trashed(home, items, turn, cx),
         UndoOp::Reverted { .. } | UndoOp::Scrubbed { .. } => {}
-        UndoOp::Gathered { folder, pairs } => more::redo_gathered(folder, pairs, cx),
-        UndoOp::RemoteRenamed { from, to } => more::rename_remote(false, from, to, cx),
+        UndoOp::Gathered { folder, pairs } => more::redo_gathered(folder, pairs, turn, cx),
+        UndoOp::RemoteRenamed { from, to } => more::rename_remote(false, from, to, turn, cx),
         // (never on the redo stack)
         UndoOp::Final { .. } | UndoOp::Made { .. } | UndoOp::RemoteCreated { .. } => {}
     }

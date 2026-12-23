@@ -676,7 +676,7 @@ pub fn undo_run(rec: Record, on_done: Option<crate::status_center::OnDone>, cx: 
 /// files the undo put back (a file that appeared at such a path since is left alone), and only
 /// ever to the bin (a drive without one: skipped, never the question to delete for good). The
 /// record on the stack then holds what was done again, so the next undo restores exactly that.
-pub fn redo_run(rec: Record, cx: &mut App) {
+pub(crate) fn redo_run(rec: Record, turn: crate::undo::Held, cx: &mut App) {
     UNDONE.lock().unwrap().retain(|t| *t != rec.token);
     let moved = Arc::new(Mutex::new(Vec::new()));
     let moved_out = moved.clone();
@@ -704,7 +704,10 @@ pub fn redo_run(rec: Record, cx: &mut App) {
         let mut lines: Vec<String> = r.failed.iter().take(3).map(|f| format!("{}: {}", f.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), crate::i18n::td(&f.message))).collect();
         lines.extend(skipped_lines(&r.skipped));
         anyhow::bail!("{} · {}", parts.join(" · "), lines.join("; "))
-    }, Some(Box::new(move |_, cx| crate::tags::follow(cx, &std::mem::take(&mut *moved.lock().unwrap())))));
+    }, Some(Box::new(move |_, cx| {
+        let _turn = turn;
+        crate::tags::follow(cx, &std::mem::take(&mut *moved.lock().unwrap()));
+    })));
 }
 
 #[cfg(test)]

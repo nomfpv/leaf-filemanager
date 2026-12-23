@@ -10,7 +10,7 @@ use leaf_sys::fileops::{self, Tracker, Transfer};
 use leaf_vfs::{Fs, FsError};
 use rf_core::vpath::VPath;
 
-use super::{STACK, UndoOp, keep, named, push};
+use super::{Held, RUNNING, STACK, UndoOp, keep, named, push};
 use crate::t;
 
 /// Records an action Ctrl+Z cannot take back: the next Ctrl+Z says so instead of undoing something older.
@@ -55,7 +55,15 @@ pub(crate) fn gone_for_good(unfinished: bool, paths: &[PathBuf]) -> bool {
 
 /// After "New folder with selection": the creation of `folder` and the move into it become one record.
 pub fn gather(folder: &Path) {
-    gather_in(&mut STACK.lock(), folder);
+    let mut s = STACK.lock();
+    let before = s.len();
+    gather_in(&mut s, folder);
+    // (two records became one)
+    if s.len() < before
+        && let Some(newer) = RUNNING.lock().as_mut()
+    {
+        *newer = newer.saturating_sub(1);
+    }
 }
 
 fn gather_in(stack: &mut Vec<UndoOp>, folder: &Path) {
@@ -186,7 +194,7 @@ fn split_made(items: &[(PathBuf, u64)]) -> (Vec<PathBuf>, Vec<String>) {
     (same, changed)
 }
 
-fn unmake(what: &'static str, items: Vec<(PathBuf, u64)>, cx: &mut App) {
+fn unmake(what: &'static str, items: Vec<(PathBuf, u64)>, turn: Held, cx: &mut App) {
     let unchanged = Arc::new(Mutex::new(Vec::new()));
     let out = unchanged.clone();
     crate::status_center::start_with(
@@ -204,7 +212,7 @@ fn unmake(what: &'static str, items: Vec<(PathBuf, u64)>, cx: &mut App) {
                 let paths = items.iter().map(|(p, _)| p.clone()).collect();
                 // (what the bin did not take stays undoable)
                 let stays = move |left: Vec<PathBuf>| UndoOp::Made { what, items: items.into_iter().filter(|(p, _)| left.contains(p)).collect() };
-                super::replay::remove_again(paths, stays, None, cx);
+                super::replay::remove_again(paths, stays, None, turn, cx);
             }
         })),
     );
@@ -222,7 +230,7 @@ fn fs_error(e: FsError) -> anyhow::Error {
 }
 
 /// Undo (`undo`) or redo of a rename on a server, never over something that is there. `from` and `to` are the record's.
-pub(super) fn rename_remote(undo: bool, from: VPath, to: VPath, cx: &mut App) {
+pub(super) fn rename_remote(undo: bool, from: VPath, to: VPath, turn: Held, cx: &mut App) {
     let (at, back) = if undo { (to.clone(), from.clone()) } else { (from.clone(), to.clone()) };
     let title = format!("{} {} → {}", t!("Renaming"), at.name(), back.name());
     let done = crate::remote::touch_when_done(&at);
@@ -230,6 +238,7 @@ pub(super) fn rename_remote(undo: bool, from: VPath, to: VPath, cx: &mut App) {
         cx,
         title,
         move |_| {
+            let _turn = turn;
             let r = match server(&at) {
                 Ok(fs) => fs.rename(&at, &back, false),
                 Err(e) => Err(FsError::Other(e.to_string())),
@@ -261,21 +270,23 @@ fn remove_new(fs: &dyn Fs, path: &VPath, folder: bool) -> anyhow::Result<()> {
 }
 
 /// Undoes the records of this file; any other record comes back for [`super::undo_op`].
-pub(super) fn undo(op: UndoOp, cx: &mut App) -> Option<UndoOp> {
+pub(super) fn undo(op: UndoOp, turn: &Held, cx: &mut App) -> Option<UndoOp> {
     match op {
         // (asked about before it gets here)
         UndoOp::Final { .. } => {}
         UndoOp::Gathered { folder, pairs } => {
             let title = format!("{}: {}", t!("Undo"), t!("New folder with selection"));
             let record = pairs.clone();
-            step(title, t!("files could not be moved back"), folder, cx, move |folder, t| Ok(ungather(folder, &pairs, t)), true, record);
+            step(title, t!("files could not be moved back"), folder, cx, move |folder, t| Ok(ungather(folder, &pairs, t)), true, record, turn.clone());
         }
-        UndoOp::Made { what, items } => unmake(what, items, cx),
-        UndoOp::RemoteRenamed { from, to } => rename_remote(true, from, to, cx),
+        UndoOp::Made { what, items } => unmake(what, items, turn.clone(), cx),
+        UndoOp::RemoteRenamed { from, to } => rename_remote(true, from, to, turn.clone(), cx),
         UndoOp::RemoteCreated { path, folder } => {
             let title = format!("{}: {} {}", t!("Undo"), t!("Create"), path.name());
             let done = crate::remote::touch_when_done(&path);
+            let held = turn.clone();
             let work = move |_| {
+                let _held = held;
                 let fs = server(&path)?;
                 let r = remove_new(&*fs, &path, folder);
                 // still empty, or the server could not be asked: it stays undoable (filled or gone: it is let go)
@@ -292,10 +303,10 @@ pub(super) fn undo(op: UndoOp, cx: &mut App) -> Option<UndoOp> {
     None
 }
 
-pub(super) fn redo_gathered(folder: PathBuf, pairs: Vec<(PathBuf, PathBuf)>, cx: &mut App) {
+pub(super) fn redo_gathered(folder: PathBuf, pairs: Vec<(PathBuf, PathBuf)>, turn: Held, cx: &mut App) {
     let title = format!("{}: {}", t!("Redo"), t!("New folder with selection"));
     let record = pairs.clone();
-    step(title, t!("files could not be moved"), folder, cx, move |folder, t| regather(folder, &pairs, t), false, record);
+    step(title, t!("files could not be moved"), folder, cx, move |folder, t| regather(folder, &pairs, t), false, record, turn);
 }
 
 /// Runs an undo (`undo`) or redo of "New folder with selection" as a job. What moved goes onto the other stack, what stayed
@@ -309,6 +320,7 @@ fn step(
     work: impl FnOnce(&Path, &Arc<Tracker>) -> anyhow::Result<Moved> + Send + 'static,
     undo: bool,
     pairs: Vec<(PathBuf, PathBuf)>,
+    turn: Held,
 ) {
     // (`None` after the job: it failed before it moved anything)
     let out = Arc::new(Mutex::new(None::<Moved>));
@@ -324,6 +336,7 @@ fn step(
             r
         },
         Some(Box::new(move |_, cx| {
+            let _turn = turn;
             let Some(Moved { done, stayed, .. }) = out.lock().unwrap().take() else {
                 keep(undo, UndoOp::Gathered { folder, pairs });
                 return;
