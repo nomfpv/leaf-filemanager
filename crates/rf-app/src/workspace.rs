@@ -761,6 +761,9 @@ pub(crate) fn files_changed(cx: &mut App, moves: &[(PathBuf, PathBuf)]) {
         let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
         for (_, ws) in list {
             let Some(ws) = ws.upgrade() else { continue };
+            // the shelf's items keep up too
+            let shelf = ws.read(cx).shelf.clone();
+            shelf.update(cx, |s, cx| s.moved(&moves, cx));
             let views: Vec<_> = ws.read(cx).tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
             for v in views {
                 // a pane showing a renamed or moved folder, or something in it, goes with it
@@ -776,20 +779,7 @@ pub(crate) fn files_changed(cx: &mut App, moves: &[(PathBuf, PathBuf)]) {
 
 /// Where `loc` is after `moves` (renames and moves, old and new path); `None`: its folder stayed where it was.
 fn location_after(loc: &Location, moves: &[(PathBuf, PathBuf)]) -> Option<Location> {
-    let after = |p: &Path| -> Option<PathBuf> {
-        moves.iter().find_map(|(from, to)| {
-            let mut parts = p.components();
-            for f in from.components() {
-                let here = parts.next()?;
-                if !rf_core::pathkey::name_eq(&here.as_os_str().to_string_lossy(), &f.as_os_str().to_string_lossy()) {
-                    return None;
-                }
-            }
-            let rest = parts.as_path();
-            // (joining nothing would add a separator)
-            Some(if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) })
-        })
-    };
+    let after = |p: &Path| rf_core::pathkey::after_moves(p, moves);
     let now = match loc {
         Location::Path(p) => Location::Path(after(p)?),
         Location::Search { root, query } => Location::Search { root: after(root)?, query: query.clone() },
@@ -2457,9 +2447,13 @@ impl Workspace {
                 if let Some(dest) = dest {
                     if moving {
                         // what was moved leaves the shelf when it has left its old place: a job that failed or was cancelled keeps it
+                        self.shelf.update(cx, |s, _| s.moving_off(items, &dest));
                         let shelf = self.shelf.downgrade();
                         crate::status_center::transfer_ended(cx, *kind, items.clone(), dest, move |_, _, cx| {
-                            let _ = shelf.update(cx, |s, cx| s.prune(cx));
+                            // (deferred: after the panes and shelves were told what moved, see `files_changed`)
+                            cx.defer(move |cx| {
+                                let _ = shelf.update(cx, |s, cx| s.moved_off(cx));
+                            });
                         });
                     } else {
                         crate::status_center::transfer(cx, *kind, items.clone(), dest);

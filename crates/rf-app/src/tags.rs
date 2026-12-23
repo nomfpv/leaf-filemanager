@@ -57,13 +57,14 @@ pub fn forget(cx: &mut App, paths: &[PathBuf]) {
     }
 }
 
-/// Tags follow their files: re-keys them from (old path, new path) pairs, a folder's children with it. Every place that moves or
-/// renames paths calls this once with what it did (a copy does not: it leaves the copy untagged). Nothing is written when no tag
-/// is affected.
+/// "This path is now that path", from (old path, new path) pairs, a folder's children with it: tags, saved layouts, baskets,
+/// pins, the shelf, open tabs and lists all follow. Every place that moves or renames paths calls this once with what it did (a
+/// copy does not: it leaves the copy untagged). Nothing is written when nothing is affected.
 pub fn follow(cx: &mut App, pairs: &[(PathBuf, PathBuf)]) {
     crate::layouts::follow(cx, pairs); // a folder's saved sort/view moves with it
     crate::basket::follow(pairs); // so do the files of the context baskets
-    crate::workspace::files_changed(cx, pairs); // and the rows of search results, tag views and libraries
+    crate::places::pins_follow_moves(cx, pairs); // a pinned folder's pin
+    crate::workspace::files_changed(cx, pairs); // open tabs, the shelf, and the rows of search results, tag views and libraries
     if pairs.is_empty() || !cx.global::<Tags>().0.follows(pairs) {
         return;
     }
