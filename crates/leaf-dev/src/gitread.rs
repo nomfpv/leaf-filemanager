@@ -619,6 +619,32 @@ pub fn add_worktree(root: &Path, branch: &str, new_branch: bool, folder: &Path) 
 mod tests {
     use super::*;
 
+    /// The outer config's `diff.submodule=diff` must not make a diff run inside a nested repository, with that one's programs.
+    #[test]
+    fn a_nested_repositorys_diff_program_does_not_run() {
+        let base = std::env::temp_dir().join(format!("leaf-read-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (dir, sub) = (base.join("repo"), base.join("repo").join("sub"));
+        std::fs::create_dir_all(&sub).unwrap();
+        let git = |d: &Path, args: &[&str]| std::process::Command::new("git").arg("-C").arg(d).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).output();
+        if git(&dir, &["init", "-q"]).is_err() {
+            return;
+        }
+        assert!(git(&sub, &["init", "-q"]).unwrap().status.success());
+        std::fs::write(sub.join("f"), "a\n").unwrap();
+        for (d, args) in [(&sub, &["add", "f"][..]), (&sub, &["commit", "-qm", "a"]), (&dir, &["add", "sub"]), (&dir, &["commit", "-qm", "x"])] {
+            assert!(git(d, args).unwrap().status.success(), "{args:?}");
+        }
+        std::fs::write(sub.join("f"), "b\n").unwrap();
+        assert!(git(&sub, &["commit", "-qam", "b"]).unwrap().status.success());
+        let marker = base.join("ran").to_string_lossy().replace('\\', "/");
+        assert!(git(&sub, &["config", "diff.external", &format!("echo x >> '{marker}' #")]).unwrap().status.success());
+        assert!(git(&dir, &["config", "diff.submodule", "diff"]).unwrap().status.success());
+        assert!(diff_file(&dir, "sub", None, 3).is_some());
+        assert!(!base.join("ran").exists(), "the nested repository's program ran");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// DEV-3: what Changes, Review and the Home widget read starts no program named in the repository's `.git/config`.
     #[test]
     fn reading_runs_no_program_of_the_repository() {

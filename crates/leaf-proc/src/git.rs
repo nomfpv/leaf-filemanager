@@ -29,6 +29,8 @@ const READ_CONFIG: &[(&str, &str)] = &[
     ("gpg.x509.program", "false"),
     ("protocol.ext.allow", "never"),
     ("diff.ignoreSubmodules", "dirty"),
+    // (`diff` would run a diff inside the nested repository, with its programs, past the switches given here)
+    ("diff.submodule", "short"),
 ];
 
 /// The first words of the refusal of a writing call.
