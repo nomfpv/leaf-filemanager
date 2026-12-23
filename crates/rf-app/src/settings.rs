@@ -43,6 +43,16 @@ pub enum DefaultView {
     Adaptive,
 }
 
+/// The look a default grid has (the Layout menu's Grid, Cards and List).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DefaultGrid {
+    #[default]
+    Tiles,
+    Cards,
+    List,
+}
+
 /// Checking copies after they are written (our engine).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -548,6 +558,11 @@ pub struct Settings {
     /// The accent: a name from the theme's set ("" = its first), or "windows" (Windows' own). `accent_color`, when set, wins.
     pub accent: String,
     pub default_view: DefaultView,
+    /// With `default_view` = grid: tiles, cards or list. This and the two sizes are set by "Make default for all folders".
+    pub default_grid_style: DefaultGrid,
+    /// The "Size" slider's step where a folder has no layout of its own: the details list's rows and the grid's tiles.
+    pub default_row_size: u8,
+    pub default_grid_size: u8,
     pub show_hidden: bool,
     /// Inside a git repository the list leaves out what `.gitignore` (and the other git excludes) ignores.
     pub hide_ignored: bool,
@@ -1022,6 +1037,9 @@ impl Default for Settings {
             visibility: Visibility::Standard,
             accent: String::new(),
             default_view: DefaultView::Adaptive,
+            default_grid_style: DefaultGrid::Tiles,
+            default_row_size: 1,
+            default_grid_size: 2,
             show_hidden: false,
             hide_ignored: false,
             preview_open: true,

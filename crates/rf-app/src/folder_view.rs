@@ -840,8 +840,8 @@ impl FolderView {
                 crate::settings::DefaultView::Columns => ViewMode::Columns,
             },
             grid_cols: 1,
-            grid_size: DEFAULT_GRID_SIZE,
-            row_size: DEFAULT_ROW_SIZE,
+            grid_size: prefs.default_grid_size.min(GRID_SIZES.len() as u8 - 1),
+            row_size: prefs.default_row_size.min(ROW_SIZES.len() as u8 - 1),
             col_drag: None,
             grid_units: Default::default(),
             grid_units_for: (0, 0, 0, 0),
@@ -852,7 +852,11 @@ impl FolderView {
             col_save_gen: 0,
             auto_cols: Default::default(),
             auto_key: None,
-            grid_style: GridStyle::Tiles,
+            grid_style: match prefs.default_grid_style {
+                crate::settings::DefaultGrid::Tiles => GridStyle::Tiles,
+                crate::settings::DefaultGrid::Cards => GridStyle::Cards,
+                crate::settings::DefaultGrid::List => GridStyle::List,
+            },
             content_width: px(900.),
             entries: Default::default(),
             sorted_cache: None,
@@ -2854,25 +2858,8 @@ impl FolderView {
     /// "Make this the default for all folders": the folder's view, sort and grouping become the
     /// Settings defaults (folders with their own remembered layout keep it).
     pub fn make_layout_default(&mut self, cx: &mut Context<Self>) {
-        use crate::settings::DefaultView;
         let l = self.layout_own();
-        let group = GroupBy::ALL[GroupBy::from_index(l.group).index() as usize].1.to_string();
-        crate::settings::update(cx, move |s| {
-            s.default_view = match l.view {
-                1 | 3 | 4 => DefaultView::Grid,
-                2 => DefaultView::Columns,
-                _ => DefaultView::Details,
-            };
-            // (the keys added later - tag, path, sync - belong to one folder's layout; the settings file
-            // keeps only the keys every build reads, so the default stays as it was)
-            if !l.sort.is_extra() {
-                s.default_sort = l.sort;
-                s.default_sort_desc = l.desc;
-            }
-            s.folders_first = l.dirs_first;
-            s.files_first = l.files_first;
-            s.default_group = group;
-        });
+        crate::settings::update(cx, move |s| keep_as_default(s, l));
     }
 
     /// Per-folder memory: the user changed the view, sort or grouping of this folder.
@@ -2964,30 +2951,14 @@ impl FolderView {
                         desc: if grid { s.default_sort_desc } else { true },
                         dirs_first: s.folders_first,
                         files_first: !s.folders_first && s.files_first,
-                        row_size: DEFAULT_ROW_SIZE,
-                        grid_size: DEFAULT_GRID_SIZE,
+                        row_size: s.default_row_size,
+                        grid_size: s.default_grid_size,
                         group: if grid { crate::settings_view::group_ix(&s.default_group) as u8 } else { 3 },
                     },
                     false,
                 )
             }
-            None => (
-                crate::layouts::FolderLayout {
-                    view: match s.default_view {
-                        crate::settings::DefaultView::Grid => 1,
-                        crate::settings::DefaultView::Columns => 2,
-                        _ => 0,
-                    },
-                    sort: s.default_sort,
-                    desc: s.default_sort_desc,
-                    dirs_first: s.folders_first,
-                    files_first: !s.folders_first && s.files_first,
-                    row_size: DEFAULT_ROW_SIZE,
-                    grid_size: DEFAULT_GRID_SIZE,
-                    group: crate::settings_view::group_ix(&s.default_group) as u8,
-                },
-                s.default_view == crate::settings::DefaultView::Adaptive,
-            ),
+            None => (default_layout(&s), s.default_view == crate::settings::DefaultView::Adaptive),
         };
         self.apply_layout_values(l, adaptive, cx);
     }
@@ -3065,6 +3036,82 @@ impl FolderView {
         self.adaptive_pending = adaptive;
     }
 
+}
+
+/// The layout the Settings defaults give a folder that has none of its own.
+fn default_layout(s: &crate::settings::Settings) -> crate::layouts::FolderLayout {
+    use crate::settings::{DefaultGrid, DefaultView};
+    crate::layouts::FolderLayout {
+        view: match (s.default_view, s.default_grid_style) {
+            (DefaultView::Grid, DefaultGrid::Tiles) => 1,
+            (DefaultView::Grid, DefaultGrid::Cards) => 3,
+            (DefaultView::Grid, DefaultGrid::List) => 4,
+            (DefaultView::Columns, _) => 2,
+            (DefaultView::Details | DefaultView::Adaptive, _) => 0,
+        },
+        sort: s.default_sort,
+        desc: s.default_sort_desc,
+        dirs_first: s.folders_first,
+        files_first: !s.folders_first && s.files_first,
+        row_size: s.default_row_size,
+        grid_size: s.default_grid_size,
+        group: crate::settings_view::group_ix(&s.default_group) as u8,
+    }
+}
+
+/// "Make default for all folders": the Settings defaults take `l`.
+fn keep_as_default(s: &mut crate::settings::Settings, l: crate::layouts::FolderLayout) {
+    use crate::settings::{DefaultGrid, DefaultView};
+    let grid = match l.view {
+        1 => Some(DefaultGrid::Tiles),
+        3 => Some(DefaultGrid::Cards),
+        4 => Some(DefaultGrid::List),
+        _ => None,
+    };
+    s.default_view = match (grid, l.view) {
+        (Some(_), _) => DefaultView::Grid,
+        (None, 2) => DefaultView::Columns,
+        _ => DefaultView::Details,
+    };
+    if let Some(grid) = grid {
+        s.default_grid_style = grid;
+    }
+    (s.default_row_size, s.default_grid_size) = (l.row_size, l.grid_size);
+    // (the keys added later - tag, path, sync - belong to one folder's layout; the settings file
+    // keeps only the keys every build reads, so the default stays as it was)
+    if !l.sort.is_extra() {
+        s.default_sort = l.sort;
+        s.default_sort_desc = l.desc;
+    }
+    s.folders_first = l.dirs_first;
+    s.files_first = l.files_first;
+    s.default_group = GroupBy::ALL[GroupBy::from_index(l.group).index() as usize].1.to_string();
+}
+
+#[cfg(test)]
+mod default_layout_tests {
+    use super::{default_layout, keep_as_default};
+    use crate::layouts::FolderLayout;
+    use crate::settings::{DefaultView, Settings};
+
+    #[test]
+    fn the_default_keeps_the_style_and_the_size() {
+        // tiles, cards and list, each with sizes of its own
+        for view in [0, 1, 2, 3, 4] {
+            let l = FolderLayout { view, sort: rf_core::SortKey::Size, desc: true, dirs_first: false, files_first: true, row_size: 3, grid_size: 4, group: 2 };
+            let mut s = Settings::default();
+            keep_as_default(&mut s, l);
+            assert_eq!(default_layout(&s), l, "view {view}");
+        }
+    }
+
+    #[test]
+    fn an_older_settings_file_gets_plain_tiles_at_the_usual_size() {
+        let s = Settings::parse_lenient_pub("default_view = \"grid\"\n").unwrap();
+        assert_eq!(s.default_view, DefaultView::Grid);
+        let l = default_layout(&s);
+        assert_eq!((l.view, l.row_size, l.grid_size), (1, super::DEFAULT_ROW_SIZE, super::DEFAULT_GRID_SIZE));
+    }
 }
 
 /// (folders first, files first), (default sort, descending), default grouping.
