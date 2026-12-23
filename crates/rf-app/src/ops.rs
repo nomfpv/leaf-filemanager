@@ -88,11 +88,12 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
             _ => (name.clone(), String::new()),
         };
         let mut n = 2;
-        while dest.exists() {
+        // (a link to nothing holds its name too)
+        while dest.symlink_metadata().is_ok() {
             dest = dir.join(format!("{stem} ({n}){ext}"));
             n += 1;
         }
-        std::fs::rename(f, &dest)?;
+        leaf_sys::fileops::rename_no_replace(f, &dest)?;
         rec.moves.push((f.clone(), dest));
     }
     // deepest first: a folder is empty once its children are gone
@@ -125,7 +126,7 @@ pub(crate) fn unflatten(rec: &Flattened, done: &mut Vec<(PathBuf, PathBuf)>) -> 
         if let Some(parent) = old.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if std::fs::rename(new, old).is_err() {
+        if leaf_sys::fileops::rename_no_replace(new, old).is_err() {
             failed += 1;
         } else {
             done.push((old.clone(), new.clone()));
@@ -139,7 +140,7 @@ pub(crate) fn unflatten(rec: &Flattened, done: &mut Vec<(PathBuf, PathBuf)>) -> 
 pub(crate) fn reflatten(rec: &Flattened, done: &mut Vec<(PathBuf, PathBuf)>) -> anyhow::Result<bool> {
     let mut failed = 0usize;
     for (old, new) in &rec.moves {
-        if new.exists() || !old.exists() || std::fs::rename(old, new).is_err() {
+        if new.exists() || !old.exists() || leaf_sys::fileops::rename_no_replace(old, new).is_err() {
             failed += 1;
         } else {
             done.push((old.clone(), new.clone()));
@@ -1625,6 +1626,21 @@ mod tests {
         assert!(!cut_is_spent(&cut, false, 7, 7, Some(&(vec![PathBuf::from("c")], Transfer::Move))));
         assert!(!cut_is_spent(&cut, false, 7, 7, Some(&(cut.clone(), Transfer::Copy))));
         assert!(!cut_is_spent(&cut, false, 7, 7, None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flatten_redo_replaces_nothing_not_even_a_link_to_nothing() {
+        let root = std::env::temp_dir().join(format!("rf-flatten-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/a"), b"a").unwrap();
+        std::os::unix::fs::symlink(root.join("nowhere"), root.join("a")).unwrap();
+        let rec = Flattened { moves: vec![(root.join("sub/a"), root.join("a"))], removed: Vec::new() };
+        assert!(reflatten(&rec, &mut Vec::new()).is_err());
+        assert!(root.join("a").symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(root.join("sub/a")).unwrap(), b"a");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
