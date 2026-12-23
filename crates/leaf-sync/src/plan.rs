@@ -198,7 +198,11 @@ impl Plan {
         if r.fixed {
             return vec![Action::Skip];
         }
+        // skip comes right after what was planned: one click leaves a row alone, never turns a copy around
         let mut v = vec![r.proposed];
+        if r.proposed != Action::Skip {
+            v.push(Action::Skip);
+        }
         let usable = |s: Option<Info>| s.is_some_and(|s| !s.link);
         if !r.is_dir() {
             if usable(r.left) && !v.contains(&Action::ToRight) {
@@ -207,9 +211,6 @@ impl Plan {
             if usable(r.right) && !v.contains(&Action::ToLeft) {
                 v.push(Action::ToLeft);
             }
-        }
-        if !v.contains(&Action::Skip) {
-            v.push(Action::Skip);
         }
         v
     }

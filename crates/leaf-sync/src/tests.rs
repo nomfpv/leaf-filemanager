@@ -430,3 +430,17 @@ fn a_run_names_what_the_plan_could_not_read() {
     assert_eq!(rep.refused, p.refused);
     assert!(rep.summary().contains("1 left out"), "{}", rep.summary());
 }
+
+#[test]
+fn the_first_click_on_a_row_skips_it() {
+    let state = temp("choices");
+    let d = temp("choices-files");
+    let (l, r) = (d.join("l"), d.join("r"));
+    std::fs::create_dir_all(&l).unwrap();
+    std::fs::create_dir_all(&r).unwrap();
+    std::fs::write(l.join("a.txt"), "the newer one").unwrap();
+    std::fs::write(r.join("a.txt"), "old").unwrap();
+    let job = Job::new("c", &LocalFs::address(&l).to_string(), &LocalFs::address(&r).to_string());
+    let p = plan(&job, &LocalFs, &LocalFs, &state, &|| false).unwrap();
+    assert_eq!(p.choices(0), [Action::ToRight, Action::Skip, Action::ToLeft]);
+}
