@@ -1383,6 +1383,9 @@ fn transfer_run(
 ) {
     // into a folder inside an archive: add to the archive (copy semantics; RAR/ISO refuse)
     if let Some((archive, inner)) = crate::archive_view::split(&dest) {
+        if crate::archive_view::refuse_read_only(cx, &archive) {
+            return;
+        }
         crate::archive_view::add_into(cx, archive, inner, sources);
         if kind == Transfer::Move {
             crate::archive_view::say_originals_stay(cx);
@@ -2115,16 +2118,40 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
     id.store(start_with_id(cx, title, work, Some(done)), Ordering::Relaxed);
 }
 
-/// Shows what an extraction left out; false when everything came out.
+/// Shows what an extraction left out or wrote under another name; false when everything came out (renamed or not).
 pub(crate) fn say_left_out(cx: &mut App, stats: &rf_archive::ExtractStats) -> bool {
-    let Some(msg) = left_out_message(stats) else { return false };
+    let left = left_out_message(stats);
+    let incomplete = left.is_some();
+    let lines: Vec<String> = left.into_iter().chain(renamed_message(stats.renamed)).collect();
+    if lines.is_empty() {
+        return false;
+    }
+    let msg = lines.join("\n\n");
     if let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+        let title = if incomplete { t!("Not everything was extracted") } else { t!("Extracted under new names") };
         // (deferred: this may run inside that window's own update)
         cx.defer(move |cx| {
-            let _ = w.update(cx, |_, window, cx| crate::prompt::notice(t!("Not everything was extracted"), msg, window, cx));
+            let _ = w.update(cx, |_, window, cx| crate::prompt::notice(title, msg, window, cx));
         });
     }
-    true
+    incomplete
+}
+
+/// Nothing is written over: what found its name taken is beside the old one as "name (2)", and that has to be said.
+fn renamed_message(renamed: u64) -> Option<String> {
+    (renamed > 0).then(|| format!("{}: {renamed}", t!("Files that got another name, such as \"name (2)\", because theirs was taken")))
+}
+
+#[cfg(test)]
+mod renamed_message_tests {
+    // (not `super::*`: that brings gpui's own `test` attribute in with the toolkit's prelude)
+    use super::renamed_message;
+
+    #[test]
+    fn new_names_are_counted_and_none_is_silence() {
+        assert_eq!(renamed_message(0), None);
+        assert!(renamed_message(3).is_some_and(|m| m.ends_with(": 3")));
+    }
 }
 
 /// [`start`] for a job that extracts: what `work` puts into the slot as left out is said when it ends.
@@ -2133,11 +2160,24 @@ pub(crate) fn start_extracting(
     title: String,
     work: impl FnOnce(Arc<Tracker>, &parking_lot::Mutex<Option<rf_archive::ExtractStats>>) -> anyhow::Result<bool> + Send + 'static,
 ) {
+    start_extracting_then(cx, title, work, |_| {});
+}
+
+/// [`start_extracting`] with `then` run after a job that succeeded.
+pub(crate) fn start_extracting_then(
+    cx: &mut App,
+    title: String,
+    work: impl FnOnce(Arc<Tracker>, &parking_lot::Mutex<Option<rf_archive::ExtractStats>>) -> anyhow::Result<bool> + Send + 'static,
+    then: impl FnOnce(&mut App) + 'static,
+) {
     let left: Arc<parking_lot::Mutex<Option<rf_archive::ExtractStats>>> = Arc::default();
     let left_w = left.clone();
     let done: OnDone = Box::new(move |ok, cx| {
         if let Some(s) = left.lock().take().filter(|_| ok) {
             say_left_out(cx, &s);
+        }
+        if ok {
+            then(cx);
         }
     });
     start_with(cx, title, move |t| work(t, &left_w), Some(done));

@@ -271,6 +271,8 @@ pub enum FolderEvent {
     BulkRename(Vec<PathBuf>),
     /// Right-click on a tile or row of the Home page (`true`: a folder or drive).
     HomeMenu(PathBuf, bool),
+    /// Right-click on a device or network tile of the Home page.
+    PlaceMenu(Location),
     /// Right-click on a saved server on the Servers page (by its name), or on one of its bookmarks (name, path).
     ServerMenu(String),
     ServerBookmarkMenu(String, String),
@@ -311,6 +313,19 @@ struct Cols {
 
 /// The width of the permissions column.
 const PERMS_COL_W: f32 = 170.;
+/// How long the status bar says what was just done.
+const NOTE_FOR: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Whether the name filter or the type bar, and nothing else, keeps `e` out of the list.
+fn hidden_by_filter(filter: &rf_core::entry::Filter, e: &Entry) -> bool {
+    if filter.accepts(e) {
+        return false;
+    }
+    let mut without = filter.clone();
+    without.query.clear();
+    without.kind = None;
+    without.accepts(e)
+}
 
 /// The Name column's index for the column drag (the other columns are 0..11, see `col_widths`).
 const NAME_COL: usize = 11;
@@ -626,6 +641,8 @@ pub struct FolderView {
     /// there or the deadline passes (the watcher can lag behind the copy).
     /// (names to select, until when, what was selected when last looked: a selection made since is the user's and ends it)
     reselect_many: Option<(Vec<String>, Instant, Vec<Arc<str>>)>,
+    /// The names waited for in `reselect_many` are of new items: a filter that hides one goes.
+    reveal_many: bool,
     /// Begin inline rename on the next render (needs a Window).
     pending_rename: bool,
     /// A delete under way, for the row to select once its items are out of the list (see `after_delete`).
@@ -662,6 +679,8 @@ pub struct FolderView {
     held: HeldChanges,
     /// Why the last re-read of the folder failed; the list shown is the one from before it.
     reread_error: Option<String>,
+    /// A line for the status bar about what was just done ("20 items renamed"), and since when.
+    done_note: Option<(String, Instant)>,
     /// When Space opened Quick Look (a long press closes it again on release).
     space_hold: Option<Instant>,
     /// When the current soft reload (watcher) started (for the live trace).
@@ -959,6 +978,7 @@ impl FolderView {
             renamed: None,
             rename_after_load: false,
             reselect_many: check_select(),
+            reveal_many: false,
             pending_rename: false,
             home_press: None,
             home_edit: false,
@@ -976,6 +996,7 @@ impl FolderView {
             held: HeldChanges::default(),
             reread_error: None,
             after_delete: None,
+            done_note: None,
             space_hold: None,
             soft_started: Instant::now(),
             _watch: None,
@@ -2772,6 +2793,12 @@ impl FolderView {
         names
     }
 
+    /// Takes the items called one of `names` out of the selection: they are leaving the folder under that name.
+    pub(crate) fn deselect_names(&mut self, names: &[String]) {
+        let entries = &self.entries;
+        self.selected.retain(|&i| !entries.get(i as usize).is_some_and(|e| names.iter().any(|n| *n.as_str() == *e.name)));
+    }
+
     /// Where a name asked for by `reselect` has to be: see `meant`.
     fn reselect_folder(&self) -> Option<Option<PathBuf>> {
         self.is_search().then(|| self.current_dir())
@@ -2787,6 +2814,20 @@ impl FolderView {
             && seen == self.selected_names()
         {
             let want: HashSet<&str> = names.iter().map(String::as_str).collect();
+            // as for one new item (below): the name filter and the type bar go when they leave one of them out
+            if self.reveal_many && self.entries.iter().any(|e| want.contains(&*e.name) && hidden_by_filter(&self.filter, e)) {
+                self.filter.query.clear();
+                self.filter.kind = None;
+                self.kind_at = None;
+                self.rebuild_visible(cx);
+                cx.notify();
+                self.reselect_many = Some((names, until, self.selected_names()));
+                // (a long list is filtered off this thread, which asks again when it has)
+                if !self.jobs.busy() {
+                    self.apply_reselect(cx);
+                }
+                return;
+            }
             let folder = self.reselect_folder();
             let only_in = folder.as_ref().map(Option::as_deref);
             let found: Vec<usize> = self.visible.iter().enumerate().filter(|&(_, &i)| want.contains(&*self.entries[i as usize].name) && meant(&self.parents, i, only_in)).map(|(vi, _)| vi).collect();
@@ -2822,7 +2863,21 @@ impl FolderView {
                 }
             } else if self.rename_after_load {
                 // not there yet (watcher lag) — keep waiting for the next refresh
+                let hidden = self.entries.iter().any(|e| *e.name == *name && hidden_by_filter(&self.filter, e));
                 self.reselect = Some(name);
+                // a new item that the name filter or the type bar leaves out: they go, so that it is seen and can be named
+                if hidden {
+                    self.filter.query.clear();
+                    self.filter.kind = None;
+                    self.kind_at = None;
+                    self.rebuild_visible(cx);
+                    cx.notify();
+                    // (a long list is filtered off this thread, which asks again when it has)
+                    if !self.jobs.busy() {
+                        self.apply_reselect(cx);
+                    }
+                    return;
+                }
             }
         }
         self.after_delete_apply(cx);
@@ -4175,7 +4230,7 @@ impl FolderView {
         window.focus(&self.focus, cx);
         // a click on another item applies the typed name, as a click anywhere else does
         if let Some(renamed_ei) = self.renaming.as_ref().map(|r| r.0) {
-            self.commit_rename(window, cx);
+            self.commit_rename(false, window, cx);
             // (the clicked item stays selected, not the renamed one once it arrives)
             if self.visible.get(vi) != Some(&renamed_ei) {
                 self.reselect = None;
@@ -5258,8 +5313,15 @@ impl FolderView {
         if names.is_empty() {
             return;
         }
+        self.reveal_many = false;
         self.reselect_many = Some((names, Instant::now() + std::time::Duration::from_secs(6), self.selected_names()));
         self.soft_reload(cx);
+    }
+
+    /// [`Self::select_when_listed`] for items just made: they are shown even where the filter would hide them.
+    pub(crate) fn select_new_when_listed(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
+        self.select_when_listed(names, cx);
+        self.reveal_many = true;
     }
 
     /// The Recycle Bin page of this view while it shows one (the scripted test driver restores through it).
@@ -5300,6 +5362,33 @@ impl FolderView {
             _ => return None,
         };
         (!text.is_empty()).then_some(text)
+    }
+
+    /// The line of what was just done, while it is shown.
+    pub(crate) fn done_note(&self) -> Option<&str> {
+        self.done_note.as_ref().filter(|(_, at)| at.elapsed() < NOTE_FOR).map(|(text, _)| text.as_str())
+    }
+
+    /// A bulk rename is over: the renamed items (`names`: their new names) are selected and counted.
+    pub(crate) fn select_renamed(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
+        if names.is_empty() {
+            self.soft_reload(cx);
+            return;
+        }
+        self.done_note = Some((format!("{} {}", crate::i18n::items(names.len()), crate::t!("renamed")), Instant::now()));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTE_FOR).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+        cx.notify();
+        // (search results and libraries patch their rows, which stay selected by themselves)
+        if self.is_search() {
+            return;
+        }
+        // the old names leave the list: the new ones are waited for with nothing selected
+        self.selected.clear();
+        self.select_when_listed(names, cx);
     }
 
     pub(crate) fn set_reselect(&mut self, name: String) {
@@ -5514,7 +5603,7 @@ impl FolderView {
             image,
             runnable: items.len() == 1 && !image && leaf_sys::fileactions::is_runnable(&items[0]),
             fonts: !items.is_empty() && items.iter().all(|p| leaf_sys::fileactions::is_font(p)),
-            extractable: !items.is_empty() && items.iter().all(|p| rf_archive::is_supported(p)),
+            extractable: !in_archive && !items.is_empty() && items.iter().all(|p| rf_archive::is_supported(p)),
             pinned: (items.is_empty() || single_dir) && self.places_pinned_paths(cx).contains(&dir),
             alias: if single_dir && crate::archive_view::split(&dir).is_none() { crate::aliases::name_of(&dir) } else { None },
             ..Default::default()
@@ -5592,6 +5681,10 @@ impl FolderView {
             && crate::archive_view::is_browsable(&path);
         // an archive goes where the setting says (its own tab or window, or here as a folder)
         let archive_to = if e.is_dir() { crate::settings::ArchiveOpen::Here } else { cx.global::<crate::settings::Settings>().archives_open_in };
+        if browse && crate::archive_view::split_inside(&path).is_some() {
+            self.open_nested_archive(path, archive_to, in_tab, cx);
+            return;
+        }
         if browse && archive_to == crate::settings::ArchiveOpen::NewWindow {
             cx.emit(FolderEvent::OpenInNewWindow(Location::Path(path)));
         } else if browse && archive_to == crate::settings::ArchiveOpen::NewTab {
@@ -5611,6 +5704,25 @@ impl FolderView {
         } else {
             open_in_background(path, cx);
         }
+    }
+
+    /// An archive inside an archive has no file to browse: a copy is taken out, and that opens where the setting says.
+    fn open_nested_archive(&mut self, path: PathBuf, to: crate::settings::ArchiveOpen, in_tab: bool, cx: &mut Context<Self>) {
+        let view = cx.weak_entity();
+        let from = self.location().clone();
+        let in_tab = in_tab || cx.global::<crate::settings::Settings>().open_folders_in_new_tab;
+        crate::archive_view::open_nested(cx, path, move |copy, cx| {
+            let _ = view.update(cx, |v, cx| {
+                let loc = Location::Path(copy);
+                match to {
+                    crate::settings::ArchiveOpen::NewWindow => cx.emit(FolderEvent::OpenInNewWindow(loc)),
+                    crate::settings::ArchiveOpen::NewTab => cx.emit(FolderEvent::OpenInNewTab(loc)),
+                    // (the user went elsewhere while it was taken out: not pulled away from there)
+                    _ if in_tab || v.location() != &from => cx.emit(FolderEvent::OpenInNewTab(loc)),
+                    _ => v.navigate(loc, cx),
+                }
+            });
+        });
     }
 
     /// A `.lnk` file: one that points at a folder opens that folder here, as a folder would (a user on Discord, 2026-11-20: it opened
@@ -7797,7 +7909,7 @@ impl Render for FolderView {
             }))
             .on_action(cx.listener(|this, _: &OpenSelected, window, cx| {
                 if this.renaming.is_some() {
-                    this.commit_rename(window, cx)
+                    this.commit_rename(true, window, cx)
                 } else {
                     this.open_selected(window, cx)
                 }
@@ -8914,5 +9026,25 @@ mod shown_tests {
         assert!(shown(ViewMode::Columns, false) == ViewMode::Details);
         assert!(shown(ViewMode::Columns, true) == ViewMode::Columns);
         assert!(shown(ViewMode::Grid, false) == ViewMode::Grid);
+    }
+}
+
+#[cfg(test)]
+mod hidden_by_filter_tests {
+    use super::hidden_by_filter;
+    use rf_core::{Entry, EntryKind};
+
+    #[test]
+    fn only_what_the_filter_hides() {
+        let new = Entry::new("New folder", EntryKind::Dir, 0, 0, 0, 0x10);
+        let mut f = rf_core::entry::Filter::default();
+        assert!(!hidden_by_filter(&f, &new));
+        f.query = "report".into();
+        assert!(hidden_by_filter(&f, &new));
+        f.query = "new".into();
+        assert!(!hidden_by_filter(&f, &new), "it matches");
+        // (hidden for another reason too: clearing the filter would not show it)
+        f.query = "report".into();
+        assert!(!hidden_by_filter(&f, &Entry::new("New folder", EntryKind::Dir, 0, 0, 0, 0x12)));
     }
 }

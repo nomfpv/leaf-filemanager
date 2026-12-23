@@ -9,7 +9,7 @@
 //! Embed: `cx.new(|cx| BulkRename::new(paths, window, cx))`, subscribe to [`BulkRenameEvent::Close`].
 //! The view renders only the card; the caller positions it as an overlay.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -207,6 +207,8 @@ pub struct BulkRename {
     skip_problems: bool,
     applying: bool,
     errors: Vec<String>,
+    /// The new names of what this dialog renamed, for the list to select when it closes.
+    renamed: Vec<String>,
     note: Option<String>,
     _subs: Vec<Subscription>,
     _plan: Option<Task<()>>,
@@ -276,6 +278,7 @@ impl BulkRename {
             skip_problems: false,
             applying: false,
             errors: Vec::new(),
+            renamed: Vec::new(),
             note: None,
             _subs: Vec::new(),
             _plan: None,
@@ -627,10 +630,17 @@ impl BulkRename {
                     crate::usage::bump(crate::usage::Counter::BulkRenames, 1);
                     crate::usage::bump(crate::usage::Counter::FilesRenamed, out.done.len() as u64);
                 }
-                if out.failed.is_empty() {
+                self.renamed.extend(out.done.iter().filter_map(|(_, to)| to.file_name()).map(|n| n.to_string_lossy().into_owned()));
+                if out.failed.is_empty() && out.skipped.is_empty() {
                     cx.emit(BulkRenameEvent::Close);
                 } else {
-                    self.errors = out.failed.iter().map(|f| f.line()).collect();
+                    // the table keeps only what is still to do: what has its new name (or was left under a temporary one,
+                    // which its line says) goes
+                    let gone: HashSet<PathBuf> = out.done.iter().map(|(from, _)| from.clone()).chain(out.failed.iter().filter(|f| f.left_at.is_some()).map(|f| f.path.clone())).collect();
+                    self.drop_items(&gone);
+                    self.errors = out.failed.iter().map(|f| f.line()).chain(out.skipped).collect();
+                    self.loaded = false;
+                    self.reload(cx);
                 }
             }
             Some(Err(e)) => {
@@ -641,6 +651,23 @@ impl BulkRename {
             None => self.errors = vec![t!("The rename ended unexpectedly: check the folder").to_string()],
         }
         cx.notify();
+    }
+
+    /// The new names of what was renamed.
+    pub(crate) fn renamed(&self) -> Vec<String> {
+        self.renamed.clone()
+    }
+
+    /// Takes these items (by their path before the batch) out of the dialog.
+    fn drop_items(&mut self, gone: &HashSet<PathBuf>) {
+        // (items, facts and rows stand in the same order)
+        let keep: Vec<bool> = self.facts.iter().map(|f| !gone.contains(&f.path)).collect();
+        let mut at = keep.iter();
+        Arc::make_mut(&mut self.items).retain(|_| *at.next().unwrap_or(&true));
+        let mut at = keep.iter();
+        Arc::make_mut(&mut self.rows).retain(|_| *at.next().unwrap_or(&true));
+        Arc::make_mut(&mut self.facts).retain(|f| !gone.contains(&f.path));
+        self.summary = Summary::of(&self.rows);
     }
 
     /// Reads the folder listings again (after the folder changed under the preview).

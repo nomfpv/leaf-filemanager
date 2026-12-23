@@ -475,6 +475,20 @@ pub fn pins_follow(cx: &mut App, from: &std::path::Path, to: Option<&std::path::
     }
 }
 
+/// The user's pins after `moves` (renames and moves, old and new path, a whole batch at once). `None` when no pin is touched.
+pub fn pins_moved(pins: &[std::path::PathBuf], moves: &[(std::path::PathBuf, std::path::PathBuf)]) -> Option<Vec<std::path::PathBuf>> {
+    let now: Vec<_> = pins.iter().map(|p| rf_core::pathkey::after_moves(p, moves).unwrap_or_else(|| p.clone())).collect();
+    (now != pins).then_some(now)
+}
+
+/// Applies [`pins_moved`] to the user's own pin list; called for every rename and move (`tags::follow`).
+pub fn pins_follow_moves(cx: &mut App, moves: &[(std::path::PathBuf, std::path::PathBuf)]) {
+    let Some(list) = cx.global::<crate::settings::Settings>().pinned.clone() else { return };
+    if let Some(next) = pins_moved(&list, moves) {
+        crate::settings::update(cx, move |s| s.pinned = Some(next));
+    }
+}
+
 /// Which of `pins` went with a delete of `deleted`: those on or inside a deleted item that are `gone` now.
 fn pins_gone(pins: &[std::path::PathBuf], deleted: &[std::path::PathBuf], gone: impl Fn(&std::path::Path) -> bool) -> Vec<std::path::PathBuf> {
     pins.iter().filter(|p| deleted.iter().any(|d| p.starts_with(d)) && gone(p)).cloned().collect()
@@ -491,7 +505,7 @@ pub fn pins_follow_deleted(cx: &mut App, deleted: &[std::path::PathBuf]) {
 
 #[cfg(test)]
 mod pins_follow_tests {
-    use super::{pins_after, pins_gone};
+    use super::{pins_after, pins_gone, pins_moved};
     use crate::test_paths::osp;
     use std::path::Path;
 
@@ -501,6 +515,15 @@ mod pins_follow_tests {
         let pins = [osp(r"C:\a\Work"), osp(r"C:\a\Work\kept"), osp(r"D:\Photos")];
         let gone = |p: &Path| p != pins[1];
         assert_eq!(pins_gone(&pins, &[osp(r"C:\a\Work")], gone), [pins[0].clone()]);
+    }
+
+    /// A bulk rename that swaps two names must not send a pin there and back.
+    #[test]
+    fn pins_follow_a_whole_batch_at_once() {
+        let pins = vec![osp(r"C:\a\one"), osp(r"C:\a\two\inner"), osp(r"D:\Photos")];
+        let moves = [(osp(r"C:\a\one"), osp(r"C:\a\two")), (osp(r"C:\a\two"), osp(r"C:\a\one"))];
+        assert_eq!(pins_moved(&pins, &moves), Some(vec![osp(r"C:\a\two"), osp(r"C:\a\one\inner"), osp(r"D:\Photos")]));
+        assert_eq!(pins_moved(&pins, &[(osp(r"E:\x"), osp(r"E:\y"))]), None);
     }
 
     #[test]

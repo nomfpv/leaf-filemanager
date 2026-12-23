@@ -37,6 +37,23 @@ fn menu_of(path: std::path::PathBuf, is_dir: bool, cx: &mut Context<FolderView>)
     }
 }
 
+/// The middle press on a tile: the place it stands for in a new tab, as in the sidebar and the list.
+fn tab_of(loc: Location, cx: &mut Context<FolderView>) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static + use<> {
+    let view = cx.entity();
+    move |_, _, cx| {
+        cx.stop_propagation();
+        view.update(cx, |_, cx| cx.emit(FolderEvent::OpenInNewTab(loc.clone())));
+    }
+}
+
+/// A tile standing for the folder `dir` takes dropped files by the sidebar's rules, with its highlight.
+fn takes_files(card: Stateful<Div>, dir: std::path::PathBuf, p: &Palette) -> Stateful<Div> {
+    let (bg, border) = (p.selection, p.accent);
+    card.drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(bg).border_1().border_color(border))
+        .on_drag_move::<ExternalPaths>(crate::folder_view::drop_effect_over(dir.clone()))
+        .on_drop(move |paths: &ExternalPaths, _, cx| crate::workspace::drop_files(paths, dir.clone(), cx))
+}
+
 pub fn pinned(v: &mut FolderView, w: &WidgetCx, cx: &mut Context<FolderView>) -> Option<AnyElement> {
     let pinned = v.places.read(cx).pinned.clone();
     if pinned.is_empty() {
@@ -47,13 +64,14 @@ pub fn pinned(v: &mut FolderView, w: &WidgetCx, cx: &mut Context<FolderView>) ->
     for (i, f) in pinned.into_iter().enumerate() {
         let path = f.path.clone();
         grid = grid.child(
-            card(("pin", i).into(), p)
+            takes_files(card(("pin", i).into(), p), f.path.clone(), p)
                 .child(match crate::logos::place(&f.path, &f.title, f.icon != L::Folder, 28., p.text, &v.images, cx) {
                     Some(im) => crate::logos::element(im, 28.),
                     None => Icon::new(f.icon).size(px(28.)).text_color(p.accent).into_any_element(),
                 })
                 .child(div().text_sm().overflow_hidden().text_ellipsis().whitespace_nowrap().child(crate::i18n::td(&f.title)))
                 .on_mouse_down(MouseButton::Right, menu_of(f.path.clone(), true, cx))
+                .on_mouse_down(MouseButton::Middle, tab_of(Location::Path(f.path.clone()), cx))
                 .on_click(cx.listener(move |this, _, _, cx| this.navigate(Location::Path(path.clone()), cx))),
         );
     }
@@ -335,7 +353,7 @@ pub fn drives(v: &mut FolderView, w: &WidgetCx, cx: &mut Context<FolderView>) ->
         let health = if d.kind == leaf_sys::DriveKind::Fixed { health_of(&d.root, cx) } else { None };
         let kind_line = [Some(d.fs.clone()).filter(|f| !f.is_empty()), media_of(&d.root, local, cx).map(str::to_string)].into_iter().flatten().collect::<Vec<_>>().join(" · ");
         grid = grid.child(
-            card(("drive", i).into(), p)
+            takes_files(card(("drive", i).into(), p), d.root.clone(), p)
                 .child(
                     h_flex()
                         .gap_3()
@@ -418,6 +436,7 @@ pub fn drives(v: &mut FolderView, w: &WidgetCx, cx: &mut Context<FolderView>) ->
                         ),
                 )
                 .on_mouse_down(MouseButton::Right, menu_of(d.root.clone(), true, cx))
+                .on_mouse_down(MouseButton::Middle, tab_of(Location::Path(d.root.clone()), cx))
                 .on_click(cx.listener(move |this, _, _, cx| this.navigate(Location::Path(root.clone()), cx))),
         );
     }
@@ -462,6 +481,7 @@ pub fn devices(v: &mut FolderView, w: &WidgetCx, cx: &mut Context<FolderView>) -
     let mut grid = div().grid().grid_cols(tile_cols(w.width, 240., 340., 12.)).gap_3();
     for (i, d) in devices.into_iter().enumerate() {
         let loc = Location::Shell { parsing: d.parsing.clone(), name: d.name.clone() };
+        let (for_tab, for_menu) = (loc.clone(), loc.clone());
         grid = grid.child(
             card(("device", i).into(), p)
                 .child(
@@ -471,6 +491,11 @@ pub fn devices(v: &mut FolderView, w: &WidgetCx, cx: &mut Context<FolderView>) -
                         .child(Icon::new(L::Usb).size(px(28.)).text_color(p.text_secondary))
                         .child(div().flex_1().min_w_0().text_sm().overflow_hidden().text_ellipsis().whitespace_nowrap().child(d.name)),
                 )
+                .on_mouse_down(MouseButton::Right, cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(FolderEvent::PlaceMenu(for_menu.clone()));
+                }))
+                .on_mouse_down(MouseButton::Middle, tab_of(for_tab, cx))
                 .on_click(cx.listener(move |this, _, _, cx| this.navigate(loc.clone(), cx))),
         );
     }
@@ -486,6 +511,7 @@ pub fn network(v: &mut FolderView, w: &WidgetCx, cx: &mut Context<FolderView>) -
     let mut grid = div().grid().grid_cols(tile_cols(w.width, 240., 340., 12.)).gap_3();
     for (i, (name, target)) in network.into_iter().enumerate() {
         let shown_target = target.to_string_lossy().into_owned();
+        let (for_tab, for_menu) = (target.clone(), target.clone());
         grid = grid.child(
             card(("home-net", i).into(), p)
                 .child(
@@ -501,6 +527,14 @@ pub fn network(v: &mut FolderView, w: &WidgetCx, cx: &mut Context<FolderView>) -
                                 .child(div().text_xs().text_color(p.text_secondary).overflow_hidden().text_ellipsis().whitespace_nowrap().child(shown_target)),
                         ),
                 )
+                .on_mouse_down(MouseButton::Right, cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(FolderEvent::PlaceMenu(crate::remote::network_place(for_menu.clone())));
+                }))
+                .on_mouse_down(MouseButton::Middle, cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(FolderEvent::OpenInNewTab(crate::remote::network_place(for_tab.clone())));
+                }))
                 .on_click(cx.listener(move |this, _, _, cx| this.navigate(crate::remote::network_place(target.clone()), cx))),
         );
     }
@@ -527,6 +561,18 @@ pub fn tags(_: &mut FolderView, w: &WidgetCx, cx: &mut Context<FolderView>) -> O
                         .child(div().flex_1().min_w_0().text_sm().overflow_hidden().text_ellipsis().whitespace_nowrap().child(crate::i18n::td(&name))),
                 )
                 .child(div().text_xs().text_color(p.text_secondary).child(crate::i18n::items(count)))
+                // files dropped on a tag get it; they stay where they are, so the pointer says "copy", never "move"
+                .drag_over::<ExternalPaths>({
+                    let (bg, border) = (p.selection, p.accent);
+                    move |s, _, _, _| s.bg(bg).border_1().border_color(border)
+                })
+                .on_drag_move::<ExternalPaths>(|ev, _, _| {
+                    if ev.bounds.contains(&ev.event.position) {
+                        crate::platform::gpui::dnd_hint::set(crate::platform::gpui::dnd_hint::COPY);
+                    }
+                })
+                .on_drop(move |paths: &ExternalPaths, _, cx| crate::tags::add_to(cx, id, paths.paths()))
+                .on_mouse_down(MouseButton::Middle, tab_of(Location::Tag(id), cx))
                 .on_click(cx.listener(move |this, _, _, cx| this.navigate(Location::Tag(id), cx))),
         );
     }
@@ -574,6 +620,7 @@ pub fn recent(v: &mut FolderView, w: &WidgetCx, cx: &mut Context<FolderView>) ->
                 })
                 .child(div().w(px(130.)).flex_shrink_0().text_color(p.text_secondary).child(format::datetime(r.used_ms)))
                 .on_mouse_down(MouseButton::Right, menu_of(target.clone(), is_dir, cx))
+                .when(is_dir, |d| d.on_mouse_down(MouseButton::Middle, tab_of(Location::Path(target.clone()), cx)))
                 // dragged out like a row of the list (the owner: "son kullanılanlarda ... drag drop ta olmuyor")
                 .on_mouse_down(MouseButton::Left, {
                     let target = target.clone();

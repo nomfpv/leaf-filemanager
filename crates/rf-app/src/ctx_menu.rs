@@ -602,7 +602,7 @@ impl FolderView {
 
     fn quick_clipboard(&self, me: &Me, with_items: bool) -> Vec<Quick> {
         // (a list with no folder of its own has nowhere to paste to)
-        let paste_ok = leaf_sys::clipboard::can_paste() && self.current_dir().is_some();
+        let paste_ok = self.current_dir().is_some() && leaf_sys::clipboard::can_paste_into_folder();
         if !with_items {
             return vec![
                 Quick::new(L::ClipboardPaste, t!("Paste  (Ctrl+V)"), paste_ok, act(me, |v, w, cx| v.paste(w, cx))),
@@ -658,7 +658,8 @@ impl FolderView {
             image,
             runnable: items.len() == 1 && !image && leaf_sys::fileactions::is_runnable(&items[0]),
             fonts: !items.is_empty() && items.iter().all(|p| leaf_sys::fileactions::is_font(p)),
-            extractable: !items.is_empty() && items.iter().all(|p| rf_archive::is_supported(p)),
+            // (an archive inside an archive has no file to extract from: it is opened first)
+            extractable: !in_archive && !items.is_empty() && items.iter().all(|p| rf_archive::is_supported(p)),
             bluray: !in_archive && crate::bluray_ui::offers(items),
             scrubbable: !in_archive && crate::scrub_ui::offers(items),
             disc_image: !in_archive && crate::bluray_ui::is_image(items),
@@ -747,7 +748,21 @@ impl FolderView {
             ..Default::default()
         };
         let build = Build { me, v: self, cx, ctx: &ctx, dir: dir.to_path_buf(), items: &[], own };
-        Menu { quick: self.quick_clipboard(me, false), items: generate(&build) }
+        let mut items = generate(&build);
+        // inside an archive: extract the whole of it from here, without going up to select it
+        if let Some((archive, _)) = crate::archive_view::split(dir) {
+            use crate::status_center::ExtractTo;
+            items.push(Item::Separator);
+            // (not "here" for a copy taken out of another archive: that would be leaf's temp folder)
+            if !crate::archive_view::is_temp_copy(&archive) {
+                let here = archive.clone();
+                items.push(Item::action(t!("Extract here").to_string(), icon(L::FolderDown), move |_, cx| {
+                    crate::status_center::extract_to(cx, vec![here.clone()], ExtractTo::Here)
+                }));
+            }
+            items.push(Item::action(t!("Extract to…").to_string(), icon(L::FolderSearch), move |_, cx| crate::status_center::extract_pick(cx, vec![archive.clone()])));
+        }
+        Menu { quick: self.quick_clipboard(me, false), items }
     }
 
     /// F2 from the menu: bulk rename for several items, inline for one.
@@ -949,7 +964,7 @@ impl FolderView {
                 // (the commands the tool bar leaves out to stay as short as the mockups': paste, cut by its own name, share)
                 let remote = matches!(self.location(), Location::Remote(_));
                 let server_writable = self.remote_writable_dir().is_some();
-                let paste_ok = (self.location().path().is_some() && leaf_sys::clipboard::can_paste())
+                let paste_ok = (self.location().path().is_some() && leaf_sys::clipboard::can_paste_into_folder())
                     || (server_writable && (crate::remote::clipboard_items(cx).is_some() || leaf_sys::clipboard::can_paste()));
                 let mut more = vec![
                     Item::action(t!("Paste"), icon(L::ClipboardPaste), act(&me, |v, w, cx| v.paste(w, cx))).keys_of("PasteItems").enabled(paste_ok),

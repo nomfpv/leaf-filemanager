@@ -397,11 +397,12 @@ pub fn reset(s: &mut Settings) {
 pub fn ask_reset(cx: &mut App) {
     // (later: the window the request came from may be in the middle of handling it)
     cx.defer(|cx| {
-        if cx.global::<crate::settings::Settings>().home_layout.is_none() {
-            return;
-        }
         let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) else { return };
         let _ = window.update(cx, |_, window, cx| {
+            if cx.global::<crate::settings::Settings>().home_layout.is_none() {
+                crate::prompt::notice(t!("Reset Home"), t!("Home is already as it came: the default widgets in their default order.").to_string(), window, cx);
+                return;
+            }
             let answer = crate::prompt::ask(t!("Reset Home"), t!("Put the default widgets back? Your arrangement and the folders chosen for widgets are lost.").to_string(), window, cx);
             cx.spawn(async move |cx| {
                 if answer.await.unwrap_or(false) {
@@ -510,6 +511,8 @@ pub fn render(v: &mut FolderView, p: &Palette, cx: &mut Context<FolderView>) -> 
         };
         if editing {
             card = card.border_1().border_dashed().border_color(p.border_strong);
+            // while arranging the page the tiles do nothing (no open, menu or drop); the wheel still scrolls
+            card = card.relative().child(div().absolute().left_0().right_0().bottom_0().top(px(W_PAD + HEAD_H + 12.)).block_mouse_except_scroll());
         }
         grid = grid.child(card);
     }

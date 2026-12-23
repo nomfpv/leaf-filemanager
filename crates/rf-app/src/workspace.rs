@@ -785,6 +785,9 @@ pub(crate) fn files_changed(cx: &mut App, moves: &[(PathBuf, PathBuf)]) {
         let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
         for (_, ws) in list {
             let Some(ws) = ws.upgrade() else { continue };
+            // the shelf's items keep up too
+            let shelf = ws.read(cx).shelf.clone();
+            shelf.update(cx, |s, cx| s.moved(&moves, cx));
             let views: Vec<_> = ws.read(cx).tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
             for v in views {
                 // a pane showing a renamed or moved folder, or something in it, goes with it
@@ -798,22 +801,50 @@ pub(crate) fn files_changed(cx: &mut App, moves: &[(PathBuf, PathBuf)]) {
     });
 }
 
+/// An archive was edited (`dir`: the folder inside it, `added`: the names that are new there, `gone`: see
+/// [`crate::archive_view::Gone`]): every pane showing something in it reads it again, those of `dir` with the new items selected,
+/// and one that showed a renamed or deleted folder goes with it.
+pub(crate) fn archive_changed(cx: &mut App, archive: PathBuf, dir: String, added: Vec<String>, gone: crate::archive_view::Gone) {
+    // (deferred, as `files_changed`)
+    cx.defer(move |cx| {
+        let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
+        let shown_dir = dir.split('/').filter(|c| !c.is_empty()).fold(archive.clone(), |p, c| p.join(c));
+        // what left that folder under its name (renamed or deleted)
+        let left: Vec<String> = gone
+            .iter()
+            .filter(|(old, _)| old.parent().is_some_and(|d| rf_core::pathkey::same_path(d, &shown_dir)))
+            .filter_map(|(old, _)| old.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        for (_, ws) in list {
+            let Some(ws) = ws.upgrade() else { continue };
+            let views: Vec<_> = ws.read(cx).tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
+            for v in views {
+                let Some(path) = v.read(cx).location().path().map(Path::to_path_buf) else { continue };
+                let under = |of: &PathBuf| rf_core::pathkey::after_moves(&path, &[(of.clone(), of.clone())]).is_some();
+                if !under(&archive) {
+                    continue;
+                }
+                let elsewhere = gone.iter().find(|(old, _)| under(old)).and_then(|(old, new)| match new {
+                    Some(new) => rf_core::pathkey::after_moves(&path, &[(old.clone(), new.clone())]),
+                    None => old.parent().map(Path::to_path_buf),
+                });
+                v.update(cx, |v, cx| match elsewhere {
+                    Some(to) => v.follow_rename(Location::Path(to), cx),
+                    None if !added.is_empty() && rf_core::pathkey::same_path(&path, &shown_dir) => {
+                        // (the wait ends when the selection changes: the old name must not be in it when its row goes)
+                        v.deselect_names(&left);
+                        v.select_new_when_listed(added.clone(), cx)
+                    }
+                    None => v.soft_reload(cx),
+                });
+            }
+        }
+    });
+}
+
 /// Where `loc` is after `moves` (renames and moves, old and new path); `None`: its folder stayed where it was.
 fn location_after(loc: &Location, moves: &[(PathBuf, PathBuf)]) -> Option<Location> {
-    let after = |p: &Path| -> Option<PathBuf> {
-        moves.iter().find_map(|(from, to)| {
-            let mut parts = p.components();
-            for f in from.components() {
-                let here = parts.next()?;
-                if !rf_core::pathkey::name_eq(&here.as_os_str().to_string_lossy(), &f.as_os_str().to_string_lossy()) {
-                    return None;
-                }
-            }
-            let rest = parts.as_path();
-            // (joining nothing would add a separator)
-            Some(if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) })
-        })
-    };
+    let after = |p: &Path| rf_core::pathkey::after_moves(p, moves);
     let now = match loc {
         Location::Path(p) => Location::Path(after(p)?),
         Location::Search { root, query } => Location::Search { root: after(root)?, query: query.clone() },
@@ -1710,6 +1741,10 @@ impl Workspace {
             // a folder or drive has the sidebar's menu; a recent file a short one of its own
             FolderEvent::HomeMenu(path, true) => this.sidebar_menu(path.clone(), window, cx),
             FolderEvent::HomeMenu(path, false) => this.home_file_menu(path.clone(), window, cx),
+            // a network place has the sidebar's menu; a phone or camera has none there, so just the two ways to open it
+            FolderEvent::PlaceMenu(Location::Remote(v)) => this.net_menu(v.clone(), window, cx),
+            FolderEvent::PlaceMenu(Location::Path(path)) => this.sidebar_menu(path.clone(), window, cx),
+            FolderEvent::PlaceMenu(loc) => this.place_menu(loc.clone(), window, cx),
             FolderEvent::ServerMenu(name) => {
                 let at = crate::hosts_ui::all(cx).iter().find(|h| h.name == *name).and_then(|h| rf_core::vpath::VPath::parse(&h.address()).ok());
                 if let Some(v) = at {
@@ -2336,11 +2371,12 @@ impl Workspace {
             return;
         }
         let br = cx.new(|cx| BulkRename::new(paths, window, cx));
-        self._bulk_sub = Some(cx.subscribe_in(&br, window, |this, _, ev: &BulkRenameEvent, window, cx| match ev {
+        self._bulk_sub = Some(cx.subscribe_in(&br, window, |this, br, ev: &BulkRenameEvent, window, cx| match ev {
             BulkRenameEvent::Close => {
+                let renamed = br.read(cx).renamed();
                 this.bulk = None;
                 this._bulk_sub = None;
-                this.with_tab(cx, |v, cx| v.soft_reload(cx));
+                this.with_tab(cx, |v, cx| v.select_renamed(renamed, cx));
                 this.focus_active(window, cx);
                 cx.notify();
             }
@@ -2355,12 +2391,9 @@ impl Workspace {
         // Ask only which formats are on the clipboard so a large picture or slow app does not stall the window;
         // on Linux even checking spawns a clipboard tool, so leave Paste enabled there.
         #[cfg(windows)]
-        let (paste_files, paste) = (
-            leaf_sys::clipboard::has_files(),
-            leaf_sys::clipboard::can_paste() || leaf_sys::clipboard::has_text_or_image(),
-        );
+        let (paste_files, paste) = (leaf_sys::clipboard::has_files(), leaf_sys::clipboard::can_paste_into_folder());
         #[cfg(not(windows))]
-        let (paste_files, paste) = (true, leaf_sys::clipboard::has_text_or_image());
+        let (paste_files, paste) = (true, true);
         let v = self.active_tab().read(cx);
         let list = matches!(
             v.location(),
@@ -2549,9 +2582,13 @@ impl Workspace {
                 if let Some(dest) = dest {
                     if moving {
                         // what was moved leaves the shelf when it has left its old place: a job that failed or was cancelled keeps it
+                        self.shelf.update(cx, |s, _| s.moving_off(items, &dest));
                         let shelf = self.shelf.downgrade();
                         crate::status_center::transfer_ended(cx, *kind, items.clone(), dest, move |_, _, cx| {
-                            let _ = shelf.update(cx, |s, cx| s.prune(cx));
+                            // (deferred: after the panes and shelves were told what moved, see `files_changed`)
+                            cx.defer(move |cx| {
+                                let _ = shelf.update(cx, |s, cx| s.moved_off(cx));
+                            });
                         });
                     } else {
                         crate::status_center::transfer(cx, *kind, items.clone(), dest);
@@ -3573,6 +3610,25 @@ impl Workspace {
         self.places.update(cx, |p, cx| p.refresh(cx));
     }
 
+    /// Open, or open in a new tab: for a place with no folder behind it (a phone, a camera).
+    fn place_menu(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::fluent_menu::{Item, Menu, MenuIcon};
+        let me = cx.entity().downgrade();
+        let (a, b) = (loc.clone(), loc);
+        let items = vec![
+            Item::action(t!("Open"), MenuIcon::Lucide(L::SquareArrowOutUpRight), {
+                let me = me.clone();
+                move |w: &mut Window, cx: &mut App| {
+                    let _ = me.update(cx, |ws, cx| ws.navigate(a.clone(), w, cx));
+                }
+            }),
+            Item::action(t!("Open in new tab"), MenuIcon::Lucide(L::SquarePlus), move |w: &mut Window, cx: &mut App| {
+                let _ = me.update(cx, |ws, cx| ws.open_tab(b.clone(), w, cx));
+            }),
+        ];
+        crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
+    }
+
     /// Right-click on a mounted share in the sidebar's Network list: open it, copy its address, disconnect.
     fn net_menu(&mut self, v: rf_core::vpath::VPath, window: &mut Window, cx: &mut Context<Self>) {
         use crate::fluent_menu::{Item, Menu, MenuIcon};
@@ -3913,7 +3969,7 @@ impl Workspace {
             vec![
                 Quick::new(L::Scissors, t!("Cut  (Ctrl+X)"), !root, clip(leaf_sys::fileops::Transfer::Move)),
                 Quick::new(L::Copy, t!("Copy  (Ctrl+C)"), true, clip(leaf_sys::fileops::Transfer::Copy)),
-                Quick::new(L::ClipboardPaste, t!("Paste  (Ctrl+V)"), leaf_sys::clipboard::can_paste(), with(|ws, p, w, cx| {
+                Quick::new(L::ClipboardPaste, t!("Paste  (Ctrl+V)"), leaf_sys::clipboard::can_paste_into_folder(), with(|ws, p, w, cx| {
                     ws.active_tab().clone().update(cx, |v, cx| v.paste_to(p, w, cx))
                 })),
                 Quick::new(L::TextCursorInput, t!("Rename  (F2)"), !root, with(|ws, p, w, cx| ws.rename_place(p, w, cx))),
@@ -6220,6 +6276,9 @@ impl Workspace {
                             .detach();
                         }),
                 );
+            }
+            if let Some(text) = tab.done_note() {
+                left = left.child(dot()).child(text.to_string());
             }
             if let Some(free) = free {
                 left = left.child(dot()).child(div().text_color(p.text_tertiary).child(free));

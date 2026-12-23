@@ -53,6 +53,8 @@ pub struct Outcome {
     pub failed: Vec<Failure>,
     /// Stopped early because cancellation was requested (never inside a swap cycle).
     pub cancelled: bool,
+    /// The rows with a problem that "Skip items with problems" left out, one line each.
+    pub skipped: Vec<String>,
 }
 
 /// The rename every move uses: fails when the target exists (the existing safe rename of leaf).
@@ -333,6 +335,8 @@ pub fn apply_batch_cancellable(
             && let Status::Problem(p) = &now.status
         {
             out.failed.push(Failure { path: now.dir.join(&now.old), to: now.new.clone(), reason: format!("{} {p}", crate::t!("Not renamed, the folder changed since the preview:")), left_at: None });
+        } else if let Status::Problem(p) = &now.status {
+            out.skipped.push(format!("{}: {} {p}", now.old, crate::t!("Skipped:")));
         }
     }
     Ok(out)
@@ -357,6 +361,7 @@ pub fn run_pairs(pairs: &[(PathBuf, PathBuf)], journal: Option<&Path>, rename: &
     let mut out = match run_journaled(&rows, &moves, rules, &salt, journal, rename, &never, &|_, _, _| {}) {
         Ok(out) => out,
         Err(reason) => Outcome {
+            skipped: Vec::new(),
             done: Vec::new(),
             failed: rows.iter().filter(|r| r.status.runs()).map(|r| Failure { path: r.dir.join(&r.old), to: r.new.clone(), reason: reason.clone(), left_at: None }).collect(),
             cancelled: false,
@@ -644,6 +649,19 @@ mod tests {
         let back = run_pairs(&inverse(&out.done), None, &mut native_rename);
         assert!(back.failed.is_empty(), "{:?}", back.failed);
         assert_eq!(s.state(), before);
+    }
+
+    #[test]
+    fn a_skipped_row_is_named() {
+        let s = Sandbox::new("skipped");
+        for n in ["a", "c"] {
+            s.write(n, n.as_bytes());
+        }
+        let pairs: Vec<(String, String)> = [("a", "x"), ("c", "c/d")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        let (preview, _) = rows_for(&s, &pairs);
+        let out = apply_batch(&preview, true, None, &mut native_rename).unwrap();
+        assert_eq!((out.done.len(), out.failed.len(), out.skipped.len()), (1, 0, 1), "{out:?}");
+        assert!(out.skipped[0].starts_with("c: "), "{:?}", out.skipped);
     }
 
     #[test]

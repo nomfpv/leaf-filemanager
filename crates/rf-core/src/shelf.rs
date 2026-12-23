@@ -47,14 +47,29 @@ impl Shelf {
     pub fn clear(&mut self) {
         self.items.clear();
     }
-    /// After a move: replaces moved items with their new locations.
-    pub fn relocate(&mut self, from: &Path, to: &Path) {
-        let k = key(from);
-        for i in &mut self.items {
-            if key(i) == k {
-                *i = to.to_path_buf();
+    /// After renames and moves (old and new path): the items stay on the shelf under their new place, those inside a moved folder
+    /// too. `moved_off`: the items a "Move here" from the shelf is taking and its folder; what arrived there goes off the shelf.
+    /// Returns whether anything changed.
+    pub fn follow(&mut self, moves: &[(PathBuf, PathBuf)], moved_off: Option<(&[PathBuf], &Path)>) -> bool {
+        let mut changed = false;
+        let mut now: Vec<PathBuf> = Vec::with_capacity(self.items.len());
+        for item in std::mem::take(&mut self.items) {
+            let item = match crate::pathkey::after_moves(&item, moves) {
+                Some(to) => {
+                    changed = true;
+                    if moved_off.is_some_and(|(taken, dest)| to.parent().is_some_and(|d| key(d) == key(dest)) && taken.iter().any(|t| key(t) == key(&item))) {
+                        continue;
+                    }
+                    to
+                }
+                None => item,
+            };
+            if !now.iter().any(|i| key(i) == key(&item)) {
+                now.push(item);
             }
         }
+        self.items = now;
+        changed
     }
 }
 
@@ -71,7 +86,7 @@ mod tests {
         assert_eq!(s.items(), &[PathBuf::from(r"C:\a.txt"), PathBuf::from(r"C:\B"), PathBuf::from(r"C:\c")]);
         s.remove(Path::new(r"c:\b"));
         assert_eq!(s.len(), 2);
-        s.relocate(Path::new(r"C:\c"), Path::new(r"D:\c"));
+        assert!(s.follow(&[(PathBuf::from(r"C:\c"), PathBuf::from(r"D:\c"))], None));
         assert!(s.contains(Path::new(r"d:\C")));
     }
 
@@ -81,7 +96,20 @@ mod tests {
         let mut s = Shelf::default();
         assert_eq!(s.add([PathBuf::from("/w/a.txt"), PathBuf::from("/w/A.TXT")]), 2);
         assert_eq!(s.add([PathBuf::from("/w/a.txt")]), 0);
-        s.relocate(Path::new("/w/a.txt"), Path::new("/v/a.txt"));
+        s.follow(&[(PathBuf::from("/w/a.txt"), PathBuf::from("/v/a.txt"))], None);
         assert!(s.contains(Path::new("/v/a.txt")) && !s.contains(Path::new("/v/A.txt")));
+    }
+
+    #[test]
+    fn follows_renames_and_drops_what_was_moved_off() {
+        let at = |p: &[&str]| p.iter().collect::<PathBuf>();
+        let mut s = Shelf::default();
+        s.add([at(&["w", "dir", "a"]), at(&["w", "b"]), at(&["w", "c"])]);
+        assert!(s.follow(&[(at(&["w", "dir"]), at(&["w", "dir2"]))], None));
+        assert_eq!(s.items(), &[at(&["w", "dir2", "a"]), at(&["w", "b"]), at(&["w", "c"])]);
+        let taken = [at(&["w", "b"])];
+        assert!(s.follow(&[(at(&["w", "b"]), at(&["v", "b"]))], Some((&taken, &at(&["v"])))));
+        assert_eq!(s.items(), &[at(&["w", "dir2", "a"]), at(&["w", "c"])]);
+        assert!(!s.follow(&[(at(&["x"]), at(&["y"]))], None));
     }
 }

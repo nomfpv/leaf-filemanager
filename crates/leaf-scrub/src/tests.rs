@@ -357,6 +357,37 @@ fn scrub_docx_author_gone_and_still_opens() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// The company stands in the letterhead too: it stays in the text, and the file is cleaned all the same.
+#[test]
+fn scrub_docx_whose_text_names_the_company() {
+    let d = tmp_dir("docx-letterhead");
+    let src = d.join("a.docx");
+    make_zip(
+        &src,
+        &[
+            ("[Content_Types].xml", "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>"),
+            ("_rels/.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"r1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>"),
+            ("word/document.xml", "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>Example Corp</w:t></w:r></w:p></w:body></w:document>"),
+            ("docProps/app.xml", "<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\"><Company>Example Corp</Company></Properties>"),
+        ],
+    );
+    let dst = clean_copy_name(&src);
+    clean_to(&src, &dst, &opts(), &no_cancel).unwrap();
+    let mut z = zip::ZipArchive::new(fs::File::open(&dst).unwrap()).unwrap();
+    let mut doc = String::new();
+    std::io::Read::read_to_string(&mut z.by_name("word/document.xml").unwrap(), &mut doc).unwrap();
+    assert!(doc.contains("Example Corp"));
+    // the same name left behind as a comment's author is still found
+    let left = d.join("left.docx");
+    make_zip(
+        &left,
+        &[("word/document.xml", "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:ins w:author=\"Example Corp\"><w:r><w:t>Example Corp</w:t></w:r></w:ins></w:p></w:body></w:document>")],
+    );
+    let before = inspect(&src, &opts()).unwrap();
+    assert!(second::second_look(&src, &left, &before, Family::Ooxml, &opts()).is_err());
+    let _ = fs::remove_dir_all(&d);
+}
+
 #[test]
 fn scrub_odt_meta_gone_and_still_opens() {
     let d = tmp_dir("odt");

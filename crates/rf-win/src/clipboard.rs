@@ -8,7 +8,7 @@ use windows::Win32::System::DataExchange::{
     OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
-use windows::Win32::System::Ole::CF_HDROP;
+use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::Shell::{DROPFILES, DragQueryFileW, HDROP};
 use windows::core::w;
 
@@ -98,24 +98,21 @@ pub fn has_files() -> bool {
     unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() }
 }
 
-/// Whether the clipboard offers text or a picture, without reading its data (so a large picture
-/// or a slow delayed-rendering program cannot hold the window).
-pub fn has_text_or_image() -> bool {
-    use windows::Win32::System::Ole::{CF_BITMAP, CF_DIB, CF_DIBV5, CF_TEXT, CF_UNICODETEXT};
-    let formats = [CF_UNICODETEXT, CF_TEXT, CF_DIB, CF_DIBV5, CF_BITMAP];
-    unsafe {
-        if formats.iter().any(|f| IsClipboardFormatAvailable(f.0 as u32).is_ok()) {
-            return true;
-        }
-        let png = RegisterClipboardFormatW(w!("PNG"));
-        png != 0 && IsClipboardFormatAvailable(png).is_ok()
-    }
-}
-
 /// Is there something Paste can bring into a folder: files with paths, or files that live only in another program (a remote
 /// desktop session, a tool that carries the clipboard between PCs: `crate::vfiles`)?
 pub fn can_paste() -> bool {
     has_files() || crate::vfiles::clipboard_has()
+}
+
+/// [`can_paste`], and text or a picture too, which a paste into a folder of this PC makes a file of. Asked by format only:
+/// reading the data could wait on the program that holds it.
+pub fn can_paste_into_folder() -> bool {
+    let has = |format: u32| unsafe { IsClipboardFormatAvailable(format).is_ok() };
+    let registered = [w!("PNG"), w!("GIF"), w!("JFIF"), w!("image/svg+xml")];
+    can_paste()
+        || has(u32::from(CF_UNICODETEXT.0))
+        || has(u32::from(CF_DIB.0))
+        || registered.into_iter().any(|name| has(unsafe { RegisterClipboardFormatW(name) }))
 }
 
 /// Reads files + intended operation (cut → Move) from the clipboard.

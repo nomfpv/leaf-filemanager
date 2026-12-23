@@ -63,14 +63,19 @@ pub fn has_files() -> bool {
     current().is_some_and(|(p, _)| !p.is_empty())
 }
 
-/// No cheap format check exists on Linux (asking spawns a tool and can wait on another program),
-/// so return true and never grey out Paste by mistake.
-pub fn has_text_or_image() -> bool {
-    true
-}
-
 pub fn can_paste() -> bool {
     has_files()
+}
+
+/// [`can_paste`], and text or a picture too, which a paste into a folder of this PC makes a file of. Without a clipboard tool
+/// what the desktop holds cannot be asked about, so Paste is offered.
+pub fn can_paste_into_folder() -> bool {
+    let own = || store().as_ref().is_some_and(|(p, _)| !p.is_empty());
+    match read_external() {
+        Some(External::Files(..)) => true,
+        Some(External::Other { text_or_picture }) => text_or_picture || (!OFFERED.load(Ordering::Relaxed) && own()),
+        None => true,
+    }
 }
 
 pub fn get_files(_owner: Owner) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>> {
@@ -86,15 +91,15 @@ fn current() -> Option<(Vec<PathBuf>, Transfer)> {
             Some((p, k)) if p == paths => Some((p, k)),
             _ => Some((paths, kind)),
         },
-        Some(External::Other) if OFFERED.load(Ordering::Relaxed) => None,
+        Some(External::Other { .. }) if OFFERED.load(Ordering::Relaxed) => None,
         _ => own,
     }
 }
 
 enum External {
     Files(Vec<PathBuf>, Transfer),
-    /// The clipboard holds something, but no files.
-    Other,
+    /// The clipboard holds something or nothing, but no files.
+    Other { text_or_picture: bool },
 }
 
 /// Which tool set talks to the desktop's clipboard here.
@@ -146,7 +151,7 @@ fn read_external() -> Option<External> {
     };
     if !types.0 {
         // (wl-paste: "Nothing is copied")
-        return Some(External::Other);
+        return Some(External::Other { text_or_picture: false });
     }
     let types: Vec<String> = String::from_utf8_lossy(&types.1).lines().map(|l| l.trim().to_string()).collect();
     let has = |m: &str| types.iter().any(|t| t == m);
@@ -169,7 +174,8 @@ fn read_external() -> Option<External> {
             return Some(External::Files(paths, if cut { Transfer::Move } else { Transfer::Copy }));
         }
     }
-    Some(External::Other)
+    let text_or_picture = types.iter().any(|t| t.starts_with("text/plain") || t.starts_with("image/") || t == "UTF8_STRING");
+    Some(External::Other { text_or_picture })
 }
 
 /// Runs a tool (no shell) with `input` on its stdin, for at most `limit`; (exit status success, stdout).

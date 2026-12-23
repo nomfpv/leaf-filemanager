@@ -762,6 +762,7 @@ pub fn widget(_: &mut crate::folder_view::FolderView, w: &crate::home::WidgetCx,
     let mut grid = div().grid().grid_cols(crate::folder_view::tile_cols(w.width, 240., 340., 12.)).gap_3();
     for (i, h) in hosts.into_iter().enumerate() {
         let loc = location(&h);
+        let (for_tab, for_menu) = (loc.clone(), h.name.clone());
         let State { dot, text: state, shell_note } = state_of(&h, p, cx);
         grid = grid.child(
             v_flex()
@@ -798,6 +799,16 @@ pub fn widget(_: &mut crate::folder_view::FolderView, w: &crate::home::WidgetCx,
                                 .when_some(shell_note, |d, note| d.child(div().text_xs().text_color(p.text_tertiary).child(note))),
                         ),
                 )
+                .on_mouse_down(MouseButton::Right, cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(crate::folder_view::FolderEvent::ServerMenu(for_menu.clone()));
+                }))
+                .on_mouse_down(MouseButton::Middle, cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(l) = for_tab.clone() {
+                        cx.emit(crate::folder_view::FolderEvent::OpenInNewTab(l));
+                    }
+                }))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(l) = loc.clone() {
                         this.navigate(l, cx);
