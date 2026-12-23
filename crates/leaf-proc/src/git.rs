@@ -1,8 +1,8 @@
 //! What a repository's own config may make git run. One place for every git call of leaf (rf-win, leaf-unix, leaf-dev).
 //!
 //! A downloaded folder can carry a `.git/config` that names programs. Calls that only read switch all of them off. Calls that
-//! write into the repository run the filters of the user's own configuration (system, global); a filter the repository alone
-//! defines (git-crypt, `git lfs install --local`) runs only after the user allowed it, and without that the call is refused:
+//! write into the repository run the filters and merge drivers of the user's own configuration (system, global); what the
+//! repository alone defines (git-crypt, `git lfs install --local`) runs only after the user allowed it, and without that the call is refused:
 //! running no filter would store the plain file.
 //!
 //! An answer is remembered for one repository (its path, and when its git folder was made, so that another one unpacked at
@@ -90,9 +90,14 @@ pub fn args<S: AsRef<OsStr>>(c: &mut Command, dir: &Path, args: &[S]) -> Result<
         config.push(("core.fsmonitor".into(), "false".into()));
         config.push(("core.untrackedCache".into(), "false".into()));
     }
+    // (these may merge file contents, which runs a merge driver)
+    let merges = matches!(sub, "merge" | "pull" | "stash") || (matches!(sub, "switch" | "checkout") && (has("-m") || has("--merge")));
+    if sub == "merge-tree" {
+        config.extend(probe_drivers(dir)?);
+    }
     // (only these run filters)
     if writes || matches!(sub, "status" | "diff" | "worktree") {
-        let f = filters(dir, writes)?;
+        let f = filters(dir, writes, merges)?;
         if writes && !f.unallowed.is_empty() {
             return Err(format!(
                 "{REFUSED} ({}) and you have not allowed that. Nothing was changed. Allow it when leaf asks, or use git yourself.",
@@ -100,6 +105,12 @@ pub fn args<S: AsRef<OsStr>>(c: &mut Command, dir: &Path, args: &[S]) -> Result<
             ));
         }
         config.extend(f.overrides);
+        if writes && !filtered_read {
+            // (the summary after a switch or commit does not look into a submodule's files)
+            config.push(("diff.ignoreSubmodules".into(), "dirty".into()));
+            let in_submodules = submodule_overrides(dir, &config)?;
+            config.extend(in_submodules);
+        }
     }
     set_config(c, dir, &config)?;
     for (i, a) in args.iter().enumerate() {
@@ -177,7 +188,7 @@ fn query(dir: &Path, args: &[&str]) -> Result<(Option<i32>, Vec<u8>), String> {
     for v in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"] {
         c.env_remove(v);
     }
-    c.arg("-C").arg(dir).args(args).stdin(Stdio::null());
+    c.arg("-C").arg(dir).args(["-c", "core.fsmonitor=false"]).args(args).stdin(Stdio::null());
     let out = crate::output_helper(&mut c, Some(Duration::from_secs(20))).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => "Git not found (not installed or not on PATH)".to_string(),
         _ => format!("git could not be started: {e}"),
@@ -185,47 +196,72 @@ fn query(dir: &Path, args: &[&str]) -> Result<(Option<i32>, Vec<u8>), String> {
     Ok((out.status.code(), out.stdout))
 }
 
-/// Every filter the config of `dir` knows, split by who defined it, and what follows from that. `writing`: the answers that
-/// are not remembered count.
-fn filters(dir: &Path, writing: bool) -> Result<Filters, String> {
-    let (code, out) = query(dir, &["config", "-z", "--show-scope", "--get-regexp", "^filter\\."])?;
+type Vars = BTreeMap<String, String>;
+type Named = BTreeMap<String, Vars>;
+
+/// The filters and merge drivers `dir`'s configuration knows, by name: the user's own and the repository's.
+#[derive(Default)]
+struct Listing {
+    user: Named,
+    repo: Named,
+    user_drivers: Named,
+    repo_drivers: Named,
+}
+
+/// `None`: git did not answer with a list (a broken repository).
+fn listing(dir: &Path) -> Result<Option<Listing>, String> {
+    let (code, out) = query(dir, &["config", "-z", "--show-scope", "--get-regexp", "^(filter|merge)\\."])?;
     // 1: there are none
     match code {
         Some(0) => {}
-        Some(1) => return Ok(Filters::default()),
-        _ => return Err("git could not read the repository's settings".into()),
+        Some(1) => return Ok(Some(Listing::default())),
+        _ => return Ok(None),
     }
-    type Vars = BTreeMap<String, String>;
-    let (mut user, mut repo): (BTreeMap<String, Vars>, BTreeMap<String, Vars>) = Default::default();
+    let mut l = Listing::default();
     let text = String::from_utf8_lossy(&out);
     let mut parts = text.split('\0');
     while let (Some(scope), Some(entry)) = (parts.next(), parts.next()) {
         let (key, value) = entry.split_once('\n').unwrap_or((entry, "true"));
-        let Some((name, var)) = key.strip_prefix("filter.").and_then(|k| k.rsplit_once('.')) else { continue };
-        let into = if matches!(scope, "local" | "worktree") { &mut repo } else { &mut user };
+        let Some((section, rest)) = key.split_once('.') else { continue };
+        let Some((name, var)) = rest.rsplit_once('.') else { continue };
+        let own = !matches!(scope, "local" | "worktree");
+        let into = match (section, own) {
+            ("filter", true) => &mut l.user,
+            ("filter", false) => &mut l.repo,
+            ("merge", true) if var == "driver" => &mut l.user_drivers,
+            ("merge", false) if var == "driver" => &mut l.repo_drivers,
+            _ => continue,
+        };
         into.entry(name.to_string()).or_default().insert(var.to_string(), value.to_string());
     }
-    const PROGRAMS: [&str; 3] = ["clean", "smudge", "process"];
+    Ok(Some(l))
+}
+
+const PROGRAMS: [&str; 3] = ["clean", "smudge", "process"];
+
+/// Every filter (and, when `merging`, merge driver) of the config of `dir`, and what follows from who defined it.
+/// `writing`: the answers that are not remembered count.
+fn filters(dir: &Path, writing: bool, merging: bool) -> Result<Filters, String> {
+    let l = listing(dir)?.ok_or("git could not read the repository's settings")?;
     let mut f = Filters::default();
-    if repo.is_empty() {
+    if l.repo.is_empty() && l.repo_drivers.is_empty() {
         return Ok(f);
     }
     let allowed: BTreeSet<String> = trust_file().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default().lines().map(String::from).collect();
     let (id, born) = repo_id(dir)?;
     let top = work_tree(dir);
-    for (name, vars) in &repo {
-        let own = user.get(name);
-        // what the repository sets that the user's configuration does not say itself
-        let foreign: Vec<(&str, &String)> = PROGRAMS.iter().filter_map(|p| vars.get(*p).filter(|v| !v.is_empty() && own.and_then(|o| o.get(*p)) != Some(*v)).map(|v| (*p, v))).collect();
-        // (the programs of this filter that are not allowed)
-        let foreign: Vec<Unallowed> = foreign
-            .into_iter()
-            .filter_map(|(var, command)| {
-                let line = trust_line(&id, name, var, command);
-                let remember = born && !points_into(command, &top);
-                let allowed = if remember { allowed.contains(&line) } else { writing && once().get(&line).is_some_and(|at| at.elapsed() < ONCE_FOR) };
-                (!allowed).then(|| Unallowed { name: name.clone(), var: var.to_string(), command: command.clone(), line, remember })
-            })
+    let judge = |name: &str, var: &str, command: &str| {
+        let line = trust_line(&id, name, var, command);
+        let remember = born && !points_into(command, &top);
+        let ok = if remember { allowed.contains(&line) } else { writing && once().get(&line).is_some_and(|at| at.elapsed() < ONCE_FOR) };
+        (!ok).then(|| Unallowed { name: name.to_string(), var: var.to_string(), command: command.to_string(), line, remember })
+    };
+    for (name, vars) in &l.repo {
+        let own = l.user.get(name);
+        // what the repository sets that the user's configuration does not say itself, and that is not allowed
+        let foreign: Vec<Unallowed> = PROGRAMS
+            .iter()
+            .filter_map(|p| vars.get(*p).filter(|v| !v.is_empty() && own.and_then(|o| o.get(*p)) != Some(*v)).and_then(|v| judge(name, p, v)))
             .collect();
         if foreign.is_empty() {
             continue;
@@ -240,7 +276,77 @@ fn filters(dir: &Path, writing: bool) -> Result<Filters, String> {
             f.unallowed.extend(foreign);
         }
     }
+    if merging {
+        for (name, vars) in &l.repo_drivers {
+            let Some(command) = vars.get("driver").filter(|v| !v.is_empty()) else { continue };
+            match l.user_drivers.get(name).and_then(|o| o.get("driver")) {
+                Some(own) if own != command => f.overrides.push((format!("merge.{name}.driver"), own.clone())),
+                Some(_) => {}
+                None => f.unallowed.extend(judge(name, "driver", command)),
+            }
+        }
+    }
     Ok(f)
+}
+
+/// git's own three-way text merge, as a merge driver.
+const PLAIN_MERGE: &str = "git merge-file %A %O %B";
+
+/// For a merge that is only tried out: no driver of the repository runs, allowed or not.
+fn probe_drivers(dir: &Path) -> Result<Vec<(String, String)>, String> {
+    let l = listing(dir)?.ok_or("git could not read the repository's settings")?;
+    Ok(l.repo_drivers
+        .keys()
+        .map(|name| (format!("merge.{name}.driver"), l.user_drivers.get(name).and_then(|o| o.get("driver")).cloned().unwrap_or_else(|| PLAIN_MERGE.into())))
+        .collect())
+}
+
+/// Whether the repository has a merge driver of its own: a tried out merge does not say then how the real one ends. Blocks.
+pub fn has_merge_driver(dir: &Path) -> bool {
+    listing(dir).ok().flatten().is_some_and(|l| !l.repo_drivers.is_empty())
+}
+
+/// git works inside submodules (`add` asks each whether it has changes), and a submodule has a config of its own with filters
+/// of its own. What is set with `-c` reaches those git processes too: for every filter a submodule names, what the outer
+/// repository would run under that name stands in (nothing, when it has none). `set`: what is already overridden.
+fn submodule_overrides(dir: &Path, set: &[(String, String)]) -> Result<Vec<(String, String)>, String> {
+    let mut names = BTreeSet::new();
+    let mut folders = vec![work_tree(dir)];
+    let mut at = 0;
+    // (nested ones too)
+    while at < folders.len() && at < 500 {
+        let folder = folders[at].clone();
+        at += 1;
+        let (code, out) = query(&folder, &["ls-files", "-z", "--stage"])?;
+        if code != Some(0) {
+            continue;
+        }
+        for entry in String::from_utf8_lossy(&out).split('\0').filter(|e| e.starts_with("160000 ")) {
+            let Some((_, path)) = entry.split_once('\t') else { continue };
+            let inner = folder.join(path);
+            if !inner.join(".git").exists() || folders.contains(&inner) {
+                continue;
+            }
+            if let Some(l) = listing(&inner)? {
+                names.extend(l.repo.into_keys());
+            }
+            folders.push(inner);
+        }
+    }
+    names.retain(|name| !set.iter().any(|(k, _)| k.strip_prefix("filter.").and_then(|k| k.rsplit_once('.')).is_some_and(|(n, _)| n == name)));
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let outer = listing(dir)?.ok_or("git could not read the repository's settings")?;
+    let mut config = Vec::new();
+    for name in names {
+        let value = |var: &str| outer.repo.get(&name).and_then(|v| v.get(var)).or_else(|| outer.user.get(&name).and_then(|v| v.get(var))).cloned();
+        for p in PROGRAMS {
+            config.push((format!("filter.{name}.{p}"), value(p).unwrap_or_default()));
+        }
+        config.push((format!("filter.{name}.required"), value("required").unwrap_or_else(|| "false".into())));
+    }
+    Ok(config)
 }
 
 /// Switches off every filter `dir`'s configuration knows, whoever defined it: for a caller that stores files and writes them
@@ -387,12 +493,12 @@ fn trust_line(repo: &str, name: &str, var: &str, command: &str) -> String {
 /// Empty: nothing to ask. Blocks.
 pub fn filter_question(dir: &Path) -> Vec<String> {
     once().clear();
-    filters(dir, false).map(|f| f.unallowed.iter().map(shown_as).collect()).unwrap_or_default()
+    filters(dir, false, true).map(|f| f.unallowed.iter().map(shown_as).collect()).unwrap_or_default()
 }
 
 /// Whether the answer to [`filter_question`] will not be remembered (the question says so then). Blocks.
 pub fn asks_every_time(dir: &Path) -> bool {
-    filters(dir, false).is_ok_and(|f| f.unallowed.iter().any(|u| !u.remember))
+    filters(dir, false, true).is_ok_and(|f| f.unallowed.iter().any(|u| !u.remember))
 }
 
 fn shown_as(u: &Unallowed) -> String {
@@ -403,7 +509,7 @@ fn shown_as(u: &Unallowed) -> String {
 /// the shown ones (changed meanwhile) is not allowed by this. Blocks.
 pub fn allow_filters(dir: &Path, shown: &[String]) -> Result<(), String> {
     let path = trust_file().ok_or("leaf has no folder for its settings")?;
-    let found = filters(dir, false)?;
+    let found = filters(dir, false, true)?;
     let mut text = std::fs::read_to_string(&path).unwrap_or_default();
     for u in &found.unallowed {
         if !shown.contains(&shown_as(u)) {
@@ -474,6 +580,51 @@ mod tests {
         assert_eq!(filter_question(&d).len(), 1, "the next one is asked about again");
         assert!(add().is_err());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn no_merge_driver_or_submodule_filter_of_a_folder_runs_unasked() {
+        let d = std::env::temp_dir().join(format!("leaf-proc-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        let mark = d.with_extension("ran");
+        let _ = std::fs::remove_file(&mark);
+        let git = |dir: &Path, a: &[&str]| Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(a).output().is_ok_and(|o| o.status.success());
+        if !git(&d, &["init", "-q"]) {
+            return;
+        }
+        let touch = format!("echo ran >> '{}'; cat", mark.to_string_lossy().replace('\\', "/"));
+        let inner = d.join("sub");
+        assert!(git(&inner, &["init", "-q"]));
+        std::fs::write(inner.join("f"), "a\n").unwrap();
+        assert!(git(&inner, &["add", "f"]) && git(&inner, &["commit", "-qm", "a"]));
+        std::fs::write(inner.join(".git/info/attributes"), "* filter=leafsub\n").unwrap();
+        assert!(git(&inner, &["config", "filter.leafsub.clean", &touch]));
+        std::fs::write(d.join("m"), "1\n").unwrap();
+        assert!(git(&d, &["add", "m", "sub"]) && git(&d, &["commit", "-qm", "one"]) && git(&d, &["branch", "other"]));
+        std::fs::write(d.join(".git/info/attributes"), "m merge=leafm\n").unwrap();
+        assert!(git(&d, &["config", "merge.leafm.driver", &touch]));
+        // the submodule's file looks changed: git would run its filter to make sure
+        std::thread::sleep(Duration::from_millis(1100));
+        std::fs::write(inner.join("f"), "a\n").unwrap();
+        let run = |a: &[&str]| {
+            let mut c = Command::new("git");
+            c.arg("-C").arg(&d).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]);
+            args(&mut c, &d, a).map(|()| c.output().is_ok_and(|o| o.status.success()))
+        };
+        assert_eq!(run(&["add", "-A"]), Ok(true));
+        assert!(!mark.exists(), "the submodule's filter ran");
+        // both sides change `m`: the tried out merge runs no driver, the real one is refused until allowed
+        std::fs::write(d.join("m"), "2\n").unwrap();
+        assert!(git(&d, &["commit", "-qam", "two"]) && git(&d, &["switch", "-q", "other"]));
+        std::fs::write(d.join("m"), "3\n").unwrap();
+        assert!(git(&d, &["commit", "-qam", "three"]));
+        let _ = std::fs::remove_file(&mark);
+        assert!(run(&["merge-tree", "--write-tree", "HEAD", "@{-1}"]).is_ok() && !mark.exists(), "the probe ran the driver");
+        assert!(has_merge_driver(&d));
+        assert!(run(&["merge", "--no-edit", "@{-1}"]).is_err() && !mark.exists());
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_file(&mark);
     }
 
     #[test]

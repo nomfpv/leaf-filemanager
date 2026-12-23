@@ -20,7 +20,7 @@ fn refresh(view: &View, cx: &mut App) {
 }
 
 /// Runs `then` when the repository's own filters may run for what follows. A repository whose own config names programs for
-/// its files (git-crypt) is asked about once; Cancel: nothing happens. (The git call itself refuses without the answer.)
+/// its files (git-crypt, a merge driver) is asked about once; Cancel: nothing happens. (The git call itself refuses without the answer.)
 pub(crate) fn with_filters(root: PathBuf, cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
     let window = cx.active_window();
     let asked = root.clone();
@@ -38,7 +38,7 @@ pub(crate) fn with_filters(root: PathBuf, cx: &mut App, then: impl FnOnce(&mut A
                     let mut text = format!(
                         "\"{}\" {}\n\n{}\n\n{}",
                         repo_name(&root),
-                        t!("names these programs in its own settings. git runs them on your files when you commit or switch."),
+                        t!("names these programs in its own settings. git runs them on your files when you commit, switch or merge."),
                         shown.join("\n"),
                         t!("Allow them only if you set up this repository yourself or trust where it came from.")
                     );
