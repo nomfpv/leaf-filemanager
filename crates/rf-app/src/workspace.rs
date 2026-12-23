@@ -2118,9 +2118,15 @@ impl Workspace {
     /// What the palette's commands have to act on in the pane that has the keyboard.
     fn palette_now(&self, cx: &App) -> crate::command_palette::Now {
         let (undo, redo) = crate::undo::next_labels();
-        let paste_files = leaf_sys::clipboard::has_files();
-        // (text or a picture can be pasted as a file too, so the clipboard is looked at as a whole)
-        let paste = leaf_sys::clipboard::can_paste() || crate::remote::clipboard_items(cx).is_some() || cx.read_from_clipboard().is_some();
+        // Ask only which formats are on the clipboard so a large picture or slow app does not stall the window;
+        // on Linux even checking spawns a clipboard tool, so leave Paste enabled there.
+        #[cfg(windows)]
+        let (paste_files, paste) = (
+            leaf_sys::clipboard::has_files(),
+            leaf_sys::clipboard::can_paste() || leaf_sys::clipboard::has_text_or_image(),
+        );
+        #[cfg(not(windows))]
+        let (paste_files, paste) = (true, leaf_sys::clipboard::has_text_or_image());
         let v = self.active_tab().read(cx);
         let list = matches!(
             v.location(),

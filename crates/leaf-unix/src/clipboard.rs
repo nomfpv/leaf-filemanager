@@ -63,6 +63,12 @@ pub fn has_files() -> bool {
     current().is_some_and(|(p, _)| !p.is_empty())
 }
 
+/// No cheap format check exists on Linux (asking spawns a tool and can wait on another program),
+/// so return true and never grey out Paste by mistake.
+pub fn has_text_or_image() -> bool {
+    true
+}
+
 pub fn can_paste() -> bool {
     has_files()
 }
