@@ -134,6 +134,22 @@ async fn session_for(tunnel: bool, limit: u64) -> Result<(Arc<Session>, u64), Er
     Ok(out)
 }
 
+/// Stops an engine that has the PC's own network while the rule does not say so. A torrent's session would otherwise keep
+/// its DHT, listener and peers: while it waits for the VPN, while a magnet link's list is asked, or with the files question open.
+async fn stop_direct() {
+    let mut g = ENGINE.lock().await;
+    if let Some(old) = g.take_if(|l| !l.tunnel && crate::go_now() != Go::Direct) {
+        stop(old).await;
+    }
+}
+
+/// The route setting changed: at once, not at a job's next look.
+pub(crate) fn route_changed() {
+    if JOBS.load(Ordering::Acquire) > 0 {
+        runtime().spawn(stop_direct());
+    }
+}
+
 /// A setting the session is made with changed: the jobs put their torrents into a new one.
 pub(crate) fn restart() {
     GENERATION.fetch_add(1, Ordering::AcqRel);
@@ -227,8 +243,8 @@ fn stop_reason(ctl: &Control, tunnel: bool, generation: u64) -> Option<Result<Ro
         return Some(Ok(Round::Again));
     }
     match crate::go_now() {
-        // (the route this session was made for is away for now: nothing can be sent, the torrent waits in place)
-        Go::Wait => None,
+        // (the tunnel this session was made for is away for now: nothing can be sent, the torrent waits in place)
+        Go::Wait if tunnel => None,
         Go::Tunnel if tunnel => None,
         Go::Direct if !tunnel => None,
         _ => Some(Ok(Round::Again)),
@@ -252,15 +268,25 @@ async fn job(spec: &Spec, parsed: &Parsed, ctl: &Control, host: &dyn Host) -> Re
                     seen.step = Step::WaitingForVpn;
                     seen.peers = 0;
                     host.progress(&seen);
+                    stop_direct().await;
                     tokio::time::sleep(TICK).await;
                 }
             }
         };
         seen.tunnel = tunnel;
         let (session, generation) = session_for(tunnel, ctl.limit.load(Ordering::Relaxed)).await?;
-        match round(&session, generation, tunnel, spec, parsed, ctl, host, &mut seen, &mut chosen, &mut place).await? {
-            Round::Done(d) => return Ok(d),
-            Round::Again => continue,
+        // (the rule may have changed while the session was made)
+        if let Some(out) = stop_reason(ctl, tunnel, generation) {
+            out?;
+            continue;
+        }
+        let out = round(&session, generation, tunnel, spec, parsed, ctl, host, &mut seen, &mut chosen, &mut place).await;
+        match out {
+            Ok(Round::Done(d)) => return Ok(d),
+            Ok(Round::Again) => {}
+            // (the session was stopped under it: not the torrent's failure)
+            Err(Error::Engine(e)) if GENERATION.load(Ordering::Acquire) != generation => log::info!("torrent: stopped under a job: {e}"),
+            Err(e) => return Err(e),
         }
     }
 }
@@ -422,6 +448,7 @@ mod tests {
     use super::*;
     use crate::{Route, Source};
 
+    #[derive(Default)]
     struct Quiet(AtomicBool);
 
     impl Host for Quiet {
@@ -471,7 +498,7 @@ mod tests {
         let again = torrent.clone();
         let spec = Spec { source: Source::File(torrent), dest: dest.clone(), only: None, at: None, fresh: true, known: Vec::new() };
         let ctl = Control::default();
-        let host = Quiet(AtomicBool::new(false));
+        let host = Quiet::default();
         // the rule is on and there is no VPN: nothing starts; turning the rule off lets it go
         assert!(crate::route().vpn_only);
         let done = std::thread::scope(|sc| {
@@ -499,6 +526,26 @@ mod tests {
         // added again with leaf's record of it: it goes on at that place
         let known = Spec { known: vec![other.path.clone()], ..spec };
         assert_eq!(place_of(&known, "data.bin", Some(Path::new("data.bin"))).0, other.path);
+
+        // the rule is turned on under a torrent that runs on this PC's own network (paused, so it stays): its engine stops
+        std::thread::sleep(Duration::from_millis(2500));
+        crate::set_route(Route { vpn_only: false, through_vpn: false });
+        let spec = Spec { dest: dir.join("third"), known: Vec::new(), ..known };
+        std::fs::create_dir_all(&spec.dest).unwrap();
+        let (ctl, host) = (Control::default(), Quiet::default());
+        ctl.paused.store(true, Ordering::Relaxed);
+        std::thread::scope(|sc| {
+            let job = sc.spawn(|| run(&spec, &ctl, &host));
+            std::thread::sleep(Duration::from_millis(1500));
+            assert!(runtime().block_on(async { ENGINE.lock().await.as_ref().is_some_and(|l| !l.tunnel) }), "it runs directly");
+            crate::set_route(Route { vpn_only: true, through_vpn: false });
+            std::thread::sleep(Duration::from_millis(2000));
+            let stopped = runtime().block_on(async { ENGINE.lock().await.is_none() });
+            ctl.cancel.store(true, Ordering::Relaxed);
+            assert!(matches!(job.join().unwrap(), Err(Error::Cancelled)));
+            assert!(stopped, "no engine runs outside the tunnel");
+            assert!(host.0.load(Ordering::Relaxed), "it says that it waits for the VPN");
+        });
         // the last job went: the engine stops
         std::thread::sleep(Duration::from_millis(2500));
         assert!(runtime().block_on(async { ENGINE.lock().await.is_none() }));

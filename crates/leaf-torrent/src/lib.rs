@@ -74,11 +74,12 @@ pub fn decide(route: Route, tunnel: Tunnel, kill: bool) -> Go {
 static VPN_ONLY: AtomicBool = AtomicBool::new(true);
 static THROUGH_VPN: AtomicBool = AtomicBool::new(false);
 
-/// Takes the settings' route: running torrents follow it at once (the engine is stopped and started again on the new
-/// route; nothing is sent in between).
+/// Takes the settings' route: running torrents follow it at once (an engine on a route the rule no longer allows is
+/// stopped, a new one is made on the new route; nothing is sent in between).
 pub fn set_route(route: Route) {
     VPN_ONLY.store(route.vpn_only, Ordering::Release);
     THROUGH_VPN.store(route.through_vpn, Ordering::Release);
+    engine::route_changed();
 }
 
 static NO_UPLOAD: AtomicBool = AtomicBool::new(true);
