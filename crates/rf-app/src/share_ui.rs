@@ -168,10 +168,8 @@ pub fn is_shared(path: &Path, cx: &App) -> bool {
     cx.try_global::<ShareUi>().is_some_and(|u| !u.folders.is_empty() && u.folders.contains(&key_of(path)))
 }
 
-fn in_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App)) {
-    if let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) {
-        let _ = w.update(cx, |_, window, cx| f(window, cx));
-    }
+fn in_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App) + 'static) {
+    crate::ask_window::front(cx, f);
 }
 
 /// Opens a dialog after the one now closing (a button's run cannot open the next one itself).

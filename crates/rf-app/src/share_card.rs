@@ -195,7 +195,6 @@ pub fn open(window: &mut Window, cx: &mut App) {
 /// The command: asks the window in front.
 pub fn init(cx: &mut App) {
     cx.on_action(|_: &crate::actions::ShareCard, cx| {
-        let Some(handle) = cx.active_window() else { return };
-        let _ = handle.update(cx, |_, window, cx| open(window, cx));
+        crate::ask_window::front(cx, open);
     });
 }

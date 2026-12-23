@@ -119,7 +119,8 @@ pub fn undo(cx: &mut App) {
     match op {
         UndoOp::Final { what } => more::refuse(what, older, cx),
         // an agent's operation is never undone without a word: asked once, and put back on the stack when the answer is no
-        UndoOp::ByAgent { agent, op } => {
+        // (deferred: Ctrl+Z comes from inside the window the question is asked in)
+        UndoOp::ByAgent { agent, op } => cx.defer(move |cx| {
             let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) else {
                 STACK.lock().push(UndoOp::ByAgent { agent, op });
                 return;
@@ -138,7 +139,7 @@ pub fn undo(cx: &mut App) {
                 }
             })
             .detach();
-        }
+        }),
         op => undo_op(op, cx),
     }
 }

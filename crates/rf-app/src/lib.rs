@@ -29,6 +29,7 @@ mod conflict_dialog;
 mod ctx_menu;
 mod md_images;
 mod warmup;
+mod ask_window;
 mod menu_model;
 mod modules;
 mod setup;

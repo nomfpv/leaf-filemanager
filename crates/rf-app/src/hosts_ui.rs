@@ -481,9 +481,7 @@ fn forget(ids: Vec<leaf_remote::SecretId>, cx: &mut App) {
 }
 
 pub(crate) fn notice_anywhere(title: &'static str, text: String, cx: &mut App) {
-    if let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) {
-        let _ = w.update(cx, |_, window, cx| crate::prompt::notice(title, text, window, cx));
-    }
+    crate::ask_window::front(cx, move |window, cx| crate::prompt::notice(title, text, window, cx));
 }
 
 /// "Forget saved password" on a host's menu: every password saved for that server (its scheme, server, port and user), read

@@ -31,8 +31,7 @@ pub fn drm_text() -> &'static str {
 
 
 fn with_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App) + 'static) {
-    let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) else { return };
-    let _ = w.update(cx, move |_, window, cx| f(window, cx));
+    crate::ask_window::front(cx, f);
 }
 
 fn notice(cx: &mut App, title: &'static str, message: String) {

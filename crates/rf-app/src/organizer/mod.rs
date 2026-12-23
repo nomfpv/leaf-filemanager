@@ -543,11 +543,9 @@ fn finish(id: u64, rep: &leaf_sys::organize::Report, automatic: bool, cx: &mut A
             text.push_str(&line);
         }
         let title = if rep.failed.is_empty() { t!("Some files were skipped") } else { t!("Some files could not be organized") };
-        if let Some(w) = cx.active_window() {
-            let _ = w.update(cx, |_, window, cx| {
-                crate::prompt::show(title, Some(text), None, vec![crate::prompt::Button::new(t!("OK"), crate::prompt::Kind::Primary, |_, _, _| Ok(()))], window, cx);
-            });
-        }
+        crate::ask_window::front(cx, move |window, cx| {
+            crate::prompt::show(title, Some(text), None, vec![crate::prompt::Button::new(t!("OK"), crate::prompt::Kind::Primary, |_, _, _| Ok(()))], window, cx);
+        });
     }
 }
 

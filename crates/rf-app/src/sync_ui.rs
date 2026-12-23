@@ -153,10 +153,8 @@ fn counts_text(c: &Counts) -> String {
     s
 }
 
-fn in_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App)) {
-    if let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) {
-        let _ = w.update(cx, |_, window, cx| f(window, cx));
-    }
+fn in_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App) + 'static) {
+    crate::ask_window::front(cx, f);
 }
 
 // ------------------------------------------------------------------------------------------------------------------------ run

@@ -545,10 +545,9 @@ pub fn past_url(plain: &str, dest: &Path) -> Option<String> {
 
 /// "Limit speed" on a running download's card: asks for the limit in MB/s (0 = none) and applies it at once.
 fn ask_limit(limit: Arc<AtomicU64>, own: Arc<AtomicBool>, cx: &mut App) {
-    let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) else { return };
     let now = limit.load(Ordering::Relaxed);
     let initial = if now == 0 { String::new() } else { format!("{}", now as f64 / (1u64 << 20) as f64) };
-    let _ = w.update(cx, move |_, window, cx| {
+    crate::ask_window::front(cx, move |window, cx| {
         let go = Button::new(t!("Limit"), Kind::Primary, move |text, _, _| {
             let text = text.unwrap_or_default().trim().replace(',', ".");
             let mb = if text.is_empty() { 0.0 } else { text.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0).ok_or_else(|| t!("Enter a number of MB per second, or 0 for no limit"))? };

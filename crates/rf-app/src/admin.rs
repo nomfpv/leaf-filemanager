@@ -240,13 +240,12 @@ pub fn retry_transfer(cx: &mut App, kind: Transfer, sources: Vec<PathBuf>, dest:
 /// exec.rs), so a delete that was meant for the bin asks first whether to delete for good; a permanent one was asked already.
 pub fn retry_delete(cx: &mut App, paths: Vec<PathBuf>, permanent: bool, _record: bool) {
     if !permanent {
-        let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) else { return };
         let msg = format!(
             "{}\n\n{}",
             crate::i18n::items(paths.len()),
             t!("As administrator, items cannot be moved to the Recycle Bin. Delete them for good instead? This cannot be undone.")
         );
-        let _ = w.update(cx, |_, window, cx| {
+        crate::ask_window::front(cx, move |window, cx| {
             crate::prompt::show(
                 t!("Delete for good?"),
                 Some(msg),

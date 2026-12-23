@@ -566,7 +566,6 @@ fn queue_act(key: u64, act: crate::status_center::QueueAct) {
 
 /// The job card's "Queue…": its place and priority, and "pause all".
 fn queue_dialog(key: u64, cx: &mut App) {
-    let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) else { return };
     let (title, priority) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|l| l.key == key).map(|l| (l.title.clone(), l.priority)).unwrap_or_default();
     let place = leaf_nzb::queue::place(key);
     let set_priority = move |p: JobPriority| {
@@ -576,7 +575,7 @@ fn queue_dialog(key: u64, cx: &mut App) {
         }
         persist();
     };
-    let _ = w.update(cx, move |_, window, cx| {
+    crate::ask_window::front(cx, move |window, cx| {
         let prio = match priority {
             JobPriority::High => t!("High"),
             JobPriority::Normal => t!("Normal"),

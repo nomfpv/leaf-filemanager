@@ -5963,7 +5963,7 @@ pub(crate) fn drop_files(paths: &ExternalPaths, dest: PathBuf, cx: &mut App) {
             let kind = crate::ops::drop_transfer(&sources, &dest, ctrl, shift);
             crate::status_center::transfer(cx, kind, sources, dest);
         });
-        let _ = w.update(cx, move |_, window, cx| crate::usenet::ask_dropped(nzbs, to, copy, window, cx));
+        crate::ask_window::later(cx, w, move |window, cx| crate::usenet::ask_dropped(nzbs, to, copy, window, cx));
         return;
     }
     let kind = crate::ops::drop_transfer(&sources, &dest, ctrl, shift);

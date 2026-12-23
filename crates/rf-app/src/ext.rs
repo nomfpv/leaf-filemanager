@@ -1809,7 +1809,7 @@ pub(crate) fn run_command(id: &str, ctx: &CmdCtx, cx: &mut App) -> Option<rf_cor
 pub fn open_page(ext_id: &str, page: &str, cx: &mut App) {
     let Some(win) = cx.active_window() else { return };
     let action = RunExtCommand { id: full_id(&sanitize(ext_id), &format!("page:{page}")) };
-    let _ = win.update(cx, |_, window, cx| window.dispatch_action(Box::new(action), cx));
+    crate::ask_window::later(cx, win, move |window, cx| window.dispatch_action(Box::new(action), cx));
 }
 
 /// The body of an extension's page, for the view that shows the place `Location::Ext`.
