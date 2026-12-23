@@ -10,6 +10,8 @@
 //!
 //! [`Gate`] is the small counting limiter used to keep the number of one kind of helper (git) at once down.
 
+pub mod git;
+
 use std::io::{self, Read};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Condvar, Mutex};

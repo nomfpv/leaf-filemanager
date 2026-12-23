@@ -269,7 +269,8 @@ fn git(root: &Path) -> Command {
 /// Runs a git command that writes, with `input` on its standard input. `Err` is git's own text (or a short reason).
 fn run_write(root: &Path, args: &[&str], input: Option<&[u8]>) -> Result<String, String> {
     let mut c = git(root);
-    c.args(args).stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+    leaf_proc::git::args(&mut c, root, args)?;
+    c.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     let _turn = leaf_proc::GIT.enter();
     let mut child = leaf_proc::spawn_helper(&mut c).map_err(|e| format!("git could not be started: {e}"))?;
     if let (Some(data), Some(mut w)) = (input, child.stdin.take()) {
@@ -405,11 +406,22 @@ pub fn hunk_patch(rel: &str, hunk: &RHunk) -> Option<Vec<u8>> {
     Some(p)
 }
 
+/// Is `rel` stored through a filter that does something (git-crypt, LFS)?
+fn filtered(root: &Path, rel: &str) -> bool {
+    // "path\0filter\0value\0"; no answer counts as filtered
+    let Some((out, _)) = gitread::run(root, &["check-attr", "-z", "filter", "--", rel], gitread::TIMEOUT, 64 * 1024) else { return true };
+    !matches!(out.split(|&b| b == 0).nth(2), Some(b"unspecified" | b"unset"))
+}
+
 /// Accept one hunk: stage just it (`git apply --cached`). Only a complete hunk made by `git diff` can be staged alone.
 pub fn stage_hunk(root: &Path, rel: &str, hunk: &RHunk) -> Result<(), String> {
     check_rel(rel)?;
     if !hunk.complete {
         return Err("This part of the diff was not read in full".into());
+    }
+    // (a patch goes into the index as it is, past the filter the whole file goes through)
+    if filtered(root, rel) {
+        return Err("A filter changes this file when git stores it: accept the whole file".into());
     }
     let patch = hunk_patch(rel, hunk).ok_or("This part can only be accepted with the whole file")?;
     run_write(root, &["apply", "--cached", "--whitespace=nowarn", "-"], Some(&patch)).map(|_| ())
@@ -527,6 +539,10 @@ pub fn temp_beside(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
 pub fn revert_hunk(path: &Path, stamp: Stamp, hunk: &RHunk, put_away: &dyn Fn(&Path) -> Result<(), String>) -> Result<(), String> {
     if !hunk.complete {
         return Err("This part of the diff was not read in full".into());
+    }
+    // (git's diff of a filtered file is not the work file's text; a checkpoint's hunk, without `raw`, is)
+    if hunk.raw.is_some() && gitread::locate(path).is_some_and(|(root, rel)| filtered(&root, &rel)) {
+        return Err("A filter changes this file when git stores it: revert the whole file".into());
     }
     let meta = std::fs::symlink_metadata(path).map_err(|_| "The file is not there any more".to_string())?;
     if !meta.is_file() {

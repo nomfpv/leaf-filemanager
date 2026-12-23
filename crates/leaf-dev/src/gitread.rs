@@ -122,6 +122,11 @@ pub fn revert_file(root: &Path, rel: &str, put_away: &dyn Fn(&Path) -> Result<()
         return Err("The file name is not valid".into());
     }
     let full = root.join(rel);
+    let mut c = Command::new("git");
+    crate::checkpoint::clean_env(&mut c);
+    c.arg("-C").arg(root).arg("--no-pager");
+    // (asked first: a refused restore must not have moved the file away)
+    leaf_proc::git::args(&mut c, root, &["restore", "--source=HEAD", "--staged", "--worktree", "--", rel])?;
     if full.symlink_metadata().is_ok() {
         put_away(&full)?;
         // (a put-away that kept nothing, e.g. a cancelled Trash step, must never let git write over the file)
@@ -129,9 +134,6 @@ pub fn revert_file(root: &Path, rel: &str, put_away: &dyn Fn(&Path) -> Result<()
             return Err("The current version did not reach the Trash; nothing was changed".into());
         }
     }
-    let mut c = Command::new("git");
-    crate::checkpoint::clean_env(&mut c);
-    c.arg("-C").arg(root).args(["--no-pager", "restore", "--source=HEAD", "--staged", "--worktree", "--"]).arg(rel);
     // (a path is a path: "[ab].txt" must never restore a.txt and b.txt too)
     c.env("GIT_TERMINAL_PROMPT", "0").env("GIT_LITERAL_PATHSPECS", "1").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     #[cfg(windows)]
@@ -524,7 +526,9 @@ pub fn restore_deleted(root: &Path, rel: &str) -> Result<PathBuf, String> {
         return Err("A file of that name is there again; nothing was changed".into());
     }
     let spec = format!("HEAD:{rel}");
-    let (bytes, cut) = run(root, &["show", "--end-of-options", &spec], Duration::from_secs(20), 256 * 1024 * 1024).ok_or("HEAD does not have this file")?;
+    // as a checkout would write it (line ends, git-crypt, LFS): a filter the user has not allowed refuses here
+    leaf_proc::git::args(&mut Command::new("git"), root, &["cat-file", "--filters", &spec])?;
+    let (bytes, cut) = run(root, &["cat-file", "--filters", &spec], Duration::from_secs(20), 256 * 1024 * 1024).ok_or("HEAD does not have this file")?;
     if cut {
         return Err("The file is too big to restore from here".into());
     }
@@ -562,12 +566,14 @@ pub fn add_worktree(root: &Path, branch: &str, new_branch: bool, folder: &Path) 
     }
     let mut c = Command::new("git");
     crate::checkpoint::clean_env(&mut c);
-    c.arg("-C").arg(root).args(["--no-pager", "worktree", "add"]);
+    c.arg("-C").arg(root).arg("--no-pager");
+    let mut args: Vec<&std::ffi::OsStr> = vec!["worktree".as_ref(), "add".as_ref()];
     if new_branch {
-        c.arg("-b").arg(branch).arg("--").arg(folder);
+        args.extend(["-b".as_ref(), branch.as_ref(), "--".as_ref(), folder.as_os_str()]);
     } else {
-        c.arg("--").arg(folder).arg(branch);
+        args.extend(["--".as_ref(), folder.as_os_str(), branch.as_ref()]);
     }
+    leaf_proc::git::args(&mut c, root, &args)?;
     c.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     {

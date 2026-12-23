@@ -111,6 +111,13 @@ impl FolderView {
 
     /// Writes the file back from the last commit (off the UI thread); on success it counts as a created item for Undo.
     fn restore_ghost(&mut self, root: PathBuf, rel: String, full: PathBuf, cx: &mut Context<Self>) {
+        let me = cx.entity().downgrade();
+        crate::git_ui::with_filters(root.clone(), cx, move |cx| {
+            let _ = me.update(cx, |v, cx| v.restore_ghost_allowed(root, rel, full, cx));
+        });
+    }
+
+    fn restore_ghost_allowed(&mut self, root: PathBuf, rel: String, full: PathBuf, cx: &mut Context<Self>) {
         self.ghost_note = None;
         let work = cx.background_executor().spawn(async move {
             match leaf_dev::gitread::restore_deleted(&root, &rel) {

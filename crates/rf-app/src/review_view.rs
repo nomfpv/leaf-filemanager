@@ -573,6 +573,14 @@ impl ReviewView {
         self.files.iter().find(|f| &f.rel == s).cloned()
     }
 
+    /// Stages one whole file, asking first when the repository's own filters would have to run.
+    fn stage_whole(&mut self, root: PathBuf, rel: String, cx: &mut Context<Self>) {
+        let me = cx.entity().downgrade();
+        crate::git_ui::with_filters(root.clone(), cx, move |cx| {
+            let _ = me.update(cx, |v, cx| v.act("The file could not be staged.", move || review::stage_file(&root, &rel), cx));
+        });
+    }
+
     /// Accept the chosen file.
     fn accept_file(&mut self, cx: &mut Context<Self>) {
         let Some(it) = self.current_item() else { return };
@@ -581,7 +589,7 @@ impl ReviewView {
         }
         match self.root() {
             Some(root) if it.accepted => self.act("The file could not be taken out of what is staged.", move || review::unstage_file(&root, &it.rel), cx),
-            Some(root) => self.act("The file could not be staged.", move || review::stage_file(&root, &it.rel), cx),
+            Some(root) => self.stage_whole(root, it.rel, cx),
             None => {
                 if !self.reviewed.remove(&it.rel) {
                     self.reviewed.insert(it.rel.clone());
@@ -634,7 +642,7 @@ impl ReviewView {
             Some(root) => {
                 let whole = it.untracked || matches!(it.kind, Kind::New | Kind::Deleted | Kind::Renamed) || h.raw.is_none();
                 if whole {
-                    self.act("The file could not be staged.", move || review::stage_file(&root, &it.rel), cx);
+                    self.stage_whole(root, it.rel, cx);
                 } else {
                     self.act("This change could not be staged.", move || review::stage_hunk(&root, &it.rel, &h), cx);
                 }
@@ -775,6 +783,16 @@ impl ReviewView {
             self.say(true, t!("Nothing is staged: accept a file or a change first."), "", cx);
             return;
         }
+        if self.busy {
+            return;
+        }
+        let (me, handle) = (cx.entity().downgrade(), window.window_handle());
+        crate::git_ui::with_filters(root.clone(), cx, move |cx| {
+            let _ = handle.update(cx, |_, window, cx| me.update(cx, |v, cx| v.commit_allowed(root, msg, window, cx)));
+        });
+    }
+
+    fn commit_allowed(&mut self, root: PathBuf, msg: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }

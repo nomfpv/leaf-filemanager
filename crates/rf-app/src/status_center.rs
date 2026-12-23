@@ -1983,6 +1983,10 @@ pub(crate) fn trash_for_revert(p: &std::path::Path, t: &Arc<Tracker>) -> Result<
 /// "Revert this file" of the Changes page: the file's current content goes to the Trash (a job like any delete, undoable), then
 /// git puts the HEAD version back.
 pub fn revert_file(cx: &mut App, root: std::path::PathBuf, rel: String) {
+    crate::git_ui::with_filters(root.clone(), cx, move |cx| revert_file_allowed(cx, root, rel));
+}
+
+fn revert_file_allowed(cx: &mut App, root: std::path::PathBuf, rel: String) {
     let path = root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
     let title = format!("{} {}", t!("Reverting:"), rf_core::history::display_name(&path));
     let mark = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));

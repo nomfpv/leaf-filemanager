@@ -116,37 +116,22 @@ fn too_wide(root: &Path) -> bool {
     home.is_some_and(|h| plain(&h) == plain(root))
 }
 
-/// Settings in a repository's own `.git/config` that make `git status` run a program: a
-/// file monitor, and clean / process filters (status runs them to compare files). A folder
-/// someone else made (a downloaded project) could start anything that way just by being
-/// browsed; for the status we read they are switched off.
-fn neutralize_repo_programs(c: &mut Command, root: &Path) {
-    c.args(["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"]);
-    let config = std::fs::read_to_string(root.join(".git").join("config")).unwrap_or_default();
-    for line in config.lines() {
-        let l = line.trim();
-        // [filter "lfs"]
-        let Some(rest) = l.strip_prefix("[filter") else { continue };
-        let name = rest.trim().trim_end_matches(']').trim().trim_matches('"');
-        if name.is_empty() || name.contains(['\n', '\0']) {
-            continue;
-        }
-        for key in ["clean", "smudge", "process"] {
-            c.args(["-c", &format!("filter.{name}.{key}=")]);
-        }
-        c.args(["-c", &format!("filter.{name}.required=false")]);
-    }
-}
-
+/// git in `root`, with no arguments yet: they go on through [`leaf_proc::git::args`], never directly.
 fn git_cmd(root: &Path) -> Command {
     let mut c = Command::new("git");
-    neutralize_repo_programs(&mut c, root);
     c.arg("--no-optional-locks")
         .current_dir(root)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
     c
+}
+
+/// [`git_cmd`] with `args`; fails for a writing call that needs a filter of the repository the user has not allowed.
+fn git_with(root: &Path, args: &[&str]) -> Result<Command> {
+    let mut c = git_cmd(root);
+    leaf_proc::git::args(&mut c, root, args).map_err(anyhow::Error::msg)?;
+    Ok(c)
 }
 
 /// How long a `git status` may run before it is killed (a hung one, a share that does not answer, must not live on).
@@ -167,10 +152,8 @@ fn output_within(c: &mut Command, limit: std::time::Duration) -> std::io::Result
 /// Runs `git status` for the repository at `repo_root` (use [`repo_root`] to find it).
 /// Errors when git is not installed or the command fails.
 pub fn status(repo_root: &Path) -> Result<GitStatus> {
-    let out = output_within(
-        git_cmd(repo_root).args(["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal", "--ignored=traditional"]),
-        STATUS_LIMIT,
-    )
+    let mut c = git_with(repo_root, &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal", "--ignored=traditional"])?;
+    let out = output_within(&mut c, STATUS_LIMIT)
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 anyhow::anyhow!("Git not found (not installed or not on PATH)")
@@ -356,8 +339,7 @@ fn spawn_err(e: std::io::Error) -> anyhow::Error {
 
 /// Runs git and returns the raw output (even on a non-zero exit).
 fn run_git(root: &Path, args: &[&str]) -> Result<std::process::Output> {
-    let mut c = git_cmd(root);
-    c.args(args);
+    let mut c = git_with(root, args)?;
     let _turn = leaf_proc::GIT.enter();
     leaf_proc::output_helper(&mut c, Some(RUN_LIMIT)).map_err(spawn_err)
 }
@@ -683,8 +665,7 @@ fn upstream_of(root: &Path, branch: &str) -> Option<String> {
 /// `git fetch --all --prune` with live progress lines.
 pub fn fetch(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
     require_remote(root)?;
-    let mut c = git_cmd(root);
-    c.args(["fetch", "--all", "--prune", "--progress"]);
+    let c = git_with(root, &["fetch", "--all", "--prune", "--progress"])?;
     run_streaming(c, "git fetch", on_progress)
 }
 
@@ -697,12 +678,13 @@ pub fn pull(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
     if upstream_of(root, &branch).is_none() {
         bail!("Branch '{branch}' has no upstream branch");
     }
-    let mut c = git_cmd(root);
     let has_rebase_cfg = run_git(root, &["config", "--get", "pull.rebase"]).map(|o| o.status.success()).unwrap_or(false);
+    let mut args: Vec<&str> = Vec::new();
     if !has_rebase_cfg {
-        c.args(["-c", "pull.rebase=false"]);
+        args.extend(["-c", "pull.rebase=false"]);
     }
-    c.args(["pull", "--no-edit", "--progress"]);
+    args.extend(["pull", "--no-edit", "--progress"]);
+    let c = git_with(root, &args)?;
     run_streaming(c, "git pull", on_progress)
 }
 
@@ -713,12 +695,12 @@ pub fn push(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
     let Some(branch) = current_branch(root) else {
         bail!("Can't push with a detached HEAD");
     };
-    let mut c = git_cmd(root);
-    c.args(["push", "--progress"]);
+    let mut args: Vec<&str> = vec!["push", "--progress"];
     if upstream_of(root, &branch).is_none() {
         let remote = remotes.iter().find(|r| *r == "origin").unwrap_or(&remotes[0]);
-        c.args(["-u", remote, &branch]);
+        args.extend(["-u", remote, &branch]);
     }
+    let c = git_with(root, &args)?;
     run_streaming(c, "git push", on_progress)
 }
 
@@ -787,8 +769,7 @@ pub fn clone(url: &str, dest_parent: &Path, on_progress: &mut dyn FnMut(&str)) -
     let name = last.strip_suffix(".git").unwrap_or(last);
     let name = if name.is_empty() { "repo" } else { name };
     std::fs::create_dir_all(dest_parent).map_err(|e| anyhow::Error::new(e).context("Could not create the destination folder"))?;
-    let mut c = git_cmd(dest_parent);
-    c.args(["clone", "--progress", "--", url, name]);
+    let c = git_with(dest_parent, &["clone", "--progress", "--", url, name])?;
     run_streaming(c, "git clone", on_progress)?;
     Ok(dest_parent.join(name))
 }
@@ -807,8 +788,7 @@ pub struct Commit {
 
 /// `git log -1` for `path` (or HEAD when `None`). `None` when there is no such commit.
 pub fn last_commit(root: &Path, path: Option<&Path>) -> Option<Commit> {
-    let mut c = git_cmd(root);
-    c.args(["log", "-1", "--format=%h%x00%s%x00%an%x00%ct"]);
+    let mut c = git_with(root, &["log", "-1", "--format=%h%x00%s%x00%an%x00%ct"]).ok()?;
     if let Some(p) = path {
         c.arg("--").arg(p);
     }
@@ -839,9 +819,8 @@ pub fn last_commits_of_children(root: &Path, dir: &Path, names: &[String], max_c
     if wanted.is_empty() {
         return out;
     }
-    let mut c = git_cmd(root);
-    c.args(["-c", "core.quotepath=false", "log", "--no-renames", "--name-only", "--format=%x01%h%x1f%s%x1f%an%x1f%ct", "--"])
-        .arg(if rel.is_empty() { ".".to_string() } else { rel.clone() })
+    let Ok(mut c) = git_with(root, &["-c", "core.quotepath=false", "log", "--no-renames", "--name-only", "--format=%x01%h%x1f%s%x1f%an%x1f%ct", "--"]) else { return out };
+    c.arg(if rel.is_empty() { ".".to_string() } else { rel.clone() })
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         ;

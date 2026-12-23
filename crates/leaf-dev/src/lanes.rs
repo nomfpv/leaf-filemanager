@@ -95,8 +95,11 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    let args: Vec<std::ffi::OsString> = args.into_iter().map(|a| a.as_ref().to_os_string()).collect();
+    let mut c = git(dir);
+    leaf_proc::git::args(&mut c, dir, &args).map_err(|detail| LaneError::Git { what: "git was not run".into(), detail })?;
     let _turn = leaf_proc::GIT.enter();
-    let o = leaf_proc::output_helper(git(dir).args(args), Some(std::time::Duration::from_secs(120))).map_err(|e| LaneError::Git { what: "git could not be started".into(), detail: e.to_string() })?;
+    let o = leaf_proc::output_helper(&mut c, Some(std::time::Duration::from_secs(120))).map_err(|e| LaneError::Git { what: "git could not be started".into(), detail: e.to_string() })?;
     Ok(Out {
         ok: o.status.success(),
         code: o.status.code(),
