@@ -254,6 +254,18 @@ pub struct Workspace {
 pub struct OpenWorkspaces(Vec<(AnyWindowHandle, WeakEntity<Workspace>)>);
 impl Global for OpenWorkspaces {}
 
+/// Whether the user has `share` (as [`leaf_sys::unc::share_of`] gives it) open in a tab of some window, or pinned.
+pub(crate) fn share_in_use(share: &str, cx: &App) -> bool {
+    let is = |p: &Path| leaf_sys::unc::share_of(&p.to_string_lossy()).is_some_and(|s| s == share);
+    if cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.pinned.iter().flatten().any(|p| is(p))) {
+        return true;
+    }
+    let windows = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
+    windows.iter().filter_map(|(_, ws)| ws.upgrade()).any(|ws| {
+        ws.read(cx).tabs.iter().flat_map(|t| std::iter::once(&t.left).chain(t.right.as_ref())).any(|v| v.read(cx).location().path().is_some_and(is))
+    })
+}
+
 #[derive(Clone)]
 struct MainPlacement {
     bounds: [f32; 5],

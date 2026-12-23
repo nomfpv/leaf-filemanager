@@ -232,12 +232,17 @@ fn call(ctx: &Ctx, name: &str, args: &Value) -> Value {
                 return text_result("path is required".into(), true);
             };
             let path = std::path::absolute(path.trim()).unwrap_or_else(|_| path.trim().into());
-            if !path.exists() {
+            // (a network share is not looked at here: leaf decides, and only for one the user has open or pinned)
+            let share = leaf_sys::unc::share_of(&path.to_string_lossy());
+            if share.is_none() && !path.exists() {
                 return text_result(format!("{} does not exist", path.display()), true);
             }
             match leaf_sys::handover::ask(&format!("{PREFIX}show:{}", path.display()), SHOW_WAIT) {
                 Ok(_) => text_result(format!("Shown in leaf: {}", path.display()), false),
-                Err(e) => text_result(e, true),
+                Err(e) => match share {
+                    Some(s) => text_result(format!("leaf did not show it: {s} is a network share the user has not opened or pinned in leaf, or the item is not there ({e})"), true),
+                    None => text_result(e, true),
+                },
             }
         }
         "pick_files" => {

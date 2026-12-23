@@ -278,6 +278,11 @@ impl Root {
         if p.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err("the project folder may not contain \"..\"".into());
         }
+        // (asked of the text first: looking at a share the program named would already send it the user's login)
+        let text = p.to_string_lossy().replace('/', "\\");
+        if cfg!(windows) && text.starts_with(r"\\") && !(text.starts_with(r"\\?\") && text.get(5..6) == Some(":")) {
+            return Err("the project folder must be on a local fixed drive (not a network share, a removable or an optical drive)".into());
+        }
         let r = real(p).map_err(|_| "the project folder does not exist or cannot be read".to_string())?;
         if !r.is_dir() {
             return Err("the project folder is not a folder".into());
