@@ -25,6 +25,8 @@ pub struct Stayed {
     pub files: Vec<(PathBuf, PathBuf)>,
     /// The source folders the move was to remove, parents first.
     pub dirs: Vec<PathBuf>,
+    /// The journal of a resumed move that has nothing else left to do: it goes once nothing stays.
+    pub journal: Option<PathBuf>,
 }
 
 impl std::fmt::Display for Stayed {

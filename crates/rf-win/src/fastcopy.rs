@@ -1022,7 +1022,7 @@ fn stayed(files: &[(PathBuf, PathBuf)], dirs: &[PathBuf]) -> Option<Stayed> {
     let files: Vec<(PathBuf, PathBuf)> = files.iter().filter(|(s, _)| there(s)).cloned().collect();
     let dirs: Vec<PathBuf> = dirs.iter().filter(|d| there(d)).cloned().collect();
     let empty = dirs.iter().any(|d| std::fs::read_dir(verbatim(d)).is_ok_and(|mut r| r.next().is_none()));
-    (!files.is_empty() || empty).then_some(Stayed { files, dirs })
+    (!files.is_empty() || empty).then_some(Stayed { files, dirs, journal: None })
 }
 
 /// Size and time of the item itself, for "still the one that was compared".
@@ -1043,7 +1043,7 @@ pub fn remove_left(left: &Stayed) -> (Vec<(PathBuf, PathBuf)>, Option<Stayed>) {
         }
     }
     crate::fastdelete::remove_verified(&[], &left.dirs, &|_| true);
-    (removed, stayed(&left.files, &left.dirs))
+    (removed, stayed(&left.files, &left.dirs).map(|s| Stayed { journal: left.journal.clone(), ..s }))
 }
 
 /// The answer of a leftover hand-over to the shell's engine, with "no shell is running" turned into a count of items left (`false`: not
@@ -1391,6 +1391,16 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     if matches!(r, Ok(true)) {
         whole_folders(&mut tracker.results.lock().unwrap(), &new_dirs, kind);
     }
+    // only originals are left of it: they carry the journal, which the second try closes once they are gone
+    let r = r.map_err(|e| match e.downcast::<Stayed>() {
+        Ok(mut s) => {
+            if missing.is_empty() {
+                s.journal = Some(journal.to_path_buf());
+            }
+            s.into()
+        }
+        Err(e) => e,
+    });
     // the journal goes only when the job finished or the user cancelled it; anything else can be resumed again
     if tracker.cancel.load(Ordering::Relaxed) {
         drop(jr);

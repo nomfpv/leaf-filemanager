@@ -1374,7 +1374,13 @@ fn remove_originals(cx: &mut App, left: leaf_sys::fastcopy::Stayed, dest: std::p
                 *stayed.lock().unwrap() = Some(still.clone());
                 Err(still.into())
             }
-            None => Ok(true),
+            None => {
+                // (a resumed move: it is finished now, and the next start must not offer it as cut off)
+                if let Some(journal) = &left.journal {
+                    leaf_sys::fastcopy::discard(journal);
+                }
+                Ok(true)
+            }
         }
     }, Some(Box::new(move |_, cx| {
         if let Some(left) = stayed_seen.lock().unwrap().take() {

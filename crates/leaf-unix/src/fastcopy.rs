@@ -1262,7 +1262,7 @@ pub fn remove_left(left: &Stayed) -> (Vec<(PathBuf, PathBuf)>, Option<Stayed>) {
         let _ = std::fs::remove_dir(d);
     }
     let files: Vec<(PathBuf, PathBuf)> = left.files.iter().filter(|(s, _)| std::fs::symlink_metadata(s).is_ok()).cloned().collect();
-    let still = (!files.is_empty()).then(|| Stayed { files, dirs: left.dirs.clone() });
+    let still = (!files.is_empty()).then(|| Stayed { files, dirs: left.dirs.clone(), journal: left.journal.clone() });
     (removed, still)
 }
 
