@@ -139,7 +139,7 @@ pub(crate) fn launch_for(kind: Terminal, custom: &str, dir: &Path, exe: &Path) -
     let unc = is_unc(dir);
     // (cmd cannot have a share as its working directory, nor can the programs that start from the process's)
     let cwd = (!unc).then(|| dir.to_path_buf());
-    let ps_goto = || format!("-NoExit -Command \"Set-Location -LiteralPath '{}'\"", dir.to_string_lossy().replace('\'', "''"));
+    let ps_goto = || powershell_args(dir);
     let launch = |args: String, cwd: Option<PathBuf>, console: bool| Launch { program: exe.to_path_buf(), args, cwd, console };
     Some(match kind {
         Terminal::Auto | Terminal::WindowsTerminal => launch(format!("-d {}", wt_quoted(dir)), None, false),
@@ -350,9 +350,9 @@ fn terminal_args(dir: &Path) -> String {
 }
 
 /// An elevated process starts in System32 whatever directory is asked for: PowerShell is told
-/// to go to the folder itself (single quotes doubled, as PowerShell escapes them).
+/// to go to the folder itself (quoted by [`ps_quote`]: PowerShell ends a string at a curly quote too).
 fn powershell_args(dir: &Path) -> String {
-    format!("-NoExit -Command \"Set-Location -LiteralPath '{}'\"", dir.to_string_lossy().replace('\'', "''"))
+    format!("-NoExit -Command \"Set-Location -LiteralPath {}\"", ps_quote(&dir.to_string_lossy()))
 }
 
 /// `shell:Downloads`, `shell:startup`, `shell:sendto`… → file-system path (None for virtual
@@ -367,6 +367,21 @@ pub fn resolve_shell_path(s: &str) -> Option<std::path::PathBuf> {
         let out = p.to_string().ok();
         windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
         out.map(std::path::PathBuf::from)
+    }
+}
+
+#[cfg(test)]
+mod powershell_quote_tests {
+    use std::path::Path;
+
+    /// TRUST-1: a curly quote in a folder name does not end the string (text only, nothing is started).
+    #[test]
+    fn a_curly_quote_in_a_folder_name_stays_inside_the_string() {
+        let dir = Path::new("C:\\a\u{2019}; calc; \u{2018}b");
+        let want = "-NoExit -Command \"Set-Location -LiteralPath 'C:\\a\u{2019}\u{2019}; calc; \u{2018}\u{2018}b'\"";
+        assert_eq!(super::powershell_args(dir), want);
+        let l = super::launch_for(super::Terminal::Pwsh, "", Path::new("\\\\h\\s\\x\u{2019}y"), Path::new("pwsh.exe")).unwrap();
+        assert!(l.args.contains("x\u{2019}\u{2019}y"), "{}", l.args);
     }
 }
 
