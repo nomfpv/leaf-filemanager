@@ -1011,11 +1011,21 @@ fn box_is_current(typed: &str, loc: &Location, filter: &str) -> bool {
 enum ChipStep {
     /// Nothing left: the search is over, the folder is shown.
     End,
+    /// Only the "look in contents" word: the words are still to come.
+    Wait,
     Run,
 }
 
 fn chip_step(q: &str) -> ChipStep {
-    if q.trim().is_empty() { ChipStep::End } else { ChipStep::Run }
+    use rf_core::content_search::{Mode, mode_of};
+    let (mode, words) = mode_of(q);
+    if q.trim().is_empty() {
+        ChipStep::End
+    } else if mode != Mode::Names && words.is_empty() {
+        ChipStep::Wait
+    } else {
+        ChipStep::Run
+    }
 }
 
 /// The folder "Search in ..." looks through: the one shown, or the one of the search shown. `None`: nothing to walk.
@@ -2747,7 +2757,11 @@ impl Workspace {
             Location::Remote(root) | Location::RemoteSearch { root, .. } => Some(Location::RemoteSearch { root: root.clone(), query: q.clone() }),
             l => search_root(l).map(|root| Location::Search { root, query: q.clone() }),
         };
-        let (false, Some(to)) = (q.is_empty(), to) else { return };
+        let Some(to) = to else { return };
+        // (nothing typed, or only `content:` / `regex:`: there is nothing to look for yet)
+        if chip_step(&q) != ChipStep::Run {
+            return;
+        }
         crate::settings::update(cx, |s| remember_search(&mut s.search_history, &q));
         self.active_tab().clone().update(cx, |v, cx| v.navigate(to, cx));
         self.focus_active(window, cx);
@@ -2763,6 +2777,11 @@ impl Workspace {
                 if matches!(v.location(), Location::Search { .. } | Location::RemoteSearch { .. }) || !v.filter.query.is_empty() {
                     self.exit_search(window, cx);
                 }
+            }
+            // "Contents" with no words yet: the box holds the mode and takes them
+            ChipStep::Wait => {
+                self.with_tab(cx, |v, cx| v.set_query(q, cx));
+                self.search.update(cx, |s, cx| s.focus(window, cx));
             }
             ChipStep::Run => self.run_search(q, window, cx),
         }
@@ -8059,6 +8078,7 @@ mod window_order_tests {
 #[cfg(test)]
 mod search_chip_tests {
     use super::{ChipStep, chip_step};
+    use rf_core::content_search::{Mode, with_mode};
     use rf_core::search_date::with_modified;
 
     #[test]
@@ -8066,6 +8086,15 @@ mod search_chip_tests {
         assert_eq!(chip_step(&with_modified("modified:today", None)), ChipStep::End);
         assert_eq!(chip_step(&with_modified("trip modified:today", None)), ChipStep::Run);
         assert_eq!(chip_step(&with_modified("", Some("week"))), ChipStep::Run);
+    }
+
+    #[test]
+    fn contents_waits_for_words() {
+        for mode in [Mode::Text, Mode::Regex] {
+            assert_eq!(chip_step(&with_mode("", mode)), ChipStep::Wait);
+            assert_eq!(chip_step(&with_mode("word", mode)), ChipStep::Run);
+        }
+        assert_eq!(chip_step(&with_mode("content:", Mode::Names)), ChipStep::End);
     }
 }
 
