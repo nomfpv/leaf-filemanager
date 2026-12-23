@@ -89,12 +89,13 @@ pub fn build(_owner: Owner, target: &ShellTarget, _extended: bool) -> anyhow::Re
                 kids.push(ShellItem { separator: true, ..empty_item() });
             }
             kids.push(add(&mut acts, "Other application...".to_string(), "openas", Act::Choose));
-            out.push(ShellItem { label: "Open with".to_string(), children: kids, ..empty_item() });
+            // (the verbs `leaf.*` mark labels of leaf's own, which the app translates)
+            out.push(ShellItem { label: "Open with".to_string(), verb: "leaf.openwith".to_string(), children: kids, ..empty_item() });
         }
     } else {
         // the app puts its own Folder and Text entries in, and shows what else comes after them
         let new = add(&mut acts, "Folder".to_string(), "NewFolder", Act::Nothing);
-        out.push(ShellItem { label: "New".to_string(), children: vec![new], ..empty_item() });
+        out.push(ShellItem { label: "New".to_string(), verb: "leaf.new".to_string(), children: vec![new], ..empty_item() });
     }
 
     // KDE service menus

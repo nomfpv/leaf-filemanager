@@ -1509,11 +1509,19 @@ fn to_items(me: &Me, session: u64, items: &[ShellItem], cx: &mut App) -> Vec<Ite
                 return Item::Separator;
             }
             let icon = it.icon.as_ref().and_then(|i| fluent_menu::shell_icon(i, cx)).map(MenuIcon::Image).unwrap_or(MenuIcon::None);
+            // leaf's own labels from the Linux backend, which has no translations; a program's name stays as it is
+            let label: SharedString = match (it.verb.as_str(), it.label.as_str()) {
+                ("leaf.openwith", "Open with") => t!("Open with").into(),
+                ("openas", "Other application...") => t!("Other application…").into(),
+                ("leaf.new", "New") => t!("New").into(),
+                ("NewFolder", "Folder") => t!("Folder").into(),
+                _ => it.label.clone().into(),
+            };
             if !it.children.is_empty() {
-                return Item::Sub { label: it.label.clone().into(), icon, items: Sub::Items(Rc::new(to_items(me, session, &tidy(it.children.clone()), cx))), click: None };
+                return Item::Sub { label, icon, items: Sub::Items(Rc::new(to_items(me, session, &tidy(it.children.clone()), cx))), click: None };
             }
             let (id, me) = (it.id, me.clone());
-            let mut item = Item::action(it.label.clone(), icon, move |_, cx| invoke_shell(&me, session, id, cx)).enabled(it.enabled);
+            let mut item = Item::action(label, icon, move |_, cx| invoke_shell(&me, session, id, cx)).enabled(it.enabled);
             if let Some(h) = &it.hint {
                 item = item.hint_exact(h.clone());
             }
