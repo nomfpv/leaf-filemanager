@@ -446,7 +446,7 @@ pub enum CheckoutMode {
     Normal,
     /// Stash (including untracked files), switch, then pop the stash.
     Stash,
-    /// `--force`: throw away conflicting local changes.
+    /// Take every uncommitted change (new files too) out of the way, then switch. It is kept in a stash: never destroyed.
     Discard,
 }
 
@@ -477,11 +477,9 @@ fn resolve_target(root: &Path, branch: &str) -> Result<Target> {
     bail!("Branch not found: {branch}")
 }
 
-fn switch_to(root: &Path, target: &Target, force: bool) -> Result<()> {
+/// Never `--force`: git itself refuses to touch what is not committed.
+fn switch_to(root: &Path, target: &Target) -> Result<()> {
     let mut args: Vec<&str> = vec!["switch"];
-    if force {
-        args.push("--force");
-    }
     match target {
         Target::Local(n) => args.push(n),
         Target::Track(r) => {
@@ -501,28 +499,60 @@ fn switch_to(root: &Path, target: &Target, force: bool) -> Result<()> {
     bail!("Couldn't switch the branch: {err}")
 }
 
+/// What is not committed, by path: files git has from an earlier commit that differ now, and new files never committed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Pending {
+    pub changed: Vec<String>,
+    pub new: Vec<String>,
+}
+
+pub fn pending_changes(root: &Path) -> Result<Pending> {
+    let out = git_text(root, &["status", "--porcelain", "-z", "--untracked-files=all"], "git status failed")?;
+    let mut p = Pending::default();
+    let mut records = out.split('\0');
+    while let Some(r) = records.next() {
+        let (Some(xy), Some(path)) = (r.get(..2), r.get(3..)) else { continue };
+        // (a rename or copy is followed by the path it came from)
+        if xy.contains(['R', 'C']) {
+            records.next();
+        }
+        if xy == "??" || matches!(xy, "A " | "AM" | "AD" | " A") {
+            p.new.push(path.to_string());
+        } else {
+            p.changed.push(path.to_string());
+        }
+    }
+    Ok(p)
+}
+
+/// Stashes everything, new files included. Whether a stash was made: git makes none when there is nothing it can take (changes
+/// inside a submodule alone), and popping then would bring back an older one.
+fn stash_all(root: &Path, message: &str, what: &str) -> Result<bool> {
+    let top = || run_git(root, &["rev-parse", "-q", "--verify", "refs/stash"]).map(|o| o.stdout);
+    let before = top()?;
+    let r = git_text(root, &["stash", "push", "--include-untracked", "-m", message], what);
+    let made = top()? != before;
+    match r {
+        Ok(_) => Ok(made),
+        Err(e) if made => bail!("{e}\nThe changes are in a stash all the same (git stash list)."),
+        Err(e) => Err(e),
+    }
+}
+
 /// Switches to `branch`. A remote-tracking name (`origin/foo`) creates and tracks local `foo`
 /// (or just switches to it when it already exists).
 pub fn checkout(root: &Path, branch: &str, mode: CheckoutMode) -> Result<()> {
     let target = resolve_target(root, branch)?;
     match mode {
-        CheckoutMode::Normal => switch_to(root, &target, false),
-        CheckoutMode::Discard => switch_to(root, &target, true),
+        CheckoutMode::Normal => switch_to(root, &target),
+        CheckoutMode::Discard => {
+            let message = format!("leaf: set aside when switching to {branch}");
+            let kept = stash_all(root, &message, "Couldn't keep the changes, so nothing was discarded")?;
+            switch_or_put_back(root, &target, kept)
+        }
         CheckoutMode::Stash => {
-            let dirty = !git_text(root, &["status", "--porcelain"], "git status failed")?.trim().is_empty();
-            if dirty {
-                git_text(
-                    root,
-                    &["stash", "push", "--include-untracked", "-m", "leaf checkout"],
-                    "Couldn't stash the changes",
-                )?;
-            }
-            if let Err(e) = switch_to(root, &target, false) {
-                if dirty {
-                    let _ = run_git(root, &["stash", "pop"]);
-                }
-                return Err(e);
-            }
+            let dirty = stash_all(root, "leaf checkout", "Couldn't stash the changes")?;
+            switch_or_put_back(root, &target, dirty)?;
             if dirty {
                 git_text(
                     root,
@@ -533,6 +563,14 @@ pub fn checkout(root: &Path, branch: &str, mode: CheckoutMode) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn switch_or_put_back(root: &Path, target: &Target, stashed: bool) -> Result<()> {
+    let r = switch_to(root, target);
+    if r.is_err() && stashed {
+        let _ = run_git(root, &["stash", "pop", "--index"]);
+    }
+    r
 }
 
 /// Local check mirroring `git check-ref-format --branch` (without spawning git).
