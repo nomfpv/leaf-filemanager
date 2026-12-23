@@ -84,6 +84,8 @@ struct SavedJob {
 struct PastPlace {
     hash: String,
     path: PathBuf,
+    /// The files as leaf last left them there: added again, a file that is not one of these is not written into.
+    files: Vec<leaf_torrent::Stamp>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -449,9 +451,17 @@ impl leaf_torrent::Host for Link<'_> {
                 a.at = Some(result.to_path_buf());
                 a.fresh = false;
             }
-            st.places.retain(|p| p.path != result);
-            st.places.insert(0, PastPlace { hash: self.hash.clone(), path: result.to_path_buf() });
+            let before = st.places.iter().position(|p| p.path == result).map(|i| st.places.remove(i));
+            let files = before.filter(|p| p.hash == self.hash).map(|p| p.files).unwrap_or_default();
+            st.places.insert(0, PastPlace { hash: self.hash.clone(), path: result.to_path_buf(), files });
             st.places.truncate(PLACES);
+        }
+        persist();
+    }
+
+    fn left(&self, result: &Path, files: Vec<leaf_torrent::Stamp>) {
+        if let Some(p) = store().places.iter_mut().find(|p| p.path == result && p.hash == self.hash) {
+            p.files = files;
         }
         persist();
     }
@@ -478,7 +488,7 @@ fn work(tr: &Tracker, job: &SavedJob, got: &Arc<Mutex<Option<PathBuf>>>, failed:
     let _gated = crate::download_schedule::follow(&tr.paused);
     let ctl = leaf_torrent::Control { cancel: tr.cancel.clone(), paused: tr.paused.clone(), limit: LIMIT.clone() };
     let hash = leaf_torrent::describe(&source).map(|(_, hash)| hash).unwrap_or_default();
-    let known = store().places.iter().filter(|p| p.hash == hash && !hash.is_empty()).map(|p| p.path.clone()).collect();
+    let known = store().places.iter().filter(|p| p.hash == hash && !hash.is_empty()).map(|p| leaf_torrent::Known { path: p.path.clone(), files: p.files.clone() }).collect();
     let link = Link { tr, label: Mutex::new(String::new()), key: job.key, hash };
     let spec = leaf_torrent::Spec { source, dest: job.dest.clone(), only: job.only.clone(), at: job.at.clone(), fresh: job.fresh, known };
     match leaf_torrent::run(&spec, &ctl, &link) {
