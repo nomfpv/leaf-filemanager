@@ -36,6 +36,46 @@ fn mimeapps_path() -> PathBuf {
     config_home().join("mimeapps.list")
 }
 
+/// The names of the lists of the running desktop (`kde-mimeapps.list`), for the `XDG_CURRENT_DESKTOP` value `desktops`: they stand
+/// before `mimeapps.list` in the same folder.
+pub(crate) fn desktop_list_names(desktops: &str) -> Vec<String> {
+    desktops.split(':').filter(|d| !d.is_empty() && !d.contains('/')).map(|d| format!("{}-mimeapps.list", d.to_lowercase())).collect()
+}
+
+fn desktop_lists() -> Vec<PathBuf> {
+    let desktops = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    desktop_list_names(&desktops).into_iter().map(|n| config_home().join(n)).collect()
+}
+
+/// Whether the list `text` has a default of its own for `mime`.
+fn names_default(text: &str, mime: &str) -> bool {
+    let found = std::cell::Cell::new(false);
+    edit_default(text, mime, |ids| {
+        found.set(!ids.is_empty());
+        ids
+    });
+    found.get()
+}
+
+/// The default of `mime` changed by `f` in the user's list `main`, and in each of `desktop` that names the type itself: that one
+/// wins over `main`, which alone would then change nothing. Every list is read before any is written.
+fn edit_lists(main: &Path, desktop: &[PathBuf], mime: &str, f: impl Fn(Vec<String>) -> Vec<String>) -> anyhow::Result<()> {
+    let mut lists = vec![(main, read_list(main)?)];
+    for p in desktop {
+        let text = read_list(p)?;
+        if names_default(&text, mime) {
+            lists.push((p, text));
+        }
+    }
+    for (path, old) in lists {
+        let new = edit_default(&old, mime, &f);
+        if new != old {
+            write_atomic(path, &new)?;
+        }
+    }
+    Ok(())
+}
+
 fn own_entry_path() -> PathBuf {
     data_home().join("applications").join(ID)
 }
@@ -98,7 +138,13 @@ fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     // (a link to the file, as dotfile managers make, is written through: the rename would replace the link itself)
-    let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = &match std::fs::canonicalize(path) {
+        Ok(real) => real,
+        Err(_) if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) => {
+            anyhow::bail!("{}: a link to a file that is not there; nothing was written", path.display())
+        }
+        Err(_) => path.to_path_buf(),
+    };
     let tmp = path.with_extension(format!("leaf-tmp-{}", std::process::id()));
     std::fs::write(&tmp, text)?;
     // (the user's own rights on the file stay: a list closed to others does not open up)
@@ -122,16 +168,11 @@ fn read_list(path: &Path) -> anyhow::Result<String> {
 
 /// Makes the desktop entry `id` the user's default for the media type `mime`; the programs listed before stay behind it.
 pub(crate) fn set_default(mime: &str, id: &str) -> anyhow::Result<()> {
-    set_default_in(&mimeapps_path(), mime, id)
+    set_default_in(&mimeapps_path(), &desktop_lists(), mime, id)
 }
 
-fn set_default_in(path: &Path, mime: &str, id: &str) -> anyhow::Result<()> {
-    let old = read_list(path)?;
-    let new = edit_default(&old, mime, |ids| std::iter::once(id.to_string()).chain(ids.into_iter().filter(|i| i != id)).collect());
-    if new != old {
-        write_atomic(path, &new)?;
-    }
-    Ok(())
+fn set_default_in(path: &Path, desktop: &[PathBuf], mime: &str, id: &str) -> anyhow::Result<()> {
+    edit_lists(path, desktop, mime, |ids| std::iter::once(id.to_string()).chain(ids.into_iter().filter(|i| i != id)).collect())
 }
 
 /// The `Exec` value for `exe`: double-quoted, as the desktop entry rules ask. A path with a character that needs the double escape
@@ -176,13 +217,7 @@ pub fn enable(exe: &str, _classes_root: &str) -> anyhow::Result<()> {
     if !packaged_entry_exists() {
         write_atomic(&own_entry_path(), &own_entry_text(exe)?)?;
     }
-    let path = mimeapps_path();
-    let old = read_list(&path)?;
-    let new = edit_default(&old, MIME, |ids| std::iter::once(ID.to_string()).chain(ids.into_iter().filter(|i| i != ID)).collect());
-    if new != old {
-        write_atomic(&path, &new)?;
-    }
-    Ok(())
+    set_default(MIME, ID)
 }
 
 /// Not applicable: Windows registers the archive types for the viewer; here the media types are the entry's own.
@@ -192,10 +227,11 @@ pub fn add_archives(_exe: &str, _classes_root: &str) -> bool {
 
 /// Gives the folders back to what was the default before: leaf is taken out of the list, and the entry written by [`enable`] goes.
 pub fn disable(_classes_root: &str) -> anyhow::Result<()> {
-    let path = mimeapps_path();
-    if let Ok(old) = std::fs::read_to_string(&path) {
+    // (a list without leaf stays as it is, and so does one that is not there)
+    for path in std::iter::once(mimeapps_path()).chain(desktop_lists()) {
+        let Ok(old) = std::fs::read_to_string(&path) else { continue };
         let new = edit_default(&old, MIME, |ids| ids.into_iter().filter(|i| i != ID).collect());
-        if new != old {
+        if names_default(&old, MIME) && new != old {
             write_atomic(&path, &new)?;
         }
     }
@@ -316,18 +352,41 @@ mod tests {
     fn a_program_chosen_for_always_is_written_and_the_rest_of_the_list_is_kept() {
         let root = std::env::temp_dir().join(format!("leaf-always-{}", std::process::id()));
         let list = root.join("mimeapps.list");
-        set_default_in(&list, "text/plain", "kate.desktop").unwrap();
+        set_default_in(&list, &[], "text/plain", "kate.desktop").unwrap();
         assert_eq!(std::fs::read_to_string(&list).unwrap(), "[Default Applications]\ntext/plain=kate.desktop;\n");
         std::fs::write(&list, "# mine\n[Added Associations]\na/b=c.desktop;\n\n[Default Applications]\ntext/plain=ed.desktop;kate.desktop;\na/b=c.desktop;\n").unwrap();
-        set_default_in(&list, "text/plain", "kate.desktop").unwrap();
+        set_default_in(&list, &[], "text/plain", "kate.desktop").unwrap();
         assert_eq!(
             std::fs::read_to_string(&list).unwrap(),
             "# mine\n[Added Associations]\na/b=c.desktop;\n\n[Default Applications]\ntext/plain=kate.desktop;ed.desktop;\na/b=c.desktop;\n"
         );
         // a list that is not text is not replaced by one of ours
         std::fs::write(&list, [0xff, 0xfe, 0x00]).unwrap();
-        assert!(set_default_in(&list, "text/plain", "kate.desktop").is_err());
+        assert!(set_default_in(&list, &[], "text/plain", "kate.desktop").is_err());
         assert_eq!(std::fs::read(&list).unwrap(), [0xff, 0xfe, 0x00]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_desktops_own_list_is_updated_too_when_it_names_the_type() {
+        assert_eq!(desktop_list_names("KDE:X-Own"), ["kde-mimeapps.list", "x-own-mimeapps.list"]);
+        assert!(desktop_list_names("").is_empty());
+        let root = std::env::temp_dir().join(format!("leaf-desklist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (main, kde, other) = (root.join("mimeapps.list"), root.join("kde-mimeapps.list"), root.join("gnome-mimeapps.list"));
+        std::fs::write(&kde, "[Default Applications]\ntext/plain=ed.desktop;\n").unwrap();
+        std::fs::write(&other, "[Added Associations]\ntext/plain=ed.desktop;\n").unwrap();
+        set_default_in(&main, &[kde.clone(), other.clone()], "text/plain", "kate.desktop").unwrap();
+        assert_eq!(std::fs::read_to_string(&kde).unwrap(), "[Default Applications]\ntext/plain=kate.desktop;ed.desktop;\n");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "[Added Associations]\ntext/plain=ed.desktop;\n");
+        assert!(std::fs::read_to_string(&main).unwrap().contains("text/plain=kate.desktop;"));
+        // a link to a file that is not there stays a link
+        std::fs::remove_file(&main).unwrap();
+        std::os::unix::fs::symlink(root.join("nowhere"), &main).unwrap();
+        assert!(set_default_in(&main, &[], "text/plain", "kate.desktop").is_err());
+        assert!(std::fs::symlink_metadata(&main).unwrap().file_type().is_symlink());
+        assert!(!root.join("nowhere").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

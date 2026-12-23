@@ -67,7 +67,10 @@ pub fn mime_of(path: &Path) -> Option<String> {
 /// Desktop-entry ids named for `mime` in the `[section]` of the `mimeapps.list` files (config and data dirs, user first).
 pub(crate) fn mimeapps_ids(section: &str, mime: &str) -> Vec<String> {
     let mut files: Vec<PathBuf> = Vec::new();
+    // (the running desktop's own list stands before the general one of its folder)
+    let desktops = crate::default_fm::desktop_list_names(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default());
     for c in config_dirs() {
+        files.extend(desktops.iter().map(|n| c.join(n)));
         files.push(c.join("mimeapps.list"));
     }
     for d in data_dirs() {
