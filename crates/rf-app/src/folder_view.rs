@@ -807,6 +807,10 @@ impl FolderView {
                 }
                 this.rebuild_visible(cx);
             }
+            // other programs' marks on icons: asked for again when switched on, dropped when off
+            if !cx.global::<crate::settings::Settings>().show_overlays || (this.overlays.is_none() && !this.loading) {
+                this.refresh_overlays(cx);
+            }
             // folders show (and sort by) size on disk or the sum of their files, as set
             this.resort_for_sizes(cx);
             this.follow_sort_defaults(cx);
@@ -1539,6 +1543,8 @@ impl FolderView {
         });
         let Some(dir) = dir.filter(|_| cx.global::<crate::settings::Settings>().show_overlays) else {
             self.overlays = None;
+            // (an answer still on its way would put the marks back)
+            self._overlay_task = None;
             return;
         };
         let names: Vec<String> = self.entries.iter().filter(|e| !e.link).take(MOST).map(|e| e.name.to_string()).collect();
