@@ -616,7 +616,10 @@ fn ask_pin(alias: String, wrong: bool, reply: std::sync::mpsc::Sender<Option<Str
 /// Takes a LocalSend request into `dest`, when the drive has room for it (else it is declined and a card says why).
 fn ls_accept(r: &LsRequest, dest: PathBuf, cx: &mut App) {
     let Some(ls) = cx.global::<NearbyService>().ls.clone() else { return };
-    let root = dest.ancestors().last().map(PathBuf::from).unwrap_or_default();
+    // (Windows answers for a drive's root; elsewhere "/" says nothing about the disk a folder lies on: the folder itself is asked,
+    // or the nearest one above it that is there)
+    let at = if cfg!(windows) { dest.ancestors().last() } else { dest.ancestors().find(|p| p.is_dir()) };
+    let root = at.map(PathBuf::from).unwrap_or_default();
     let free = leaf_sys::volume::volume_info(&root).ok().filter(|v| v.total > 0).map(|v| v.free);
     let title = format!("{}: {}", t!("Receiving with Nearby"), r.from);
     if let Some(free) = free
