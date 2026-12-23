@@ -395,6 +395,8 @@ impl RecycleView {
             .into_iter()
             .map(|e| match e {
                 Entry::Separator => Item::Separator,
+                // (no row of this menu is in a group)
+                Entry::Group(..) => unreachable!("no group here"),
                 Entry::Row(p) => {
                     let (label, ic, me) = (p.label(&ctx), MenuIcon::Lucide(p.icon), me.clone());
                     let item = match p.slot {

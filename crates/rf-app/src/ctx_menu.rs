@@ -82,12 +82,15 @@ fn generate(b: &Build) -> Vec<Item> {
         .into_iter()
         .map(|e| match e {
             Entry::Separator => Item::Separator,
-            Entry::Row(p) => {
-                let item = build_item(p, b);
-                if p.hint.is_empty() { item } else { item.hint(p.hint) }
-            }
+            Entry::Row(p) => row_item(p, b),
+            Entry::Group(g, rows) => Item::sub(crate::i18n::t(g.label), icon(g.icon), rows.into_iter().map(|p| row_item(p, b)).collect()),
         })
         .collect()
+}
+
+fn row_item(p: &MenuPlace, b: &Build) -> Item {
+    let item = build_item(p, b);
+    if p.hint.is_empty() { item } else { item.hint(p.hint) }
 }
 
 /// The entry of one row: its label and icon from the row, what it does from here.
@@ -648,6 +651,7 @@ impl FolderView {
             image_mounted: !in_archive && crate::bluray_ui::is_image(items) && crate::bluray_ui::image_mounted(items),
             nearby: crate::nearby::running(cx),
             own_actions: own.is_some(),
+            tags_defined: !cx.global::<crate::tags::Tags>().0.defs.is_empty(),
             undo: None,
             redo: None,
             alias: if single_dir && crate::archive_view::split(&ctx_dir).is_none() { crate::aliases::name_of(&ctx_dir) } else { None },

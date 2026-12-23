@@ -208,7 +208,7 @@ pub static TOPICS: &[Topic] = &[
         "Open a folder by a short name",
         &["alias", "shortcut", "bookmark", "@"],
         &[
-            "Right-click the folder and choose \"Add alias…\".",
+            "Right-click the folder and choose \"More tools\" > \"Add alias…\".",
             "Type the short name it should have.",
             "Later, press Ctrl+L, type @ and the name, and press Enter.",
         ],
@@ -597,7 +597,7 @@ pub static TOPICS: &[Topic] = &[
         "Find what uses the disk",
         &["disk usage", "storage", "space", "treemap", "sunburst", "big files", "what is taking space", "wiztree", "windirstat"],
         &[
-            "Right-click a folder or a drive, or an empty spot in a folder, and choose \"Show disk usage\".",
+            "Right-click a folder or a drive, or an empty spot in a folder, and choose \"More tools\" > \"Show disk usage\".",
             "Wait while the folder is counted. The biggest items come first.",
             "Switch between Treemap, Sunburst and Skyline, and between Size and Size on disk.",
             "Right-click an item for Open, Open in new tab and Show in folder.",

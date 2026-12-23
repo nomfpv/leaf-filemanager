@@ -2587,7 +2587,7 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         p,
         L::AtSign,
         t!("Aliases"),
-        Some(t!("Type @name in the address bar to go to a folder. To add one, right-click a folder and choose \"Add alias…\".")),
+        Some(t!("Type @name in the address bar to go to a folder. To add one, right-click a folder and choose \"More tools\" > \"Add alias…\".")),
         Some(div().text_sm().text_color(p.text_secondary).child(count.to_string()).into_any_element()),
         move || {
             if aliases.is_empty() {
@@ -4202,7 +4202,7 @@ fn index_exclusions(p: &Palette, s: &Settings) -> AnyElement {
                             "{} {defaults}{}. {}",
                             t!("Always:"),
                             if cfg!(windows) { ", Windows" } else { "" },
-                            t!("Searching inside these folders walks the disk. You can also right-click a folder and choose \"Leave out of the search index\".")
+                            t!("Searching inside these folders walks the disk. You can also right-click a folder and choose \"More tools\" > \"Leave out of the search index\".")
                         ))),
                 )
                 .child(button("idx-excl-add", p, t!("Add folder…"), |window, cx| {

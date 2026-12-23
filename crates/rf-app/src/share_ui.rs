@@ -445,7 +445,7 @@ pub fn section(p: &Palette, cx: &mut App) -> Option<Div> {
     }
     if shares.is_empty() {
         rows = rows.child(div().px_3().py_2().text_sm().text_color(p.text_secondary).child(t!(
-            "A shared folder stays the same on your PC and a friend's (who runs leaf too), with no server in between: right-click a folder and choose Share with a friend\u{2026}, or join one a friend shared with you."
+            "A shared folder stays the same on your PC and a friend's (who runs leaf too), with no server in between: right-click a folder and choose More tools > Share with a friend\u{2026}, or join one a friend shared with you."
         )));
     }
     for (i, s) in shares.into_iter().enumerate() {
