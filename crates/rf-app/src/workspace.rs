@@ -401,6 +401,30 @@ pub fn show_settings(cx: &mut App) -> bool {
     crate::open_main_window_made(Some(Location::Settings), None, None, cx)
 }
 
+/// Settings, asked for by a click or a command inside leaf (About this PC, Transfer history, Home's numbers): the tab that has them
+/// open, else a new tab of the window in front. After the click is over: while its window is being updated [`show_settings`] cannot
+/// reach it, and every click opened one more window.
+pub fn show_settings_inside(cx: &mut App) {
+    cx.defer(|cx| {
+        let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
+        let open = list.iter().any(|(_, ws)| ws.upgrade().is_some_and(|w| w.read(cx).tabs.iter().any(|t| matches!(t.view().read(cx).location(), Location::Settings))));
+        let front = cx.active_window();
+        let place = list.iter().find(|(h, _)| front.is_some_and(|f| f.window_id() == h.window_id())).or(list.last()).cloned();
+        if !open && let Some((handle, ws)) = place && let Some(ws) = ws.upgrade() {
+            let shown = handle
+                .update(cx, |_, window, cx| {
+                    ws.update(cx, |w, cx| w.open_tab(Location::Settings, window, cx));
+                    window.activate_window();
+                })
+                .is_ok();
+            if shown {
+                return;
+            }
+        }
+        show_settings(cx);
+    });
+}
+
 /// Whether `path` lives on drive `letter` (`E:\…`, `\\?\E:\…`).
 pub fn on_drive(path: &std::path::Path, letter: char) -> bool {
     let s = path.to_string_lossy();
@@ -1539,8 +1563,8 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn compare_contents(&mut self, cx: &mut Context<Self>) {
-        crate::compare_mode::start_content(self, cx);
+    pub(crate) fn compare_contents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::compare_mode::start_content(self, window, cx);
     }
 
     pub(crate) fn compare_contents_cancel(&mut self, cx: &mut Context<Self>) {
@@ -1990,6 +2014,7 @@ impl Workspace {
         self.close_quick_look(cx);
         self.preview.update(cx, |pv, cx| pv.release_drive(letter, cx));
         self.images.update(cx, |c, _| c.cancel_pending());
+        self.release_tree_drive(letter, cx);
         if moved {
             log::info!("{letter}: is being removed; its panes went Home");
         }
@@ -2506,7 +2531,7 @@ impl Workspace {
         // the "Modified" chips: they write (or take out) the query's `modified:` word
         let now = chrono::Local::now().date_naive();
         let chosen = rf_core::search_date::current(&value, now);
-        let mut chips = h_flex().px_3().py_1().gap_2().items_center().text_sm().child(div().text_color(p.text_secondary).child(t!("Modified")));
+        let mut chips = h_flex().flex_wrap().px_3().py_1().gap_x_2().gap_y_1().items_center().text_sm().child(div().text_color(p.text_secondary).child(t!("Modified")));
         for (i, (word, label)) in [(None, t!("Any")), (Some("today"), t!("Today")), (Some("week"), t!("This week")), (Some("month"), t!("This month"))].into_iter().enumerate() {
             let on = chosen.as_deref() == word;
             let value = value.clone();
@@ -2539,7 +2564,7 @@ impl Workspace {
         {
             use rf_core::content_search::{Mode, mode_of, with_mode};
             let mode = mode_of(&value).0;
-            let mut modes = h_flex().px_3().py_1().gap_2().items_center().text_sm().child(div().text_color(p.text_secondary).child(t!("Look in")));
+            let mut modes = h_flex().flex_wrap().px_3().py_1().gap_x_2().gap_y_1().items_center().text_sm().child(div().text_color(p.text_secondary).child(t!("Look in")));
             for (i, (m, label)) in [(Mode::Names, t!("Names")), (Mode::Text, t!("Contents")), (Mode::Regex, t!("Contents (regex)"))].into_iter().enumerate() {
                 let on = mode == m;
                 let value = value.clone();
@@ -3176,7 +3201,8 @@ impl Workspace {
     }
 
     /// Right-click on a saved host in the sidebar: open it, copy its address, forget its saved password.
-    fn host_menu(&mut self, v: rf_core::vpath::VPath, window: &mut Window, cx: &mut Context<Self>) {
+    /// `name`: the entry's name (several entries may be on one server).
+    fn host_menu(&mut self, v: rf_core::vpath::VPath, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         use crate::fluent_menu::{Item, Menu, MenuIcon};
         let me = cx.entity().downgrade();
         let (a, b, c) = (v.clone(), v.clone(), v.clone());
@@ -3212,7 +3238,7 @@ impl Workspace {
             items.push(Item::action(t!("Empty server trash"), MenuIcon::Lucide(L::Trash), move |_: &mut Window, cx: &mut App| crate::remote::empty_trash(d.clone(), cx)));
         }
         // its icon and its entry (a remote of rclone is no entry of leaf's own)
-        if let Some(h) = crate::hosts_ui::all(cx).into_iter().find(|h| h.scheme != "rclone" && (h.is_server_of(&v) || (h.scheme == "smb" && v.scheme() == "smb" && h.host.eq_ignore_ascii_case(v.host())))) {
+        if let Some(h) = crate::hosts_ui::all(cx).into_iter().find(|h| h.scheme != "rclone" && h.name == name) {
             let p = Palette::for_window(window);
             let name = h.name.clone();
             items.push(Item::Separator);
@@ -4730,6 +4756,7 @@ impl Workspace {
         let is_wt = matches!(&wt_id, ElementId::NamedInteger(n, _) if &**n == "sb-wt");
         let is_lane = matches!(&wt_id, ElementId::NamedInteger(n, _) if &**n == "sb-lane");
         let two_lines = extra.is_some();
+        let host_name = label.clone();
         // a mounted share of the Network list: its own menu (Disconnect); a saved host: its own menu (Forget saved password...)
         let net_share = match &target3 {
             Location::Remote(v) if matches!(&wt_id, ElementId::NamedInteger(n, _) if &**n == "sb-net") => Some((v.clone(), false)),
@@ -4844,7 +4871,7 @@ impl Workspace {
                     cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         if host {
-                            this.host_menu(v.clone(), window, cx);
+                            this.host_menu(v.clone(), &host_name, window, cx);
                         } else {
                             this.net_menu(v.clone(), window, cx);
                         }
@@ -5006,10 +5033,12 @@ impl Workspace {
         // off): a click on the heading opens or folds them for good
         let drives_set = if self.section_folded("drives", cx) { Some(true) } else { self.section_folded("drives=open", cx).then_some(false) };
         let drives_folded = !rail && drives_set.unwrap_or_else(|| {
-            let n_tags = if shown("tags") { cx.global::<crate::tags::Tags>().0.defs.len() } else { 0 };
-            let n_cloud = if shown("cloud") { self.places.read(cx).cloud.len() } else { 0 };
+            // (a section that is folded takes no room for its rows)
+            let n_tags = if shown("tags") && !self.section_folded("tags", cx) { cx.global::<crate::tags::Tags>().0.defs.len() } else { 0 };
+            let n_cloud = if shown("cloud") && !self.section_folded("cloud", cx) { self.places.read(cx).cloud.len() } else { 0 };
             let drive_h = p.sidebar_row + 7. + if self.sidebar_w >= DRIVE_SPACE_MIN_W { p.fs_xs + 5. } else { 0. };
-            let rows = (pinned_n + 2 + n_cloud + n_tags) as f32 * p.sidebar_row + drives.len() as f32 * drive_h;
+            let n_places = if places_folded { 0 } else { pinned_n + 2 };
+            let rows = (n_places + n_cloud + n_tags) as f32 * p.sidebar_row + drives.len() as f32 * drive_h;
             let heads = (2 + usize::from(n_cloud > 0) + usize::from(n_tags > 0)) as f32 * 38.;
             let room = self.viewport_h - p.titlebar_h - 48. - p.typebar_h - p.status_h - 56.;
             !drives.is_empty() && rows + heads > room
@@ -5586,6 +5615,8 @@ impl Workspace {
                 let text = tab.search_stage.map_or_else(|| t!("Loading…").to_string(), |s| s.text().to_string());
                 left = left.child(text);
                 busy = true;
+            } else if let Some(n) = tab.search_cut {
+                left = left.child(dot()).child(format!("{} {n}", t!("There are more matches than shown; the search stopped at")));
             }
             // values being read for a sort or grouping by a property column
             if let Some(s) = tab.prop_status() {
@@ -6946,7 +6977,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &CloseActivePane, window, cx| this.close_active_pane(window, cx)))
             .on_action(cx.listener(|this, _: &OpenTerminalAdmin, _, cx| {
                 if let Some(dir) = crate::terminal::location_dir(this.active_tab().read(cx).location()) {
-                    crate::terminal::open_admin(dir);
+                    crate::terminal::open_admin(dir, cx);
                 }
             }))
             .on_action(cx.listener(|_, _: &ToggleTheme, window, cx| {

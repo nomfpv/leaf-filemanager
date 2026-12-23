@@ -20,6 +20,11 @@ pub fn quitting() -> bool {
     QUITTING.load(Ordering::Relaxed)
 }
 
+/// leaf stays after all: a window was opened while the quit waited for running work. Closing it leaves leaf in the tray again.
+pub fn stays() {
+    QUITTING.store(false, Ordering::Relaxed);
+}
+
 fn labels() -> leaf_sys::tray::Labels {
     leaf_sys::tray::Labels {
         tooltip: "leaf".into(),

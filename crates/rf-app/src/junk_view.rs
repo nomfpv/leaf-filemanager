@@ -302,34 +302,18 @@ impl JunkView {
 
     /// The guards once more, now (the question was open for a while), then the normal delete.
     fn do_clean(&mut self, cx: &mut Context<Self>) {
-        self.vet(cx, |v, ok, _, cx| {
+        self.vet(cx, |_, ok, _, cx| {
             if ok.is_empty() {
                 return;
             }
             crate::status_center::delete(cx, ok.clone(), false);
-            v.prune_when_gone(ok, cx);
+            // (a watch of its own: the poll may still be reading sizes)
+            crate::duplicates_view::when_gone(ok, cx, |v: &mut Self, gone, cx| {
+                v.items.retain(|i| !gone.contains(&i.junk.path));
+                v.ticked.retain(|p| !gone.contains(p));
+                cx.notify();
+            });
         });
-    }
-
-    /// Takes the folders off the page as they leave the disk (the delete is a job of its own).
-    fn prune_when_gone(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        self._poll = Some(cx.spawn(async move |this, cx| {
-            for _ in 0..240 {
-                cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
-                let Ok(left) = this.update(cx, |v, cx| {
-                    let gone: HashSet<&PathBuf> = paths.iter().filter(|p| !p.exists()).collect();
-                    v.items.retain(|i| !gone.contains(&i.junk.path));
-                    v.ticked.retain(|p| !gone.contains(p));
-                    cx.notify();
-                    paths.iter().any(|p| p.exists())
-                }) else {
-                    return;
-                };
-                if !left {
-                    return;
-                }
-            }
-        }));
     }
 
     /// The folder's project as the page shows it: from the searched folder's own name down ("repo\app"), else in full.
@@ -392,6 +376,7 @@ impl Render for JunkView {
             .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_sm().text_color(p.text).child(summary));
         let clean_label = if self.checking { t!("Checking…").to_string() } else { format!("{} {} ({}{})", t!("Clean ticked"), nt, format::size(tbytes), if tall { "" } else { "+" }) };
         let bar = h_flex()
+            .flex_wrap()
             .px_3()
             .py_2()
             .gap_2()

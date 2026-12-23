@@ -65,6 +65,7 @@ pub fn range_of(value: &str, today: NaiveDate) -> Option<DayRange> {
 pub fn split(query: &str, today: NaiveDate) -> Split {
     let mut modified = None;
     let mut pictures = false;
+    let whole = query.trim();
     let mut kept: Vec<&str> = Vec::new();
     for word in query.split_whitespace() {
         if word.eq_ignore_ascii_case("kind:pictures") {
@@ -77,7 +78,22 @@ pub fn split(query: &str, today: NaiveDate) -> Split {
             None => kept.push(word),
         }
     }
-    Split { text: kept.join(" "), modified, pictures }
+    // (nothing taken out: the text as typed, two spaces in a row included)
+    let text = if modified.is_none() && !pictures { whole.to_string() } else { kept.join(" ") };
+    Split { text, modified, pictures }
+}
+
+/// What the open folder is narrowed to while `query` is still being typed. A search inside files or by tag and the `modified:` and
+/// `kind:` words are answered on Enter: taken as part of a name they emptied the list at once, as if nothing had been found.
+pub fn while_typing(query: &str) -> String {
+    let starts = |w: &str, keys: &[&str]| keys.iter().any(|k| w.get(..k.len()).is_some_and(|s| s.eq_ignore_ascii_case(k)));
+    if starts(query.trim_start(), &["content:", "regex:", "tag:"]) {
+        return String::new();
+    }
+    if !query.split_whitespace().any(|w| starts(w, &["modified:", "kind:"])) {
+        return query.to_string();
+    }
+    query.split_whitespace().filter(|w| !starts(w, &["modified:", "kind:"])).collect::<Vec<_>>().join(" ")
 }
 
 /// The query with its `modified:` word replaced by `value` (`None`: taken out): what the "Modified" chips write.
@@ -98,6 +114,23 @@ pub fn current(query: &str, today: NaiveDate) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_only_known_on_enter_does_not_empty_the_list_while_typing() {
+        for q in ["content:hello", "Content:", "tag:red AND work", "regex:a.*b", "modified:today", "kind:pictures"] {
+            assert_eq!(while_typing(q), "", "{q}");
+        }
+        assert_eq!(while_typing("modified:today trip"), "trip");
+        assert_eq!(while_typing("two  spaces"), "two  spaces");
+        assert_eq!(while_typing("ümlaut"), "ümlaut");
+    }
+
+    #[test]
+    fn a_text_with_two_spaces_is_looked_for_as_typed() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        assert_eq!(split(" content:a  = ", day).text, "content:a  =");
+        assert_eq!(split("a  b modified:today", day).text, "a b");
+    }
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, day).unwrap()
@@ -136,7 +169,7 @@ mod tests {
             // a word that means nothing is looked for in names like any other
             ("modified:soon report", "modified:soon report", None),
             ("modified:", "modified:", None),
-            ("a  b", "a b", None),
+            ("a  b", "a  b", None),
             ("kind:pictures modified:today", "", day),
         ];
         for (query, text, modified) in table {

@@ -121,7 +121,7 @@ fn walk<'s>(sc: &rayon::Scope<'s>, b: &'s Build<'s>, dir: PathBuf, id: u32) {
         for_each_raw(&dir, |d| {
             let n = &d.cFileName;
             let end = n.iter().position(|&c| c == 0).unwrap_or(n.len());
-            push(&n[..end], d.dwFileAttributes, ((d.nFileSizeHigh as u64) << 32) | d.nFileSizeLow as u64, 0);
+            push(&n[..end], crate::listing::link_attrs(d.dwFileAttributes, d.dwReserved0), ((d.nFileSizeHigh as u64) << 32) | d.nFileSizeLow as u64, 0);
         })
     };
     if r.is_err() {

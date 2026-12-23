@@ -648,10 +648,7 @@ impl DownloadView {
         match Self::made(&r) {
             Some(f) if f.is_dir() => cx.emit(DlEvent::OpenFolder(f)),
             Some(f) => {
-                if let Err(e) = leaf_sys::shell::open(&f) {
-                    log::warn!("downloads: {} could not be opened: {e}", f.display());
-                    self.status = Some(t!("The file could not be opened").to_string());
-                }
+                crate::launch::open(f, cx);
             }
             None if r.st == St::Done => self.status = Some(t!("The file is no longer where it was saved").to_string()),
             None => {}

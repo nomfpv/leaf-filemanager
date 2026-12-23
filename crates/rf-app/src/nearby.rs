@@ -1026,7 +1026,7 @@ pub(crate) fn send_selection(paths: Vec<PathBuf>, cx: &mut App) {
 
 pub(crate) fn open_settings(cx: &mut App) {
     crate::settings_view::open_page(crate::settings_view::Page::Nearby, cx);
-    crate::workspace::show_settings(cx);
+    crate::workspace::show_settings_inside(cx);
 }
 
 fn send(peer: &Peer, paths: Vec<PathBuf>, cx: &mut App) {

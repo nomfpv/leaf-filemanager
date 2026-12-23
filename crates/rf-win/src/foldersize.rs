@@ -264,7 +264,7 @@ fn process(s: &Sched, job: &Job, dir: PathBuf) {
         if n[0] == b'.' as u16 && (n[1] == 0 || (n[1] == b'.' as u16 && n[2] == 0)) {
             return;
         }
-        let a = d.dwFileAttributes;
+        let a = crate::listing::link_attrs(d.dwFileAttributes, d.dwReserved0);
         if a & attrs::REPARSE_POINT != 0 {
             return;
         }

@@ -162,7 +162,7 @@ pub fn header(p: &Palette, cx: &mut Context<FolderView>) -> AnyElement {
         .child(t!("All"))
         .on_click(cx.listener(|_, _, _, cx| {
             crate::settings_view::open_page(crate::settings_view::Page::Numbers, cx);
-            crate::workspace::show_settings(cx);
+            crate::workspace::show_settings_inside(cx);
         }))
         .into_any_element()
 }
@@ -265,6 +265,6 @@ pub fn numbers(_: &mut FolderView, w: &WidgetCx, cx: &mut Context<FolderView>) -
     }
     Some(grid.on_click(cx.listener(|_, _, _, cx| {
         crate::settings_view::open_page(crate::settings_view::Page::Numbers, cx);
-        crate::workspace::show_settings(cx);
+        crate::workspace::show_settings_inside(cx);
     })).into_any_element())
 }

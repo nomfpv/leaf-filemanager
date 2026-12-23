@@ -217,13 +217,22 @@ fn build_item(p: &MenuPlace, b: &Build) -> Item {
         }
         Slot::RunAdmin => {
             let p = b.items[0].clone();
-            Item::action(label, ic, move |_, _| {
+            Item::action(label, ic, move |_, cx| {
                 let p = p.clone();
+                let what = p.display().to_string();
+                let (tx, rx) = oneshot::channel();
                 leaf_sys::sta::run(move |owner| {
-                    if let Err(e) = leaf_sys::ctxmenu::invoke_verb(owner, &ShellTarget::One(p), "runas", cursor()) {
-                        log::warn!("runas: {e:#}");
-                    }
+                    let _ = tx.send(leaf_sys::ctxmenu::invoke_verb(owner, &ShellTarget::One(p), "runas", cursor()));
                 });
+                cx.spawn(async move |cx| {
+                    if let Ok(Err(e)) = rx.await {
+                        log::warn!("runas: {e:#}");
+                        if !crate::launch::declined(&e) {
+                            cx.update(|cx| crate::hosts_ui::notice_anywhere(t!("Could not be opened"), format!("{what}\n\n{e:#}"), cx));
+                        }
+                    }
+                })
+                .detach();
             })
         }
         Slot::InstallFont => {
@@ -1175,7 +1184,7 @@ fn archive_password(dest: PathBuf, finish: Finish, first: Option<String>, window
     );
 }
 
-fn open_terminal(d: PathBuf, cx: &App) {
+fn open_terminal(d: PathBuf, cx: &mut App) {
     crate::terminal::open(d, cx);
 }
 
@@ -1184,23 +1193,26 @@ fn create_shortcuts(items: Vec<PathBuf>, cx: &mut App) {
     let (tx, rx) = futures::channel::oneshot::channel();
     std::thread::spawn(move || {
         leaf_sys::shell::ensure_com();
-        let mut made = Vec::new();
+        let (mut made, mut failed) = (Vec::new(), Vec::new());
         for target in items {
             let Some(parent) = target.parent() else { continue };
             let link = crate::ops::shortcut_path(parent, &target);
             match leaf_sys::shortcut::create(&link, &target) {
                 Ok(()) => made.push(link),
-                Err(e) => log::warn!("shortcut: {e:#}"),
+                Err(e) => failed.push(format!("{}: {e:#}", link.display())),
             }
         }
         if !made.is_empty() {
             crate::undo::more::push_made(t!("Create shortcut"), made.clone());
         }
-        let _ = tx.send(made);
+        let _ = tx.send((made, failed));
     });
     cx.spawn(async move |cx| {
-        let Ok(made) = rx.await else { return };
-        cx.update(|cx| crate::workspace::select_made(&made, cx));
+        let Ok((made, failed)) = rx.await else { return };
+        cx.update(|cx| {
+            crate::ops::shortcuts_failed(&failed, cx);
+            crate::workspace::select_made(&made, cx);
+        });
     })
     .detach();
 }

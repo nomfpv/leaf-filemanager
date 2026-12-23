@@ -40,6 +40,7 @@ mod agents;
 mod agents_view;
 mod session_view;
 mod lanes;
+mod launch;
 mod agent_rules;
 mod brain_view;
 mod mockup_demo;
@@ -317,6 +318,7 @@ fn open_placed(
         leaf_sys::handover::trace("open window: failed");
         return false;
     }
+    background::stays();
     settings::show_problems(cx);
     news_popup::offer(cx);
     true
@@ -344,7 +346,10 @@ pub(crate) fn quit_when_idle(cx: &mut App) {
                 cx.update(save_and_quit);
                 break;
             }
-            Some(false) => break,
+            Some(false) => {
+                background::stays();
+                break;
+            }
             None => {}
         }
     })

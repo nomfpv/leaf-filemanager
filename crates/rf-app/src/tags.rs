@@ -1,6 +1,7 @@
 //! Tags as a GPUI global, persisted to %APPDATA%\leaf\tags.json.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui_kit::*;
 use rf_core::tags::TagStore;
@@ -26,7 +27,16 @@ pub fn load() -> Tags {
 pub fn update(cx: &mut App, f: impl FnOnce(&mut TagStore)) {
     cx.update_global::<Tags, _>(|t, _| f(&mut t.0));
     let snapshot = cx.global::<Tags>().0.clone();
+    // (two changes in a row: whichever thread comes last, the newest state is what stays in the file)
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    static SAVED: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+    let nth = MADE.fetch_add(1, Ordering::Relaxed) + 1;
     std::thread::spawn(move || {
+        let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+        if *saved > nth {
+            return;
+        }
+        *saved = nth;
         if let Some(p) = path() {
             if let Err(e) = snapshot.save(&p) {
                 log::warn!("tags save: {e}");
@@ -34,6 +44,17 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut TagStore)) {
         }
     });
     cx.refresh_windows();
+}
+
+/// These items were deleted for good: their tags go too (the count beside the tag kept them, and a new file of that name had the tag at
+/// once). Items in the Trash keep theirs, for the restore.
+pub fn forget(cx: &mut App, paths: &[PathBuf]) {
+    let pairs: Vec<(PathBuf, PathBuf)> = paths.iter().map(|p| (p.clone(), PathBuf::new())).collect();
+    if cx.global::<Tags>().0.follows(&pairs) {
+        update(cx, |t| {
+            t.forget(paths);
+        });
+    }
 }
 
 /// Tags follow their files: re-keys them from (old path, new path) pairs, a folder's children with it. Every place that moves or

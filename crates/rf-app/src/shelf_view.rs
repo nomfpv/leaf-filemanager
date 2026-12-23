@@ -4,6 +4,7 @@
 //!
 //! The view only holds the list; the workspace performs the transfer (it knows the active folder).
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName as L;
@@ -27,17 +28,29 @@ impl EventEmitter<ShelfEvent> for ShelfView {}
 
 pub struct ShelfView {
     shelf: Shelf,
+    /// Those of the items that are folders (asked of the disk when they are added, not guessed from the name).
+    dirs: HashSet<PathBuf>,
     _prune: Option<Task<()>>,
 }
 
 impl ShelfView {
     pub fn new(_cx: &mut Context<Self>) -> Self {
-        Self { shelf: Shelf::default(), _prune: None }
+        Self { shelf: Shelf::default(), dirs: HashSet::new(), _prune: None }
     }
 
     pub fn add(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) -> usize {
+        let asked = paths.clone();
         let n = self.shelf.add(paths);
         cx.notify();
+        let work = cx.background_spawn(async move { asked.into_iter().filter(|p| p.is_dir()).collect::<Vec<_>>() });
+        cx.spawn(async move |this, cx| {
+            let dirs = work.await;
+            let _ = this.update(cx, |v, cx| {
+                v.dirs.extend(dirs);
+                cx.notify();
+            });
+        })
+        .detach();
         n
     }
 
@@ -136,7 +149,8 @@ impl Render for ShelfView {
             for (i, path) in items.iter().enumerate() {
                 let name = rf_core::history::display_name(path);
                 let parent = path.parent().map(rf_core::history::display_name).unwrap_or_default();
-                let is_dir_guess = path.extension().is_none();
+                let is_dir = self.dirs.contains(path);
+                let cat = if is_dir { crate::icons::Category::Folder } else { crate::icons::category_for_ext(&path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()) };
                 let reveal = path.clone();
                 let remove = path.clone();
                 list = list.child(
@@ -155,11 +169,7 @@ impl Render for ShelfView {
                                 cx.emit(ShelfEvent::Reveal(reveal.clone()));
                             }
                         }))
-                        .child(
-                            Icon::new(if is_dir_guess { L::Folder } else { L::File })
-                                .size(px(16.))
-                                .text_color(if is_dir_guess { p.accent } else { p.text_secondary }),
-                        )
+                        .child(crate::logos::item(&name, is_dir, cat, 16., &p, cx))
                         .child(
                             v_flex()
                                 .flex_1()

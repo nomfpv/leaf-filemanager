@@ -238,6 +238,17 @@ impl Host {
         Host { name: name.into(), scheme: default_scheme(), host: host.into(), port: None, user: None, start_path: None, key_file: None, jump: None, bookmarks: Vec::new(), no_trash: false, kind: HostKind::Server, vpn: false, access: FileAccess::Auto, unfolded: false, icon: None, group: None, looks: Default::default() }
     }
 
+    /// Adds the bookmark, or takes it off; true when added. Its rows are unfolded then: a new bookmark is seen.
+    fn toggle_path(&mut self, path: &str) -> bool {
+        if let Some(i) = self.bookmarks.iter().position(|b| b == path) {
+            self.bookmarks.remove(i);
+            return false;
+        }
+        self.bookmarks.push(path.to_string());
+        self.unfolded = true;
+        true
+    }
+
     /// Whether a remote place is on this host (same scheme, server, user and port).
     pub fn is_server_of(&self, v: &crate::vpath::VPath) -> bool {
         self.scheme.eq_ignore_ascii_case(v.scheme())
@@ -324,6 +335,56 @@ pub struct BookmarkRow {
     /// How many of the host's other bookmarks it lies in.
     pub depth: usize,
     pub label: String,
+}
+
+/// The saved host a remote place belongs to: of several on its server the one whose start folder holds it (the deepest), else the
+/// first of them.
+pub fn nearest(hosts: &[Host], v: &crate::vpath::VPath) -> Option<usize> {
+    nearest_by(hosts, v.path(), |h| h.is_server_of(v))
+}
+
+fn nearest_by(hosts: &[Host], path: &str, on: impl Fn(&Host) -> bool) -> Option<usize> {
+    let depth = |h: &Host| {
+        let start = h.start_path.as_deref().unwrap_or("").trim_matches('/');
+        let holds = start.is_empty() || path.trim_matches('/').strip_prefix(start).is_some_and(|r| r.is_empty() || r.starts_with('/'));
+        // (a start folder elsewhere comes after the server as a whole)
+        if holds { 1 + start.len() } else { 0 }
+    };
+    // (the first of equals: `max_by_key` would take the last)
+    hosts.iter().enumerate().filter(|(_, h)| on(h)).map(|(i, h)| (depth(h), std::cmp::Reverse(i))).max().map(|(_, i)| i.0)
+}
+
+#[cfg(test)]
+mod nearest_tests {
+    use super::{Host, Hosts, nearest};
+    use crate::vpath::VPath;
+
+    fn host(name: &str, start: Option<&str>) -> Host {
+        let mut h = Host::new(name, "nas");
+        h.start_path = start.map(String::from);
+        h
+    }
+
+    #[test]
+    fn of_two_entries_on_one_server_the_one_that_holds_the_folder_is_meant() {
+        let hosts = [host("films", Some("/films")), host("photos", Some("/photos")), host("all", None)];
+        let at = |p: &str| nearest(&hosts, &VPath::parse(&format!("sftp://nas{p}")).unwrap());
+        assert_eq!(at("/photos/2024"), Some(1));
+        assert_eq!(at("/films"), Some(0));
+        assert_eq!(at("/filmstars"), Some(2));
+        assert_eq!(nearest(&hosts[..2], &VPath::parse("sftp://nas/etc").unwrap()), Some(0));
+        assert_eq!(nearest(&hosts, &VPath::parse("sftp://other/films").unwrap()), None);
+    }
+
+    #[test]
+    fn a_new_bookmark_goes_to_that_entry_and_is_unfolded() {
+        let mut hs = Hosts { hosts: vec![host("films", Some("/films")), host("photos", Some("/photos"))], ..Default::default() };
+        let v = VPath::parse("sftp://nas/photos/2024").unwrap();
+        assert_eq!(hs.toggle_bookmark(&v), Some(true));
+        assert_eq!((hs.hosts[1].bookmarks.len(), hs.hosts[1].unfolded, hs.hosts[0].unfolded), (1, true, false));
+        assert_eq!(hs.toggle_bookmark(&v), Some(false));
+        assert!(hs.hosts.iter().all(|h| h.bookmarks.is_empty()));
+    }
 }
 
 /// The bookmarks as a tree: a folder inside another bookmarked one stands under it, whatever order they were added in; the rest keep
@@ -418,28 +479,18 @@ impl Hosts {
     /// Bookmarks the folder on the host it belongs to, or takes the bookmark away when it is one. `Some(true)`: added,
     /// `Some(false)`: removed, `None`: no saved host is this server.
     pub fn toggle_bookmark(&mut self, v: &crate::vpath::VPath) -> Option<bool> {
-        let h = self.hosts.iter_mut().find(|h| h.is_server_of(v))?;
-        let path = v.path().to_string();
-        if let Some(i) = h.bookmarks.iter().position(|b| *b == path) {
-            h.bookmarks.remove(i);
-            Some(false)
-        } else {
-            h.bookmarks.push(path);
-            Some(true)
-        }
+        let path = v.path();
+        // (it may stand under another entry of the same server than the one it would be added to)
+        let at = self.hosts.iter().position(|h| h.is_server_of(v) && h.bookmarks.iter().any(|b| b == path)).or_else(|| nearest(&self.hosts, v))?;
+        Some(self.hosts[at].toggle_path(path))
     }
 
     /// [`toggle_bookmark`](Self::toggle_bookmark) for a folder of a Windows share (`\\host\share\dir`, here `path` = `/share/dir`): the saved `smb`
     /// host of that server, whatever user name its address names (a UNC path has none).
     pub fn toggle_smb_bookmark(&mut self, host: &str, path: &str) -> Option<bool> {
-        let h = self.hosts.iter_mut().find(|h| h.scheme.eq_ignore_ascii_case("smb") && h.host.eq_ignore_ascii_case(host))?;
-        if let Some(i) = h.bookmarks.iter().position(|b| b == path) {
-            h.bookmarks.remove(i);
-            Some(false)
-        } else {
-            h.bookmarks.push(path.to_string());
-            Some(true)
-        }
+        let on = |h: &Host| h.scheme.eq_ignore_ascii_case("smb") && h.host.eq_ignore_ascii_case(host);
+        let at = self.hosts.iter().position(|h| on(h) && h.bookmarks.iter().any(|b| b == path)).or_else(|| nearest_by(&self.hosts, path, on))?;
+        Some(self.hosts[at].toggle_path(path))
     }
 
     /// Adds the imported hosts whose name is not in the list yet; returns how many were added.

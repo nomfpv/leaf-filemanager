@@ -36,6 +36,8 @@ struct Slot {
     state: AtomicU8,
     dirty: Mutex<HashSet<PathBuf>>,
     changed_since_save: AtomicBool,
+    /// The saved index is in use while the drive is looked at for what changed since.
+    behind: AtomicBool,
     /// Followed through the volume's change journal (NTFS) instead of a recursive watcher.
     journaled: bool,
 }
@@ -73,6 +75,7 @@ pub fn start(roots: Vec<PathBuf>, dir: PathBuf) {
             state: AtomicU8::new(State::Building as u8),
             dirty: Mutex::new(HashSet::new()),
             changed_since_save: AtomicBool::new(false),
+            behind: AtomicBool::new(false),
             journaled,
         });
         // NTFS: the change journal says which folders changed, once a second (cheaper than a
@@ -160,6 +163,7 @@ fn run(slot: Arc<Slot>, cancel: Arc<AtomicBool>) {
         Ok(ix) if ix.root() == slot.root => {
             log::info!("indexer: {} loaded, {} entries", slot.root.display(), ix.live());
             *slot.index.write() = Some(ix);
+            slot.behind.store(true, Ordering::Relaxed);
             slot.state.store(State::Ready as u8, Ordering::Relaxed);
         }
         _ => {}
@@ -174,6 +178,7 @@ fn run(slot: Arc<Slot>, cancel: Arc<AtomicBool>) {
     let caught = loaded.then(|| crate::nameindex::catch_up_locked(&slot.index, &cancel));
     match caught {
         Some(Ok(n)) => {
+            slot.behind.store(false, Ordering::Relaxed);
             log::info!("indexer: {} caught up from the change journal in {:.2} s, {n} folders listed again", slot.root.display(), t.elapsed().as_secs_f32());
             slot.changed_since_save.store(true, Ordering::Relaxed);
             save(&slot);
@@ -195,6 +200,7 @@ fn run(slot: Arc<Slot>, cancel: Arc<AtomicBool>) {
         slot.state.store(State::Failed as u8, Ordering::Relaxed);
     } else {
         *slot.index.write() = Some(fresh);
+        slot.behind.store(false, Ordering::Relaxed);
         slot.state.store(State::Ready as u8, Ordering::Relaxed);
         slot.changed_since_save.store(true, Ordering::Relaxed);
         save(&slot);
@@ -241,6 +247,13 @@ fn follow(slot: &Slot, cancel: &AtomicBool) {
 /// How long a search waits for an index that is being changed (a refresh swaps it in within milliseconds). Longer means something holds
 /// it far too long: the search then answers `None` (the disk is searched instead) rather than hang the search box with it.
 const SEARCH_WAIT: Duration = Duration::from_secs(2);
+
+/// Whether the index that covers `under` is an older one still being brought up to date: what is newer is not in it yet.
+pub fn behind(under: &Path) -> bool {
+    let g = service().lock();
+    let Some(s) = g.as_ref() else { return false };
+    s.slots.iter().any(|s| s.behind.load(Ordering::Relaxed) && under.to_string_lossy().to_lowercase().starts_with(&s.root.to_string_lossy().to_lowercase()))
+}
 
 /// Searches the index whose root holds `under`: `None` when no ready index covers it (search
 /// the disk then).
@@ -369,6 +382,7 @@ mod tests {
             state: AtomicU8::new(State::Building as u8),
             dirty: Mutex::new(HashSet::new()),
             changed_since_save: AtomicBool::new(false),
+            behind: AtomicBool::new(false),
             journaled: true,
         });
         let cancel = Arc::new(AtomicBool::new(false));

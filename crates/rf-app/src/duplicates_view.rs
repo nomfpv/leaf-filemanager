@@ -3,7 +3,7 @@
 //! only through the normal delete to the Recycle Bin (one undo entry), after a question with the count and size, and never when a
 //! tick would take a group's last copy (`rf_core::dupes::plan_delete`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -58,6 +58,8 @@ pub struct DuplicatesView {
     groups: Vec<DupGroup>,
     rows: Vec<Row>,
     ticked: HashSet<PathBuf>,
+    /// The ticked files are being looked at before the question or the delete.
+    checking: bool,
     selected: Option<PathBuf>,
     hover: Option<usize>,
     started: std::time::Instant,
@@ -81,6 +83,7 @@ impl DuplicatesView {
             groups: Vec::new(),
             rows: Vec::new(),
             ticked: HashSet::new(),
+            checking: false,
             selected: None,
             hover: None,
             started: std::time::Instant::now(),
@@ -255,9 +258,35 @@ impl DuplicatesView {
         Some((m.len(), ms))
     }
 
+    /// What would be deleted now, checked against the disk away from the window's thread; `then` gets the answer.
+    fn plan(&mut self, cx: &mut Context<Self>, then: impl FnOnce(&mut Self, Plan, &mut Context<Self>) + 'static) {
+        if std::mem::replace(&mut self.checking, true) {
+            return;
+        }
+        let (groups, ticked) = (self.groups.clone(), self.ticked.clone());
+        let work = cx.background_spawn(async move { plan_delete(&groups, &ticked, Self::stat) });
+        cx.spawn(async move |this, cx| {
+            let plan = work.await;
+            let _ = this.update(cx, |v, cx| {
+                v.checking = false;
+                then(v, plan, cx);
+            });
+        })
+        .detach();
+    }
+
     /// "Delete ticked": checked, asked, then the normal delete to the Recycle Bin.
     pub(crate) fn ask_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match plan_delete(&self.groups, &self.ticked, Self::stat) {
+        let handle = window.window_handle();
+        self.plan(cx, move |v, plan, cx| {
+            let sizes: HashMap<PathBuf, u64> = v.groups.iter().flat_map(|g| g.files.iter().map(|f| (f.path.clone(), g.size))).collect();
+            let me = cx.entity().downgrade();
+            let _ = handle.update(cx, |_, window, cx| Self::ask(plan, &sizes, me, window, cx));
+        });
+    }
+
+    fn ask(plan: Plan, sizes: &HashMap<PathBuf, u64>, me: WeakEntity<Self>, window: &mut Window, cx: &mut App) {
+        match plan {
             Plan::LastCopy(_) => {
                 crate::prompt::notice(
                     t!("Every copy is ticked"),
@@ -270,19 +299,21 @@ impl DuplicatesView {
                 if delete.is_empty() {
                     let mut msg = if skipped.is_empty() && kept_missing.is_empty() { t!("Nothing is ticked.").to_string() } else { skipped_text(&skipped) };
                     if !kept_missing.is_empty() {
-                        msg = format!("{}
-{}", msg.trim(), kept_missing_text(&kept_missing));
+                        msg = format!("{}\n{}", if skipped.is_empty() { "" } else { msg.trim() }, kept_missing_text(&kept_missing)).trim().to_string();
                     }
                     crate::prompt::notice(t!("Nothing to delete"), msg, window, cx);
                     return;
                 }
-                let bytes: u64 = self.groups.iter().map(|g| g.size * g.files.iter().filter(|f| delete.contains(&f.path)).count() as u64).sum();
+                let bytes: u64 = delete.iter().filter_map(|p| sizes.get(p)).sum();
                 let mut msg = format!("{} ({}) {}", crate::i18n::items(delete.len()), format::size(bytes), t!("will be moved to the Trash."));
                 if !skipped.is_empty() {
                     msg.push_str("\n\n");
                     msg.push_str(&skipped_text(&skipped));
                 }
-                let me = cx.entity().downgrade();
+                if !kept_missing.is_empty() {
+                    msg.push_str("\n\n");
+                    msg.push_str(&kept_missing_text(&kept_missing));
+                }
                 crate::prompt::show(
                     t!("Move to the Trash?"),
                     Some(msg),
@@ -303,40 +334,48 @@ impl DuplicatesView {
 
     /// The check once more, now (the question was open for a while), then the delete.
     fn do_delete(&mut self, cx: &mut Context<Self>) {
-        let Plan::Go { delete, .. } = plan_delete(&self.groups, &self.ticked, Self::stat) else { return };
-        if delete.is_empty() {
-            return;
-        }
-        crate::status_center::delete(cx, delete.clone(), false);
-        self.prune_when_gone(delete, cx);
-    }
-
-    /// Takes the files off the page as they leave the disk (the delete is a job of its own); groups down to one file go.
-    fn prune_when_gone(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        self._poll = Some(cx.spawn(async move |this, cx| {
-            for _ in 0..120 {
-                cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
-                let Ok(left) = this.update(cx, |v, cx| {
-                    let gone: HashSet<&PathBuf> = paths.iter().filter(|p| !p.exists()).collect();
-                    v.groups.iter_mut().for_each(|g| g.files.retain(|f| !gone.contains(&f.path)));
-                    v.groups.retain(|g| g.files.len() > 1);
-                    v.ticked.retain(|p| !gone.contains(p));
-                    if v.selected.as_ref().is_some_and(|s| gone.contains(s)) {
-                        v.selected = None;
-                        cx.emit(DupEvent::Selected(None, 0, 0));
-                    }
-                    v.rebuild_rows();
-                    cx.notify();
-                    paths.iter().any(|p| p.exists())
-                }) else {
-                    return;
-                };
-                if !left {
-                    return;
-                }
+        self.plan(cx, |_, plan, cx| {
+            let Plan::Go { delete, .. } = plan else { return };
+            if delete.is_empty() {
+                return;
             }
-        }));
+            crate::status_center::delete(cx, delete.clone(), false);
+            // groups down to one file go from the page
+            when_gone(delete, cx, |v: &mut Self, gone, cx| {
+                v.groups.iter_mut().for_each(|g| g.files.retain(|f| !gone.contains(&f.path)));
+                v.groups.retain(|g| g.files.len() > 1);
+                v.ticked.retain(|p| !gone.contains(p));
+                if v.selected.as_ref().is_some_and(|s| gone.contains(s)) {
+                    v.selected = None;
+                    cx.emit(DupEvent::Selected(None, 0, 0));
+                }
+                v.rebuild_rows();
+                cx.notify();
+            });
+        });
     }
+}
+
+/// Tells the page which of `paths` left the disk, as they do (a delete is a job of its own): looked at away from the window's thread,
+/// twice a second for a minute, then every five seconds for an hour at most. Each delete has a watch of its own.
+pub(crate) fn when_gone<V: 'static>(mut paths: Vec<PathBuf>, cx: &mut Context<V>, take: impl Fn(&mut V, &HashSet<PathBuf>, &mut Context<V>) + 'static) {
+    cx.spawn(async move |this, cx| {
+        for n in 0..840 {
+            cx.background_executor().timer(std::time::Duration::from_millis(if n < 120 { 500 } else { 5000 })).await;
+            let (left, gone): (Vec<PathBuf>, Vec<PathBuf>) = cx.background_spawn(async move { paths.into_iter().partition(|p| p.symlink_metadata().is_ok()) }).await;
+            paths = left;
+            let gone: HashSet<PathBuf> = gone.into_iter().collect();
+            let told = this.update(cx, |v, cx| {
+                if !gone.is_empty() {
+                    take(v, &gone, cx);
+                }
+            });
+            if told.is_err() || paths.is_empty() {
+                return;
+            }
+        }
+    })
+    .detach();
 }
 
 fn kept_missing_text(files: &[PathBuf]) -> String {
@@ -402,6 +441,7 @@ impl Render for DuplicatesView {
             .child(Icon::new(L::Copy).size(px(16.)).text_color(p.accent))
             .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_sm().text_color(p.text).child(summary));
         let bar = h_flex()
+            .flex_wrap()
             .px_3()
             .py_2()
             .gap_2()

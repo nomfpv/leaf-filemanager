@@ -47,12 +47,17 @@ fn folder(path: &Path) -> anyhow::Result<IShellFolder> {
     Ok(unsafe { SHBindToObject::<_, _, IShellFolder>(None, pidl.0, None)? })
 }
 
+/// Whether Windows' own menu can be made for `items`: they all lie in one folder.
+pub fn one_folder(items: &[PathBuf]) -> bool {
+    items.iter().all(|p| p.parent() == items[0].parent())
+}
+
 fn menu_for_items(owner: HWND, items: &[PathBuf]) -> anyhow::Result<IContextMenu> {
     anyhow::ensure!(!items.is_empty(), "no items");
     let parent = items[0].parent().ok_or_else(|| anyhow::anyhow!("no parent"))?;
-    // Child pidls are resolved relative to ONE folder: items from other folders (search/tag
-    // results) would silently map to the wrong files, so leave them out.
-    let items: Vec<&PathBuf> = items.iter().filter(|p| p.parent() == Some(parent)).collect();
+    // Child pidls are resolved relative to ONE folder: with items of several folders (search/tag results) the menu would act on a part
+    // of the selection only, so there is none (leaf's own menu acts on all of them).
+    anyhow::ensure!(one_folder(items), "the items are in several folders");
     let sf = folder(parent)?;
     let abs: Vec<Pidl> = items.iter().map(|p| parse(p)).collect::<anyhow::Result<_>>()?;
     let children: Vec<*const ITEMIDLIST> = abs.iter().map(|p| unsafe { ILFindLastID(p.0) as *const _ }).collect();
@@ -204,7 +209,8 @@ pub fn invoke_verb(owner: HWND, target: &ShellTarget, verb: &str, screen: (i32, 
         let verb_w = wide(verb);
         let info = CMINVOKECOMMANDINFOEX {
             cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
-            fMask: CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE,
+            // (NO_UI: the caller says what went wrong, the shell's own box would say it twice)
+            fMask: CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE | windows::Win32::UI::Shell::SEE_MASK_FLAG_NO_UI,
             hwnd: owner,
             lpVerb: PCSTR(verb_a.as_ptr() as *const u8),
             lpVerbW: PCWSTR(verb_w.as_ptr()),

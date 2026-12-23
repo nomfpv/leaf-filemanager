@@ -674,7 +674,10 @@ impl Render for DiskUsageView {
             show(metric, t.weight(cur, metric)),
             format!("{} {}", count(t.files(cur) as u64), t!("files"))
         );
+        // (in a narrow pane the switches go to a second line: they were cut off, and the path had no room at all)
         let header = h_flex()
+            .flex_wrap()
+            .flex_shrink_0()
             .px_3()
             .py_2()
             .gap_2()
@@ -682,7 +685,7 @@ impl Render for DiskUsageView {
             .border_b_1()
             .border_color(p.divider)
             .child(up_btn)
-            .child(div().flex_1().min_w_0().child(path_row))
+            .child(div().flex_1().min_w(px(140.)).child(path_row))
             .child(div().text_xs().text_color(p.text_secondary).whitespace_nowrap().child(summary))
             .child(
                 h_flex()

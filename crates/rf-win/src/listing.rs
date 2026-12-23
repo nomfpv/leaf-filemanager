@@ -158,6 +158,14 @@ pub(crate) fn to_entry(d: &WIN32_FIND_DATAW) -> Option<Entry> {
     Some(e)
 }
 
+/// `attrs` with the reparse bit only where the item stands for another place (a link, a junction). A file or folder that OneDrive or
+/// another cloud service keeps is a reparse point too, but its content is its own: searches, the name index and folder sizes left
+/// those out as if they were links. `tag`: the reparse tag from the find data (0: not told, taken for a link, so nothing can loop).
+pub(crate) fn link_attrs(attrs: u32, tag: u32) -> u32 {
+    const NAME_SURROGATE: u32 = 0x2000_0000;
+    if attrs & attrs::REPARSE_POINT != 0 && tag != 0 && tag & NAME_SURROGATE == 0 { attrs & !attrs::REPARSE_POINT } else { attrs }
+}
+
 /// The reparse tags of a symbolic link and of a junction (or a volume mount point): the ones Explorer marks with its arrow.
 fn is_link_tag(tag: u32) -> bool {
     const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
@@ -168,6 +176,17 @@ fn is_link_tag(tag: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cloud_folder_is_no_link_and_a_junction_is() {
+        let dir = attrs::DIRECTORY | attrs::REPARSE_POINT;
+        assert_eq!(link_attrs(dir, 0x9000_601A), attrs::DIRECTORY, "OneDrive");
+        assert_eq!(link_attrs(dir, 0xA000_0003), dir, "junction");
+        assert_eq!(link_attrs(dir, 0xA000_000C), dir, "symbolic link");
+        assert_eq!(link_attrs(dir, 0xA000_001D), dir, "WSL link");
+        assert_eq!(link_attrs(dir, 0), dir, "no tag told");
+        assert_eq!(link_attrs(attrs::DIRECTORY, 0x9000_601A), attrs::DIRECTORY);
+    }
 
     /// A junction is listed as a link; the plain folder beside it is not (issue 50). A junction needs no rights to make, unlike a
     /// symbolic link.

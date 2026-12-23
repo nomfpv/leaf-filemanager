@@ -178,11 +178,20 @@ pub fn host_of(place: &Location, cx: &mut App) -> Option<Host> {
     if !unc && !matches!(place, Location::Remote(_)) {
         return None;
     }
-    all(cx).into_iter().find(|h| match place {
-        Location::Remote(v) => h.is_server_of(v),
-        Location::Path(p) => matches!(location(h), Some(Location::Path(root)) if p.starts_with(&root)),
-        _ => false,
-    })
+    let hosts = all(cx);
+    match place {
+        Location::Remote(v) => rf_core::hosts::nearest(&hosts, v).map(|i| hosts[i].clone()),
+        // (two saved shares of one server: the one the folder is in, the deeper one first)
+        Location::Path(p) => hosts
+            .into_iter()
+            .filter_map(|h| match location(&h) {
+                Some(Location::Path(root)) if p.starts_with(&root) => Some((root.components().count(), root.as_os_str().len(), h)),
+                _ => None,
+            })
+            .max_by_key(|(n, len, _)| (*n, *len))
+            .map(|(_, _, h)| h),
+        _ => None,
+    }
 }
 
 fn set_look(name: String, path: String, f: impl FnOnce(&mut rf_core::hosts::Look), cx: &mut App) {
@@ -449,7 +458,7 @@ fn forget(ids: Vec<leaf_remote::SecretId>, cx: &mut App) {
     .detach();
 }
 
-fn notice_anywhere(title: &'static str, text: String, cx: &mut App) {
+pub(crate) fn notice_anywhere(title: &'static str, text: String, cx: &mut App) {
     if let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) {
         let _ = w.update(cx, |_, window, cx| crate::prompt::notice(title, text, window, cx));
     }

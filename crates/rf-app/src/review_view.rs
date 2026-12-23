@@ -799,9 +799,8 @@ impl ReviewView {
 
     fn open_file(&mut self, cx: &mut Context<Self>) {
         let Some(it) = self.current_item() else { return };
-        if let Err(e) = leaf_sys::openrules::open(&it.path) {
-            self.say(true, t!("The file could not be opened."), format!("{e:#}"), cx);
-        }
+        let path = it.path.clone();
+        crate::launch::run(path.display().to_string(), cx, move || leaf_sys::openrules::open(&path).map(|_| ()));
     }
 
     /// Checkpoint mode: compare with the next older checkpoint (after the oldest: the newest again).

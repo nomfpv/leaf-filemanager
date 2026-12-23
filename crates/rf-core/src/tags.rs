@@ -154,6 +154,21 @@ impl TagStore {
         self.items.values().filter(|v| v.tags.contains(&id)).map(|v| v.path.clone()).collect()
     }
 
+    /// Drops the tags of deleted items and of everything that was below them; whether there were any.
+    pub fn forget(&mut self, paths: &[PathBuf]) -> bool {
+        let before = self.items.len();
+        for p in paths {
+            let k = key(p);
+            self.items.remove(&k);
+            let prefix = child_prefix(&k);
+            let below: Vec<String> = self.items.range(prefix.clone()..).take_while(|(c, _)| c.starts_with(&prefix)).map(|(c, _)| c.clone()).collect();
+            for c in below {
+                self.items.remove(&c);
+            }
+        }
+        self.items.len() != before
+    }
+
     /// Keep tags when a file is renamed/moved inside the app.
     pub fn moved(&mut self, from: &Path, to: &Path) {
         self.moved_all(&[(from.to_path_buf(), to.to_path_buf())]);

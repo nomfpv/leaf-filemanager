@@ -210,11 +210,12 @@ impl State {
         let (li, ri) = (items(l), items(r));
         let out = compare::compare(&li, &ri);
         let keys = compare::content_candidates(&out, &li, &ri, self.content_all);
-        let rname: HashMap<String, &str> = ri.iter().map(|i| (pathkey::fold(i.name), i.name)).collect();
+        let by_key = |l: &[Item<'_>]| -> HashMap<String, String> { l.iter().map(|i| (pathkey::fold(i.name), i.name.to_string())).collect() };
+        let (lname, rname) = (by_key(&li), by_key(&ri));
         keys.into_iter()
             .filter(|k| !self.content.contains_key(k))
             .filter_map(|k| {
-                let ln = li.iter().find(|i| pathkey::fold(i.name) == k)?.name;
+                let ln = lname.get(&k)?;
                 let rn = rname.get(&k)?;
                 Some((k, lp.join(ln), rp.join(rn)))
             })
@@ -307,7 +308,7 @@ pub fn bar(state: &State, p: &Palette, cx: &mut Context<Workspace>) -> AnyElemen
                 .child(if state.content_progress.is_some() {
                     button("cmp-contents", t!("Cancel content check").to_string()).on_click(cx.listener(|this, _, _, cx| this.compare_contents_cancel(cx))).into_any_element()
                 } else {
-                    button("cmp-contents", t!("Compare contents").to_string()).on_click(cx.listener(|this, _, _, cx| this.compare_contents(cx))).into_any_element()
+                    button("cmp-contents", t!("Compare contents").to_string()).on_click(cx.listener(|this, _, window, cx| this.compare_contents(window, cx))).into_any_element()
                 })
                 .child(
                     div()
@@ -332,13 +333,15 @@ pub fn bar(state: &State, p: &Palette, cx: &mut Context<Workspace>) -> AnyElemen
 
 /// Starts the content check of the pairs a listing could not settle: one background thread hashes pair by pair (cancellable), the
 /// bar shows "n of m" and each verdict marks its pair at once. No file is changed.
-pub fn start_content(ws: &mut Workspace, cx: &mut Context<Workspace>) {
+pub fn start_content(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
     let Some(st) = ws.compare.as_mut() else { return };
     if st.content_progress.is_some() {
         return;
     }
     let pairs = st.content_pairs(cx);
     if pairs.is_empty() {
+        let text = if st.content_all { t!("There is no pair of files left to read.") } else { t!("No files need reading: those in both folders look identical by size and date. Turn on \"Include identical-looking files\" to read them anyway.") };
+        crate::prompt::notice(t!("Compare contents"), text.to_string(), window, cx);
         return;
     }
     let total = pairs.len();

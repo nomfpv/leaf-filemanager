@@ -9,7 +9,7 @@ use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, 
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-use windows::Win32::UI::Shell::{ILFindLastID, SHCreateDataObject, SHDoDragDrop, SHParseDisplayName};
+use windows::Win32::UI::Shell::{BHID_DataObject, ILFindLastID, SHCreateDataObject, SHCreateShellItemArrayFromIDLists, SHDoDragDrop, SHParseDisplayName};
 use windows::core::PCWSTR;
 
 use std::sync::Mutex;
@@ -34,14 +34,17 @@ pub(crate) fn parse(path: &Path) -> anyhow::Result<Pidl> {
     Ok(Pidl(pidl))
 }
 
-/// Shell data object for items that share one parent folder.
+/// Shell data object for `items`, from one folder or from several (search results, a tag's page, a library): every one of them is in it.
 pub fn data_object(items: &[PathBuf]) -> anyhow::Result<IDataObject> {
     anyhow::ensure!(!items.is_empty(), "no items");
-    let parent = items[0].parent().ok_or_else(|| anyhow::anyhow!("no parent"))?;
-    let folder = parse(parent)?;
-    // Same-folder items only (child pidls are relative to `folder`).
-    let items: Vec<&PathBuf> = items.iter().filter(|p| p.parent() == Some(parent)).collect();
     let abs: Vec<Pidl> = items.iter().map(|p| parse(p)).collect::<anyhow::Result<_>>()?;
+    let parent = items[0].parent().ok_or_else(|| anyhow::anyhow!("no parent"))?;
+    if items.iter().any(|p| p.parent() != Some(parent)) {
+        // (child ids are relative to one folder: with several folders the shell's own item array makes the object)
+        let ids: Vec<*const ITEMIDLIST> = abs.iter().map(|p| p.0 as *const _).collect();
+        return Ok(unsafe { SHCreateShellItemArrayFromIDLists(&ids)?.BindToHandler(None, &BHID_DataObject)? });
+    }
+    let folder = parse(parent)?;
     let children: Vec<*const ITEMIDLIST> = abs.iter().map(|p| unsafe { ILFindLastID(p.0) as *const _ }).collect();
     Ok(unsafe { SHCreateDataObject(Some(folder.0), Some(&children), None)? })
 }
@@ -141,6 +144,53 @@ pub fn is_invalid_drop(sources: &[PathBuf], dest_dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The paths a drop target reads from the object (`CF_HDROP`), as Explorer and leaf's own windows do.
+    fn dropped(data: &IDataObject) -> Vec<PathBuf> {
+        use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+        use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+        let f = FORMATETC { cfFormat: windows::Win32::System::Ole::CF_HDROP.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+        unsafe {
+            let mut m = data.GetData(&f).unwrap();
+            let h = HDROP(m.u.hGlobal.0);
+            let n = DragQueryFileW(h, u32::MAX, None);
+            let out = (0..n)
+                .map(|i| {
+                    let mut b = vec![0u16; 1024];
+                    let l = DragQueryFileW(h, i, Some(&mut b)) as usize;
+                    PathBuf::from(String::from_utf16_lossy(&b[..l]))
+                })
+                .collect();
+            windows::Win32::System::Ole::ReleaseStgMedium(&mut m);
+            out
+        }
+    }
+
+    #[test]
+    fn a_drag_out_of_several_folders_carries_every_file() {
+        let top = std::env::temp_dir().join(format!("leaf-dnd-{}", std::process::id()));
+        let files = [top.join("a").join("one.txt"), top.join("b").join("two ü.txt"), top.join("a").join("three.txt")];
+        for f in &files {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"x").unwrap();
+        }
+        let (dirs, top2) = (files.to_vec(), top.clone());
+        // (the shell wants a single-threaded apartment)
+        let got = std::thread::spawn(move || {
+            crate::shell::ensure_com();
+            let mixed = dropped(&data_object(&dirs).unwrap());
+            let same = dropped(&data_object(&[dirs[0].clone(), dirs[2].clone()]).unwrap());
+            let folders = dropped(&data_object(&[top2.join("a"), dirs[1].clone()]).unwrap());
+            (mixed, same, folders)
+        })
+        .join()
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&top);
+        let names = |v: &[PathBuf]| v.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(names(&got.0), ["one.txt", "two ü.txt", "three.txt"]);
+        assert_eq!(names(&got.1), ["one.txt", "three.txt"]);
+        assert_eq!(names(&got.2), ["a", "two ü.txt"]);
+    }
 
     #[test]
     fn transfer_rules() {

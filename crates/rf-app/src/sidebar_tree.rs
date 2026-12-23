@@ -931,6 +931,18 @@ impl Render for SidebarTree {
 
 impl Workspace {
     /// Makes the tree when the setting is on (and drops it when it goes off). Called once per frame before the sidebar is built.
+    /// The drive is being taken out: its folders close in the tree and are watched no more (an open watch made Windows refuse the eject).
+    pub(super) fn release_tree_drive(&mut self, letter: char, cx: &mut Context<Self>) {
+        if let Some(view) = self.side_tree.view.clone() {
+            view.update(cx, |t, cx| {
+                let now = t.now();
+                if t.model.close_under(Path::new(&format!("{letter}:\\")), now) {
+                    t.after_change(cx);
+                }
+            });
+        }
+    }
+
     pub(super) fn ensure_side_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let on = cx.global::<crate::settings::Settings>().sidebar_tree;
         if !on {

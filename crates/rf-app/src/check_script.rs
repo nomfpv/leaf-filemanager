@@ -315,7 +315,7 @@ impl Workspace {
                 if arg == "all" {
                     self.compare_contents_all_toggle(cx);
                 }
-                self.compare_contents(cx);
+                self.compare_contents(window, cx);
             }
             // a click on a column header: `sort name|modified|created|size|type` (the same key again flips the direction)
             "sort" => {

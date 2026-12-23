@@ -323,6 +323,40 @@ fn put_back(from: &Settings, keys: &[&str], from_look: &LookSettings, look_keys:
     }
 }
 
+/// Whether one of `keys` holds a list the user filled (folder names, shortcuts, rules): a reset throws those entries away.
+fn holds_lists(s: &toml::Table, def: &toml::Table, keys: &[&str]) -> bool {
+    keys.iter().filter(|k| s.get(**k) != def.get(**k)).any(|k| match s.get(*k) {
+        Some(toml::Value::Array(a)) => !a.is_empty(),
+        Some(toml::Value::Table(t)) => t.values().any(|v| matches!(v, toml::Value::Array(a) if !a.is_empty()) || matches!(v, toml::Value::Table(_))),
+        _ => false,
+    })
+}
+
+/// These settings as leaf comes. Asks first when that empties a list the user made.
+fn to_defaults(keys: Vec<&'static str>, look_keys: Vec<&'static str>, window: &mut Window, cx: &mut App) {
+    let now = toml::Table::try_from(cx.global::<Settings>()).unwrap_or_default();
+    let def = toml::Table::try_from(Settings::default()).unwrap_or_default();
+    if !holds_lists(&now, &def, &keys) {
+        put_back(&Settings::default(), &keys, &LookSettings::default(), &look_keys, cx);
+        return;
+    }
+    crate::prompt::show(
+        t!("Back to the defaults?"),
+        Some(t!("This also empties lists you filled yourself, such as shortcuts, folder names or rules.").to_string()),
+        None,
+        vec![
+            crate::prompt::Button::new(t!("Reset"), crate::prompt::Kind::Danger, move |_, _, cx| {
+                put_back(&Settings::default(), &keys, &LookSettings::default(), &look_keys, cx);
+                cx.refresh_windows();
+                Ok(())
+            }),
+            crate::prompt::Button::cancel(),
+        ],
+        window,
+        cx,
+    );
+}
+
 // ---------------------------------------------------------------- the guide: its window
 
 fn window_of(cx: &App) -> Option<AnyWindowHandle> {
@@ -347,10 +381,16 @@ pub fn begin(cx: &mut App) {
 
 /// At the start of leaf: the guide, where it was left.
 pub fn resume(cx: &mut App) {
-    cx.defer(|cx| {
-        let word = cx.global::<Settings>().setup_step.clone();
-        open(Some(parse_step(&word)), cx);
-    });
+    // (a task, not `defer`: what is deferred during the launch runs with the first event, and on Wayland that can be the desktop's
+    // button layout, which the toolkit hands to the windows while it still holds its client; `open` asks that client for the
+    // displays, and leaf ended with "RefCell already mutably borrowed")
+    cx.spawn(async move |cx| {
+        cx.update(|cx| {
+            let word = cx.global::<Settings>().setup_step.clone();
+            open(Some(parse_step(&word)), cx);
+        })
+    })
+    .detach();
 }
 
 /// The script driver's `setup <step id|start|parts|end>`.
@@ -558,9 +598,7 @@ fn to_main(action: Box<dyn Action>, cx: &mut App) {
 /// Shows a Settings page in a main window.
 fn to_settings(page: Page, cx: &mut App) {
     settings_view::open_page(page, cx);
-    cx.defer(|cx| {
-        crate::workspace::show_settings(cx);
-    });
+    crate::workspace::show_settings_inside(cx);
 }
 
 // ---------------------------------------------------------------- the guide: its pages
@@ -1064,9 +1102,9 @@ fn step_page(p: &Palette, ix: usize, window: &mut Window, cx: &mut App) -> AnyEl
         .child(div().flex_shrink_0().pb_2().text_sm().text_color(p.text_secondary).child(crate::i18n::t(step.lead)))
         .children(rows)
         .when(reset, |d| {
-            d.child(h_flex().flex_shrink_0().pt_2().child(button("tour-reset", p, t!("Reset this page"), move |_, cx| {
+            d.child(h_flex().flex_shrink_0().pt_2().child(button("tour-reset", p, t!("Reset this page"), move |window, cx| {
                 let (keys, look_keys) = keys_of(STEPS[ix].items.iter());
-                put_back(&Settings::default(), &keys, &LookSettings::default(), &look_keys, cx);
+                to_defaults(keys, look_keys, window, cx);
             })))
         });
 
@@ -1095,7 +1133,7 @@ fn step_page(p: &Palette, ix: usize, window: &mut Window, cx: &mut App) -> AnyEl
 }
 
 /// One line of "what differs from leaf's defaults".
-fn difference(p: &Palette, n: usize, title: SharedString, change: impl Fn(&mut App) + 'static, default: Option<Box<dyn Fn(&mut App)>>) -> AnyElement {
+fn difference(p: &Palette, n: usize, title: SharedString, change: impl Fn(&mut App) + 'static, default: Option<Box<dyn Fn(&mut Window, &mut App)>>) -> AnyElement {
     h_flex()
         .w_full()
         .min_h(px(40.))
@@ -1107,7 +1145,7 @@ fn difference(p: &Palette, n: usize, title: SharedString, change: impl Fn(&mut A
         .child(div().flex_1().min_w_0().truncate().text_sm().child(title))
         .child(button(("tour-change", n), p, t!("Change"), move |_, cx| change(cx)))
         // (the place stays when there is no button, so the "Change" buttons line up)
-        .child(div().w(px(88.)).flex_shrink_0().children(default.map(|d| button(("tour-default", n), p, t!("Default"), move |_, cx| d(cx)))))
+        .child(div().w(px(88.)).flex_shrink_0().children(default.map(|d| button(("tour-default", n), p, t!("Default"), move |window, cx| d(window, cx)))))
         .into_any_element()
 }
 
@@ -1129,7 +1167,7 @@ fn end_page(p: &Palette, window: &mut Window, cx: &mut App) -> AnyElement {
                     n,
                     t!("Parts of leaf").into(),
                     |cx| go(At::Parts, cx),
-                    Some(Box::new(|cx| put_back(&Settings::default(), &PART_KEYS, &LookSettings::default(), &[], cx))),
+                    Some(Box::new(|_, cx| put_back(&Settings::default(), &PART_KEYS, &LookSettings::default(), &[], cx))),
                 ))
                 .into_any_element(),
         );
@@ -1145,10 +1183,10 @@ fn end_page(p: &Palette, window: &mut Window, cx: &mut App) -> AnyElement {
                 if !(tables_differ(&now, &def, item.keys) || tables_differ(&now_look, &def_look, item.look_keys)) || !listed.insert(item.title) {
                     continue;
                 }
-                let default: Option<Box<dyn Fn(&mut App)>> = if item.system {
+                let default: Option<Box<dyn Fn(&mut Window, &mut App)>> = if item.system {
                     None
                 } else {
-                    Some(Box::new(move |cx: &mut App| put_back(&Settings::default(), item.keys, &LookSettings::default(), item.look_keys, cx)))
+                    Some(Box::new(move |window: &mut Window, cx: &mut App| to_defaults(item.keys.to_vec(), item.look_keys.to_vec(), window, cx)))
                 };
                 rows.push(difference(p, n, crate::i18n::t(item.title).into(), move |cx| jump(ix, cx), default));
                 n += 1;

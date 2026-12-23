@@ -73,7 +73,11 @@ impl Workspace {
                 let _ = this.update_in(cx, |ws, window, cx| match place {
                     crate::namespaces::Place::Here(loc) => ws.navigate(loc, window, cx),
                     crate::namespaces::Place::Explorer => {
-                        leaf_sys::default_fm::open_in_explorer(text.trim().trim_matches('"'));
+                        let place = text.trim().trim_matches('"').to_string();
+                        crate::launch::run(place.clone(), cx, move || {
+                            anyhow::ensure!(leaf_sys::default_fm::open_in_explorer(&place), "{}", t!("Nothing was found at this address."));
+                            Ok(())
+                        });
                     }
                 });
             })

@@ -17,6 +17,7 @@ use gpui_kit::*;
 use rf_core::organize::safety::norm;
 use rf_core::organize::store::RulesFile;
 use rf_core::organize::{Dest, ProtectedPaths, Rule};
+use leaf_sys::organize::Stamp;
 use leaf_sys::tree_watch::TreeWatch;
 use leaf_sys::watch::DirWatch;
 
@@ -74,6 +75,27 @@ pub fn wanted_and_missing(file: &RulesFile, protected: &ProtectedPaths, folder_e
     }
     out.sort_by(|a, b| a.key.cmp(&b.key));
     (out, missing)
+}
+
+/// Files an undo put back, as they were then: the watcher sees them arrive, and the rule moved them away again three seconds after
+/// "Undo". They are left alone while they are the same files (a new file of that name is not).
+static PUT_BACK: Mutex<Vec<(PathBuf, Stamp)>> = Mutex::new(Vec::new());
+
+pub fn leave_alone(files: &[(PathBuf, Stamp)]) {
+    let mut g = PUT_BACK.lock().unwrap();
+    g.retain(|(p, _)| !files.iter().any(|(q, _)| p == q));
+    g.extend_from_slice(files);
+}
+
+/// The normalized paths of those that are still the files put back; the others are forgotten. Asks the disk.
+fn still_put_back() -> Vec<String> {
+    // (asked without the lock, and the list stays in place meanwhile: another folder's look may run at the same time)
+    let held = PUT_BACK.lock().unwrap().clone();
+    let (same, other): (Vec<_>, Vec<_>) = held.into_iter().partition(|(p, s)| leaf_sys::organize::stamp(p) == Some(*s));
+    if !other.is_empty() {
+        PUT_BACK.lock().unwrap().retain(|f| !other.contains(f));
+    }
+    same.iter().map(|(p, _)| norm(p)).collect()
 }
 
 struct Msg {
@@ -161,6 +183,7 @@ pub fn sync(cx: &mut App) {
     }
     let tx = cx.global::<Auto>().tx.clone();
     let mut watches = Vec::new();
+    let mut unwatched: Vec<String> = Vec::new();
     for w in &wants {
         let Some(tx) = tx.clone() else { break };
         let tx = Mutex::new(tx);
@@ -171,12 +194,12 @@ pub fn sync(cx: &mut App) {
         if w.tree {
             match leaf_sys::tree_watch::watch_tree(&w.folder, SETTLE, move |c| send(c.paths, c.rescan)) {
                 Ok(t) => watches.push(Watch { _dir: None, _tree: Some(t) }),
-                Err(e) => log::warn!("organizer: cannot watch {}: {e:#}", w.folder.display()),
+                Err(e) => unwatched.push(format!("{}: {e:#}", w.folder.display())),
             }
         } else {
             match leaf_sys::watch::watch_dir_changes(&w.folder, SETTLE, move |c| send(c.names.iter().map(|n| folder.join(n)).collect(), c.rescan)) {
                 Ok(d) => watches.push(Watch { _dir: Some(d), _tree: None }),
-                Err(e) => log::warn!("organizer: cannot watch {}: {e:#}", w.folder.display()),
+                Err(e) => unwatched.push(format!("{}: {e:#}", w.folder.display())),
             }
         }
     }
@@ -185,6 +208,12 @@ pub fn sync(cx: &mut App) {
         a.watches = watches;
         a.pending.retain(|k, _| a.wants.iter().any(|w| &w.key == k));
     });
+    // (its rules look active in the list and would never run)
+    for u in unwatched {
+        let msg = format!("{} {u}", t!("This folder cannot be watched, so its rules do not run by themselves:"));
+        log::warn!("organizer: {msg}");
+        crate::status_center::start(cx, t!("File organizer").to_string(), move |_| anyhow::bail!("{msg}"));
+    }
 }
 
 fn on_msg(msg: Msg, cx: &mut App) {
@@ -209,14 +238,17 @@ fn kick(key: &str, cx: &mut App) {
     let Some(p) = a.pending.remove(key).filter(|p| !p.is_empty()) else { return };
     a.running.insert(key.to_string());
     a.produced.retain(|(at, _)| at.elapsed() < PRODUCED_FOR);
-    let skip: HashSet<String> = a.produced.iter().map(|(_, n)| n.clone()).collect();
+    let mut skip: HashSet<String> = a.produced.iter().map(|(_, n)| n.clone()).collect();
     let rules: Vec<Rule> = super::rules_of_folder(&super::state(cx).file, &want.folder);
     let source = if p.rescan { Source::Scan { root: want.folder.clone(), subfolders: want.tree } } else { Source::Paths(p.paths.iter().cloned().collect()) };
     let attempt = p.attempt;
     let protected = super::protected();
     let task = cx.background_spawn({
         let rules = rules.clone();
-        async move { super::make_plan(&rules, &source, &skip, &protected, &|| false) }
+        async move {
+            skip.extend(still_put_back());
+            super::make_plan(&rules, &source, &skip, &protected, &|| false)
+        }
     });
     let key = key.to_string();
     cx.spawn(async move |cx| {
@@ -418,6 +450,21 @@ mod tests {
         // the master switch off: nothing is said either
         let off = file(false, vec![rule(7, &os(r"E:\Gelen"), true, false)]);
         assert_eq!(wanted_and_missing(&off, &prot(), &no), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_file_put_back_by_undo_is_left_alone_until_another_one_takes_its_name() {
+        let d = std::env::temp_dir().join(format!("leaf-putback-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("a.jpg");
+        std::fs::write(&f, b"one").unwrap();
+        super::leave_alone(&[(f.clone(), leaf_sys::organize::stamp(&f).unwrap())]);
+        let key = super::norm(&f);
+        assert!(super::still_put_back().contains(&key));
+        assert!(super::still_put_back().contains(&key), "it is remembered for the next look too");
+        std::fs::write(&f, b"another file").unwrap();
+        assert!(!super::still_put_back().contains(&key));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

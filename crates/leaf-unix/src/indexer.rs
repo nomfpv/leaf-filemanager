@@ -36,6 +36,8 @@ struct Slot {
     state: AtomicU8,
     dirty: Mutex<HashSet<PathBuf>>,
     changed_since_save: AtomicBool,
+    /// The saved index is in use while the disk is walked again.
+    behind: AtomicBool,
 }
 
 struct Service {
@@ -70,6 +72,7 @@ pub fn start(roots: Vec<PathBuf>, dir: PathBuf) {
             state: AtomicU8::new(State::Building as u8),
             dirty: Mutex::new(HashSet::new()),
             changed_since_save: AtomicBool::new(false),
+            behind: AtomicBool::new(false),
         });
         // changed folders, collected from the start (a walk running meanwhile misses nothing: the fresh index is refreshed with them)
         let s2 = slot.clone();
@@ -128,6 +131,7 @@ fn save(slot: &Slot) {
 fn run(slot: Arc<Slot>, cancel: Arc<AtomicBool>) {
     if let Some(ix) = Index::load(&slot.file, &slot.root) {
         *slot.index.write() = Some(ix);
+        slot.behind.store(true, Ordering::Relaxed);
         slot.state.store(State::Ready as u8, Ordering::Relaxed);
     }
     // the walk reads the disk at the same pace for a long time: stay out of the way
@@ -139,6 +143,7 @@ fn run(slot: Arc<Slot>, cancel: Arc<AtomicBool>) {
                 fresh.refresh_dir(&dir, &cancel);
             }
             *slot.index.write() = Some(fresh);
+            slot.behind.store(false, Ordering::Relaxed);
             slot.state.store(State::Ready as u8, Ordering::Relaxed);
             slot.changed_since_save.store(true, Ordering::Relaxed);
             save(&slot);
@@ -147,6 +152,7 @@ fn run(slot: Arc<Slot>, cancel: Arc<AtomicBool>) {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
+            slot.behind.store(false, Ordering::Relaxed);
             if slot.index.read().is_none() {
                 slot.state.store(State::Failed as u8, Ordering::Relaxed);
                 return;
@@ -185,6 +191,13 @@ fn slot_for(under: &Path) -> Option<Arc<Slot>> {
     let s = g.as_ref()?;
     let slot = s.slots.iter().filter(|s| under.starts_with(&s.root)).max_by_key(|s| s.root.as_os_str().len())?.clone();
     (slot.state.load(Ordering::Relaxed) == State::Ready as u8).then_some(slot)
+}
+
+/// Whether the index that covers `under` is an older one still being brought up to date: what is newer is not in it yet.
+pub fn behind(under: &Path) -> bool {
+    let g = service().lock();
+    let Some(s) = g.as_ref() else { return false };
+    s.slots.iter().any(|s| s.behind.load(Ordering::Relaxed) && under.starts_with(&s.root))
 }
 
 /// Searches the index whose root holds `under`: `None` when no ready index covers it (search the disk then).

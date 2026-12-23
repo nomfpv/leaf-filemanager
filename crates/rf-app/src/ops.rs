@@ -277,11 +277,23 @@ impl FolderView {
         cx.write_to_clipboard(ClipboardItem::new_string(paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("
 ")));
         // OpenClipboard can wait on other apps: never on the UI thread.
+        let (tx, rx) = oneshot::channel();
         leaf_sys::sta::run(move |owner| {
-            if let Err(e) = leaf_sys::clipboard::set_files(owner, &paths, kind) {
-                log::warn!("clipboard: {e:#}");
-            }
+            let _ = tx.send(leaf_sys::clipboard::set_files(owner, &paths, kind));
         });
+        cx.spawn(async move |_, cx| {
+            if let Ok(Err(e)) = rx.await {
+                log::warn!("clipboard: {e:#}");
+                // (a paste would now bring what was copied before: that is said, and nothing stays grey)
+                cx.update(|cx| {
+                    crate::cut_marks::clear();
+                    cx.refresh_windows();
+                    let text = t!("Another program is using the clipboard. Nothing was copied or cut; please try again.");
+                    crate::hosts_ui::notice_anywhere(t!("Clipboard"), text.to_string(), cx);
+                });
+            }
+        })
+        .detach();
     }
 
     /// Ctrl+Shift+C: plain paths, one per line (Ctrl+Alt+C: with quotes, see `copy_path_with`).
@@ -428,19 +440,21 @@ impl FolderView {
             let Ok(Some((paths, _))) = rx.await else { return };
             let work = cx.background_spawn(async move {
                 let mut made = Vec::new();
+                let mut failed = Vec::new();
                 for p in paths {
                     let link = shortcut_path(&dir, &p);
                     match leaf_sys::shortcut::create(&link, &p) {
                         Ok(()) => made.push(link),
-                        Err(e) => log::warn!("shortcut {link:?}: {e:#}"),
+                        Err(e) => failed.push(format!("{}: {e:#}", link.display())),
                     }
                 }
                 if !made.is_empty() {
                     crate::undo::more::push_made(t!("Paste shortcut"), made.clone());
                 }
-                (dir, made)
+                (dir, made, failed)
             });
-            let (dir, made) = work.await;
+            let (dir, made, failed) = work.await;
+            cx.update(|cx| shortcuts_failed(&failed, cx));
             // the new shortcuts are selected, as pasted files are; the list keeps its place
             if let Ok(after) = this.update(cx, |v, cx| v.select_arrived(dir, cx)) {
                 cx.update(|cx| after(made, cx));
@@ -1030,6 +1044,12 @@ impl FolderView {
         let background = background || items.is_empty();
         // (a tag's files have no folder of their own: the items' folder stands in; with no items there is nothing to show)
         let Some(dir) = self.current_dir().or_else(|| items.first().and_then(|f| f.parent()).map(|d| d.to_path_buf())) else { return };
+        #[cfg(windows)]
+        if !background && !leaf_sys::ctxmenu::one_folder(&items) {
+            let text = t!("Windows makes this menu for the items of one folder, and the selected ones are in several. Use leaf's own menu (right-click without Shift), or select items of one folder.");
+            crate::hosts_ui::notice_anywhere(t!("Windows' menu"), text.to_string(), cx);
+            return;
+        }
         // From the listing, not the disk: a stat here could hang on an offline network path.
         let single_dir = items.len() == 1 && self.selected_is_single_dir();
         let item = |id: u32, label: &str| ExtraItem { id, label: label.to_string(), enabled: true };
@@ -1395,6 +1415,14 @@ impl FolderView {
             });
         }
     }
+}
+
+/// Says which shortcuts could not be made (a folder that cannot be written to), with the reason of the first.
+pub(crate) fn shortcuts_failed(failed: &[String], cx: &mut App) {
+    let Some(first) = failed.first() else { return };
+    log::warn!("shortcuts not made: {}", failed.join("; "));
+    let more = if failed.len() > 1 { format!("\n\n+{}", failed.len() - 1) } else { String::new() };
+    crate::hosts_ui::notice_anywhere(t!("The shortcut could not be created"), format!("{first}{more}"), cx);
 }
 
 /// Where a shortcut to `target` goes in `dir`: "name - Shortcut.lnk", as Explorer names it, numbered when that is taken.

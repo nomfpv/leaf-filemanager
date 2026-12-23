@@ -196,7 +196,7 @@ fn walk<'s>(sc: &rayon::Scope<'s>, sh: &'s Shared<'s>, dir: PathBuf) {
         if a & attrs::HIDDEN != 0 && !sh.include_hidden {
             return;
         }
-        if entry.is_dir() && a & attrs::REPARSE_POINT == 0 {
+        if entry.is_dir() && crate::listing::link_attrs(a, d.dwReserved0) & attrs::REPARSE_POINT == 0 {
             subdirs.push(dir.join(&*entry.name));
         }
         if sh.matcher.is_match(&entry.name) {

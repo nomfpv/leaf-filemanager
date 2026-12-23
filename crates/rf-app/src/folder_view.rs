@@ -395,6 +395,8 @@ enum Msg {
     /// What a search is doing now, shown while it runs (the owner, issue 67: "bu adımları ui'da gösterelim de kullanıcıya. sonra
     /// yavaş demesinler").
     Stage(SearchStage),
+    /// The search stopped at this many hits.
+    Cut(usize),
     Done(Result<usize, String>),
 }
 
@@ -508,6 +510,8 @@ pub struct FolderView {
     shell_title: Option<String>,
     /// The step of the search under way (`Msg::Stage`), cleared when it is done.
     pub(crate) search_stage: Option<SearchStage>,
+    /// The search stopped at this many hits: there are more than are listed.
+    pub(crate) search_cut: Option<usize>,
     visible: Vec<u32>,
     /// The entries in sort order, for the sort and the entries generation it was made with.
     sorted_cache: Option<(SortSpec, u64, Arc<Vec<u32>>)>,
@@ -557,6 +561,10 @@ pub struct FolderView {
     kind_at: Option<Location>,
     /// `child_count`'s results for this listing (None while one is read).
     child_counts: std::collections::HashMap<PathBuf, Option<u32>>,
+    /// Sub-folders whose own content changed since their count or size was read (see `folders_moved`), and whether the task that
+    /// reads them again is under way.
+    stale_dirs: HashSet<PathBuf>,
+    stale_running: bool,
     /// `type_summary`'s last result: (listing generation, item count), the filter it was made under, the counts.
     type_cache: std::cell::RefCell<Option<((u64, usize), Filter, [(u32, u64); FolderView::TYPE_BUCKETS])>>,
     pub loading: bool,
@@ -739,6 +747,19 @@ impl FolderView {
         cx.observe_global::<crate::tags::Tags>(|this, cx| {
             // (a sort by tag makes its ranks again; any other key: one comparison)
             this.sortx_tags_changed(cx);
+            // (a tag's page, or the hits of a `tag:` search: an item whose tag was taken off leaves, a newly tagged one comes)
+            let listed = match this.location() {
+                Location::Tag(id) => {
+                    let now: HashSet<PathBuf> = cx.global::<crate::tags::Tags>().0.paths_with(*id).into_iter().collect();
+                    let was: HashSet<PathBuf> = (0..this.entries.len() as u32).filter_map(|i| this.path_of(i)).collect();
+                    now == was
+                }
+                Location::Search { query, .. } => !query.trim_start().get(..4).is_some_and(|k| k.eq_ignore_ascii_case("tag:")),
+                _ => true,
+            };
+            if !listed && !this.loading {
+                this.load(cx);
+            }
             if this.group == GroupBy::Tag {
                 this.refresh_tag_snap(cx);
                 this.rebuild_visible(cx);
@@ -755,6 +776,10 @@ impl FolderView {
                 this.filter.dot_hidden = dot;
                 // (the side columns were listed with the old rules)
                 this.column_cache.clear();
+                // (a search leaves hidden items out from the start: it is made again)
+                if this.is_search() && !matches!(this.location(), Location::Tag(_)) {
+                    this.load(cx);
+                }
                 this.rebuild_visible(cx);
             }
             // folders show (and sort by) size on disk or the sum of their files, as set
@@ -811,6 +836,7 @@ impl FolderView {
             shell_items: Vec::new(),
             shell_title: None,
             search_stage: None,
+            search_cut: None,
             visible: Vec::new(),
             sort: SortSpec {
                 key: prefs.default_sort,
@@ -844,6 +870,8 @@ impl FolderView {
             pane_inactive: false,
             kind_at: None,
             child_counts: Default::default(),
+            stale_dirs: Default::default(),
+            stale_running: false,
             type_cache: Default::default(),
             loading: false,
             error: None,
@@ -1300,6 +1328,11 @@ impl FolderView {
         if matches!(self.location(), Location::Home) {
             self.places.update(cx, |p, cx| p.refresh(cx));
         }
+        // the storage page measures again (it kept its first numbers for as long as the tab was open)
+        if matches!(self.location(), Location::DiskUsage(_)) {
+            self.disk_usage = None;
+            cx.notify();
+        }
         if let (Location::RecycleBin, Some(rv)) = (self.location(), self.recycle.clone()) {
             rv.update(cx, |r, cx| r.reload(cx));
         }
@@ -1604,6 +1637,7 @@ impl FolderView {
         self._rename_sub = None;
         self.renamed = None;
         self.child_counts.clear();
+        self.stale_dirs.clear();
         // (the type bar's filter is the folder's: another folder starts with every type)
         if self.filter.kind.is_some() && self.kind_at.as_ref() != Some(self.location()) {
             self.filter.kind = None;
@@ -1832,6 +1866,7 @@ impl FolderView {
             self.shell_items.clear();
             self.shell_title = None;
             self.search_stage = None;
+            self.search_cut = None;
             self.visible.clear();
             self.unfolded = None;
             self.selected.clear();
@@ -2125,7 +2160,8 @@ impl FolderView {
                                 let _ = tx.unbounded_send(Msg::Hits(std::mem::take(es), std::mem::take(ps)));
                             }
                         };
-                        let n = rf_core::content_search::search(&root, &re, include_hidden, hide_ignored, 5_000, &|| cancel.load(Ordering::Relaxed), &mut |p, size, line, text| {
+                        const MOST: usize = 5_000;
+                        let n = rf_core::content_search::search(&root, &re, include_hidden, hide_ignored, MOST, &|| cancel.load(Ordering::Relaxed), &mut |p, size, line, text| {
                             use leaf_sys::fileattr::MetadataExt;
                             let ms = |t: std::io::Result<std::time::SystemTime>| t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64);
                             let (mod_ms, cre_ms, attrs) = std::fs::metadata(p).map_or((0, 0, 0), |m| (ms(m.modified()), ms(m.created()), m.file_attributes()));
@@ -2139,6 +2175,9 @@ impl FolderView {
                             }
                         });
                         flush(&mut es, &mut ps, &mut ls);
+                        if n >= MOST {
+                            let _ = tx.unbounded_send(Msg::Cut(n));
+                        }
                         let _ = tx.unbounded_send(Msg::Done(Ok(n)));
                         return;
                     }
@@ -2162,6 +2201,7 @@ impl FolderView {
                         return;
                     }
                     // 1. our name index (milliseconds) when it covers this folder
+                    const MOST: usize = 50_000;
                     let glob = query.contains(['*', '?']);
                     let mut seen: Option<std::collections::HashSet<String>> = None;
                     let mut found = 0usize;
@@ -2169,7 +2209,12 @@ impl FolderView {
                     let _ = tx.unbounded_send(Msg::Stage(SearchStage::Index));
                     // (Windows Search gave up on: the walk keeps saying so)
                     let mut windows_silent = false;
-                    if named && let Some(paths) = leaf_sys::indexer::search(&query, &root, include_hidden, 50_000) {
+                    // (an older index that is still being brought up to date: the disk is walked as well for what it does not know)
+                    let behind = leaf_sys::indexer::behind(&root);
+                    if named && let Some(paths) = leaf_sys::indexer::search(&query, &root, include_hidden, MOST) {
+                        if paths.len() >= MOST {
+                            let _ = tx.unbounded_send(Msg::Cut(paths.len()));
+                        }
                         let looked_up = t_index.elapsed();
                         found = send_index_hits(&paths, &tx, &cancel);
                         log::info!("search: the index answered \"{query}\" in {} with {} hits ({looked_up:?} to find, {:?} with details)", root.display(), found, t_index.elapsed());
@@ -2199,7 +2244,7 @@ impl FolderView {
                         let (done_tx, done_rx) = std::sync::mpsc::channel();
                         let _ = std::thread::Builder::new().name("rf-wsearch".into()).spawn(move || {
                             let stop = || cancel2.load(Ordering::Relaxed) || given_up2.load(Ordering::Relaxed);
-                            let r = leaf_sys::wsearch::search(&root2, &query2, 50_000, &stop, &mut |hits| {
+                            let r = leaf_sys::wsearch::search(&root2, &query2, MOST, &stop, &mut |hits| {
                                 delivered2.fetch_add(hits.len().max(1), Ordering::Relaxed);
                                 let mut es = Vec::with_capacity(hits.len());
                                 let mut ps = Vec::with_capacity(hits.len());
@@ -2238,6 +2283,9 @@ impl FolderView {
                         };
                         match r {
                             Some(Ok(n)) => {
+                                if n >= MOST {
+                                    let _ = tx.unbounded_send(Msg::Cut(n));
+                                }
                                 let _ = tx.unbounded_send(Msg::Done(Ok(n + found)));
                                 return;
                             }
@@ -2246,7 +2294,7 @@ impl FolderView {
                             None => {}
                         }
                     }
-                    if seen.is_some() {
+                    if seen.is_some() && !behind {
                         let _ = tx.unbounded_send(Msg::Done(Ok(found)));
                         return;
                     }
@@ -2254,18 +2302,24 @@ impl FolderView {
                     if !windows_silent {
                         let _ = tx.unbounded_send(Msg::Stage(SearchStage::Walk));
                     }
-                    let q = leaf_sys::search::SearchQuery { root, pattern: query, include_hidden, max_results: 50_000 };
+                    let q = leaf_sys::search::SearchQuery { root, pattern: query, include_hidden, max_results: MOST };
                     let tx2 = tx.clone();
                     let r = leaf_sys::search::search(&q, &|| cancel.load(Ordering::Relaxed), &mut |hits| {
                         let mut es = Vec::with_capacity(hits.len());
                         let mut ps = Vec::with_capacity(hits.len());
                         for h in hits {
+                            if seen.as_ref().is_some_and(|s| s.contains(&rf_core::pathkey::path_key(&h.path))) {
+                                continue;
+                            }
                             let parent: Arc<std::path::Path> = h.path.parent().unwrap_or(&h.path).into();
                             ps.push(parent);
                             es.push(h.entry);
                         }
                         let _ = tx2.unbounded_send(Msg::Hits(es, ps));
                     });
+                    if let Ok(s) = &r && s.truncated {
+                        let _ = tx.unbounded_send(Msg::Cut(s.hits as usize));
+                    }
                     let _ = tx.unbounded_send(Msg::Done(r.map(|s| s.hits as usize).map_err(|e| e.to_string())));
                 })
                 .ok();
@@ -2406,6 +2460,7 @@ impl FolderView {
                 }
                 Msg::ShellName(n) => self.shell_title = Some(n),
                 Msg::Stage(s) => self.search_stage = Some(s),
+                Msg::Cut(n) => self.search_cut = Some(n),
                 Msg::Done(r) => {
                     done = true;
                     self.loading = false;
@@ -2551,7 +2606,7 @@ impl FolderView {
                         p.extend(b)
                     }
                 }
-                Msg::Hits(..) | Msg::Lines(_) | Msg::Shell(..) | Msg::ShellName(_) | Msg::Stage(_) => {}
+                Msg::Hits(..) | Msg::Lines(_) | Msg::Shell(..) | Msg::ShellName(_) | Msg::Stage(_) | Msg::Cut(_) => {}
                 // (not "Network path not found": a share that hiccups is not a folder that is gone)
                 Msg::Done(Err(e)) if e == leaf_sys::ListError::NotFound.to_string() => {
                     // The folder we are showing was deleted/renamed away: step up.
@@ -2577,6 +2632,7 @@ impl FolderView {
         let Some(new_entries) = self.soft_pending.take() else { return };
         self.error = None;
         self.reread_error = None;
+        self.folders_moved(new_entries.iter(), cx);
         self.swap_in(Change::Relist(new_entries, view), cx);
         self.apply_held(cx);
     }
@@ -2590,6 +2646,7 @@ impl FolderView {
             let only_git = !found.is_empty() && found.iter().all(|(n, _)| n == ".git");
             self.refresh_git_soon(std::time::Duration::from_secs(if only_git { 5 } else { 2 }), cx);
         }
+        self.folders_moved(found.iter().filter_map(|(_, e)| e.as_ref()), cx);
         self.soft_started = Instant::now();
         self.overlay_names.extend(found.iter().map(|(n, _)| Arc::<str>::from(n.as_str())));
         self.swap_in(Change::Patch(found), cx);
@@ -2697,11 +2754,20 @@ impl FolderView {
         }
     }
 
+    /// The layout as the user set it: in a Downloads folder that is listed newest first, with the sort and grouping kept for the others.
+    fn layout_own(&self) -> crate::layouts::FolderLayout {
+        let mut l = self.layout_now();
+        if let Some((sort, group)) = self.newest_kept {
+            (l.sort, l.desc, l.dirs_first, l.files_first, l.group) = (sort.key, sort.dir == SortDir::Desc, sort.dirs_first, sort.files_first, group.index());
+        }
+        l
+    }
+
     /// "Make this the default for all folders": the folder's view, sort and grouping become the
     /// Settings defaults (folders with their own remembered layout keep it).
     pub fn make_layout_default(&mut self, cx: &mut Context<Self>) {
         use crate::settings::DefaultView;
-        let l = self.layout_now();
+        let l = self.layout_own();
         let group = GroupBy::ALL[GroupBy::from_index(l.group).index() as usize].1.to_string();
         crate::settings::update(cx, move |s| {
             s.default_view = match l.view {
@@ -2726,10 +2792,7 @@ impl FolderView {
         self.adaptive_pending = false;
         // "the same layout in all folders": one layout, kept for every new tab and the next start (Threads report: the size went back
         // to the second step after a restart; nothing was saved at all)
-        let mut l = self.layout_now();
-        if let Some((sort, group)) = self.newest_kept {
-            (l.sort, l.desc, l.dirs_first, l.files_first, l.group) = (sort.key, sort.dir == SortDir::Desc, sort.dirs_first, sort.files_first, group.index());
-        }
+        let l = self.layout_own();
         if cx.global::<crate::settings::Settings>().sync_layout {
             crate::layouts::set(std::path::Path::new(SHARED_LAYOUT), l, cx);
             return;
@@ -2759,7 +2822,7 @@ impl FolderView {
         let s = cx.global::<crate::settings::Settings>();
         s.downloads_newest
             && match self.location() {
-                Location::Path(p) => named_downloads(&p.to_string_lossy()) || known_kind(p) == Some(KnownKind::Downloads) || *p == crate::downloads::default_folder(s),
+                Location::Path(p) => named_downloads(&p.to_string_lossy()) || known_kind(p) == Some(KnownKind::Downloads),
                 Location::Remote(v) => named_downloads(v.path()),
                 _ => false,
             }
@@ -3042,6 +3105,7 @@ impl FolderView {
     }
 
     pub fn set_query(&mut self, q: String, cx: &mut Context<Self>) {
+        let q = rf_core::search_date::while_typing(&q);
         if self.filter.query != q {
             self.filter.query = q;
             self.rebuild_visible(cx);
@@ -4421,6 +4485,70 @@ impl FolderView {
         Some(None)
     }
 
+    /// `now`: rows as they are on the disk now, before they replace the listed ones. A sub-folder whose date moved had something added
+    /// or taken away: its item count and its measured size are read again, the old ones stay until then (a folder copied into kept
+    /// saying "0 items"). A folder written to all the time is read every few seconds, not at every change.
+    fn folders_moved<'a>(&mut self, now: impl Iterator<Item = &'a Entry>, cx: &mut Context<Self>) {
+        if self.child_counts.is_empty() && self.folder_sizes.is_empty() {
+            return;
+        }
+        let Some(dir) = self.location().path().map(std::path::Path::to_path_buf) else { return };
+        let asked: HashSet<&str> =
+            self.child_counts.keys().chain(self.folder_sizes.keys()).filter(|p| p.parent() == Some(dir.as_path())).filter_map(|p| p.file_name()?.to_str()).collect();
+        let moved = moved_folders(&self.entries, now, &asked);
+        if moved.is_empty() {
+            return;
+        }
+        self.stale_dirs.extend(moved.into_iter().map(|n| dir.join(&*n)));
+        if std::mem::replace(&mut self.stale_running, true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                let Ok(Some(dirs)) = this.update(cx, |v, _| {
+                    let dirs: Vec<(PathBuf, bool)> = std::mem::take(&mut v.stale_dirs).into_iter().map(|p| (v.child_counts.contains_key(&p), p)).map(|(c, p)| (p, c)).collect();
+                    v.stale_running = !dirs.is_empty();
+                    v.stale_running.then_some(dirs)
+                }) else {
+                    return;
+                };
+                let read = cx
+                    .background_spawn(async move {
+                        dirs.into_iter()
+                            .map(|(p, counted)| {
+                                let n = counted.then(|| std::fs::read_dir(&p).map_or(u32::MAX, |r| r.count() as u32));
+                                (p, n)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                let there = this.update(cx, |v, cx| {
+                    for (p, n) in read {
+                        // (gone from the maps: another folder is shown by now)
+                        if let (Some(n), Some(slot)) = (n, v.child_counts.get_mut(&p)) {
+                            *slot = Some(n);
+                        }
+                        match v.folder_sizes.get(&p) {
+                            Some(DirSize::Done(_)) => v.queue_size(p, cx),
+                            // (still being measured: once more when that is done)
+                            Some(DirSize::Partial(_)) => {
+                                v.stale_dirs.insert(p);
+                            }
+                            None => {}
+                        }
+                    }
+                    cx.notify();
+                });
+                if there.is_err() {
+                    return;
+                }
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+            }
+        })
+        .detach();
+    }
+
     /// The video's length for its tile's badge, once Windows has told it (asked in the background the first time).
     fn video_length(&mut self, p: PathBuf, cx: &mut Context<Self>) -> Option<SharedString> {
         if let Some(v) = self.video_lengths.get(&p) {
@@ -4453,6 +4581,11 @@ impl FolderView {
             return *v;
         }
         self.folder_sizes.insert(p.clone(), DirSize::Partial(0));
+        self.queue_size(p, cx);
+        DirSize::Partial(0)
+    }
+
+    fn queue_size(&mut self, p: PathBuf, cx: &mut Context<Self>) {
         if self.size_queue.is_empty() {
             let this = cx.entity().downgrade();
             cx.defer(move |cx| {
@@ -4460,7 +4593,6 @@ impl FolderView {
             });
         }
         self.size_queue.push(p);
-        DirSize::Partial(0)
     }
 
     fn start_size_batch(&mut self, cx: &mut Context<Self>) {
@@ -4486,7 +4618,12 @@ impl FolderView {
                         for (b, dirs) in &v.size_batches {
                             for (i, d) in dirs.iter().enumerate() {
                                 let now = DirSize::from(b.state(i));
-                                if v.folder_sizes.get(d) != Some(&now) {
+                                let was = v.folder_sizes.get(d);
+                                // (measured again: the size known so far stays until the new one is there)
+                                if matches!((was, now), (Some(DirSize::Done(_)), DirSize::Partial(_))) {
+                                    continue;
+                                }
+                                if was != Some(&now) {
                                     finished |= matches!(now, DirSize::Done(_));
                                     v.folder_sizes.insert(d.clone(), now);
                                     changed = true;
@@ -6659,16 +6796,12 @@ pub(crate) fn open_in_background(path: PathBuf, cx: &mut App) {
         crate::archive_view::open_items(cx, vec![path]);
         return;
     }
-    std::thread::spawn(move || {
-        // (a server's files are opened through `remote::open_file`; an address kept as a path is no file here)
-        if crate::remote::is_address_path(&path) {
-            return;
-        }
-        // (with the user's own program for the file's type when there is one: Settings > File types)
-        if let Err(e) = leaf_sys::openrules::open(&path) {
-            log::warn!("open {path:?}: {e}");
-        }
-    });
+    // (a server's files are opened through `remote::open_file`; an address kept as a path is no file here)
+    if crate::remote::is_address_path(&path) {
+        return;
+    }
+    // (with the user's own program for the file's type when there is one: Settings > File types)
+    crate::launch::run(path.display().to_string(), cx, move || leaf_sys::openrules::open(&path).map(|_| ()));
 }
 
 impl Render for FolderView {
@@ -7682,6 +7815,37 @@ mod selection_key_tests {
 
 /// More held names than this and listing the folder once more is cheaper.
 const MAX_HELD: usize = 1_000;
+
+/// The names in `asked` that are a folder in `now` with another date than in `old`, or that `old` does not list.
+fn moved_folders<'a>(old: &[Entry], now: impl Iterator<Item = &'a Entry>, asked: &HashSet<&str>) -> Vec<Arc<str>> {
+    let mut fresh: std::collections::HashMap<&str, &Entry> = now.filter(|e| e.is_dir() && asked.contains(&*e.name)).map(|e| (&*e.name, e)).collect();
+    if !fresh.is_empty() {
+        for e in old.iter().filter(|e| e.is_dir()) {
+            if fresh.get(&*e.name).is_some_and(|n| n.modified_ms == e.modified_ms) {
+                fresh.remove(&*e.name);
+            }
+        }
+    }
+    fresh.into_values().map(|e| e.name.clone()).collect()
+}
+
+#[cfg(test)]
+mod moved_folder_tests {
+    use super::{Entry, HashSet, moved_folders};
+    use rf_core::entry::EntryKind;
+
+    #[test]
+    fn a_folder_is_read_again_only_when_its_date_moved_and_it_was_asked_for() {
+        let dir = |n: &str, t: i64| Entry::new(n, EntryKind::Dir, 0, t, 0, 0);
+        let old = [dir("same", 1), dir("moved", 1), dir("never asked", 1), Entry::new("file", EntryKind::File, 1, 1, 0, 0)];
+        let now = [dir("same", 1), dir("moved", 2), dir("never asked", 2), dir("made anew", 5), Entry::new("file", EntryKind::File, 1, 2, 0, 0)];
+        let asked: HashSet<&str> = ["same", "moved", "made anew", "file"].into_iter().collect();
+        let mut got: Vec<String> = moved_folders(&old, now.iter(), &asked).iter().map(|n| n.to_string()).collect();
+        got.sort();
+        assert_eq!(got, ["made anew", "moved"]);
+        assert!(moved_folders(&old, old.iter(), &asked).is_empty());
+    }
+}
 
 /// What the watcher reported while a listing was running.
 #[derive(Default)]

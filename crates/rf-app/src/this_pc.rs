@@ -212,14 +212,15 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     for line in ART {
         art = art.child(div().whitespace_nowrap().text_color(p.accent).child(line.replace(' ', "\u{a0}")));
     }
-    let mut lines = v_flex();
+    // (beside the leaf, or below it when the page is too narrow; a long value goes on in the next line)
+    let mut lines = v_flex().max_w_full().min_w_0();
     for (k, v) in &right {
         lines = lines.child(match k {
-            Some(k) => h_flex().gap_0().whitespace_nowrap().child(div().text_color(p.accent).font_weight(FontWeight::BOLD).child(k.replace(' ', "\u{a0}"))).child(div().text_color(p.text).child(v.clone())),
+            Some(k) => h_flex().gap_0().items_start().child(div().flex_shrink_0().whitespace_nowrap().text_color(p.accent).font_weight(FontWeight::BOLD).child(k.replace(' ', "\u{a0}"))).child(div().min_w_0().text_color(p.text).child(v.clone())),
             None => h_flex().whitespace_nowrap().text_color(if v.starts_with('-') { p.text_tertiary } else { p.accent }).child(v.clone()),
         });
     }
-    let mut body = h_flex().gap_6().items_start().text_sm();
+    let mut body = h_flex().flex_wrap().gap_6().items_start().text_sm();
     if let Some(f) = mono(p) {
         body = body.font_family(f);
     }

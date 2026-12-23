@@ -2054,6 +2054,9 @@ pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, 
     let on_done: Option<OnDone> = Some(Box::new(move |ok, cx: &mut App| {
         // a pinned folder that was deleted leaves the sidebar, only now: a failed or cancelled delete keeps it
         crate::places::pins_follow_deleted(cx, &asked);
+        if ok && permanent {
+            crate::tags::forget(cx, &asked);
+        }
         if ok && let Some(done) = done_paths && let Some((_, sizes, _)) = &gone {
             let bytes = sizes.iter().sum();
             crate::ext::emit(cx, || crate::ext::Event::DeleteCompleted { paths: done, permanent, bytes });

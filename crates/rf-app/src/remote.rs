@@ -604,9 +604,7 @@ pub fn open_file(cx: &mut App, v: VPath, size: u64) {
             Err(FsError::Cancelled) => return Ok(false),
             Err(e) => return Err(anyhow_of(e)),
         };
-        if let Err(e) = leaf_sys::openrules::open(&local) {
-            log::warn!("open {}: {e}", local.display());
-        }
+        leaf_sys::openrules::open(&local)?;
         Ok(true)
     });
     // said once per file and run: what opens is a copy, and a change to it goes nowhere
@@ -1850,9 +1848,7 @@ pub fn edit_file(cx: &mut App, v: VPath, size: u64) {
             edits.retain(|(l, _)| *l != local);
             edits.push((local.clone(), e));
         }
-        if let Err(e) = leaf_sys::openrules::open(&local) {
-            log::warn!("edit {}: {e}", local.display());
-        }
+        leaf_sys::openrules::open(&local)?;
         Ok(true)
     }, Some(done));
 }
@@ -1912,9 +1908,7 @@ fn reopen_edit(
                 *fetched.lock().unwrap_or_else(|e| e.into_inner()) = now;
                 *stamp.lock().unwrap_or_else(|e| e.into_inner()) = local_stamp(&local);
             }
-            if let Err(e) = leaf_sys::openrules::open(&local) {
-                log::warn!("edit {}: {e}", local.display());
-            }
+            leaf_sys::openrules::open(&local)?;
             Ok(true)
         },
         Some(done),

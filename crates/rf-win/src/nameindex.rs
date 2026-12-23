@@ -307,7 +307,7 @@ fn list(dir: &Path) -> Listing {
         let _ = for_each_raw(dir, |d| {
             let n = &d.cFileName;
             let end = n.iter().position(|&c| c == 0).unwrap_or(n.len());
-            push(&n[..end], d.dwFileAttributes, 0, 0);
+            push(&n[..end], crate::listing::link_attrs(d.dwFileAttributes, d.dwReserved0), 0, 0);
         });
     }
     out
@@ -464,7 +464,8 @@ pub(crate) fn list_with_ids(dir: &Path, push: &mut impl FnMut(&[u16], u32, u64, 
         loop {
             let info = unsafe { &*(base.add(off) as *const FILE_ID_BOTH_DIR_INFO) };
             let name = unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), info.FileNameLength as usize / 2) };
-            push(name, info.FileAttributes, info.FileId as u64, info.EndOfFile as u64);
+            // (a reparse point's tag stands in `EaSize`)
+            push(name, crate::listing::link_attrs(info.FileAttributes, info.EaSize), info.FileId as u64, info.EndOfFile as u64);
             if info.NextEntryOffset == 0 {
                 break;
             }
@@ -717,6 +718,10 @@ impl Index {
         for c in rel.components() {
             let std::path::Component::Normal(n) = c else { continue };
             id = self.child_dir(id, fold_key(&n.to_string_lossy()))?;
+            // (a link or a junction is listed but never entered: the index cannot say what is in it)
+            if self.flags[id as usize] & REPARSE != 0 {
+                return None;
+            }
         }
         Some(id)
     }
@@ -1164,7 +1169,7 @@ impl Index {
 
     /// Version 2: entries (parent, name id, flags), then the name table. Version 1 files
     /// (a name per entry) are read and converted.
-    const MAGIC: &'static [u8; 8] = b"RFNIX\0\0\x02";
+    const MAGIC: &'static [u8; 8] = b"RFNIX\0\0\x03";
     const MAGIC_V1: &'static [u8; 8] = b"RFNIX\0\0\x01";
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {

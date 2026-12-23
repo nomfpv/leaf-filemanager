@@ -640,6 +640,7 @@ pub fn undo_run(rec: Record, on_done: Option<crate::status_center::OnDone>, cx: 
         // at once, before anything below can fail)
         let mut put_back = u.put_back.clone();
         crate::undo::update_organized(rec.token, |r| r.put_back = put_back.clone());
+        auto::leave_alone(&put_back);
         let mut problems = u.failed.len();
         for f in &u.failed {
             log::warn!("organizer undo: {}: {}", f.path.display(), f.message);
@@ -664,6 +665,7 @@ pub fn undo_run(rec: Record, on_done: Option<crate::status_center::OnDone>, cx: 
                     .collect();
                 leaf_sys::recycle::restore(&items)?;
                 put_back.extend(restoring.into_iter().filter_map(|p| leaf_sys::organize::stamp(&p).map(|s| (p, s))));
+                auto::leave_alone(&put_back);
                 crate::undo::update_organized(rec.token, |r| r.put_back = put_back);
             }
         }

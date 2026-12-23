@@ -61,8 +61,23 @@ pub fn run_program(program: &Path, args: &str, dir: Option<&Path>) -> anyhow::Re
 }
 
 /// Opens a file with its default handler (same as double-click in Explorer).
+///
+/// A file no program is set for: Windows' "How do you want to open this?", as Explorer does (the call alone only answers with an error).
 pub fn open(path: &Path) -> anyhow::Result<()> {
-    exec(path, None, None)
+    match exec(path, None, None) {
+        // ERROR_NO_ASSOCIATION
+        Err(e) if code_of(&e) == Some(0x8007_0483) => exec(path, Some("openas"), None),
+        r => r,
+    }
+}
+
+fn code_of(e: &anyhow::Error) -> Option<u32> {
+    e.chain().find_map(|c| c.downcast_ref::<windows::core::Error>()).map(|e| e.code().0 as u32)
+}
+
+/// ERROR_CANCELLED: the user said no at a prompt of Windows' (permission, a blocked download).
+pub fn declined(e: &anyhow::Error) -> bool {
+    code_of(e) == Some(0x8007_04C7)
 }
 
 /// Shows the shell "Open with" dialog.
@@ -101,6 +116,12 @@ fn quoted(dir: &Path) -> String {
     format!("\"{d}{}\"", if d.ends_with('\\') { "\\" } else { "" })
 }
 
+/// [`quoted`] for Windows Terminal, which takes `;` for the start of another command, inside quotes too: a folder called `x;calc` opened
+/// `x` and ran `calc`.
+fn wt_quoted(dir: &Path) -> String {
+    quoted(dir).replace(';', "\\;")
+}
+
 /// Splits a command line into its program and the rest: `"C:\a b\x.exe" -d "{path}"` or `wt -d {path}`.
 fn split_command(line: &str) -> Option<(String, String)> {
     let line = line.trim();
@@ -121,7 +142,7 @@ pub(crate) fn launch_for(kind: Terminal, custom: &str, dir: &Path, exe: &Path) -
     let ps_goto = || format!("-NoExit -Command \"Set-Location -LiteralPath '{}'\"", dir.to_string_lossy().replace('\'', "''"));
     let launch = |args: String, cwd: Option<PathBuf>, console: bool| Launch { program: exe.to_path_buf(), args, cwd, console };
     Some(match kind {
-        Terminal::Auto | Terminal::WindowsTerminal => launch(format!("-d {}", quoted(dir)), None, false),
+        Terminal::Auto | Terminal::WindowsTerminal => launch(format!("-d {}", wt_quoted(dir)), None, false),
         Terminal::Pwsh | Terminal::WindowsPowerShell => launch(if unc { ps_goto() } else { String::new() }, cwd, true),
         // pushd maps the share to a drive letter for the session
         Terminal::Cmd => launch(if unc { format!("/K pushd {}", quoted(dir)) } else { String::new() }, cwd, true),
@@ -211,7 +232,7 @@ pub fn open_terminal_with(kind: Terminal, custom: &str, dir: &Path) -> anyhow::R
         return open_terminal_with(Terminal::Auto, "", dir);
     }
     // nothing found by path: let the system look the names up
-    let wt = Launch { program: "wt.exe".into(), args: format!("-d {}", quoted(dir)), cwd: None, console: false };
+    let wt = Launch { program: "wt.exe".into(), args: format!("-d {}", wt_quoted(dir)), cwd: None, console: false };
     if spawn(&wt).is_err() {
         spawn(&Launch { program: "powershell.exe".into(), args: String::new(), cwd: (!is_unc(dir)).then(|| dir.to_path_buf()), console: true })?;
     }
@@ -273,7 +294,7 @@ pub fn open_terminal_running(kind: Terminal, dir: &Path, program: &Path, args: &
     let own = |exe: PathBuf, args: String, console: bool| Launch { program: exe, args, cwd: (!is_unc(dir)).then(|| dir.to_path_buf()), console };
     let chosen = match kind {
         Terminal::Auto | Terminal::WindowsTerminal => terminal_exe(kind)
-            .map(|wt| Launch { program: wt, args: format!("-d {} \"{}\" {ps_args}", quoted(dir), ps.to_string_lossy()), cwd: None, console: false }),
+            .map(|wt| Launch { program: wt, args: format!("-d {} \"{}\" {ps_args}", wt_quoted(dir), ps.to_string_lossy()), cwd: None, console: false }),
         Terminal::Pwsh | Terminal::WindowsPowerShell => terminal_exe(kind).map(|exe| own(exe, ps_args.clone(), true)),
         Terminal::Cmd => terminal_exe(kind).map(|exe| own(exe, format!("/K {} -NoProfile -EncodedCommand {b64}", ps.to_string_lossy()), true)),
         _ => None,
@@ -284,7 +305,7 @@ pub fn open_terminal_running(kind: Terminal, dir: &Path, program: &Path, args: &
         }
     }
     // no such terminal here: Windows Terminal by name, else a PowerShell console
-    let wt = Launch { program: "wt.exe".into(), args: format!("-d {} powershell.exe {ps_args}", quoted(dir)), cwd: None, console: false };
+    let wt = Launch { program: "wt.exe".into(), args: format!("-d {} powershell.exe {ps_args}", wt_quoted(dir)), cwd: None, console: false };
     if spawn(&wt).is_err() {
         spawn(&own(ps, ps_args, true))?;
     }
@@ -325,9 +346,7 @@ pub fn open_terminal_admin(dir: &Path) -> anyhow::Result<()> {
 /// `-d "C:\some dir"` for Windows Terminal. A trailing backslash would escape the closing
 /// quote (`"C:\"`), so it is doubled.
 fn terminal_args(dir: &Path) -> String {
-    let d = dir.to_string_lossy();
-    let tail = if d.ends_with('\\') { "\\" } else { "" };
-    format!("-d \"{d}{tail}\"")
+    format!("-d {}", wt_quoted(dir))
 }
 
 /// An elevated process starts in System32 whatever directory is asked for: PowerShell is told
@@ -410,6 +429,9 @@ mod tests {
         use super::{Terminal as T, launch_for};
         let exe = Path::new(r"C:\x\t.exe");
         let l = |k, c: &str, d: &str| launch_for(k, c, Path::new(d), exe).unwrap();
+        assert_eq!(l(T::WindowsTerminal, "", r"C:\x;calc").args, r#"-d "C:\x\;calc""#);
+        assert_eq!(super::terminal_args(Path::new(r"C:\x;calc")), r#"-d "C:\x\;calc""#);
+        assert_eq!(l(T::Cmd, "", r"C:\x;calc").cwd.as_deref(), Some(Path::new(r"C:\x;calc")));
         assert_eq!(l(T::WindowsTerminal, "", r"C:\a b").args, r#"-d "C:\a b""#);
         assert_eq!(l(T::WindowsTerminal, "", r"D:\").args, r#"-d "D:\\""#);
         let p = l(T::Pwsh, "", r"C:\a");

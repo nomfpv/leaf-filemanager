@@ -159,7 +159,7 @@ mod tests {
 
     #[test]
     fn a_picture_beside_the_document_is_found_and_nothing_outside_it() {
-        let root = std::env::temp_dir().join(format!("rf-md-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rf-md-img-{}", std::process::id()));
         let dir = root.join("doc");
         std::fs::create_dir_all(dir.join("img")).unwrap();
         std::fs::write(dir.join("img/a b.png"), b"x").unwrap();

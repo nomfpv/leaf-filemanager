@@ -149,7 +149,9 @@ impl Filter {
             return false;
         }
         // the shown (localized) name or the real one: "İndir" and "Down" both find Downloads
-        if !self.query.is_empty() && !contains_ignore_case(&e.name, &self.query) && !e.label.as_deref().is_some_and(|l| contains_ignore_case(l, &self.query)) {
+        // (with a wildcard the whole name is matched, as the search does: "*.txt")
+        let fits = |n: &str| if self.query.contains(['*', '?']) { matches_patterns(&self.query, n) } else { contains_ignore_case(n, &self.query) };
+        if !self.query.is_empty() && !fits(&e.name) && !e.label.as_deref().is_some_and(fits) {
             return false;
         }
         true

@@ -149,12 +149,13 @@ impl Index {
         self.dirs.iter().map(|(k, v)| k.as_os_str().len() + 48 + v.iter().map(|c| c.name.len() + 40).sum::<usize>()).sum()
     }
 
-    /// Whether `under` is inside a folder that is left out (the index cannot answer for it).
+    /// Whether the index can answer for `under`: not inside a folder that is left out, a link or another disk mounted below the root
+    /// (those are listed but never entered).
     pub fn covers(&self, under: &Path) -> bool {
         if !under.starts_with(&self.root) {
             return false;
         }
-        !under.ancestors().take_while(|a| a.starts_with(&self.root) && *a != self.root.as_path()).any(skipped)
+        !under.ancestors().take_while(|a| a.starts_with(&self.root) && *a != self.root.as_path()).any(skipped) && (under == self.root || self.dirs.contains_key(under))
     }
 
     /// Every entry under `under` (the root when `None`) whose name `ok` accepts; hidden (dot) names and what is inside hidden

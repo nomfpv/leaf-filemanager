@@ -1266,7 +1266,7 @@ fn icons_card(p: &Palette, s: &Settings) -> AnyElement {
     let label = options.iter().find(|(id, _)| *id == current).map(|(_, l)| l.clone()).unwrap_or_default();
     let dir = crate::icon_pack::icons_dir();
     let shown = dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
-    let desc = format!("Real icons are programs' and systems' own logos and coloured pictures. Line icons are quiet shapes in the theme's colours. Icons from the system are Windows' own. An icon pack is a folder in {shown} (see docs/icon-packs.md); what it has no picture for keeps the real or the line icon.");
+    let desc = format!("Real icons are programs' and systems' own logos and coloured pictures. Line icons are quiet shapes in the theme's colours. Icons from the system are Windows' own. An icon pack is a folder in {shown} (see docs/icon-packs.md); what it has no picture for keeps the line icon.");
     let pick = select_box("icon-source", p, label, move |_| {
         options
             .iter()
@@ -1292,9 +1292,7 @@ fn icons_card(p: &Palette, s: &Settings) -> AnyElement {
                 log::warn!("icons folder: {e}");
                 return;
             }
-            if let Err(e) = leaf_sys::shell::open(&d) {
-                log::warn!("icons folder: {e:#}");
-            }
+            crate::launch::open(d, cx);
             cx.refresh_windows();
         }
     });
@@ -1324,9 +1322,7 @@ fn themes_folder_card(p: &Palette) -> AnyElement {
                         log::warn!("themes folder: {e}");
                         return;
                     }
-                    if let Err(e) = leaf_sys::shell::open(&d) {
-                        log::warn!("themes folder: {e:#}");
-                    }
+                    crate::launch::open(d, cx);
                     // (a theme added there shows in the list the next time it is drawn)
                     cx.refresh_windows();
                 }
@@ -3433,11 +3429,8 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
             L::FileArchive,
             t!("Open archives with leaf"),
             Some(t!("The default app for zip, 7z, rar and tar is chosen in the system settings. Make leaf the default on the page that opens.")),
-            button("dfm-arch", p, t!("Default apps"), |_, _| {
-                let page = format!("ms-settings:defaultapps?registeredAppUser={}", leaf_sys::default_fm::APP_NAME);
-                if let Err(e) = leaf_sys::shell::open(std::path::Path::new(&page)) {
-                    log::warn!("default apps page: {e:#}");
-                }
+            button("dfm-arch", p, t!("Default apps"), |_, cx| {
+                crate::launch::open(format!("ms-settings:defaultapps?registeredAppUser={}", leaf_sys::default_fm::APP_NAME), cx);
             }),
         )
     });
@@ -4386,8 +4379,14 @@ fn extension_steps_card(p: &Palette) -> AnyElement {
             t!("Browser extension, step 2: the extension folder"),
             Some(step2.as_str()),
             match folder {
-                Some(f) => button("capture-ext-folder", p, t!("Open the extension folder"), move |_, _| {
-                    leaf_sys::default_fm::open_in_explorer(&f.to_string_lossy());
+                Some(f) => button("capture-ext-folder", p, t!("Open the extension folder"), move |_, cx| {
+                    let f = f.to_string_lossy().into_owned();
+                    crate::launch::run(f.clone(), cx, move || {
+                        if !leaf_sys::default_fm::open_in_explorer(&f) {
+                            std::process::Command::new("explorer.exe").arg(&f).spawn()?;
+                        }
+                        Ok(())
+                    });
                 }),
                 None => div().into_any_element(),
             },

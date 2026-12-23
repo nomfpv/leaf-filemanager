@@ -638,6 +638,20 @@ impl NavTree {
         }
     }
 
+    /// Closes `root` and every open folder below it (its drive is going away); whether any was open.
+    pub fn close_under(&mut self, root: &Path, now_ms: u64) -> bool {
+        let key = norm(root);
+        let open: Vec<NodeId> =
+            (0..self.nodes.len() as NodeId).filter(|&i| self.live(i)).filter(|&i| self.nodes[i as usize].expanded && (self.nodes[i as usize].key == key || is_under(&key, &self.nodes[i as usize].key))).collect();
+        for &id in &open {
+            self.collapse_node(id, now_ms, false);
+        }
+        if !open.is_empty() {
+            self.rebuild();
+        }
+        !open.is_empty()
+    }
+
     fn is_below(&self, mut node: NodeId, ancestor: NodeId) -> bool {
         while let Some(p) = self.nodes[node as usize].parent {
             if p == ancestor {

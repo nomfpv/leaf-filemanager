@@ -846,7 +846,7 @@ pub(crate) fn search_files(query: &str, index_on: bool) -> FilesFound {
     // name that matches is looked for on the disk
     for u in used.values() {
         if let Target::Path { path, .. } = &u.target
-            && (glob || score(&file_name(path), &q).is_some())
+            && if glob { rf_core::entry::matches_patterns(query, &file_name(path)) } else { score(&file_name(path), &q).is_some() }
             && path.exists()
         {
             add(path.clone(), &mut hits);

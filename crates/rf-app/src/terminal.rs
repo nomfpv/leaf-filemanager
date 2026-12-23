@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use gpui_kit::App;
 use rf_core::Location;
 
+use crate::t;
+
 /// The folder a location's terminal opens in, from the location alone (no disk): a search or the disk usage view stands for
 /// the folder under it; Home, the Recycle Bin, a library, a phone and the like have none. Not yet checked against the disk:
 /// that is [`target`].
@@ -65,20 +67,17 @@ pub fn offered(loc: &Location) -> bool {
 }
 
 /// Opens the terminal of the settings in the folder for `p` (see [`target`]); nothing happens, quietly, when there is none.
-pub fn open(p: PathBuf, cx: &App) {
+pub fn open(p: PathBuf, cx: &mut App) {
     let s = cx.global::<crate::settings::Settings>();
     let (kind, custom) = (s.terminal, s.terminal_custom.clone());
-    std::thread::spawn(move || {
-        if let Some(dir) = target(&p) {
-            if let Err(e) = leaf_sys::shell::open_terminal_with(kind, &custom, &dir) {
-                log::warn!("terminal: {e:#}");
-            }
-        }
+    crate::launch::run(t!("Terminal").to_string(), cx, move || match target(&p) {
+        Some(dir) => leaf_sys::shell::open_terminal_with(kind, &custom, &dir),
+        None => Ok(()),
     });
 }
 
 /// [`open`] for the folder a location shows.
-pub fn open_location(loc: &Location, cx: &App) {
+pub fn open_location(loc: &Location, cx: &mut App) {
     if let Location::Remote(v) = loc {
         open_ssh(v, cx);
         return;
@@ -89,25 +88,20 @@ pub fn open_location(loc: &Location, cx: &App) {
 }
 
 /// The elevated terminal (Windows asks for permission), in the folder for `p`.
-pub fn open_admin(p: PathBuf) {
-    std::thread::spawn(move || {
-        if let Some(dir) = target(&p) {
-            if let Err(e) = leaf_sys::shell::open_terminal_admin(&dir) {
-                log::warn!("terminal (admin): {e:#}");
-            }
-        }
+pub fn open_admin(p: PathBuf, cx: &mut App) {
+    crate::launch::run(t!("Terminal (administrator)").to_string(), cx, move || match target(&p) {
+        Some(dir) => leaf_sys::shell::open_terminal_admin(&dir),
+        None => Ok(()),
     });
 }
 
 /// The terminal of the settings, running the system `ssh` into the server folder (it asks for the password itself, in its window).
-fn open_ssh(v: &rf_core::vpath::VPath, cx: &App) {
+fn open_ssh(v: &rf_core::vpath::VPath, cx: &mut App) {
     let Some(args) = ssh_args(v) else { return };
     let kind = cx.global::<crate::settings::Settings>().terminal;
-    std::thread::spawn(move || {
+    crate::launch::run(t!("Terminal").to_string(), cx, move || {
         let home = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
-        if let Err(e) = leaf_sys::shell::open_terminal_running(kind, &home, std::path::Path::new("ssh"), &args, &[]) {
-            log::warn!("terminal (ssh): {e:#}");
-        }
+        leaf_sys::shell::open_terminal_running(kind, &home, std::path::Path::new("ssh"), &args, &[])
     });
 }
 
