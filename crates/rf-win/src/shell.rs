@@ -152,7 +152,7 @@ pub(crate) fn launch_for(kind: Terminal, custom: &str, dir: &Path, exe: &Path) -
             let (program, args) = split_command(custom)?;
             let d = dir.to_string_lossy();
             let path = format!("{d}{}", if d.ends_with('\\') { "\\" } else { "" });
-            Launch { program: PathBuf::from(program), args: args.replace("{path}", &path), cwd, console: false }
+            Launch { program: PathBuf::from(rf_core::tilde::expand(&program).into_owned()), args: args.replace("{path}", &path), cwd, console: false }
         }
         _ => return None,
     })

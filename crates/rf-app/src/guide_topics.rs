@@ -142,6 +142,7 @@ pub static TOPICS: &[Topic] = &[
         &[
             "Press Ctrl+L or Alt+D. The keyboard goes to the address bar.",
             "Type or paste the path, for example C:\\Users\\user\\Documents, and press Enter.",
+            "~ stands for your home folder, for example ~/Downloads.",
             "You can also press Ctrl+Shift+P and type a path there: the first row says \"Go to:\".",
         ],
         &["Settings > Files and folders, \"Show the full path in the address bar\": the path shows as text instead of clickable parts."],

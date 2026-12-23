@@ -586,7 +586,12 @@ pub fn run_with(ext: ext::Extensions) {
         (ea::starts_with_switch(&all_args) && (cfg!(windows) || lower.starts_with("/select,") || lower.starts_with("-select,"))).then(|| ea::parse(&all_args))
     };
     // a relative path is the caller's: made absolute here, since the window that takes it may run in another folder
-    let absolute = |p: &str| if rf_core::explorer_args::is_namespace(p) { p.to_string() } else { std::path::absolute(p).map_or_else(|_| p.to_string(), |a| a.to_string_lossy().into_owned()) };
+    let absolute = |p: &str| {
+        // (`/select,~\x`)
+        let expanded = rf_core::tilde::expand(p);
+        let p: &str = &expanded;
+        if rf_core::explorer_args::is_namespace(p) { p.to_string() } else { std::path::absolute(p).map_or_else(|_| p.to_string(), |a| a.to_string_lossy().into_owned()) }
+    };
     if explorer_launch == Some(rf_core::explorer_args::Launch::FallThrough) {
         leaf_sys::handover::trace("main: an Explorer command line leaf does not read: to Explorer as it came, this process ends");
         if !leaf_sys::default_fm::forwarded_recently(&all_args) {

@@ -146,9 +146,10 @@ pub fn expand_env(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 32);
     let mut rest = s;
     if let Some(r) = s.strip_prefix('~').filter(|r| r.is_empty() || r.starts_with('/'))
-        && let Some(h) = dirs::home_dir()
+        && let std::borrow::Cow::Owned(h) = rf_core::tilde::expand("~")
     {
-        out.push_str(&h.to_string_lossy());
+        // (the home folder goes in as it is: a `$` in its path is no variable)
+        out.push_str(&h);
         rest = r;
     }
     let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';

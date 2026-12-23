@@ -723,7 +723,7 @@ impl leaf_nzb::Host for Link<'_> {
 /// Where a job's files wait until they are complete.
 fn incomplete_dir(s: &Settings) -> PathBuf {
     let custom = s.usenet_incomplete_folder.trim();
-    if custom.is_empty() { crate::downloads::default_folder(s).join("incomplete") } else { PathBuf::from(custom) }
+    if custom.is_empty() { crate::downloads::default_folder(s).join("incomplete") } else { PathBuf::from(rf_core::tilde::expand(custom).into_owned()) }
 }
 
 fn work(tr: &Tracker, job: &SavedJob, s: &Settings, limit: &Arc<AtomicU64>, folder: &Arc<Mutex<Option<PathBuf>>>, (failed, skipped): (&AtomicBool, &AtomicBool)) -> anyhow::Result<bool> {
@@ -912,7 +912,7 @@ pub fn init(cx: &mut App) {
     cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(Duration::from_secs(10)).await;
-            let folder = cx.update(|cx| cx.global::<Settings>().usenet_watch_folder.trim().to_string());
+            let folder = cx.update(|cx| rf_core::tilde::expand(cx.global::<Settings>().usenet_watch_folder.trim()).into_owned());
             if folder.is_empty() {
                 continue;
             }

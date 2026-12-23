@@ -121,6 +121,9 @@ pub(crate) fn score(label: &str, q: &str) -> Option<i32> {
 
 fn as_path(q: &str) -> Option<PathBuf> {
     let t = q.trim().trim_matches('"');
+    if rf_core::tilde::is_home(t) {
+        return Some(PathBuf::from(rf_core::tilde::expand(t).into_owned()));
+    }
     let looks = t.len() >= 2 && (t.as_bytes()[1] == b':' || t.starts_with("\\\\") || t.starts_with('%') || (!cfg!(windows) && t.starts_with('/')));
     looks.then(|| PathBuf::from(t))
 }
@@ -203,7 +206,7 @@ impl CommandPalette {
     fn refilter(&mut self, cx: &mut Context<Self>) {
         let raw = self.input.read(cx).value().to_string();
         // (the tab search takes no typed path)
-        self.path = as_path(&raw).filter(|_| !matches!(self.mode, PaletteMode::Tabs | PaletteMode::Worktrees)).map(|_| PathBuf::from(raw.trim().trim_matches('"')));
+        self.path = as_path(&raw).filter(|_| !matches!(self.mode, PaletteMode::Tabs | PaletteMode::Worktrees));
         self.filtered = if matches!(self.mode, PaletteMode::Tabs | PaletteMode::Worktrees) { filter_tabs(&self.tabs, &raw.trim().to_lowercase()) } else { filter(self.mode, &self.cmds, &self.folders, &raw) };
         // the extensions' commands that fit what is typed, after leaf's own
         if !self.ext.is_empty() && matches!(self.mode, PaletteMode::Commands { .. }) {

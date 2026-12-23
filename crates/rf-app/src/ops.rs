@@ -243,6 +243,8 @@ impl FolderView {
     pub fn copy_to_clipboard(&mut self, kind: Transfer, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.location(), rf_core::Location::Shell { .. }) {
             // items of a phone: copied out with the shell's engine; cut becomes copy
+            crate::cut_marks::clear();
+            cx.refresh_windows();
             crate::shell_view::copy_items(cx, self.selection_shell());
             return;
         }
@@ -269,6 +271,8 @@ impl FolderView {
             if kind == Transfer::Move {
                 crate::prompt::notice(t!("Cut"), t!("Items cannot be cut out of an archive. They are copied: the originals stay in the archive.").to_string(), window, cx);
             }
+            crate::cut_marks::clear();
+            cx.refresh_windows();
             crate::archive_view::copy_items(cx, paths);
             return;
         }
@@ -474,7 +478,7 @@ impl FolderView {
         if let Some((items, cut)) = crate::remote::clipboard_items_cut(cx) {
             // a cut is pasted once: after a move that failed or was cancelled, nothing is left that would move again
             if cut {
-                crate::remote::clear_clipboard();
+                crate::remote::clear_clipboard(cx);
             }
             crate::remote::transfer(cx, items, dir, cut, Some(after));
             return;
@@ -510,7 +514,7 @@ impl FolderView {
         if let Some((items, cut)) = crate::remote::clipboard_items_cut(cx) {
             if !crate::remote::is_address_path(&dir) && crate::archive_view::split(&dir).is_none() {
                 if cut {
-                    crate::remote::clear_clipboard();
+                    crate::remote::clear_clipboard(cx);
                     crate::remote::transfer(cx, items, leaf_vfs::LocalFs::address(&dir), true, None);
                 } else {
                     let after = self.select_arrived(dir.clone(), cx);

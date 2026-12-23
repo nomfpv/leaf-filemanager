@@ -68,6 +68,8 @@ impl QuickCommand {
                     anyhow::ensure!(!selected.is_empty(), "{}", tx("Select files first."));
                     arguments.extend(selected.iter().map(|p| p.as_os_str().to_owned()));
                 }
+                // (typed by the user; the paths put in above are whole already)
+                Some(t) if rf_core::tilde::is_home(t) => arguments.push(rf_core::tilde::expand(t).into_owned().into()),
                 _ => arguments.push(token),
             }
         }
@@ -76,7 +78,8 @@ impl QuickCommand {
 }
 
 fn expand_path(text: &str) -> String {
-    let text = text.trim().trim_matches('"');
+    let expanded = rf_core::tilde::expand(text.trim().trim_matches('"'));
+    let text: &str = &expanded;
     // (elsewhere a variable is also written `$NAME` or `${NAME}`, and `~` is the home folder)
     if !cfg!(windows) {
         return leaf_sys::localized::expand_env(text);

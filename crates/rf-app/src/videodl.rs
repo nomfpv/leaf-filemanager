@@ -783,7 +783,7 @@ pub fn settings_card(p: &crate::theme::Palette, s: &Settings) -> AnyElement {
                         Some((initial, if cfg!(windows) { "C:\\Tools\\yt-dlp.exe".to_string() } else { "/usr/local/bin/yt-dlp".to_string() })),
                         vec![
                             crate::prompt::Button::new(t!("Save"), crate::prompt::Kind::Primary, |value, _, cx| {
-                                let v = value.unwrap_or_default().trim().trim_matches('"').to_string();
+                                let v = rf_core::tilde::expand(value.unwrap_or_default().trim().trim_matches('"')).into_owned();
                                 if !v.is_empty() && !Path::new(&v).is_file() {
                                     return Err(t!("There is no program at this path").to_string());
                                 }

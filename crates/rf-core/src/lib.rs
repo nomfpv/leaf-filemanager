@@ -33,6 +33,7 @@ pub mod thumbcache;
 pub mod tags;
 pub mod terminal;
 pub mod textedit;
+pub mod tilde;
 pub mod transfer;
 pub mod treemap;
 pub mod usage;

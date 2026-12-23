@@ -284,6 +284,15 @@ impl EditorView {
         })
     }
 
+    /// The destination box: a folder or folder template may start with `~`, a new name is a name.
+    fn dest_text(&self, cx: &App) -> String {
+        let text = self.dest.read(cx).value().trim().to_string();
+        match self.action {
+            ActKind::MoveTo | ActKind::MoveToTemplate => rf_core::tilde::expand(&text).into_owned(),
+            ActKind::Rename | ActKind::Recycle => text,
+        }
+    }
+
     /// The rule as filled in, or what is wrong with it.
     fn build(&self, cx: &App) -> Result<Rule, String> {
         let folder = self.folder.clone().ok_or_else(|| crate::i18n::td(RuleProblem::FolderNotAbsolute.text()))?;
@@ -291,7 +300,7 @@ impl EditorView {
         for row in &self.conds {
             conditions.push(self.condition_of(row, cx)?);
         }
-        let dest = self.dest.read(cx).value().trim().to_string();
+        let dest = self.dest_text(cx);
         let action = match self.action {
             ActKind::MoveTo => Action::MoveTo { folder: PathBuf::from(dest) },
             ActKind::MoveToTemplate => Action::MoveToTemplate { template: dest },
@@ -431,7 +440,7 @@ impl EditorView {
     /// A rule for the example only: conditions that do not parse are left out, a missing name is fine.
     fn build_loose(&self, cx: &App) -> Option<Rule> {
         let folder = self.folder.clone()?;
-        let dest = self.dest.read(cx).value().trim().to_string();
+        let dest = self.dest_text(cx);
         if dest.is_empty() && self.action != ActKind::Recycle {
             return None;
         }
