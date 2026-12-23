@@ -1854,7 +1854,15 @@ mod tests {
         ));
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(Transfer::Copy, sources, dest, t, false, Start::New(Some(jobs.to_path_buf())))));
         assert!(r.is_err(), "the copy died midway");
-        let left = interrupted_in(jobs);
+        // (another test may be starting a program right now: until that runs, it shares the lock on the journal)
+        let mut left = interrupted_in(jobs);
+        for _ in 0..100 {
+            if !left.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            left = interrupted_in(jobs);
+        }
         assert_eq!(left.len(), 1, "the cut-off job is offered");
         left[0].journal.clone()
     }
