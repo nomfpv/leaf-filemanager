@@ -442,8 +442,8 @@ impl SidebarTree {
 
     fn click_row(&mut self, id: NodeId, ctrl: bool, cx: &mut Context<Self>) {
         let Some(path) = self.model.path_of(id).map(Path::to_path_buf) else { return };
+        // (a new tab leaves the keyboard's row where it was: Del acts on the highlighted row)
         if ctrl {
-            self.model.set_cursor(id);
             cx.emit(TreeEvent::OpenTab(path));
         } else {
             self.select(id, path, cx);
@@ -460,8 +460,8 @@ impl SidebarTree {
     }
 
     fn toggle(&mut self, id: NodeId, cx: &mut Context<Self>) {
+        // (opening or closing by the chevron moves no highlight, so it moves no keyboard row either: Del hit the opened folder)
         let reqs = self.model.toggle(id, self.now());
-        self.model.set_cursor(id);
         self.start_loads(reqs, cx);
         self.after_change(cx);
     }
@@ -543,7 +543,9 @@ impl SidebarTree {
             .or_else(|| self.model.marked_row().map(|(r, _)| r))
             .or_else(|| (!self.model.rows().is_empty()).then_some(0));
         let Some(row) = row else { return };
+        // (nothing open in the tree: the first row. Never a closed folder that only stands for the open one, see `cursor_row`)
         if self.model.cursor_row().is_none()
+            && self.model.marked_row().is_none()
             && let Some(id) = self.model.rows().get(row).map(|r| r.id)
         {
             self.model.set_cursor(id);
