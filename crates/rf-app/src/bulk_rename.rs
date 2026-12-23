@@ -563,14 +563,18 @@ impl BulkRename {
         type Res = Result<crate::rename_exec::Outcome, String>;
         let result: Arc<std::sync::Mutex<Option<Res>>> = Arc::default();
         let slot = result.clone();
+        let id_cell = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let id_for_done = id_cell.clone();
         let me = cx.entity().downgrade();
         let title = format!("{} {}", t!("Bulk rename:"), crate::i18n::items(self.summary.rename));
         let id = crate::status_center::start_with_id(
             cx,
             title,
-            move |_| {
-                let r = crate::rename_exec::apply_batch(&rows, skip, crate::rename_exec::journal_dir().as_deref(), &mut crate::rename_exec::native_rename);
+            move |tr| {
+                let progress = |done: usize, total: usize, name: &str| (tr.on_progress)(total as u32, done as u32, (!name.is_empty()).then(|| name.to_string()));
+                let r = crate::rename_exec::apply_batch_cancellable(&rows, skip, crate::rename_exec::journal_dir().as_deref(), &mut crate::rename_exec::native_rename, &tr.cancel, &progress);
                 // the Status Center keeps the failures too (the dialog may be gone by the time it ends)
+                let cancelled = matches!(&r, Ok(out) if out.cancelled);
                 let failure = match &r {
                     Ok(out) if out.failed.is_empty() => None,
                     Ok(out) => {
@@ -581,22 +585,27 @@ impl BulkRename {
                 };
                 *slot.lock().unwrap() = Some(r);
                 match failure {
-                    None => Ok(true),
+                    None => Ok(!cancelled),
                     Some(f) => Err(anyhow::anyhow!(f)),
                 }
             },
             Some(Box::new(move |_, cx| {
                 let result = result.lock().unwrap().take();
-                if let Some(Ok(out)) = &result
-                    && !out.done.is_empty()
-                {
-                    // (the tags of the renamed files follow them, all at once: names may have swapped places)
-                    crate::tags::follow(cx, &out.done);
-                    crate::undo::push(crate::undo::UndoOp::BulkRenamed { pairs: out.done.clone() });
+                if let Some(Ok(out)) = &result {
+                    if !out.done.is_empty() {
+                        // (the tags of the renamed files follow them, all at once: names may have swapped places)
+                        crate::tags::follow(cx, &out.done);
+                        crate::undo::push(crate::undo::UndoOp::BulkRenamed { pairs: out.done.clone() });
+                    }
+                    if out.cancelled {
+                        let done_title = format!("{} {}", t!("Bulk rename:"), crate::organizer::plural(out.done.len(), t!("1 item renamed"), t!("{n} items renamed")));
+                        crate::status_center::set_result(cx, id_for_done.get(), Some(done_title), None);
+                    }
                 }
                 let _ = me.update(cx, |v, cx| v.finished(result, cx));
             })),
         );
+        id_cell.set(id);
         if id == 0 {
             self.applying = false;
             self.errors = vec![t!("The rename could not be started").to_string()];
