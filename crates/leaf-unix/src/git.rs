@@ -7,6 +7,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, bail};
 
@@ -116,37 +118,22 @@ fn too_wide(root: &Path) -> bool {
     home.is_some_and(|h| plain(&h) == plain(root))
 }
 
-/// Settings in a repository's own `.git/config` that make `git status` run a program: a
-/// file monitor, and clean / process filters (status runs them to compare files). A folder
-/// someone else made (a downloaded project) could start anything that way just by being
-/// browsed; for the status we read they are switched off.
-fn neutralize_repo_programs(c: &mut Command, root: &Path) {
-    c.args(["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"]);
-    let config = std::fs::read_to_string(root.join(".git").join("config")).unwrap_or_default();
-    for line in config.lines() {
-        let l = line.trim();
-        // [filter "lfs"]
-        let Some(rest) = l.strip_prefix("[filter") else { continue };
-        let name = rest.trim().trim_end_matches(']').trim().trim_matches('"');
-        if name.is_empty() || name.contains(['\n', '\0']) {
-            continue;
-        }
-        for key in ["clean", "smudge", "process"] {
-            c.args(["-c", &format!("filter.{name}.{key}=")]);
-        }
-        c.args(["-c", &format!("filter.{name}.required=false")]);
-    }
-}
-
+/// git in `root`, with no arguments yet: they go on through [`leaf_proc::git::args`], never directly.
 fn git_cmd(root: &Path) -> Command {
     let mut c = Command::new("git");
-    neutralize_repo_programs(&mut c, root);
     c.arg("--no-optional-locks")
         .current_dir(root)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
     c
+}
+
+/// [`git_cmd`] with `args`; fails for a writing call that needs a filter of the repository the user has not allowed.
+fn git_with(root: &Path, args: &[&str]) -> Result<Command> {
+    let mut c = git_cmd(root);
+    leaf_proc::git::args(&mut c, root, args).map_err(anyhow::Error::msg)?;
+    Ok(c)
 }
 
 /// How long a `git status` may run before it is killed (a hung one, a share that does not answer, must not live on).
@@ -167,10 +154,8 @@ fn output_within(c: &mut Command, limit: std::time::Duration) -> std::io::Result
 /// Runs `git status` for the repository at `repo_root` (use [`repo_root`] to find it).
 /// Errors when git is not installed or the command fails.
 pub fn status(repo_root: &Path) -> Result<GitStatus> {
-    let out = output_within(
-        git_cmd(repo_root).args(["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal", "--ignored=traditional"]),
-        STATUS_LIMIT,
-    )
+    let mut c = git_with(repo_root, &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal", "--ignored=traditional"])?;
+    let out = output_within(&mut c, STATUS_LIMIT)
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 anyhow::anyhow!("Git not found (not installed or not on PATH)")
@@ -356,8 +341,7 @@ fn spawn_err(e: std::io::Error) -> anyhow::Error {
 
 /// Runs git and returns the raw output (even on a non-zero exit).
 fn run_git(root: &Path, args: &[&str]) -> Result<std::process::Output> {
-    let mut c = git_cmd(root);
-    c.args(args);
+    let mut c = git_with(root, args)?;
     let _turn = leaf_proc::GIT.enter();
     leaf_proc::output_helper(&mut c, Some(RUN_LIMIT)).map_err(spawn_err)
 }
@@ -446,7 +430,7 @@ pub enum CheckoutMode {
     Normal,
     /// Stash (including untracked files), switch, then pop the stash.
     Stash,
-    /// `--force`: throw away conflicting local changes.
+    /// Take every uncommitted change (new files too) out of the way, then switch. It is kept in a stash: never destroyed.
     Discard,
 }
 
@@ -477,11 +461,10 @@ fn resolve_target(root: &Path, branch: &str) -> Result<Target> {
     bail!("Branch not found: {branch}")
 }
 
-fn switch_to(root: &Path, target: &Target, force: bool) -> Result<()> {
-    let mut args: Vec<&str> = vec!["switch"];
-    if force {
-        args.push("--force");
-    }
+/// Never `--force`: git itself refuses to touch what is not committed, and with the flag ignored files too (it overwrites them
+/// without a word otherwise).
+fn switch_to(root: &Path, target: &Target) -> Result<()> {
+    let mut args: Vec<&str> = vec!["switch", "--no-overwrite-ignore"];
     match target {
         Target::Local(n) => args.push(n),
         Target::Track(r) => {
@@ -501,38 +484,149 @@ fn switch_to(root: &Path, target: &Target, force: bool) -> Result<()> {
     bail!("Couldn't switch the branch: {err}")
 }
 
-/// Switches to `branch`. A remote-tracking name (`origin/foo`) creates and tracks local `foo`
-/// (or just switches to it when it already exists).
-pub fn checkout(root: &Path, branch: &str, mode: CheckoutMode) -> Result<()> {
-    let target = resolve_target(root, branch)?;
-    match mode {
-        CheckoutMode::Normal => switch_to(root, &target, false),
-        CheckoutMode::Discard => switch_to(root, &target, true),
-        CheckoutMode::Stash => {
-            let dirty = !git_text(root, &["status", "--porcelain"], "git status failed")?.trim().is_empty();
-            if dirty {
-                git_text(
-                    root,
-                    &["stash", "push", "--include-untracked", "-m", "leaf checkout"],
-                    "Couldn't stash the changes",
-                )?;
-            }
-            if let Err(e) = switch_to(root, &target, false) {
-                if dirty {
-                    let _ = run_git(root, &["stash", "pop"]);
-                }
-                return Err(e);
-            }
-            if dirty {
-                git_text(
-                    root,
-                    &["stash", "pop"],
-                    "The branch was switched but the stashed changes couldn't be applied again (they are still in git stash list)",
-                )?;
-            }
-            Ok(())
+/// What is not committed, by path: files git has from an earlier commit that differ now, and new files never committed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Pending {
+    pub changed: Vec<String>,
+    pub new: Vec<String>,
+}
+
+pub fn pending_changes(root: &Path) -> Result<Pending> {
+    let out = git_text(root, &["status", "--porcelain", "-z", "--untracked-files=all"], "git status failed")?;
+    let mut p = Pending::default();
+    let mut records = out.split('\0');
+    while let Some(r) = records.next() {
+        let (Some(xy), Some(path)) = (r.get(..2), r.get(3..)) else { continue };
+        // (a rename or copy is followed by the path it came from)
+        if xy.contains(['R', 'C']) {
+            records.next();
+        }
+        if xy == "??" || matches!(xy, "A " | "AM" | "AD" | " A") {
+            p.new.push(path.to_string());
+        } else {
+            p.changed.push(path.to_string());
         }
     }
+    Ok(p)
+}
+
+/// Ignored files here that the other branch has a file of its own for. Asked before anything is stashed or switched: a stash does
+/// not take them, so bringing changes along or discarding them cannot help.
+fn refuse_ignored_in_the_way(root: &Path, target: &Target) -> Result<()> {
+    let rev = match target {
+        Target::Local(n) => format!("refs/heads/{n}"),
+        Target::Track(r) => format!("refs/remotes/{r}"),
+    };
+    // (no commit yet: nothing to compare, git's own refusal is left)
+    let Ok(added) = git_text(root, &["diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", "HEAD", &rev, "--"], "") else { return Ok(()) };
+    let mut found: Vec<String> = Vec::new();
+    for path in added.split('\0').filter(|p| !p.is_empty()) {
+        // what is there at that path, or the file where the other branch has a folder
+        let there = Path::new(path)
+            .ancestors()
+            .filter(|a| !a.as_os_str().is_empty())
+            .find_map(|a| std::fs::symlink_metadata(root.join(a)).ok().map(|m| (a, m.is_dir())));
+        let Some((at, dir)) = there else { continue };
+        if dir && at != Path::new(path) {
+            continue;
+        }
+        let at = at.to_string_lossy().into_owned();
+        if !found.contains(&at) && run_git(root, &["check-ignore", "-q", "--", &at])?.status.success() {
+            found.push(at);
+        }
+    }
+    if !found.is_empty() {
+        bail!(
+            "Couldn't switch the branch: an ignored file is in the way. The other branch has its own file there: move or rename yours, then switch again.\n{}",
+            listed(&found)
+        );
+    }
+    Ok(())
+}
+
+/// A stash leaf made: its commit, and the message it is listed under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kept {
+    pub sha: String,
+    pub name: String,
+}
+
+impl Kept {
+    pub fn how_back(&self) -> String {
+        format!("The changes are in the git stash \"{}\". To get them back: git stash apply --index {}", self.name, self.sha)
+    }
+}
+
+/// The stash list, newest first, as (commit, message). It is one list for all worktrees of a repository, and other programs add to
+/// it at any time: ours is found by what it is, never taken for "the newest".
+fn stashes(root: &Path) -> Result<Vec<(String, String)>> {
+    let list = git_text(root, &["stash", "list", "--format=%H %gs"], "Couldn't read the stash list (the changes may be in it: git stash list)")?;
+    Ok(list.lines().filter_map(|l| l.split_once(' ')).map(|(h, s)| (h.to_string(), s.to_string())).collect())
+}
+
+/// Stashes everything, new files included, under a message nobody else uses. `None` when git made no stash: there was nothing it
+/// can take (changes inside a submodule alone).
+fn stash_all(root: &Path, message: &str, what: &str) -> Result<Option<Kept>> {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let name = format!("{message} [{}-{stamp}]", std::process::id());
+    let r = git_text(root, &["stash", "push", "--include-untracked", "-m", &name], what);
+    let kept = stashes(root)?.into_iter().find(|(_, s)| s.ends_with(&name)).map(|(sha, _)| Kept { sha, name });
+    match (r, kept) {
+        (Ok(_), kept) => Ok(kept),
+        (Err(e), Some(k)) => bail!("{e}\n{}", k.how_back()),
+        (Err(e), None) => Err(e),
+    }
+}
+
+/// Puts our stash back and, only when that worked, takes it off the list.
+fn stash_back(root: &Path, kept: &Kept) -> Result<()> {
+    if let Err(e) = git_text(root, &["stash", "apply", "--index", &kept.sha], "git stash apply failed") {
+        // (what was staged may not fit another branch: without it then, when the first try touched nothing)
+        if has_changes(root) {
+            return Err(e);
+        }
+        git_text(root, &["stash", "apply", &kept.sha], "git stash apply failed")?;
+    }
+    if let Some(n) = stashes(root)?.iter().position(|(sha, _)| *sha == kept.sha) {
+        let _ = run_git(root, &["stash", "drop", "-q", &format!("stash@{{{n}}}")]);
+    }
+    Ok(())
+}
+
+/// Switches to `branch`. A remote-tracking name (`origin/foo`) creates and tracks local `foo`
+/// (or just switches to it when it already exists). Gives back the stash left in place, when one is (a discard).
+pub fn checkout(root: &Path, branch: &str, mode: CheckoutMode) -> Result<Option<Kept>> {
+    let target = resolve_target(root, branch)?;
+    refuse_ignored_in_the_way(root, &target)?;
+    match mode {
+        CheckoutMode::Normal => switch_to(root, &target).map(|()| None),
+        CheckoutMode::Discard => {
+            let message = format!("leaf: set aside when switching to {branch}");
+            let kept = stash_all(root, &message, "Couldn't keep the changes, so nothing was discarded")?;
+            switch_or_put_back(root, &target, kept.as_ref())?;
+            Ok(kept)
+        }
+        CheckoutMode::Stash => {
+            let kept = stash_all(root, "leaf checkout", "Couldn't stash the changes")?;
+            switch_or_put_back(root, &target, kept.as_ref())?;
+            if let Some(k) = &kept
+                && let Err(e) = stash_back(root, k)
+            {
+                bail!("The branch was switched but the stashed changes couldn't be applied again. {}\n{e}", k.how_back());
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn switch_or_put_back(root: &Path, target: &Target, kept: Option<&Kept>) -> Result<()> {
+    let r = switch_to(root, target);
+    if let (Err(e), Some(k)) = (&r, kept)
+        && let Err(back) = stash_back(root, k)
+    {
+        bail!("{e}\nThe changes could not be put back. {}\n{back}", k.how_back());
+    }
+    r
 }
 
 /// Local check mirroring `git check-ref-format --branch` (without spawning git).
@@ -601,12 +695,49 @@ fn is_progress_line(line: &str) -> bool {
             .any(|p| l.starts_with(p))
 }
 
+thread_local! {
+    /// The cancel flag of the job running on this thread, see [`cancellable`].
+    static CANCEL: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The error of a network call that was stopped.
+pub const CANCELLED: &str = "Cancelled";
+
+/// Runs `f` (a pull, push, fetch, sync or clone on this thread) so that setting `flag` stops it: git and what it started end.
+pub fn cancellable<T>(flag: Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
+    let before = CANCEL.replace(Some(flag));
+    let out = f();
+    CANCEL.set(before);
+    out
+}
+
+fn cancel_flag() -> Option<Arc<AtomicBool>> {
+    CANCEL.with_borrow(Clone::clone)
+}
+
 /// Runs `cmd`, feeding every stderr line (split on `\r` and `\n`, so progress updates arrive
-/// live) to `on_progress`. On failure the error carries the last meaningful output lines.
-fn run_streaming(mut cmd: Command, what: &str, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
+/// live) to `on_progress`. On failure the error carries the last meaningful output lines. Stops when the job is cancelled.
+fn run_streaming(cmd: Command, what: &str, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
+    stream(cmd, what, on_progress, cancel_flag())
+}
+
+/// The step that must not be cut in the middle (the merge of a pull): not started once cancelled, never killed.
+fn run_uncut(cmd: Command, what: &str, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
+    if cancel_flag().is_some_and(|c| c.load(Ordering::Relaxed)) {
+        bail!(CANCELLED);
+    }
+    stream(cmd, what, on_progress, None)
+}
+
+fn stream(mut cmd: Command, what: &str, on_progress: &mut dyn FnMut(&str), cancel: Option<Arc<AtomicBool>>) -> Result<()> {
     use std::io::Read;
+    use std::sync::mpsc::RecvTimeoutError;
+    let stop = || cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
+    if stop() {
+        bail!(CANCELLED);
+    }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = leaf_proc::spawn_helper(&mut cmd).map_err(spawn_err)?;
+    let (mut child, tree) = leaf_proc::spawn_helper_tree(&mut cmd).map_err(spawn_err)?;
     let mut stdout = child.stdout.take().expect("stdout piped");
     let out_thread = std::thread::spawn(move || {
         let mut v = Vec::new();
@@ -614,14 +745,47 @@ fn run_streaming(mut cmd: Command, what: &str, on_progress: &mut dyn FnMut(&str)
         v
     });
     let mut stderr = child.stderr.take().expect("stderr piped");
+    // (read on a thread of its own: a git that says nothing must still be stoppable)
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match stderr.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    });
     let mut kept: Vec<String> = Vec::new();
     let mut cur: Vec<u8> = Vec::new();
-    let mut buf = [0u8; 4096];
+    let mut stopped = false;
     loop {
-        match stderr.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                for &b in &buf[..n] {
+        if stop() {
+            stopped = true;
+            // SIGTERM first: git takes its lock files with it
+            unsafe {
+                libc::killpg(child.id() as libc::pid_t, libc::SIGTERM);
+            }
+            for _ in 0..40 {
+                if !matches!(child.try_wait(), Ok(None)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            leaf_proc::kill_tree(&mut child, &tree);
+            // the pipe closes once everything git started is gone
+            while rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok() {}
+            break;
+        }
+        match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(bytes) => {
+                for b in bytes {
                     if b == b'\r' || b == b'\n' {
                         flush_line(&mut cur, &mut kept, on_progress);
                     } else {
@@ -629,16 +793,20 @@ fn run_streaming(mut cmd: Command, what: &str, on_progress: &mut dyn FnMut(&str)
                     }
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
     flush_line(&mut cur, &mut kept, on_progress);
     let status = child.wait().map_err(spawn_err)?;
-    let out_bytes = out_thread.join().unwrap_or_default();
+    // (it may have finished just before it was stopped: then it is done, and said so)
     if status.success() {
         return Ok(());
     }
+    if stopped {
+        bail!(CANCELLED);
+    }
+    let out_bytes = out_thread.join().unwrap_or_default();
     let tail = |lines: Vec<String>| -> String {
         let skip = lines.len().saturating_sub(6);
         lines[skip..].join("\n")
@@ -680,30 +848,58 @@ fn upstream_of(root: &Path, branch: &str) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+fn upstream_ref(root: &Path, branch: &str) -> Option<String> {
+    let out = run_git(root, &["for-each-ref", "--format=%(upstream)", &format!("refs/heads/{branch}")]).ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+fn git_config(root: &Path, key: &str) -> Option<String> {
+    let out = run_git(root, &["config", "--get", key]).ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
 /// `git fetch --all --prune` with live progress lines.
 pub fn fetch(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
     require_remote(root)?;
-    let mut c = git_cmd(root);
-    c.args(["fetch", "--all", "--prune", "--progress"]);
+    let c = git_with(root, &["fetch", "--all", "--prune", "--progress"])?;
     run_streaming(c, "git fetch", on_progress)
 }
 
-/// `git pull --no-edit` (merge strategy unless the user configured `pull.rebase`).
+/// `git pull --no-edit` (merge strategy unless the user configured `pull.rebase` or `branch.<name>.rebase`).
 pub fn pull(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
     require_remote(root)?;
     let Some(branch) = current_branch(root) else {
         bail!("Can't pull with a detached HEAD");
     };
-    if upstream_of(root, &branch).is_none() {
+    let Some(upstream) = upstream_ref(root, &branch) else {
         bail!("Branch '{branch}' has no upstream branch");
+    };
+    // the download first, by itself: it is the long part and can be stopped; then integrate locally without touching the remote again
+    if cancel_flag().is_some() {
+        let f = git_with(root, &["fetch", "--progress"])?;
+        run_streaming(f, "git pull", on_progress)?;
+        let rebase_cfg = git_config(root, &format!("branch.{branch}.rebase"))
+            .or_else(|| git_config(root, "pull.rebase"));
+        let mut args: Vec<&str> = match rebase_cfg.as_deref() {
+            None => vec!["-c", "pull.rebase=false", "pull", "--no-edit", "--progress"],
+            // (no terminal/editor is attached, so interactive, "i" in git's short form, counts as a plain rebase)
+            Some(v) if v.eq_ignore_ascii_case("interactive") || v.eq_ignore_ascii_case("i") => vec!["pull", "--no-edit", "--rebase=true", "--progress"],
+            Some(_) => vec!["pull", "--no-edit", "--progress"],
+        };
+        args.extend([".", upstream.as_str()]);
+        // (writes, and merges: the repository's filters and merge drivers need the user's leave)
+        let c = git_with(root, &args)?;
+        return run_uncut(c, "git pull", on_progress);
     }
-    let mut c = git_cmd(root);
     let has_rebase_cfg = run_git(root, &["config", "--get", "pull.rebase"]).map(|o| o.status.success()).unwrap_or(false);
+    let mut args: Vec<&str> = Vec::new();
     if !has_rebase_cfg {
-        c.args(["-c", "pull.rebase=false"]);
+        args.extend(["-c", "pull.rebase=false"]);
     }
-    c.args(["pull", "--no-edit", "--progress"]);
-    run_streaming(c, "git pull", on_progress)
+    args.extend(["pull", "--no-edit", "--progress"]);
+    let c = git_with(root, &args)?;
+    run_uncut(c, "git pull", on_progress)
 }
 
 /// `git push`; a branch without upstream is pushed with `-u <remote> <branch>`
@@ -713,12 +909,12 @@ pub fn push(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
     let Some(branch) = current_branch(root) else {
         bail!("Can't push with a detached HEAD");
     };
-    let mut c = git_cmd(root);
-    c.args(["push", "--progress"]);
+    let mut args: Vec<&str> = vec!["push", "--progress"];
     if upstream_of(root, &branch).is_none() {
         let remote = remotes.iter().find(|r| *r == "origin").unwrap_or(&remotes[0]);
-        c.args(["-u", remote, &branch]);
+        args.extend(["-u", remote, &branch]);
     }
+    let c = git_with(root, &args)?;
     run_streaming(c, "git push", on_progress)
 }
 
@@ -735,11 +931,18 @@ pub fn sync(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
 
 /// URL of `origin` (or the first remote); `None` when there is no remote.
 pub fn remote_url(root: &Path) -> Option<String> {
-    let r = remotes(root).ok()?;
-    let name = r.iter().find(|n| *n == "origin").or_else(|| r.first())?;
-    let out = run_git(root, &["remote", "get-url", name]).ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && !s.is_empty()).then_some(s)
+    // (the Pull / Push menu waits for this: two reads of the config, which take no turn behind the long gits)
+    let ask = |args: &[&str]| {
+        let mut c = git_with(root, args).ok()?;
+        let out = leaf_proc::output_helper(&mut c, Some(RUN_LIMIT)).ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let list = ask(&["remote"])?;
+    let mut r = list.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = r.next()?;
+    let name = if first == "origin" || r.any(|n| n == "origin") { "origin" } else { first };
+    let s = ask(&["remote", "get-url", name])?.trim().to_string();
+    (!s.is_empty()).then_some(s)
 }
 
 /// Points `origin` at `url` (adds it, or changes its address).
@@ -757,12 +960,61 @@ pub fn has_changes(root: &Path) -> bool {
     git_text(root, &["status", "--porcelain"], "").is_ok_and(|t| !t.trim().is_empty())
 }
 
+/// `-z` output of `ls-files -u` / `--resolve-undo` (`mode oid stage<TAB>path`) as its paths, each once.
+fn index_paths(raw: &str) -> Vec<String> {
+    let mut v: Vec<String> = raw.split('\0').filter_map(|r| r.split_once('\t')).map(|(_, p)| p.to_string()).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// One path a line, cut off where a dialog has no more room.
+fn listed(paths: &[String]) -> String {
+    let mut s = paths.iter().take(15).map(String::as_str).collect::<Vec<_>>().join("\n");
+    if paths.len() > 15 {
+        s.push_str(&format!("\nand {} more", paths.len() - 15));
+    }
+    s
+}
+
+fn has_conflict_markers(file: &Path) -> bool {
+    std::fs::read(file).is_ok_and(|b| b.split(|&c| c == b'\n').any(|l| l.starts_with(b"<<<<<<< ") || l.starts_with(b">>>>>>> ")))
+}
+
+/// A merge (or rebase, cherry-pick, revert) must be really resolved before everything is committed: `add -A` would take a
+/// conflicted file as it is, markers included, and end the merge.
+fn refuse_open_conflicts(root: &Path) -> Result<()> {
+    let open = index_paths(&git_text(root, &["ls-files", "-u", "-z"], "Couldn't check for conflicts")?);
+    if !open.is_empty() {
+        bail!(
+            "Nothing was committed: these files are still in conflict. Resolve them, mark each as resolved (git add <file>), then commit again.\n{}",
+            listed(&open)
+        );
+    }
+    // (a rebase is known by its folder: REBASE_HEAD stays behind after it is over. `--git-path` finds it in a worktree too)
+    let rebasing = ["rebase-merge", "rebase-apply"]
+        .iter()
+        .any(|d| git_text(root, &["rev-parse", "--git-path", d], "").is_ok_and(|p| root.join(p.trim_end_matches(['\r', '\n'])).is_dir()));
+    let merging = rebasing
+        || ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"].iter().any(|h| run_git(root, &["rev-parse", "-q", "--verify", h]).is_ok_and(|o| o.status.success()));
+    if merging {
+        // (files that were conflicted and are marked resolved: git remembers which)
+        let mut left = index_paths(&git_text(root, &["ls-files", "--resolve-undo", "-z"], "Couldn't check for conflicts")?);
+        left.retain(|p| has_conflict_markers(&root.join(p)));
+        if !left.is_empty() {
+            bail!("Nothing was committed: these files still have conflict markers (<<<<<<<). Remove them, then commit again.\n{}", listed(&left));
+        }
+    }
+    Ok(())
+}
+
 /// Stages everything and commits it with `message`.
 pub fn commit_all(root: &Path, message: &str) -> Result<()> {
     let message = message.trim();
     if message.is_empty() {
         bail!("The commit message is empty");
     }
+    refuse_open_conflicts(root)?;
     if !has_changes(root) {
         bail!("Nothing to commit");
     }
@@ -787,10 +1039,58 @@ pub fn clone(url: &str, dest_parent: &Path, on_progress: &mut dyn FnMut(&str)) -
     let name = last.strip_suffix(".git").unwrap_or(last);
     let name = if name.is_empty() { "repo" } else { name };
     std::fs::create_dir_all(dest_parent).map_err(|e| anyhow::Error::new(e).context("Could not create the destination folder"))?;
-    let mut c = git_cmd(dest_parent);
-    c.args(["clone", "--progress", "--", url, name]);
-    run_streaming(c, "git clone", on_progress)?;
-    Ok(dest_parent.join(name))
+    let dest = dest_parent.join(name);
+    let before = Before::of(&dest);
+    let c = git_with(dest_parent, &["clone", "--progress", "--", url, name])?;
+    let r = run_streaming(c, "git clone", on_progress);
+    if r.as_ref().is_err_and(|e| e.to_string() == CANCELLED) {
+        cleanup_cancelled_clone(&dest, before)?;
+    }
+    r?;
+    Ok(dest)
+}
+
+/// Cleans up after a cancelled clone. Returns `Ok(())` for a plain quiet cancel, or an error
+/// when removal failed or an already-existing empty folder still holds files git had checked out.
+fn cleanup_cancelled_clone(dest: &Path, before: Before) -> Result<()> {
+    drop_half_clone(dest, before)
+        .map_err(|e| anyhow::anyhow!("The clone was cancelled, but the half-finished folder could not be removed: {}: {e}", dest.display()))?;
+    if before == Before::EmptyFolder && std::fs::read_dir(dest).is_ok_and(|mut d| d.next().is_some()) {
+        bail!("The clone was cancelled; files already written are still in {}", dest.display());
+    }
+    Ok(())
+}
+
+/// What was at the clone's destination before it started.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Before {
+    Nothing,
+    EmptyFolder,
+    Something,
+}
+
+impl Before {
+    fn of(dest: &Path) -> Self {
+        match std::fs::symlink_metadata(dest) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Before::Nothing,
+            Ok(m) if m.is_dir() && std::fs::read_dir(dest).is_ok_and(|mut d| d.next().is_none()) => Before::EmptyFolder,
+            _ => Before::Something,
+        }
+    }
+}
+
+/// Removes what a stopped clone left: its own folder, or only its `.git` in a folder that was there (empty) before, so that
+/// nothing looks like a finished clone. A folder that held anything is not touched.
+fn drop_half_clone(dest: &Path, before: Before) -> std::io::Result<()> {
+    let gone = match before {
+        Before::Nothing => dest.to_path_buf(),
+        Before::EmptyFolder => dest.join(".git"),
+        Before::Something => return Ok(()),
+    };
+    if std::fs::symlink_metadata(&gone).is_err() {
+        return Ok(());
+    }
+    std::fs::remove_dir_all(&gone)
 }
 
 /// Latest commit touching a path (or the whole repo).
@@ -807,8 +1107,7 @@ pub struct Commit {
 
 /// `git log -1` for `path` (or HEAD when `None`). `None` when there is no such commit.
 pub fn last_commit(root: &Path, path: Option<&Path>) -> Option<Commit> {
-    let mut c = git_cmd(root);
-    c.args(["log", "-1", "--format=%h%x00%s%x00%an%x00%ct"]);
+    let mut c = git_with(root, &["log", "-1", "--format=%h%x00%s%x00%an%x00%ct"]).ok()?;
     if let Some(p) = path {
         c.arg("--").arg(p);
     }
@@ -839,9 +1138,8 @@ pub fn last_commits_of_children(root: &Path, dir: &Path, names: &[String], max_c
     if wanted.is_empty() {
         return out;
     }
-    let mut c = git_cmd(root);
-    c.args(["-c", "core.quotepath=false", "log", "--no-renames", "--name-only", "--format=%x01%h%x1f%s%x1f%an%x1f%ct", "--"])
-        .arg(if rel.is_empty() { ".".to_string() } else { rel.clone() })
+    let Ok(mut c) = git_with(root, &["-c", "core.quotepath=false", "log", "--no-renames", "--name-only", "--format=%x01%h%x1f%s%x1f%an%x1f%ct", "--"]) else { return out };
+    c.arg(if rel.is_empty() { ".".to_string() } else { rel.clone() })
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         ;
@@ -920,4 +1218,72 @@ fn rel_inside(root: &Path, dir: &Path) -> Option<String> {
         return Some(String::new());
     }
     rest.strip_prefix('/').map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stopped clone leaves nothing that looks finished, and a folder that held something stays as it was.
+    #[test]
+    fn a_stopped_clone_removes_only_what_it_made() {
+        let tmp = std::env::temp_dir().join(format!("rf-git-half-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let (new, empty, full) = (tmp.join("new"), tmp.join("empty"), tmp.join("full"));
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(full.join(".git")).unwrap();
+        let states = (Before::of(&new), Before::of(&empty), Before::of(&full));
+        assert_eq!(states, (Before::Nothing, Before::EmptyFolder, Before::Something));
+        std::fs::create_dir_all(new.join(".git")).unwrap();
+        std::fs::create_dir_all(empty.join(".git")).unwrap();
+        // (as git's object files are)
+        std::fs::write(new.join(".git/pack"), "x").unwrap();
+        let mut ro = std::fs::metadata(new.join(".git/pack")).unwrap().permissions();
+        ro.set_readonly(true);
+        std::fs::set_permissions(new.join(".git/pack"), ro).unwrap();
+        cleanup_cancelled_clone(&new, states.0).unwrap();
+        cleanup_cancelled_clone(&empty, states.1).unwrap();
+        cleanup_cancelled_clone(&full, states.2).unwrap();
+        assert!(!new.exists());
+        assert!(empty.exists() && !empty.join(".git").exists());
+        assert!(full.join(".git").exists());
+        // an empty folder that received checked-out files before Cancel keeps them and says so
+        let leftover = tmp.join("leftover");
+        std::fs::create_dir_all(&leftover).unwrap();
+        let before = Before::of(&leftover);
+        assert_eq!(before, Before::EmptyFolder);
+        std::fs::create_dir_all(leftover.join(".git")).unwrap();
+        std::fs::write(leftover.join("readme.txt"), "hi").unwrap();
+        let err = cleanup_cancelled_clone(&leftover, before).unwrap_err().to_string();
+        assert_eq!(err, format!("The clone was cancelled; files already written are still in {}", leftover.display()));
+        assert!(!leftover.join(".git").exists() && leftover.join("readme.txt").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Cancel ends a fetch that waits for its remote (here: a "remote shell" that only sleeps). Skipped without git.
+    #[test]
+    fn cancel_stops_a_fetch_that_hangs() {
+        let tmp = std::env::temp_dir().join(format!("rf-git-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let git = |args: &[&str]| git_text(&tmp, args, "git").is_ok();
+        if !git(&["init", "-q", "."]) {
+            return;
+        }
+        assert!(git(&["remote", "add", "origin", "ssh://host.invalid/repo.git"]));
+        assert!(git(&["config", "core.sshCommand", "f() { sleep 60; }; f"]));
+        assert!(git(&["config", "ssh.variant", "simple"]));
+        let flag = Arc::new(AtomicBool::new(false));
+        let later = flag.clone();
+        let press = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            later.store(true, Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        let r = cancellable(flag, || fetch(&tmp, &mut |_| {}));
+        press.join().unwrap();
+        assert_eq!(r.unwrap_err().to_string(), CANCELLED);
+        assert!(started.elapsed() < std::time::Duration::from_secs(30), "{:?}", started.elapsed());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

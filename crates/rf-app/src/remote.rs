@@ -21,7 +21,7 @@
 //!   any build with `LEAF_VFS_DEMO=1`. Schemes without a backend stay paths as before.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt as _;
@@ -138,12 +138,23 @@ pub fn unc_login(path: &Path, err: &std::io::Error) -> Option<Result<(), String>
     })
 }
 
-/// "Disconnect" of a network place, off the UI thread: leaf's own SMB session (Linux) is closed, and what the system mounted
-/// is let go (`gio mount -u`); a refusal or a missing `gio` is told in a dialog.
+/// "Disconnect" of a network place, off the UI thread: leaf's own session is closed (SFTP, FTP, WebDAV; SMB on Linux), and
+/// what the system mounted is let go (`gio mount -u`); a refusal or a missing `gio` is told in a dialog.
 pub fn disconnect(v: &VPath, cx: &mut App) {
     let uri = format!("{}://{}{}", v.scheme(), v.authority(), v.path());
     let v = v.clone();
+    // a file of this server being followed would sign in again two seconds later
+    let follows = cut_follows(&v);
     let work = cx.background_executor().spawn(async move {
+        // (a look at the file that is under way ends first: it could open the session again right after)
+        for f in &follows {
+            drop(f.step.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        // (leaf's own connection alone: the system has nothing mounted for these)
+        if matches!(v.scheme(), "sftp" | "ftp" | "ftps" | "dav" | "davs") {
+            leaf_remote::disconnect(&v);
+            return Ok(());
+        }
         let own = cfg!(unix) && v.scheme() == "smb";
         let closed = own && leaf_remote::disconnect_smb(&v);
         match leaf_sys::network::disconnect(&uri) {
@@ -606,7 +617,22 @@ pub fn open_file(cx: &mut App, v: VPath, size: u64) {
         return;
     }
     let said = v.clone();
-    crate::status_center::start(cx, format!("{} {name}", t!("Opening from the server:")), move |tr| {
+    let opened = Arc::new(AtomicBool::new(false));
+    let opened_w = opened.clone();
+    let id = Arc::new(AtomicU64::new(0));
+    let id_done = id.clone();
+    // what opens is a copy, and a change to it goes nowhere: said once per server and run, on the job's own line once the
+    // copy has opened (no dialog in the way of the server's questions)
+    let done: crate::status_center::OnDone = Box::new(move |_, cx| {
+        static TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        if !tell_read_only(&mut TOLD.lock().unwrap_or_else(|e| e.into_inner()), &said, opened.load(Ordering::Relaxed)) {
+            return;
+        }
+        let how = if writable(&said) { t!("Edit changes it on the server") } else { t!("to change it, save it on this PC and upload it") };
+        let line = format!("{} {} · {how}", t!("Opened as a read-only copy:"), said.name());
+        crate::status_center::set_result(cx, id_done.load(Ordering::Relaxed), Some(line), None);
+    });
+    let started = crate::status_center::start_with_id(cx, format!("{} {name}", t!("Opening from the server:")), move |tr| {
         let cancel = tr.cancel.clone();
         let mut progress = |d: u64, total: u64| {
             tr.bytes.set(d, total);
@@ -618,49 +644,107 @@ pub fn open_file(cx: &mut App, v: VPath, size: u64) {
             Err(e) => return Err(anyhow_of(e)),
         };
         leaf_sys::openrules::open(&local)?;
+        opened_w.store(true, Ordering::Relaxed);
         Ok(true)
-    });
-    // said once per file and run: what opens is a copy, and a change to it goes nowhere
-    static TOLD: Mutex<Vec<VPath>> = Mutex::new(Vec::new());
-    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
-    if !told.contains(&said) {
-        let how = if writable(&said) {
-            t!("To change it on the server, use Edit in the file's right-click menu.")
-        } else {
-            t!("This kind of server has no Edit: save your changes on this PC and upload the file.")
-        };
-        let msg = format!("{}\n\n{} {how}", said.name(), t!("This opens a read-only copy of the file on the server."));
-        told.push(said);
-        if let Some(w) = crate::workspace::main_windows(cx).first().copied() {
-            let _ = w.update(cx, |_, window, cx| crate::prompt::notice(t!("Read-only copy"), msg, window, cx));
-        }
-    }
+    }, Some(done));
+    id.store(started, Ordering::Relaxed);
 }
 
-/// leaf-look for a file on a server: a copy (up to 64 MB) is fetched first, in the background.
-pub fn look(v: VPath, size: u64) {
-    if size > LOOK_MAX {
-        log::info!("remote: {} is too big to fetch for leaf-look", v);
-        return;
+/// Whether to say now that `v` opened as a read-only copy: its server has not been told about, and the copy did open.
+fn tell_read_only(told: &mut Vec<String>, v: &VPath, opened: bool) -> bool {
+    let server = format!("{}://{}", v.scheme(), v.authority());
+    if !opened || told.contains(&server) {
+        return false;
     }
+    told.push(server);
+    true
+}
+
+/// leaf-look for a file on a server: a copy (up to 64 MB) is fetched first, in the background. What keeps it from showing is
+/// told in the Status Center. False: nothing was started, so no viewer counts as open.
+pub fn look(v: VPath, size: u64, cx: &mut App) -> bool {
+    static LOOKS: AtomicU64 = AtomicU64::new(0);
+    let title = format!("{} {}", t!("Previewing from the server:"), v.name());
+    let fail = |cx: &mut App, title: String, why: String| crate::status_center::start(cx, title, move |_| Err(anyhow::anyhow!(why)));
+    if size > LOOK_MAX {
+        fail(cx, title, t!("This file is too big to preview from the server (over 64 MB): copy it to this PC first.").to_string());
+        return false;
+    }
+    let mine = LOOKS.fetch_add(1, Ordering::Relaxed) + 1;
+    let (tx, rx) = futures::channel::oneshot::channel();
     // (no cancel here: the fetch stops at LOOK_MAX bytes received, whatever size the server claimed)
-    std::thread::spawn(move || match fetch(&v, LOOK_MAX, &|| false, &mut |_, _| {}) {
-        Ok(local) => crate::look::ipc::send(crate::look::ipc::Msg::Toggle(local), true),
-        Err(e) => log::warn!("remote: could not fetch {v} for leaf-look: {e}"),
+    std::thread::spawn(move || {
+        let r = fetch(&v, LOOK_MAX, &|| false, &mut |_, _| {}).map(|local| crate::look::ipc::send(crate::look::ipc::Msg::Toggle(local), true));
+        let _ = tx.send(r);
     });
+    cx.spawn(async move |cx| {
+        let Ok(Err(e)) = rx.await else { return };
+        cx.update(|cx| {
+            // nothing came up: the next Space asks again (unless a later look is under way)
+            if LOOKS.load(Ordering::Relaxed) == mine {
+                crate::folder_view::QUICK_LOOK_OPEN.store(false, Ordering::Relaxed);
+            }
+            if !matches!(e, FsError::Cancelled) {
+                fail(cx, title, crate::i18n::td(&e.to_string()));
+            }
+        });
+    })
+    .detach();
+    true
 }
 
 // ------------------------------------------------------------------------------------------------ following a file (H7)
 
 /// A file of a server being followed: its newest bytes are read again every [`TAIL_EVERY`] from the last offset (the same
 /// `open_read` with an offset a resumed download uses; nothing runs on the server) into a copy in the cache folder, which
-/// leaf-look shows. Dropping it (the tab closed, Alt+F again) ends the reading.
-pub struct Tail(Arc<std::sync::atomic::AtomicBool>);
+/// leaf-look shows. Dropping it (the tab closed, Alt+F again) ends the reading, as "Disconnect" on its server does.
+pub struct Tail(Arc<Followed>);
+
+#[derive(Default)]
+struct Followed {
+    /// The `Tail` was dropped.
+    stop: AtomicBool,
+    /// "Disconnect" ended it: the preview says so.
+    cut: AtomicBool,
+    /// Held while the server is read, so a disconnect can wait for that to end.
+    step: Mutex<()>,
+}
+
+/// The files being followed, for "Disconnect".
+static FOLLOWS: Mutex<Vec<(VPath, std::sync::Weak<Followed>)>> = Mutex::new(Vec::new());
+
+impl Tail {
+    /// Whether "Disconnect" ended it: following again starts anew.
+    pub fn is_over(&self) -> bool {
+        self.0.cut.load(Ordering::Relaxed)
+    }
+}
 
 impl Drop for Tail {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.0.stop.store(true, Ordering::Relaxed);
     }
+}
+
+/// Whether "Disconnect" of the server of `a` closes the session `b` is read over (as `leaf_remote::disconnect` picks them:
+/// host and port, any user; SMB by the host alone).
+fn same_session(a: &VPath, b: &VPath) -> bool {
+    fn family(v: &VPath) -> &str {
+        match v.scheme() {
+            "ftps" => "ftp",
+            s => s,
+        }
+    }
+    let port = |v: &VPath| if v.scheme() == "smb" { 0 } else { v.port().unwrap_or(default_port(v.scheme())) };
+    family(a) == family(b) && a.host().eq_ignore_ascii_case(b.host()) && port(a) == port(b)
+}
+
+/// Ends every follow read over the server of `v`; they are returned so that a read under way can be waited for.
+fn cut_follows(v: &VPath) -> Vec<Arc<Followed>> {
+    let all = FOLLOWS.lock().unwrap_or_else(|e| e.into_inner());
+    let cut: Vec<_> = all.iter().filter(|(p, _)| same_session(v, p)).filter_map(|(_, f)| f.upgrade()).collect();
+    cut.iter().for_each(|f| f.cut.store(true, Ordering::Relaxed));
+    cut
 }
 
 const TAIL_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
@@ -668,34 +752,59 @@ const TAIL_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 const TAIL_START: u64 = 1 << 20;
 const TAIL_STEP: u64 = 8 << 20;
 
-/// Starts following `v` (`size` as the listing showed it) and shows its tail in leaf-look.
-pub fn follow(v: VPath, size: u64) -> Tail {
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flag = stop.clone();
+/// Starts following `v` and shows its tail in leaf-look.
+pub fn follow(v: VPath) -> Tail {
+    let this = Arc::new(Followed::default());
+    {
+        let mut all = FOLLOWS.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|(_, f)| f.strong_count() > 0);
+        all.push((v.clone(), Arc::downgrade(&this)));
+    }
+    let f = this.clone();
     std::thread::Builder::new()
         .name("rf-remote-tail".into())
         .spawn(move || {
+            use crate::look::ipc::{Msg, TailStep as Say, send};
             let mut shown = false;
-            let mut offset = None::<u64>;
-            let mut local = tail_path(&v);
-            while !flag.load(Ordering::Relaxed) {
-                match tail_step(&v, size, &mut local, &mut offset) {
-                    Ok(()) if !shown => {
-                        shown = true;
-                        crate::look::ipc::send(crate::look::ipc::Msg::Toggle(local.clone()), true);
+            let mut seen = None;
+            let local = tail_path(&v);
+            let over = || f.stop.load(Ordering::Relaxed) || f.cut.load(Ordering::Relaxed);
+            while !over() {
+                let looked = {
+                    let _reading = f.step.lock().unwrap_or_else(|e| e.into_inner());
+                    if over() {
+                        break;
                     }
-                    Ok(()) => {}
+                    leaf_vfs::fs_for(v.scheme()).and_then(|fs| tail_step(&*fs, &v, &local, &mut seen))
+                };
+                match looked {
+                    Ok(step) => {
+                        // the viewer is opened once; after that it is only told (closed by the user, it stays closed)
+                        let say = match step {
+                            _ if !shown => Some(Say::Open),
+                            TailStep::Same => None,
+                            TailStep::Appended => Some(Say::Grew),
+                            TailStep::Restarted => Some(Say::Restarted),
+                        };
+                        if let Some(say) = say {
+                            send(Msg::Tail(local.clone(), say), say == Say::Open);
+                        }
+                        shown = true;
+                    }
                     Err(e) => log::warn!("remote: following {v}: {e}"),
                 }
                 let mut waited = std::time::Duration::ZERO;
-                while waited < TAIL_EVERY && !flag.load(Ordering::Relaxed) {
+                while waited < TAIL_EVERY && !over() {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                     waited += std::time::Duration::from_millis(100);
                 }
             }
+            if shown && f.cut.load(Ordering::Relaxed) && !f.stop.load(Ordering::Relaxed) {
+                send(Msg::Tail(local.clone(), Say::Ended), false);
+            }
         })
         .ok();
-    Tail(stop)
+    Tail(this)
 }
 
 /// The tail copy of a server's file (its own folder: the whole-file copy of `fetch` is not touched).
@@ -705,35 +814,75 @@ fn tail_path(v: &VPath) -> PathBuf {
     dir.map_or(p.clone(), |d| d.join(p.file_name().unwrap_or_default()))
 }
 
-/// One look: the first one writes the end of the file, later ones add what grew past `offset`; a file that got smaller is
-/// started over.
-fn tail_step(v: &VPath, _size: u64, local: &mut PathBuf, offset: &mut Option<u64>) -> Result<(), FsError> {
-    use std::io::{Read as _, Write as _};
-    let fs = leaf_vfs::fs_for(v.scheme())?;
+/// What one look at a followed file did to its copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TailStep {
+    Same,
+    Appended,
+    /// The copy was written anew: the first look, or the server's file was emptied or replaced.
+    Restarted,
+}
+
+/// How many bytes before the offset are read again: other bytes there now mean another file under the same name.
+const TAIL_CHECK: u64 = 256;
+
+/// One look: the first one writes the end of the file, later ones add what grew past the offset in `seen` (with the time the
+/// file had then). A file that got smaller, or no longer has at the offset what the copy ends with, is started over.
+fn tail_step(fs: &dyn Fs, v: &VPath, local: &Path, seen: &mut Option<(u64, i64)>) -> Result<TailStep, FsError> {
+    use std::io::{Read as _, Seek as _, Write as _};
     let now = fs.stat(v)?;
     if now.kind != leaf_vfs::Kind::File {
         return Err(FsError::Other("This is not a regular file on the server".into()));
     }
-    let (from, fresh) = match *offset {
-        Some(o) if now.size >= o => (o, false),
-        _ => (now.size.saturating_sub(TAIL_START), true),
-    };
-    if !fresh && now.size == from {
-        return Ok(());
+    // the offset to go on from, and the last bytes of the copy that must still stand before it on the server
+    let mut go_on = None;
+    if let Some((o, modified)) = *seen
+        && now.size >= o
+    {
+        if now.size == o && now.modified_ms == modified {
+            return Ok(TailStep::Same);
+        }
+        if let Ok(mut copy) = std::fs::File::open(local) {
+            let k = TAIL_CHECK.min(o).min(copy.metadata()?.len());
+            let mut end = vec![0; k as usize];
+            copy.seek(std::io::SeekFrom::End(-(k as i64)))?;
+            copy.read_exact(&mut end)?;
+            go_on = Some((o, end));
+        }
     }
     make_cache_dir(local)?;
-    let mut out = if fresh {
-        std::fs::File::create(&*local)?
-    } else {
-        std::fs::OpenOptions::new().append(true).open(&*local)?
+    let mut src = None;
+    if let Some((o, end)) = &go_on {
+        let mut r = fs.open_read(v, o - end.len() as u64)?;
+        let mut again = vec![0; end.len()];
+        if r.read_exact(&mut again).is_ok() && again == *end {
+            src = Some((r, *o));
+        }
+    }
+    let fresh = src.is_none();
+    let (src, from) = match src {
+        Some(s) => s,
+        None => {
+            let from = now.size.saturating_sub(TAIL_START);
+            (fs.open_read(v, from)?, from)
+        }
     };
-    let mut src = fs.open_read(v, from)?.take(now.size.saturating_sub(from).min(TAIL_STEP));
-    let n = std::io::copy(&mut src, &mut out)?;
+    let mut out = if fresh {
+        std::fs::File::create(local)?
+    } else {
+        std::fs::OpenOptions::new().append(true).open(local)?
+    };
+    let mut part = src.take(now.size.saturating_sub(from).min(TAIL_STEP));
+    let n = std::io::copy(&mut part, &mut out)?;
     // read on to the end when it is near: a reader dropped before it cuts an FTP connection, and every look would log in again
-    let _ = std::io::copy(&mut src.into_inner().take(TAIL_STEP), &mut std::io::sink());
+    let _ = std::io::copy(&mut part.into_inner().take(TAIL_STEP), &mut std::io::sink());
     out.flush()?;
-    *offset = Some(from + n);
-    Ok(())
+    *seen = Some((from + n, now.modified_ms));
+    Ok(match (fresh, n) {
+        (true, _) => TailStep::Restarted,
+        (false, 0) => TailStep::Same,
+        (false, _) => TailStep::Appended,
+    })
 }
 
 // ------------------------------------------------------------------------------------------------ downloads
@@ -754,7 +903,10 @@ pub fn copy_to_clipboard(items: Vec<(VPath, bool)>, cut: bool, cx: &mut App) {
     }
     let text = clip_text(&items);
     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+    // the lists grey what is cut here too; a copy ends a cut, a server's or this PC's
+    crate::cut_marks::set_server(items.iter().filter(|_| cut).map(|(v, _)| v));
     *CLIP.lock().unwrap_or_else(|e| e.into_inner()) = Some((text, items, cut));
+    cx.refresh_windows();
 }
 
 /// The server items the clipboard holds (Copy in a remote folder, and nothing copied since).
@@ -771,8 +923,11 @@ pub fn clipboard_items_cut(cx: &App) -> Option<(Vec<(VPath, bool)>, bool)> {
 }
 
 /// Forgets what was cut (it was moved: a second Paste must not try again).
-pub fn clear_clipboard() {
+pub fn clear_clipboard(cx: &mut App) {
     *CLIP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    // (as with this PC's: greyed no longer once on its way, whatever comes of the move)
+    crate::cut_marks::clear();
+    cx.refresh_windows();
 }
 
 /// What a drag of items on a server carries (dropped on a local pane: downloaded there).
@@ -831,8 +986,8 @@ fn download_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
     let cancelled = || tr.cancel.load(Ordering::Relaxed);
     let fs = leaf_vfs::fs_for(items[0].0.scheme()).map_err(anyhow_of)?;
     // the server's names of the items themselves are checked before any path is made from them: `D:evil.exe` or `C:` joined
-    // to `dest` would replace it (Windows' join), `..` would leave it; a refused item is left out and counted
-    let mut refused = 0usize;
+    // to `dest` would replace it (Windows' join), `..` would leave it; a refused item is left out and named at the end
+    let mut failed = Vec::new();
     let mut checked = Vec::new();
     let mut targets = Vec::new();
     for (v, is_dir) in items {
@@ -843,7 +998,7 @@ fn download_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
             }
             Err(why) => {
                 log::warn!("download: an item's name is refused ({why})");
-                refused += 1;
+                failed.push(format!("{} ({})", v.name(), crate::i18n::td(why)));
             }
         }
     }
@@ -918,7 +1073,7 @@ fn download_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
             };
             target = leaf_sys::fileops::unique_name(dest, stem, ext);
             if target.parent() != Some(dest) {
-                refused += 1;
+                failed.push(format!("{} ({})", v.name(), t!("the name leads out of the folder")));
                 continue;
             }
         }
@@ -957,14 +1112,15 @@ fn download_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
                 base_files += rep.files;
                 arrived.lock().unwrap_or_else(|e| e.into_inner()).push(target);
                 left_out += rep.skipped.len();
-                refused += rep.refused.len();
+                failed.extend(rep.refused.iter().map(|(_, name, why)| format!("{name} ({})", crate::i18n::td(why))));
             }
             Err(FsError::Cancelled) => return Ok(false),
-            Err(e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
+            Err(e) if stops_the_job(&e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
+            Err(e) => failed.push(format!("{} ({})", v.name(), crate::i18n::td(&e.to_string()))),
         }
     }
-    if refused > 0 {
-        return Err(anyhow::anyhow!("{} {refused}", t!("Everything else arrived. Left out, because their names cannot be used on this PC:")));
+    if !failed.is_empty() {
+        return Err(anyhow::anyhow!(not_copied(&failed, !arrived.lock().unwrap_or_else(|e| e.into_inner()).is_empty())));
     }
     if left_out > 0 {
         return Err(anyhow::anyhow!("{} {left_out}", t!("Everything else arrived. Left out (links, or a file where a folder has the name):")));
@@ -1006,7 +1162,7 @@ fn count(fs: &dyn Fs, v: &VPath, is_dir: bool, cancelled: &dyn Fn() -> bool, fil
             if e.link {
                 continue;
             }
-            let Ok(child) = leaf_vfs::names::vchild(&dir, &e.name) else { continue };
+            let Ok(child) = leaf_vfs::names::address_child(&dir, &e.name) else { continue };
             if e.is_dir() {
                 todo.push((child, depth + 1));
             } else {
@@ -1037,7 +1193,7 @@ pub fn copy_to_dialog(items: Vec<(VPath, bool)>, initial: Option<PathBuf>, windo
                     transfer(cx, items.clone(), v, false, None);
                     return Ok(());
                 }
-                let dir = PathBuf::from(text.trim().trim_matches('"'));
+                let dir = PathBuf::from(rf_core::tilde::expand(text.trim().trim_matches('"')).into_owned());
                 if !dir.is_absolute() || !dir.is_dir() {
                     return Err(t!("That is not a folder on this PC").to_string());
                 }
@@ -1227,15 +1383,26 @@ fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
     if mv && items.iter().any(|(v, _)| leaf_remote::moves::whole_share(v)) {
         return Err(anyhow::anyhow!(t!("This is a whole share. leaf does not move, rename or delete a share; open it and choose what is inside.")));
     }
-    // the items' own names, checked before they become part of the target (the copy checks the names inside folders)
+    // the items' own names, checked by the target's rules before they become part of it (the copy checks the names inside
+    // folders); one it cannot take is left out and named at the end, the others go on
+    let mut failed = Vec::new();
+    let mut checked = Vec::new();
     let mut targets = Vec::new();
     for (v, is_dir) in items {
-        let t = leaf_vfs::names::vchild(dest, v.name()).map_err(|why| anyhow::anyhow!("{}: {why}", v.name()))?;
+        let t = match leaf_vfs::names::target_child(dest, v.name()) {
+            Ok(t) => t,
+            Err(why) => {
+                failed.push(format!("{} ({})", v.name(), crate::i18n::td(why)));
+                continue;
+            }
+        };
         if same_server(v) && dest.starts_with(v) && *is_dir {
             return Err(anyhow::anyhow!("{}: {}", v.name(), t!("a folder cannot go into itself")));
         }
+        checked.push((v.clone(), *is_dir));
         targets.push(t);
     }
+    let items = checked.as_slice();
     let (mut total_files, mut total_bytes) = (0u64, 0u64);
     // each item's own count (a copy done by the server reports its bytes only)
     let mut each = Vec::new();
@@ -1273,7 +1440,9 @@ fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
                 });
             }
             Ok(_) | Err(FsError::NotFound) => at.push(usize::MAX),
-            Err(e) => return Err(anyhow_of(e)),
+            Err(e) if stops_the_job(&e) => return Err(anyhow_of(e)),
+            // (a name the server does not even look up: the copy of this item meets the same error and it is named)
+            Err(_) => at.push(usize::MAX),
         }
     }
     let answers: Vec<Resolve> = if asked.is_empty() {
@@ -1316,7 +1485,11 @@ fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
                     // share that ignores case would take for the file itself.
                     Err(FsError::Unsupported) if !(v.parent() == target.parent() && v.name().to_lowercase() == target.name().to_lowercase()) => {}
                     Err(FsError::Exists) => return Err(anyhow::anyhow!("{}: {}", v.name(), t!("a folder of that name is there; it is not replaced"))),
-                    Err(e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
+                    Err(e) if stops_the_job(&e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
+                    Err(e) => {
+                        failed.push(format!("{} ({})", v.name(), crate::i18n::td(&e.to_string())));
+                        continue;
+                    }
                 }
             }
             by_copy.push(leaf_remote::moves::Item { from: v.clone(), to: target, replace: answer == Some(Resolve::Replace) });
@@ -1340,7 +1513,11 @@ fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
                 }
                 Err(FsError::Unsupported) => {}
                 Err(FsError::Cancelled) => return Ok(false),
-                Err(e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
+                Err(e) if stops_the_job(&e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
+                Err(e) => {
+                    failed.push(format!("{} ({})", v.name(), crate::i18n::td(&e.to_string())));
+                    continue;
+                }
             }
         }
         let inner = if answer == Some(Resolve::Replace) { Conflict::Replace } else { Conflict::KeepBoth };
@@ -1360,25 +1537,51 @@ fn transfer_work(tr: &leaf_sys::fileops::Tracker, items: &[(VPath, bool)], dest:
             Ok(rep) => {
                 base_bytes = base_bytes.saturating_add(rep.bytes);
                 base_files += rep.files;
-                left_out += rep.refused.len() + rep.skipped.len();
+                left_out += rep.skipped.len();
+                failed.extend(rep.refused.iter().map(|(_, name, why)| format!("{name} ({})", crate::i18n::td(why))));
                 outcome.lock().unwrap_or_else(|e| e.into_inner()).arrived.push(target.name().to_string());
                 if items.len() == 1 && !is_dir && v.scheme() == "file" && dest.scheme() == "sftp" && rep.bytes >= VERIFY_MIN {
                     *offer.lock().unwrap_or_else(|e| e.into_inner()) = Some((LocalFs::native(v), target.clone()));
                 }
             }
             Err(FsError::Cancelled) => return Ok(false),
-            Err(e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
+            Err(e) if stops_the_job(&e) => return Err(anyhow::anyhow!("{}: {}", v.name(), crate::i18n::td(&e.to_string()))),
+            Err(e) => failed.push(format!("{} ({})", v.name(), crate::i18n::td(&e.to_string()))),
         }
     }
     if !by_copy.is_empty() {
         began.store(true, Ordering::Relaxed);
         outcome.lock().unwrap_or_else(|e| e.into_inner()).arrived.extend(by_copy.iter().map(|m| m.to.name().to_string()));
-        return move_by_copy(tr, &*from_fs, &*to_fs, &by_copy, items, outcome);
+        let moved = move_by_copy(tr, &*from_fs, &*to_fs, &by_copy, items, outcome);
+        if failed.is_empty() {
+            return moved;
+        }
+        match moved {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(e) => return Err(anyhow::anyhow!("{e}\n{}", not_copied(&failed, true))),
+        }
+    }
+    if !failed.is_empty() {
+        let arrived = !outcome.lock().unwrap_or_else(|e| e.into_inner()).arrived.is_empty();
+        return Err(anyhow::anyhow!(not_copied(&failed, arrived)));
     }
     if left_out > 0 {
-        return Err(anyhow::anyhow!("{} {left_out}", t!("Everything else arrived. Left out (links, a file where a folder has the name, or names that cannot be used there):")));
+        return Err(anyhow::anyhow!("{} {left_out}", t!("Everything else arrived. Left out (links, or a file where a folder has the name):")));
     }
     Ok(true)
+}
+
+/// An error that ends the whole job: every further item would meet it too.
+fn stops_the_job(e: &FsError) -> bool {
+    matches!(e, FsError::Cancelled | FsError::Offline(_) | FsError::Auth(_))
+}
+
+/// The line of a job that left items behind: the first five, each with why.
+fn not_copied(failed: &[String], others_arrived: bool) -> String {
+    let lead = if others_arrived { t!("Everything else arrived. Not copied:") } else { t!("Not copied:") };
+    let more = if failed.len() > 5 { ", ..." } else { "" };
+    format!("{lead} {}{more}", failed[..failed.len().min(5)].join(", "))
 }
 
 /// The part of a move that is a copy, a check and a removal. `items`: the job's own items, for the count and the kinds.
@@ -1635,10 +1838,16 @@ pub(crate) fn refuse_share(cx: &mut App) {
     });
 }
 
+/// Whether deletes on servers of this scheme can go into leaf's trash there (SMB: leaf's own client, Linux; on Windows a
+/// share is an ordinary folder of the system's).
+pub fn has_server_trash(scheme: &str) -> bool {
+    matches!(scheme, "sftp" | "ftp" | "ftps" | "dav" | "davs") || (cfg!(unix) && scheme == "smb")
+}
+
 /// Whether deletes on the server of `v` go into leaf's trash there (B7): SFTP, FTP, WebDAV and SMB hosts, unless the saved host has it
 /// turned off (`trash=off`).
 fn trash_on(v: &VPath, cx: &mut App) -> bool {
-    matches!(v.scheme(), "sftp" | "ftp" | "ftps" | "dav" | "davs" | "smb") && !crate::hosts_ui::all(cx).iter().any(|h| h.no_trash && h.is_server_of(v))
+    has_server_trash(v.scheme()) && !crate::hosts_ui::all(cx).iter().any(|h| h.no_trash && h.is_server_of(v))
 }
 
 /// Deletes items on a server. Into leaf's trash on that server (`.leaf-trash` in the login folder; Ctrl+Z puts them back)
@@ -1646,7 +1855,6 @@ fn trash_on(v: &VPath, cx: &mut App) -> bool {
 /// deleting"), with "Delete permanently" offered in the question. A permanent delete is always asked when confirming is on:
 /// it cannot be undone. Folders go with everything in them; a link is unlinked, what it points to is left alone.
 pub fn delete(items: Vec<(VPath, bool)>, permanent: bool, view: WeakEntity<crate::folder_view::FolderView>, window: &mut Window, cx: &mut App) {
-    use crate::settings::DeletePref;
     if items.is_empty() {
         return;
     }
@@ -1654,8 +1862,9 @@ pub fn delete(items: Vec<(VPath, bool)>, permanent: bool, view: WeakEntity<crate
         crate::prompt::notice(t!("A whole share"), t!("This is a whole share. leaf does not move, rename or delete a share; open it and choose what is inside.").to_string(), window, cx);
         return;
     }
-    let ask = !matches!(cx.global::<crate::settings::Settings>().confirm_delete, DeletePref::Never);
-    if !permanent && trash_on(&items[0].0, cx) {
+    let to_trash = !permanent && trash_on(&items[0].0, cx);
+    let ask = asks_first(cx.global::<crate::settings::Settings>().confirm_delete, to_trash);
+    if to_trash {
         if !ask {
             trash_now(items, view, cx);
             return;
@@ -1696,6 +1905,12 @@ pub fn delete(items: Vec<(VPath, bool)>, permanent: bool, view: WeakEntity<crate
         return;
     }
     ask_permanent(items, None, view, window, cx);
+}
+
+/// Whether a delete on a server asks first. A final one (Shift+Delete, or the server's trash is off) always does, whatever the
+/// setting says: nothing brings it back. A move into the server's trash asks only when every delete does.
+fn asks_first(pref: crate::settings::DeletePref, to_trash: bool) -> bool {
+    !to_trash || pref == crate::settings::DeletePref::Always
 }
 
 /// "Delete permanently?" for `items` on a server; `why`: the reason they did not go into leaf's trash.
@@ -1758,8 +1973,10 @@ fn delete_now(items: Vec<(VPath, bool)>, view: WeakEntity<crate::folder_view::Fo
     let title = format!("{} {what} ({})", t!("Deleting"), items[0].0.host());
     let gone: Arc<Mutex<Vec<(VPath, Option<VPath>)>>> = Arc::default();
     let went = gone.clone();
-    let done: crate::status_center::OnDone = Box::new(move |_, cx| {
+    let serial = expect_gone(&view, &items, cx);
+    let done: crate::status_center::OnDone = Box::new(move |ok, cx| {
         let changes = std::mem::take(&mut *gone.lock().unwrap_or_else(|e| e.into_inner()));
+        let _ = view.update(cx, |v, _| v.delete_ended(serial, ok));
         settled(&view, changes, cx);
     });
     crate::status_center::start_with(
@@ -1801,6 +2018,17 @@ fn in_some_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App) + 'static)
     crate::ask_window::front(cx, f);
 }
 
+/// Tells the list which items are being deleted, so that it selects the next row. Deferred: the list itself may be asking.
+fn expect_gone(view: &WeakEntity<crate::folder_view::FolderView>, items: &[(VPath, bool)], cx: &mut App) -> u64 {
+    use crate::folder_view::after_delete::{Gone, next_serial};
+    let serial = next_serial();
+    let (view, gone) = (view.clone(), items.iter().map(|(v, _)| Gone::Server(v.clone())).collect());
+    cx.defer(move |cx| {
+        let _ = view.update(cx, |v, _| v.expect_deleted(serial, gone));
+    });
+    serial
+}
+
 /// Moves `items` into leaf's trash on their server as a Status Center job; what went is one undo step (Ctrl+Z). Items the
 /// server would not move there are asked about afterwards ("Delete permanently?"), never deleted without that answer.
 fn trash_now(items: Vec<(VPath, bool)>, view: WeakEntity<crate::folder_view::FolderView>, cx: &mut App) {
@@ -1814,7 +2042,8 @@ fn trash_now(items: Vec<(VPath, bool)>, view: WeakEntity<crate::folder_view::Fol
     type Outcome = (Option<VPath>, Vec<Trashed>, Vec<(VPath, bool)>, Option<String>);
     let out: Arc<Mutex<Outcome>> = Arc::new(Mutex::new((None, Vec::new(), Vec::new(), None)));
     let work_out = out.clone();
-    let done: crate::status_center::OnDone = Box::new(move |_, cx| {
+    let serial = expect_gone(&view, &items, cx);
+    let done: crate::status_center::OnDone = Box::new(move |ok, cx| {
         let (home, moved, left, why) = std::mem::take(&mut *out.lock().unwrap_or_else(|e| e.into_inner()));
         let gone: Vec<(VPath, Option<VPath>)> = moved.iter().map(|t| (t.original.clone(), None)).collect();
         if let Some(home) = home
@@ -1822,6 +2051,8 @@ fn trash_now(items: Vec<(VPath, bool)>, view: WeakEntity<crate::folder_view::Fol
         {
             crate::undo::push(crate::undo::UndoOp::RemoteTrashed { home, items: moved });
         }
+        // (items left behind are asked about next, and `delete_now` waits for them anew)
+        let _ = view.update(cx, |v, _| v.delete_ended(serial, ok && left.is_empty()));
         settled(&view, gone, cx);
         if !left.is_empty() {
             in_some_window(cx, |window, cx| ask_permanent(left, why, view, window, cx));
@@ -1948,19 +2179,26 @@ pub fn empty_trash(v: VPath, cx: &mut App) {
     let probe = v.clone();
     let work = cx.background_executor().spawn(async move {
         let fs = leaf_vfs::fs_for(probe.scheme())?;
-        let home = leaf_remote::home(&probe)?;
-        let (n, bytes) = leaf_remote::trash::usage(&*fs, &home, &|| false)?;
-        Ok::<_, FsError>((home, n, bytes))
+        // (SMB keeps a trash in every share: all of them are looked at)
+        let homes = if probe.scheme() == "smb" { leaf_remote::trash::share_homes(&*fs, &probe, &|| false)? } else { vec![leaf_remote::home(&probe)?] };
+        leaf_remote::trash::held(&*fs, &homes, &|| false)
     });
     cx.spawn(async move |cx| {
         let r = work.await;
         cx.update(|cx| {
             in_some_window(cx, move |window, cx| match r {
                 Err(e) => crate::prompt::notice(t!("Empty server trash"), format!("{host}: {}", crate::i18n::td(&e.to_string())), window, cx),
-                Ok((_, 0, _)) => crate::prompt::notice(t!("Empty server trash"), format!("{} {host}.", t!("leaf's trash is empty on")), window, cx),
-                Ok((home, n, bytes)) => {
+                Ok(held) if held.is_empty() => crate::prompt::notice(t!("Empty server trash"), format!("{} {host}.", t!("leaf's trash is empty on")), window, cx),
+                Ok(held) => {
+                    let n = held.iter().fold(0u64, |a, (_, n, _)| a.saturating_add(*n));
+                    let bytes = held.iter().fold(0u64, |a, (_, _, b)| a.saturating_add(*b));
+                    let shares = if held[0].0.scheme() == "smb" {
+                        format!("\n{} {}", t!("In the shares:"), held.iter().map(|(h, _, _)| h.name()).collect::<Vec<_>>().join(", "))
+                    } else {
+                        String::new()
+                    };
                     let msg = format!(
-                        "{} {host}: {} ({})\n\n{}",
+                        "{} {host}: {} ({}){shares}\n\n{}",
                         t!("leaf's trash on"),
                         crate::i18n::items(n as usize),
                         rf_core::format::size(bytes),
@@ -1972,11 +2210,13 @@ pub fn empty_trash(v: VPath, cx: &mut App) {
                         None,
                         vec![
                             crate::prompt::Button::new(t!("Empty"), crate::prompt::Kind::Danger, move |_, _, cx| {
-                                let home = home.clone();
-                                let title = format!("{} ({})", t!("Emptying the server's trash"), home.host());
+                                let held = held.clone();
+                                let title = format!("{} ({})", t!("Emptying the server's trash"), held[0].0.host());
                                 crate::status_center::start(cx, title, move |tr| {
-                                    let fs = leaf_vfs::fs_for(home.scheme()).map_err(anyhow_of)?;
-                                    leaf_remote::trash::empty(&*fs, &home, &|| tr.cancel.load(Ordering::Relaxed)).map_err(anyhow_of)?;
+                                    for (home, _, _) in &held {
+                                        let fs = leaf_vfs::fs_for(home.scheme()).map_err(anyhow_of)?;
+                                        leaf_remote::trash::empty(&*fs, home, &|| tr.cancel.load(Ordering::Relaxed)).map_err(anyhow_of)?;
+                                    }
                                     Ok(true)
                                 });
                                 Ok(())
@@ -2372,7 +2612,68 @@ mod tests {
 
     use rf_core::Location;
 
-    use super::upgrade_address_path;
+    use super::{TailStep, asks_first, not_copied, same_session, tail_step, tell_read_only, upgrade_address_path};
+
+    /// "Disconnect" ends the follows read over the session it closes, and no others.
+    #[test]
+    fn disconnect_picks_the_follows_of_its_server() {
+        let p = |s: &str| super::VPath::parse(s).unwrap();
+        let same = |a: &str, b: &str| same_session(&p(a), &p(b));
+        assert!(same("sftp://Box/", "sftp://me@box:22/var/log/a.log"));
+        assert!(same("ftp://box/", "ftps://box/a.log"));
+        assert!(same("smb://nas/", "smb://me@NAS/share/a.log"));
+        assert!(!same("sftp://box/", "sftp://box:2022/a.log"));
+        assert!(!same("sftp://box/", "sftp://other/a.log"));
+        assert!(!same("sftp://box/", "ftp://box/a.log"));
+        assert!(!same("dav://box/", "davs://box/a.log"));
+    }
+
+    #[test]
+    fn what_a_job_left_behind_is_named_with_the_reason() {
+        let failed: Vec<String> = (1..=7).map(|n| format!("f{n} (why)")).collect();
+        assert_eq!(not_copied(&failed[..1], true), "Everything else arrived. Not copied: f1 (why)");
+        assert_eq!(not_copied(&failed, false), "Not copied: f1 (why), f2 (why), f3 (why), f4 (why), f5 (why), ...");
+    }
+
+    #[test]
+    fn a_delete_into_the_servers_trash_asks_only_when_every_delete_asks() {
+        use crate::settings::DeletePref::{Always, Never, PermanentOnly};
+        assert!(asks_first(Always, true) && !asks_first(PermanentOnly, true) && !asks_first(Never, true));
+        // a final delete on a server always asks
+        assert!([Always, PermanentOnly, Never].into_iter().all(|p| asks_first(p, false)));
+    }
+
+    #[test]
+    fn the_read_only_copy_is_said_once_for_a_server_and_only_when_it_opened() {
+        let v = |a: &str| leaf_vfs::VPath::parse(a).unwrap();
+        let mut told = Vec::new();
+        assert!(!tell_read_only(&mut told, &v("sftp://nas.local/a.txt"), false));
+        assert!(tell_read_only(&mut told, &v("sftp://nas.local/a.txt"), true));
+        assert!(!tell_read_only(&mut told, &v("sftp://nas.local/dir/b.txt"), true));
+        assert!(tell_read_only(&mut told, &v("ftp://nas.local/a.txt"), true));
+    }
+
+    #[test]
+    fn a_followed_file_that_was_emptied_or_replaced_starts_over() {
+        let fs = leaf_vfs::MemFs::new();
+        let v = leaf_vfs::VPath::parse("mem://tail/app.log").unwrap();
+        let dir = std::env::temp_dir().join(format!("leaf-test-tail-{}", std::process::id()));
+        let local = dir.join("app.log");
+        let mut seen = None;
+        let mut look = |data: &str, time: i64| {
+            fs.put_file(&v, data.as_bytes().to_vec(), time);
+            let step = tail_step(&fs, &v, &local, &mut seen).unwrap();
+            (step, std::fs::read_to_string(&local).unwrap())
+        };
+        assert_eq!(look("one\n", 1), (TailStep::Restarted, "one\n".into()));
+        assert_eq!(look("one\n", 1), (TailStep::Same, "one\n".into()));
+        assert_eq!(look("one\ntwo\n", 2), (TailStep::Appended, "one\ntwo\n".into()));
+        assert_eq!(look("", 3), (TailStep::Restarted, "".into()));
+        assert_eq!(look("three\n", 4), (TailStep::Appended, "three\n".into()));
+        // another file under the name, longer than what was read
+        assert_eq!(look("a new log, longer\n", 5), (TailStep::Restarted, "a new log, longer\n".into()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn old_ftp_path_with_a_password_upgrades_without_it() {

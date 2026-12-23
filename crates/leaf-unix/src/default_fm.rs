@@ -278,9 +278,11 @@ pub fn reveal_in_explorer(_file: &Path) -> bool {
     false
 }
 
-/// rf-win's folder-handler launcher (leaf-open.exe); none here, so a copy in a build folder is still refused.
+/// Whether the registration does not hang on `exe` itself (rf-win: its launcher leaf-open.exe stands beside it). There is no launcher
+/// here: it is so when a package brought `leaf.desktop`, which [`enable`] then leaves alone. Without one the entry [`enable`] writes
+/// names `exe`, and a copy in a build folder is refused.
 pub fn launcher_beside(_exe: &Path) -> bool {
-    false
+    packaged_entry_exists()
 }
 
 /// True when the argument should be handed back to the system's file manager (shell namespaces, non-folders).

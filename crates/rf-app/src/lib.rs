@@ -107,6 +107,7 @@ mod share;
 mod share_ui;
 mod shelf_view;
 mod status_center;
+mod status_note;
 mod sync_ui;
 mod mcp_host;
 mod capture;
@@ -332,33 +333,63 @@ fn open_placed(
     true
 }
 
+/// Whether [`quit_when_idle`] is waiting already (every window that closes asks again).
+static WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Quits now, or once running copy/move/delete operations finish (closing the window must not
 /// cut a copy in half). A window opened meanwhile (second launch) cancels the quit.
 pub(crate) fn quit_when_idle(cx: &mut App) {
     // (an app or file the quick search is still starting counts as running work)
     let running = |cx: &App| cx.try_global::<status_center::OpsGlobal>().map_or(0, |g| g.0.read(cx).running()) + quick_search::launching();
-    if running(cx) == 0 {
+    // (and a sleep or shut down that still has its notice to show)
+    let busy = move |cx: &App| running(cx) > 0 || download_schedule::notice_pending(cx);
+    if !busy(cx) {
         save_and_quit(cx);
         return;
     }
-    cx.spawn(async move |cx| loop {
-        cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
-        let done = cx.update(|cx| {
-            if workspace::any_main_window(cx) {
-                return Some(false);
+    if WAITING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        // what the notification-area icon says while there is no window (`None`: no icon was asked for)
+        let mut tip: Option<String> = None;
+        let mut said = false;
+        loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+            let done = cx.update(|cx| {
+                if workspace::any_main_window(cx) {
+                    return Some(false);
+                }
+                if !busy(cx) {
+                    return Some(true);
+                }
+                // (closing the window must not leave the work with nothing to show for it)
+                let titles = cx.try_global::<status_center::OpsGlobal>().map_or_else(Vec::new, |g| g.0.read(cx).running_titles());
+                // (with no job left, a notice that is still to come is what leaf stays for)
+                let now = background::working_tip(&titles).or_else(|| download_schedule::notice_pending(cx).then(background::notice_tip));
+                if let Some(now) = now
+                    && tip.as_ref() != Some(&now)
+                {
+                    background::show_working(&now);
+                    tip = Some(now);
+                }
+                if !said && let Some(job) = titles.first() {
+                    background::say_working(job);
+                    said = true;
+                }
+                None
+            });
+            let Some(quit) = done else { continue };
+            WAITING.store(false, std::sync::atomic::Ordering::Relaxed);
+            if tip.is_some() {
+                background::end_working();
             }
-            (running(cx) == 0).then_some(true)
-        });
-        match done {
-            Some(true) => {
+            if quit {
                 cx.update(save_and_quit);
-                break;
-            }
-            Some(false) => {
+            } else {
                 background::stays();
-                break;
             }
-            None => {}
+            break;
         }
     })
     .detach();
@@ -588,7 +619,12 @@ pub fn run_with(ext: ext::Extensions) {
         (ea::starts_with_switch(&all_args) && (cfg!(windows) || lower.starts_with("/select,") || lower.starts_with("-select,"))).then(|| ea::parse(&all_args))
     };
     // a relative path is the caller's: made absolute here, since the window that takes it may run in another folder
-    let absolute = |p: &str| if rf_core::explorer_args::is_namespace(p) { p.to_string() } else { std::path::absolute(p).map_or_else(|_| p.to_string(), |a| a.to_string_lossy().into_owned()) };
+    let absolute = |p: &str| {
+        // (`/select,~\x`)
+        let expanded = rf_core::tilde::expand(p);
+        let p: &str = &expanded;
+        if rf_core::explorer_args::is_namespace(p) { p.to_string() } else { std::path::absolute(p).map_or_else(|_| p.to_string(), |a| a.to_string_lossy().into_owned()) }
+    };
     if explorer_launch == Some(rf_core::explorer_args::Launch::FallThrough) {
         leaf_sys::handover::trace("main: an Explorer command line leaf does not read: to Explorer as it came, this process ends");
         if !leaf_sys::default_fm::forwarded_recently(&all_args) {
@@ -791,7 +827,8 @@ pub fn run_with(ext: ext::Extensions) {
         _ => String::new(),
     };
     // `--new-tab`: a tab of the running window, whatever the setting for folders from other programs says
-    let message = if cli.new_tab && !message.is_empty() && !new_window && !quick_search && !open_look_settings { format!("{}{message}", cli::NEW_TAB_PREFIX) } else { message };
+    // (without a folder it is the prefix alone: a new Home tab, the jump list's "New tab")
+    let message = if cli.new_tab && !new_window && !quick_search && !open_look_settings { format!("{}{message}", cli::NEW_TAB_PREFIX) } else { message };
     // LEAF_MULTI_INSTANCE=1 skips forwarding (automated tests run several copies).
     let multi = std::env::var_os("LEAF_MULTI_INSTANCE").is_some();
     leaf_sys::handover::trace(&format!("main: launch, request of {} bytes, multi {multi}", message.len()));
@@ -814,6 +851,8 @@ pub fn run_with(ext: ext::Extensions) {
         }
     };
     let primary_instance = _instance.is_some() && !quick_search;
+    // `--new-tab` without a folder as the first start: the window opens as at any start, then gets its new tab
+    let new_home_tab = cli.new_tab && start.is_none() && !new_window && !open_look_settings;
     let (ipc_tx, ipc_rx) = futures::channel::mpsc::unbounded::<String>();
     // second launches: each comes with the acknowledgement it waits for (the other senders of ipc_tx need none)
     let (launch_tx, launch_rx) = futures::channel::mpsc::unbounded::<(String, leaf_sys::handover::Ack)>();
@@ -919,6 +958,9 @@ pub fn run_with(ext: ext::Extensions) {
                 workspace::say_folder_gone(gone, &workspace::nearest_folder(gone), cx);
             }
             start_mark("window opened");
+            if new_home_tab {
+                workspace::add_start_tab(cx);
+            }
             // the setup guide, until it was finished or skipped once: a window of its own over the main one (not in a test copy,
             // and not when the settings could not be read)
             if cx.global::<settings::Settings>().setup_seen < setup::VERSION && std::env::var_os("LEAF_MULTI_INSTANCE").is_none() && !settings::saves_held() {
@@ -941,6 +983,10 @@ pub fn run_with(ext: ext::Extensions) {
         }
         agents::init(cx);
         lanes::init(cx);
+        // which repositories may run filters of their own: the answers live in leaf's folder, never in the repository
+        if let Some(d) = settings::app_dir() {
+            leaf_proc::git::set_trust_file(d.join("git-filters.txt"));
+        }
         // leaf-look ayrı süreç: önceden başlatılır ki ilk Boşluk beklemesin (testlerde değil)
         if cx.global::<settings::Settings>().look_enabled && std::env::var_os("LEAF_MULTI_INSTANCE").is_none() {
             warmup::when_quiet(1, || look::ipc::send(look::ipc::Msg::Wake, true));
@@ -1024,6 +1070,8 @@ pub fn run_with(ext: ext::Extensions) {
             setup::window_closed(id, cx);
             workspace::save_closed_placement(id, cx);
             conflict_dialog::window_closed(id, cx);
+            settings_view::window_closed(id, cx);
+            status_note::window_closed(id, cx);
             last_window::settle(cx);
         })
         .detach();

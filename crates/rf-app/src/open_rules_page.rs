@@ -111,7 +111,7 @@ fn ask_program_path(ix: usize, window: &mut Window, cx: &mut App) {
         vec![
             crate::prompt::Button::new(t!("Add"), crate::prompt::Kind::Primary, move |text, _, cx| {
                 let path = openrules::clean_program(&text.unwrap_or_default()).ok_or_else(|| t!("Type a path.").to_string())?;
-                add_program(ix, path, cx);
+                add_program(ix, rf_core::tilde::expand(&path).into_owned(), cx);
                 Ok(())
             }),
             crate::prompt::Button::cancel(),

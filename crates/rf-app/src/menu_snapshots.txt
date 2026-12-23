@@ -1,6 +1,5 @@
-# The right-click menu as the hand-written ctx_menu.rs built it, one case per context (label, icon, shortcut hint).
-# "-" is a separator, " >" after a label is a submenu. Recorded from the old functions before they were converted
-# (read off the code line by line: the old builders need a live folder view, so they cannot be run in a test).
+# The right-click menu, one case per context (label, icon, shortcut hint). First recorded from the hand-written ctx_menu.rs.
+# "-" is a separator, " >" after a label is a submenu, indented rows are the ones in "More tools".
 # The quick buttons at the top of the menu and the contents of submenus are not part of it.
 
 ## background plain
@@ -13,16 +12,18 @@ New > | CirclePlus
 Paste shortcut | ClipboardPaste
 Pin to sidebar | Pin
 Copy path | ClipboardCopy
-Copy as context | FileText
-Show disk usage | ChartPie
-Find duplicates | Copy
-Find build junk | Eraser
-Checkpoint | FolderClock
 Show hidden items | Eye | Ctrl+H
 Hide git-ignored files | EyeOff
 -
 Open in terminal | SquareTerminal | Ctrl+Shift+`
 Git > | GitBranch
+-
+More tools > | Wrench
+  Copy as context | FileText
+  Show disk usage | ChartPie
+  Find duplicates | Copy
+  Find build junk | Eraser
+  Checkpoint | FolderClock
 -
 Show more options > | Ellipsis
 
@@ -38,17 +39,19 @@ New > | CirclePlus
 Paste shortcut | ClipboardPaste
 Pin to sidebar | Pin
 Copy path | ClipboardCopy
-Copy as context | FileText
-Show disk usage | ChartPie
-Find duplicates | Copy
-Find build junk | Eraser
-Checkpoint | FolderClock
 Show hidden items | Eye | Ctrl+H
 Hide git-ignored files | EyeOff
 -
 Open in terminal | SquareTerminal | Ctrl+Shift+`
 Organize folder | WandSparkles
 Git > | GitBranch
+-
+More tools > | Wrench
+  Copy as context | FileText
+  Show disk usage | ChartPie
+  Find duplicates | Copy
+  Find build junk | Eraser
+  Checkpoint | FolderClock
 -
 Your actions > | Zap
 -
@@ -95,17 +98,19 @@ Send to > | Send
 -
 Copy item path | ClipboardCopy | Ctrl+Shift+C
 Copy path as > | ClipboardCopy
-Copy as context | FileText
 Duplicate | CopyPlus | Ctrl+Alt+D
 Create shortcut | Link
 New folder with selection | FolderInput
-Protect from agents | Shield
-Allow agents here | ShieldCheck
 -
 Compress > | Archive
 Tags > | Tag
 Add to shelf | Inbox | Ctrl+Shift+S
-Context basket | ShoppingBasket
+-
+More tools > | Wrench
+  Copy as context | FileText
+  Protect from agents | Shield
+  Allow agents here | ShieldCheck
+  Context basket | ShoppingBasket
 -
 Show more options > | Ellipsis
 
@@ -117,11 +122,8 @@ Open file location | FolderOpen
 -
 Copy item path | ClipboardCopy | Ctrl+Shift+C
 Copy path as > | ClipboardCopy
-Copy as context | FileText
 Duplicate | CopyPlus | Ctrl+Alt+D
 Create shortcut | Link
-Protect from agents | Shield
-Allow agents here | ShieldCheck
 Rotate right | RotateCw
 Rotate left | RotateCcw
 Set as desktop background | Monitor
@@ -129,9 +131,14 @@ Set as desktop background | Monitor
 Compress > | Archive
 Tags > | Tag
 Add to shelf | Inbox | Ctrl+Shift+S
-Context basket | ShoppingBasket
 Copy to other pane | CopyPlus | Shift+F5
 Move to other pane | MoveRight | Shift+F6
+-
+More tools > | Wrench
+  Copy as context | FileText
+  Protect from agents | Shield
+  Allow agents here | ShieldCheck
+  Context basket | ShoppingBasket
 -
 Show more options > | Ellipsis
 
@@ -141,7 +148,6 @@ Open with > | LayoutGrid
 -
 Copy item path | ClipboardCopy | Ctrl+Shift+C
 Copy path as > | ClipboardCopy
--
 -
 Show more options > | Ellipsis
 
@@ -153,29 +159,30 @@ Send to > | Send
 -
 Copy item path | ClipboardCopy | Ctrl+Shift+C
 Copy path as > | ClipboardCopy
-Copy as context | FileText
 Duplicate | CopyPlus | Ctrl+Alt+D
 Create shortcut | Link
 New folder with selection | FolderInput
-Show disk usage | ChartPie
-Protect from agents | Shield
-Allow agents here | ShieldCheck
-Find duplicates | Copy
-Find build junk | Eraser
-Checkpoint | FolderClock
-Sync with… | FolderSync
-Share with a friend… | Users
 Pin to sidebar | Pin
-Add alias… | AtSign
-Leave out of the search index | SearchSlash
-Flatten folder | FolderTree
 -
 Compress > | Archive
 Tags > | Tag
 Add to shelf | Inbox | Ctrl+Shift+S
-Context basket | ShoppingBasket
 -
 Open in terminal | SquareTerminal
+More tools > | Wrench
+  Copy as context | FileText
+  Show disk usage | ChartPie
+  Protect from agents | Shield
+  Allow agents here | ShieldCheck
+  Find duplicates | Copy
+  Find build junk | Eraser
+  Checkpoint | FolderClock
+  Sync with… | FolderSync
+  Share with a friend… | Users
+  Add alias… | AtSign
+  Leave out of the search index | SearchSlash
+  Flatten folder | FolderTree
+  Context basket | ShoppingBasket
 -
 Show more options > | Ellipsis
 
@@ -189,29 +196,30 @@ Open file location | FolderOpen
 -
 Copy item path | ClipboardCopy | Ctrl+Shift+C
 Copy path as > | ClipboardCopy
-Copy as context | FileText
 Duplicate | CopyPlus | Ctrl+Alt+D
 Create shortcut | Link
-Show disk usage | ChartPie
-Protect from agents | Shield
-Allow agents here | ShieldCheck
-Find duplicates | Copy
-Find build junk | Eraser
-Checkpoint | FolderClock
-Sync with… | FolderSync
-Share with a friend… | Users
 Pin to sidebar | Pin
-Edit alias (@docs)… | AtSign
-Leave out of the search index | SearchSlash
 -
 Compress > | Archive
 Tags > | Tag
 Add to shelf | Inbox | Ctrl+Shift+S
-Context basket | ShoppingBasket
 Copy to other pane | CopyPlus | Shift+F5
 Move to other pane | MoveRight | Shift+F6
 -
 Open in terminal | SquareTerminal
+More tools > | Wrench
+  Copy as context | FileText
+  Show disk usage | ChartPie
+  Protect from agents | Shield
+  Allow agents here | ShieldCheck
+  Find duplicates | Copy
+  Find build junk | Eraser
+  Checkpoint | FolderClock
+  Sync with… | FolderSync
+  Share with a friend… | Users
+  Edit alias (@docs)… | AtSign
+  Leave out of the search index | SearchSlash
+  Context basket | ShoppingBasket
 -
 Your actions > | Zap
 -
@@ -226,7 +234,6 @@ Copy item path | ClipboardCopy | Ctrl+Shift+C
 Copy path as > | ClipboardCopy
 Pin to sidebar | Pin
 -
--
 Open in terminal | SquareTerminal
 -
 Show more options > | Ellipsis
@@ -238,18 +245,20 @@ Send to > | Send
 -
 Copy item path | ClipboardCopy | Ctrl+Shift+C
 Copy path as > | ClipboardCopy
-Copy as context | FileText
 Duplicate | CopyPlus | Ctrl+Alt+D
 Create shortcut | Link
 New folder with selection | FolderInput
-Protect from agents | Shield
-Allow agents here | ShieldCheck
 -
 Compress > | Archive
 Tags > | Tag
 Add to shelf | Inbox | Ctrl+Shift+S
-Context basket | ShoppingBasket
 Bulk rename… | PencilLine | F2
+-
+More tools > | Wrench
+  Copy as context | FileText
+  Protect from agents | Shield
+  Allow agents here | ShieldCheck
+  Context basket | ShoppingBasket
 -
 Show more options > | Ellipsis
 
@@ -258,20 +267,22 @@ Open | SquareArrowOutUpRight | Enter
 Open with > | LayoutGrid
 Send to > | Send
 -
-Copy as context | FileText
 Duplicate | CopyPlus | Ctrl+Alt+D
 Create shortcut | Link
 New folder with selection | FolderInput
-Protect from agents | Shield
-Allow agents here | ShieldCheck
 -
 Compress > | Archive
 Extract > | FolderOutput
 Add to shelf | Inbox | Ctrl+Shift+S
-Context basket | ShoppingBasket
 Bulk rename… | PencilLine | F2
 Copy to other pane | CopyPlus | Shift+F5
 Move to other pane | MoveRight | Shift+F6
+-
+More tools > | Wrench
+  Copy as context | FileText
+  Protect from agents | Shield
+  Allow agents here | ShieldCheck
+  Context basket | ShoppingBasket
 -
 Show more options > | Ellipsis
 
@@ -282,17 +293,19 @@ Send to > | Send
 -
 Copy item path | ClipboardCopy | Ctrl+Shift+C
 Copy path as > | ClipboardCopy
-Copy as context | FileText
 Duplicate | CopyPlus | Ctrl+Alt+D
 Create shortcut | Link
-Protect from agents | Shield
-Allow agents here | ShieldCheck
 Install font | Type
 -
 Compress > | Archive
 Tags > | Tag
 Add to shelf | Inbox | Ctrl+Shift+S
-Context basket | ShoppingBasket
+-
+More tools > | Wrench
+  Copy as context | FileText
+  Protect from agents | Shield
+  Allow agents here | ShieldCheck
+  Context basket | ShoppingBasket
 -
 Show more options > | Ellipsis
 
@@ -300,6 +313,7 @@ Show more options > | Ellipsis
 Restore | Undo2
 Delete permanently | TrashOff | Shift+Del
 -
+Details | Info | Alt+Enter
 Trash settings… | Settings
 
 ## sidebar folder, pinned, tags defined

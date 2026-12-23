@@ -223,6 +223,7 @@ impl Nearby {
             offers: Mutex::new(HashMap::new()),
             pairings: Mutex::new(HashMap::new()),
             asking: Mutex::new(HashSet::new()),
+            staging: Mutex::default(),
             link: Mutex::new((LinkKind::Unknown, 0)),
             known: Mutex::new(HashMap::new()),
             measuring: Mutex::new(HashSet::new()),
@@ -516,6 +517,8 @@ pub(crate) struct Inner {
     /// The devices with an offer waiting for the user: one at a time each, and a few in all, so a device that floods offers is
     /// turned away instead of filling the screen with questions.
     asking: Mutex<HashSet<String>>,
+    /// The staging paths the running incoming transfers write to: no two share one.
+    pub(crate) staging: Mutex<HashSet<PathBuf>>,
     /// This device's link ([`Nearby::set_link`]).
     link: Mutex<(LinkKind, u32)>,
     /// What was seen with each device in this run: speed and round trip.

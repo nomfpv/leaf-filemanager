@@ -6,7 +6,25 @@ use windows::core::PCWSTR;
 use crate::wide::{from_wide, wide};
 
 // (defined once for every system in leaf-common)
-pub use leaf_common::drives::{Drive, DriveKind};
+pub use leaf_common::drives::{Drive, DriveKind, Release, ReleaseError, Unmounted};
+
+// Ejecting and mounting are Explorer's here: its verbs are in the drive's menu and Windows mounts volumes by itself. These are the
+// twins of leaf-unix's, which have to do that work.
+pub fn release_of(_root: &std::path::Path) -> Option<Release> {
+    None
+}
+
+pub fn release(_root: &std::path::Path) -> Result<(), ReleaseError> {
+    Err(ReleaseError::Failed("Explorer ejects drives on Windows".to_string()))
+}
+
+pub fn unmounted() -> Vec<Unmounted> {
+    Vec::new()
+}
+
+pub fn mount_volume(_device: &str) -> Result<PathBuf, String> {
+    Err("Windows mounts volumes by itself".to_string())
+}
 
 // ---------------------------------------------------------------- drives that are not listed
 

@@ -37,9 +37,9 @@ fn divider(p: &Palette) -> Div {
 }
 
 fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, shelf: Rc<Cell<bool>>, p: &Palette, _window: &mut Window, cx: &mut App) -> AnyElement {
-    let (mode, style, size, hidden) = {
+    let (mode, style, size, hidden, columns) = {
         let r = v.read(cx);
-        (r.view_mode, r.grid_style, r.layout_size(), r.filter.show_hidden)
+        (r.shown_mode(), r.grid_style, r.layout_size(), r.filter.show_hidden, r.current_dir().is_some())
     };
     let s = cx.global::<crate::settings::Settings>().clone();
     let weak = v.downgrade();
@@ -74,7 +74,7 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
         .child(tile("lt-list", L::TextAlignJustify, t!("List"), ViewMode::Grid, GridStyle::List))
         .child(tile("lt-cards", L::LayoutList, t!("Cards"), ViewMode::Grid, GridStyle::Cards))
         .child(tile("lt-grid", L::LayoutGrid, t!("Grid"), ViewMode::Grid, GridStyle::Tiles))
-        .child(tile("lt-cols", L::Columns3, t!("Columns"), ViewMode::Columns, GridStyle::Tiles));
+        .when(columns, |d| d.child(tile("lt-cols", L::Columns3, t!("Columns"), ViewMode::Columns, GridStyle::Tiles)));
 
     // ---- size slider (Details row height / grid tile size)
     let enabled = size.is_some();
@@ -161,7 +161,9 @@ fn render(v: &Entity<FolderView>, owner: AnyWindowHandle, dual: Rc<Cell<bool>>, 
         .child(row(
             t!("Hide git-ignored files"),
             crate::settings_view::switch("lt-ignored", p, hide_ignored, move |window, cx| {
-                window.dispatch_action(Box::new(crate::actions::ToggleHideIgnored), cx);
+                // (the handler is the main window's: nothing in the flyout's own window answers the action)
+                let _ = owner.update(cx, |_, w, cx| w.dispatch_action(Box::new(crate::actions::ToggleHideIgnored), cx));
+                window.refresh();
             }),
         ))
         .child(row(

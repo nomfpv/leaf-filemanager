@@ -110,21 +110,33 @@ fn experimental_pill(p: &Palette) -> Div {
     div().px(px(6.)).py(px(1.)).rounded_full().border_1().border_color(p.border).text_size(px(10.)).text_color(p.text_secondary).child(t!("Experimental"))
 }
 
-/// Which page is shown and which expanders are open (kept while the app runs).
+/// What Settings shows, for each window of its own (kept while the app runs).
 struct Ui {
+    /// The window being drawn or clicked in: the one [`place`] answers for.
+    at: Option<WindowId>,
+    places: std::collections::HashMap<Option<WindowId>, Place>,
+    /// The page last asked for: a window that has shown none yet begins with it.
+    start: Page,
+    /// One focus handle per HyperGlass slider (made at the first draw, kept so the arrow keys have something to be focused on).
+    hg_focus: Vec<FocusHandle>,
+}
+impl Global for Ui {}
+
+/// One window's Settings: which page is shown, which expanders are open and what is searched for.
+struct Place {
     page: Page,
     open: HashSet<&'static str>,
     /// The search box above the pages (made at the first draw: it needs a window).
     search: Option<Entity<gpui_kit::component::input::InputState>>,
-    /// One focus handle per HyperGlass slider (made at the first draw, kept so the arrow keys have something to be focused on).
-    hg_focus: Vec<FocusHandle>,
     /// How wide the Settings pane was at its last paint, logical px (0: not painted yet). The list of pages is drawn as a strip of
     /// icons when the pane is narrow ([`nav_is_strip`]).
     pane_w: f32,
     /// The extension whose section the page `Page::Ext` shows.
     ext_ix: usize,
 }
-impl Global for Ui {}
+
+/// What a pane's scroll position belongs to: the page, the extension's section, and whether search results are shown instead.
+pub type Shown = Option<(Page, usize, bool)>;
 
 /// The pane's width under which the list of pages is a strip of icons, and the widths of the list in its two forms.
 const NAV_STRIP_BELOW: f32 = 640.0;
@@ -140,9 +152,33 @@ pub(crate) fn nav_is_strip(pane_w: f32) -> bool {
 
 fn ui(cx: &mut App) -> &mut Ui {
     if !cx.has_global::<Ui>() {
-        cx.set_global(Ui { page: Page::General, open: HashSet::new(), search: None, hg_focus: Vec::new(), pane_w: 0.0, ext_ix: 0 });
+        cx.set_global(Ui { at: None, places: Default::default(), start: Page::General, hg_focus: Vec::new() });
     }
     cx.global_mut::<Ui>()
+}
+
+/// The Settings of the window last named by [`in_window`].
+fn place(cx: &mut App) -> &mut Place {
+    let u = ui(cx);
+    let (at, page) = (u.at, u.start);
+    u.places.entry(at).or_insert_with(|| Place { page, open: HashSet::new(), search: None, pane_w: 0.0, ext_ix: 0 })
+}
+
+/// Said before [`place`] wherever a window is at hand: a draw or a click.
+fn in_window(window: &Window, cx: &mut App) {
+    ui(cx).at = Some(window.window_handle().window_id());
+}
+
+/// A window closed: drop its Settings state (page, expanders, search box).
+pub fn window_closed(id: WindowId, cx: &mut App) {
+    if !cx.has_global::<Ui>() {
+        return;
+    }
+    let u = cx.global_mut::<Ui>();
+    u.places.remove(&Some(id));
+    if u.at == Some(id) {
+        u.at = None;
+    }
 }
 
 /// A setting found while every page is built for the search: its texts and where it is.
@@ -153,12 +189,53 @@ struct Found {
     page: Page,
     /// The expander it is inside (opened when the result is picked).
     expander: Option<&'static str>,
+    /// Not on the page as things stand: what brings it there.
+    needs: Option<Needs>,
+}
+
+/// Why a setting is not on its page right now.
+#[derive(Debug, Clone, PartialEq)]
+struct Needs {
+    /// The title of the card with the switch: what a picked result marks.
+    mark: String,
+    /// The sentence under the result.
+    why: String,
+}
+
+/// Until it is dropped, the settings noted are ones `Needs` hides.
+pub(crate) struct Behind(Option<Needs>);
+
+impl Drop for Behind {
+    fn drop(&mut self) {
+        COLLECT_NEEDS.with(|n| *n.borrow_mut() = self.0.take());
+    }
+}
+
+fn behind(mark: String, why: String) -> Behind {
+    Behind(COLLECT_NEEDS.with(|n| n.borrow_mut().replace(Needs { mark, why })))
+}
+
+/// Behind the switch titled `switch`, which is off.
+pub(crate) fn behind_switch(switch: &str) -> Behind {
+    behind(switch.to_string(), t!("Hidden while \"{switch}\" is off").replace("{switch}", switch))
+}
+
+/// Behind the choice `value` of the setting titled `setting`.
+fn behind_choice(setting: &str, value: &str) -> Behind {
+    behind(setting.to_string(), t!("Shown only when \"{setting}\" is \"{value}\"").replace("{setting}", setting).replace("{value}", value))
+}
+
+/// Behind a part of leaf that is switched off (the mark is its "Turn on" line).
+fn behind_module(m: crate::modules::Module) -> Behind {
+    let name = crate::i18n::t(crate::modules::spec(m).name);
+    behind(format!("{name}: {}", crate::i18n::t("off")), t!("Hidden while {part} is turned off").replace("{part}", name))
 }
 
 thread_local! {
     /// Some while the pages are being built to list their settings (see [`collect`]).
     static COLLECT: std::cell::RefCell<Option<Vec<Found>>> = const { std::cell::RefCell::new(None) };
     static COLLECT_AT: std::cell::Cell<(Page, Option<&'static str>)> = const { std::cell::Cell::new((Page::General, None)) };
+    static COLLECT_NEEDS: std::cell::RefCell<Option<Needs>> = const { std::cell::RefCell::new(None) };
 }
 
 thread_local! {
@@ -260,7 +337,8 @@ pub(crate) fn note_setting(title: &str, desc: Option<&str>) {
     COLLECT.with(|c| {
         if let Some(list) = c.borrow_mut().as_mut() {
             let (page, expander) = COLLECT_AT.with(|a| a.get());
-            list.push(Found { title: title.to_string(), desc: desc.map(str::to_string), page, expander });
+            let needs = COLLECT_NEEDS.with(|n| n.borrow().clone());
+            list.push(Found { title: title.to_string(), desc: desc.map(str::to_string), page, expander, needs });
         }
     });
 }
@@ -282,8 +360,13 @@ fn matching(all: Vec<Found>, query: &str) -> Vec<Found> {
 /// Every setting of every page: the pages are built once with the builders noting their texts.
 fn collect(p: &Palette, s: &Settings, cx: &mut App) -> Vec<Found> {
     COLLECT.with(|c| *c.borrow_mut() = Some(Vec::new()));
-    for (page, _, _) in PAGES {
+    for (page, _, label) in PAGES {
         COLLECT_AT.with(|a| a.set((page, None)));
+        // the page itself is found by its name (with its part of leaf off, the page only says so)
+        {
+            let _behind = crate::modules::of_page(page).filter(|&m| !crate::modules::enabled_in(s, m)).map(behind_module);
+            note_setting(&page_title(page, crate::i18n::t(label)), None);
+        }
         let _ = build_page(page, p, s, cx);
     }
     COLLECT.with(|c| c.borrow_mut().take()).unwrap_or_default()
@@ -322,7 +405,7 @@ fn build_page(page: Page, p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyEle
         Page::Features => crate::features_page::page(p, cx),
         Page::Guide => crate::guide_page::page(p, cx),
         Page::Ext => {
-            let ix = ui(cx).ext_ix;
+            let ix = place(cx).ext_ix;
             crate::ext::settings_body(ix, cx)
         }
         Page::WhatsNew => crate::whats_new_page::page(p, cx),
@@ -347,17 +430,39 @@ fn module_page(page: Page, p: &Palette, s: &Settings, cx: &mut App, build: impl 
 /// A card that only means something while the agent layer is on (its switch is the card above them): when it is off the card is an empty
 /// strip that cancels the page's gap.
 fn agents_only(s: &Settings, card: impl FnOnce() -> AnyElement) -> AnyElement {
-    if crate::modules::enabled_in(s, crate::modules::Module::Agents) { card() } else { div().h_0().mt(px(-8.)).into_any_element() }
+    if crate::modules::enabled_in(s, crate::modules::Module::Agents) {
+        return card();
+    }
+    if collecting() {
+        let _behind = behind_switch(t!("Agent layer"));
+        let _ = card();
+    }
+    div().h_0().mt(px(-8.)).into_any_element()
 }
 
 /// A card of the developer-tools module: gone while it is off (the one "Turn on" line is under the section).
 fn dev_only(s: &Settings, card: impl FnOnce() -> AnyElement) -> AnyElement {
-    if crate::modules::enabled_in(s, crate::modules::Module::Dev) { card() } else { div().h_0().mt(px(-8.)).into_any_element() }
+    if crate::modules::enabled_in(s, crate::modules::Module::Dev) {
+        return card();
+    }
+    if collecting() {
+        let _behind = behind_module(crate::modules::Module::Dev);
+        let _ = card();
+    }
+    div().h_0().mt(px(-8.)).into_any_element()
 }
 
 /// A card of a module: itself when the module is on, else its one line with the "Turn on" button.
-fn gated(p: &Palette, s: &Settings, m: crate::modules::Module, card: impl FnOnce() -> AnyElement) -> AnyElement {
-    if crate::modules::enabled_in(s, m) { card() } else { crate::setup::off_card(p, m) }
+fn gated(p: &Palette, s: &Settings, m: crate::modules::Module, title: &str, card: impl FnOnce() -> AnyElement) -> AnyElement {
+    if crate::modules::enabled_in(s, m) {
+        return own_card(title, card());
+    }
+    // (the search names it without building it: nothing of a part that is off runs)
+    if collecting() {
+        let _behind = behind_module(m);
+        note_setting(title, None);
+    }
+    crate::setup::off_card(p, m)
 }
 
 /// The real cards of `page` with these titles, in this order, for the setup guide (`setup.rs`): expanders are open. A title that is not
@@ -379,13 +484,26 @@ pub(crate) fn pick(page: Page, titles: &[&'static str], p: &Palette, s: &Setting
     PICK.with(|c| c.borrow_mut().take()).map(|k| k.found).unwrap_or_default()
 }
 
-/// The page Settings shows.
-pub(crate) fn current_page(cx: &App) -> Page {
-    cx.try_global::<Ui>().map_or(Page::General, |u| u.page)
+/// The page Settings shows in `window`.
+pub(crate) fn current_page(window: AnyWindowHandle, cx: &App) -> Page {
+    cx.try_global::<Ui>().map_or(Page::General, |u| u.places.get(&Some(window.window_id())).map_or(u.start, |p| p.page))
 }
 
+/// Settings is asked for on `page` from outside one window's own Settings (a command, the tray, another part of leaf): whichever
+/// window ends up showing it has that page.
 pub fn open_page(page: Page, cx: &mut App) {
-    ui(cx).page = page;
+    let u = ui(cx);
+    u.start = page;
+    for place in u.places.values_mut() {
+        place.page = page;
+    }
+}
+
+/// `page` picked in `window`: the other windows keep theirs.
+pub fn open_page_in(window: &Window, page: Page, cx: &mut App) {
+    in_window(window, cx);
+    place(cx).page = page;
+    ui(cx).start = page;
 }
 
 // ---------------------------------------------------------------- controls
@@ -436,6 +554,21 @@ pub(crate) fn dropdown<T: Copy + PartialEq + 'static>(id: &'static str, p: &Pale
             Choice::new(l.clone(), v == current, move |_, cx| settings::update(cx, |s| set(s, v)))
         }).collect()
     })
+}
+
+/// [`dropdown`], or while `off` only the current value, greyed: a setting that does nothing as things stand.
+fn dropdown_unless<T: Copy + PartialEq + 'static>(off: bool, id: &'static str, p: &Palette, current: T, options: Vec<(T, String)>, set: fn(&mut Settings, T)) -> AnyElement {
+    if !off {
+        return dropdown(id, p, current, options, set);
+    }
+    let label = options.into_iter().find(|(v, _)| *v == current).map(|(_, l)| l).unwrap_or_default();
+    div().h(px(32.)).px_4().flex().items_center().rounded(theme::RADIUS_SM).border_1().border_color(p.border).text_sm().text_color(p.text_disabled).child(label).into_any_element()
+}
+
+/// Windows' own engine does the copying ("Fast file operations" off). It neither verifies nor limits the speed; elsewhere leaf's
+/// engine always copies.
+fn system_copies(s: &Settings) -> bool {
+    cfg!(windows) && !s.fast_file_ops
 }
 
 pub(crate) fn button(id: impl Into<ElementId>, p: &Palette, label: impl Into<SharedString>, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
@@ -534,7 +667,7 @@ fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&
     }
     // (in the guide an expander is always open: there is nothing to fold)
     let guide = picking();
-    let open = guide || ui(cx).open.contains(key);
+    let open = guide || place(cx).open.contains(key);
     let chevron = div()
         .id(SharedString::from(format!("exp-chev-{key}")))
         .size(px(28.))
@@ -545,7 +678,8 @@ fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&
         .hover(|s| s.bg(p.pressed))
         .child(Icon::new(if open { L::ChevronUp } else { L::ChevronDown }).size(px(14.)))
         .on_click(move |_, window, cx| {
-            let u = ui(cx);
+            in_window(window, cx);
+            let u = place(cx);
             if !u.open.remove(key) {
                 u.open.insert(key);
             }
@@ -618,28 +752,34 @@ fn link_row(p: &Palette, id: &'static str, icon: L, title: &str, desc: Option<&s
 // ---------------------------------------------------------------- page
 
 /// `lens_owner`: this page owns the window's settings lens (see `FolderView::lens_owner`); only then is the selected entry glass.
-pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, scroll: &ScrollHandle) -> AnyElement {
+pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, scroll: &ScrollHandle, shown: &mut Shown) -> AnyElement {
     use gpui_kit::component::input::{Input, InputState};
-    let page = ui(cx).page;
-    let ext_ui_ix = ui(cx).ext_ix;
+    in_window(window, cx);
+    let page = place(cx).page;
+    let ext_ui_ix = place(cx).ext_ix;
     PAGE_SCROLL.with(|h| *h.borrow_mut() = Some(scroll.clone()));
     let s = cx.global::<Settings>().clone();
     crate::features_page::ensure_search(window, cx);
     crate::guide_page::ensure_search(window, cx);
-    let search = match ui(cx).search.clone() {
+    let search = match place(cx).search.clone() {
         Some(e) => e,
         None => {
             let e = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Search settings")));
             // typing redraws the page (the box is not part of a view of its own)
             cx.observe(&e, |_, cx| cx.refresh_windows()).detach();
-            ui(cx).search = Some(e.clone());
+            place(cx).search = Some(e.clone());
             e
         }
     };
     let query = search.read(cx).value().trim().to_string();
     // In a narrow pane the list of pages is a strip of icons (each with its name as a tip), so that the settings keep a readable
     // width; the title and the search box are the full list's.
-    let strip = nav_is_strip(ui(cx).pane_w);
+    let strip = nav_is_strip(place(cx).pane_w);
+    // a page that was just opened shows its top (the pane's one scroll position was the page before's)
+    let now = (page, if page == Page::Ext { ext_ui_ix } else { 0 }, !query.is_empty());
+    if shown.replace(now).is_some_and(|was| was != now) {
+        scroll.set_offset(point(px(0.), px(0.)));
+    }
     // (scrolls: the 13 entries need more than the 420 px the window may be as low as)
     let mut nav = v_flex().id("settings-nav").w(px(if strip { NAV_STRIP_W } else { NAV_W })).flex_shrink_0().h_full().overflow_y_scroll().px_3().pt_5().gap_0p5();
     if !strip {
@@ -706,7 +846,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                 .on_click({
                     let search = search.clone();
                     move |_, window, cx| {
-                        open_page(pg, cx);
+                        open_page_in(window, pg, cx);
                         // (a page picked by hand ends the search)
                         search.update(cx, |s, cx| s.set_value("", window, cx));
                         window.refresh();
@@ -740,8 +880,8 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                 .on_click({
                     let search = search.clone();
                     move |_, window, cx| {
-                        open_page(Page::Ext, cx);
-                        ui(cx).ext_ix = ext_ix;
+                        open_page_in(window, Page::Ext, cx);
+                        place(cx).ext_ix = ext_ix;
                         search.update(cx, |s, cx| s.set_value("", window, cx));
                         window.refresh();
                     }
@@ -768,7 +908,11 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
             rows.push(div().py_4().text_sm().text_color(p.text_secondary).child(t!("No setting matches")).into_any_element());
         }
         for (i, f) in found.into_iter().enumerate() {
-            let (pg, key, target) = (f.page, f.expander, f.title.clone());
+            // (a hidden setting leads to the switch that hides it)
+            let (pg, key, target) = match &f.needs {
+                Some(n) => (f.page, None, n.mark.clone()),
+                None => (f.page, f.expander, f.title.clone()),
+            };
             let page_label = PAGES.iter().find(|x| x.0 == pg).map(|x| crate::i18n::t(x.2)).unwrap_or_default();
             let search = search.clone();
             rows.push(
@@ -777,9 +921,9 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                     .cursor_pointer()
                     .hover(|s| s.bg(p.pressed))
                     .on_click(move |_, window, cx| {
-                        open_page(pg, cx);
+                        open_page_in(window, pg, cx);
                         if let Some(k) = key {
-                            ui(cx).open.insert(k);
+                            place(cx).open.insert(k);
                         }
                         // the page opens scrolled to the setting, which is marked for a moment (issue 126)
                         FIND.with(|f| *f.borrow_mut() = Some(FindTarget { title: target.clone(), scrolled: false }));
@@ -808,7 +952,8 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                                     .min_w_0()
                                     .gap_0p5()
                                     .child(div().text_sm().child(f.title))
-                                    .children(f.desc.map(|d| div().text_xs().text_color(p.text_secondary).child(d))),
+                                    .children(f.desc.map(|d| div().text_xs().text_color(p.text_secondary).child(d)))
+                                    .children(f.needs.map(|n| div().text_xs().text_color(p.warning).child(n.why))),
                             )
                             .child(div().flex_shrink_0().text_xs().text_color(p.text_secondary).child(page_label))
                             .child(Icon::new(L::ChevronRight).size(px(14.)).flex_shrink_0().text_color(p.text_secondary)),
@@ -819,6 +964,8 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
         (t!("Search results").to_string(), rows)
     };
     h_flex()
+        // (Enter and Space press the focused control here, not the file list's commands)
+        .key_context(crate::actions::SETTINGS_CTX)
         .size_full()
         .relative()
         // a click anywhere ends a shortcut recording (a click on a shortcut then starts its own)
@@ -826,9 +973,10 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
         // (the pane's own width, measured at paint: when it crosses the limit the pane is drawn again with the other form of the list)
         .child(
             canvas(
-                move |bounds, _, cx| {
+                move |bounds, window, cx| {
                     let w = f32::from(bounds.size.width);
-                    let u = ui(cx);
+                    in_window(window, cx);
+                    let u = place(cx);
                     if (u.pane_w - w).abs() > 0.5 {
                         let was = nav_is_strip(u.pane_w);
                         u.pane_w = w;
@@ -892,6 +1040,9 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
     let warn = s.quick_search && crate::quick_search::problem().is_some();
     let pill = div()
         .id("qs-keys")
+        // Tab reaches it, Enter / Space records a new shortcut
+        .tab_index(0)
+        .focus(|d| d.bg(p.selection))
         .px_3()
         .py_1()
         .rounded(px(4.))
@@ -1107,7 +1258,7 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         p,
         L::Ellipsis,
         t!("Move shell extensions to a submenu"),
-        Some(t!("When off, items from other apps are listed at the end of the menu.")),
+        Some(t!("When off, up to 8 items from other apps are listed at the end of the menu.")),
         sw("shell-sub", p, s.menu.shell_submenu, |s, v| s.menu.shell_submenu = v),
     ));
 
@@ -1954,7 +2105,9 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         ),
     ];
     // HyperGlass look, right under the backdrop card (index 5) while Glass is the material
-    if s.backdrop_in_use() == BackdropPref::Glass || crate::glass::forced() {
+    let glass = s.backdrop_in_use() == BackdropPref::Glass || crate::glass::forced();
+    if glass || (collecting() && crate::settings::glass_available()) {
+        let _behind = (!glass).then(|| behind_choice(t!("Background material"), t!("HyperGlass (experimental)")));
         v.insert(6, hyperglass_card(p, s, cx));
     }
     // tint swatches
@@ -2158,12 +2311,10 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         None,
         move || {
             // (key, id, label, off unless asked for)
-            const BUTTONS: [(&str, &str, &str, bool); 16] = [
+            const BUTTONS: [(&str, &str, &str, bool); 14] = [
                 ("new", "tb-new", "New", false),
-                ("newfolder", "tb-newfolder", "New folder", true),
                 ("cut", "tb-cut", "Cut", false),
                 ("copy", "tb-copy", "Copy", false),
-                ("paste", "tb-paste", "Paste", false),
                 ("rename", "tb-rename", "Rename", false),
                 ("share", "tb-share", "Share", false),
                 ("delete", "tb-delete", "Delete", false),
@@ -2400,21 +2551,26 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         None,
         None,
         move || {
-            vec![
-                sub(&pp, t!("Show hidden items"), Some("Ctrl+H"), switch("h1", &pp, h, move |_, cx| settings::update(cx, |s| s.show_hidden = !h))),
-                sub(
+            let mut rows = vec![sub(&pp, t!("Show hidden items"), Some("Ctrl+H"), switch("h1", &pp, h, move |_, cx| settings::update(cx, |s| s.show_hidden = !h)))];
+            // (Linux marks no file as a system one: the switch would change nothing there)
+            if cfg!(windows) {
+                rows.push(sub(
                     &pp,
                     t!("Show protected operating system files"),
                     Some(t!("System files such as desktop.ini and thumbs.db")),
                     switch("h2", &pp, sys, move |_, cx| settings::update(cx, |s| s.show_system_files = !sys)),
-                ),
-                sub(
+                ));
+            }
+            // (and every name with a leading dot is already a hidden item there: "Show hidden items" decides)
+            if cfg!(windows) {
+                rows.push(sub(
                     &pp,
                     t!("Show files that start with a dot"),
                     Some(t!("When off, items such as .git and .config are treated as hidden")),
                     switch("h3", &pp, dot, move |_, cx| settings::update(cx, |s| s.show_dot_files = !dot)),
-                ),
-            ]
+                ));
+            }
+            rows
         },
         cx,
     ));
@@ -2507,8 +2663,9 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Double-click a ZIP, 7z or tar file to browse it; files you open inside are extracted to a temporary folder")),
         sw("browse-arc", p, s.browse_archives, |s, v| s.browse_archives = v),
     ));
-    if s.browse_archives {
+    if s.browse_archives || collecting() {
         use crate::settings::ArchiveOpen as A;
+        let _behind = (!s.browse_archives).then(|| behind_switch(t!("Open archives like folders")));
         v.push(card(
             p,
             L::AppWindow,
@@ -2540,13 +2697,14 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("When an archive is extracted into a new folder, that folder opens in a new tab")),
         sw("open-extracted", p, s.open_after_extract, |s, v| s.open_after_extract = v),
     ));
-    v.push(card(
+    // (Windows Search: Linux has no system index leaf could ask)
+    v.push(win_only(|| card(
         p,
         L::Search,
         t!("Use the system search index"),
         Some(t!("In indexed folders, file contents are searched too and filters like kind:picture or size:>10MB work")),
         sw("search-index", p, s.search_index, |s, v| s.search_index = v),
-    ));
+    )));
     v.push(card(
         p,
         L::Zap,
@@ -2554,7 +2712,8 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(&name_index_status()),
         sw("name-index", p, s.name_index, |s, v| s.name_index = v),
     ));
-    if s.name_index {
+    if s.name_index || collecting() {
+        let _behind = (!s.name_index).then(|| behind_switch(t!("Fast search index")));
         v.push(own_card(t!("Folders left out of the index"), index_exclusions(p, s)));
     }
     v.push(card(
@@ -2626,7 +2785,7 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         p,
         L::AtSign,
         t!("Aliases"),
-        Some(t!("Type @name in the address bar to go to a folder. To add one, right-click a folder and choose \"Add alias…\".")),
+        Some(t!("Type @name in the address bar to go to a folder. To add one, right-click a folder and choose \"More tools\" > \"Add alias…\".")),
         Some(div().text_sm().text_color(p.text_secondary).child(count.to_string()).into_any_element()),
         move || {
             if aliases.is_empty() {
@@ -2656,13 +2815,71 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     v
 }
 
+/// The keyboard's stops in the shortcut list (one per command and one per ↺), and the one last scrolled into view.
+#[derive(Default)]
+struct ShortcutStops {
+    rows: std::collections::HashMap<String, FocusHandle>,
+    seen: Option<FocusHandle>,
+}
+impl Global for ShortcutStops {}
+
+fn shortcut_stop(key: String, cx: &mut App) -> FocusHandle {
+    if let Some(h) = cx.default_global::<ShortcutStops>().rows.get(&key) {
+        return h.clone();
+    }
+    let h = cx.focus_handle().tab_index(0).tab_stop(true);
+    cx.default_global::<ShortcutStops>().rows.insert(key, h.clone());
+    h
+}
+
+/// Scrolls the page to the row the keyboard just came to: Tab goes on past the bottom edge.
+fn keep_in_view(stop: FocusHandle) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, cx| {
+            if !stop.is_focused(window) || cx.default_global::<ShortcutStops>().seen.as_ref() == Some(&stop) {
+                return;
+            }
+            cx.default_global::<ShortcutStops>().seen = Some(stop.clone());
+            let Some(scroll) = PAGE_SCROLL.with(|s| s.borrow().clone()) else { return };
+            let (view, offset) = (scroll.bounds(), scroll.offset());
+            let by = if bounds.top() < view.top() {
+                view.top() - bounds.top() + px(8.)
+            } else if bounds.bottom() > view.bottom() {
+                view.bottom() - bounds.bottom() - px(8.)
+            } else {
+                return;
+            };
+            scroll.set_offset(point(offset.x, (offset.y + by).min(px(0.))));
+            window.refresh();
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
 fn actions(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let mut grid = div().px_4().py_3().flex().flex_wrap().gap_x_6().gap_y_0p5();
     let capturing = crate::keymap_editor::capturing(cx);
     let entries = crate::registry::shortcut_entries();
     let conflicts = crate::keymap_editor::conflicts(&entries, &|a| crate::keymap_editor::custom_keys(a, cx).or_else(|| crate::custom_actions::file_shortcut(a, cx)));
+    let search = crate::features_page::keys_search(cx);
+    let words: Vec<String> = search.as_ref().map(|e| e.read(cx).value().split_whitespace().map(rf_core::entry::fold_case).collect()).unwrap_or_default();
+    let mut any = false;
     for (i, (label, keys, action)) in entries.into_iter().enumerate() {
         let custom = crate::keymap_editor::custom_keys(&action, cx).or_else(|| crate::custom_actions::file_shortcut(&action, cx));
+        // by its name, its search words or the keys it has
+        if !words.is_empty() && !crate::registry::by_id(&action).is_some_and(|c| crate::features_page::matches(c, &words)) {
+            let has = custom.as_deref().map(crate::keymap_editor::pretty).unwrap_or_else(|| keys.clone());
+            let text = rf_core::entry::fold_case(&format!("{} {has}", crate::i18n::t(label)));
+            if !words.iter().all(|w| text.contains(w.as_str())) {
+                continue;
+            }
+        }
+        any = true;
+        let stop = shortcut_stop(action.clone(), cx);
         // another command has the same keys: both are marked, hovering says which
         let clash = conflicts.get(&action).map(|other| format!("{} {}", t!("Same shortcut:"), crate::i18n::t(other)));
         let waiting = capturing.as_deref() == Some(action.as_str());
@@ -2680,6 +2897,11 @@ fn actions(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         grid = grid.child(
             h_flex()
                 .id(("kb", i))
+                // Tab reaches the row, Enter / Space records a new shortcut
+                .track_focus(&stop)
+                .focus(|s| s.bg(p.selection))
+                .relative()
+                .child(keep_in_view(stop.clone()))
                 .w(px(380.))
                 .h(px(32.))
                 .px_2()
@@ -2723,9 +2945,14 @@ fn actions(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                         })
                         // (a shortcut that came from actions.toml is changed there: nothing here to reset)
                         .when(crate::keymap_editor::custom_keys(&reset_act, cx).is_some() && !waiting, |d| {
+                            let stop = shortcut_stop(format!("reset {reset_act}"), cx);
                             d.child(
                                 div()
                                     .id(("kb-reset", i))
+                                    .track_focus(&stop)
+                                    .focus(|s| s.bg(p.selection))
+                                    .relative()
+                                    .child(keep_in_view(stop.clone()))
                                     .px_1()
                                     .rounded(theme::RADIUS_SM)
                                     .text_xs()
@@ -2766,7 +2993,25 @@ fn actions(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 None,
             ))
             .child(div().h(px(1.)).bg(p.divider))
+            .when_some(search, |d, search| {
+                d.child(
+                    h_flex()
+                        .mx_4()
+                        .mt_3()
+                        .h(px(34.))
+                        .px_2()
+                        .gap_1()
+                        .items_center()
+                        .rounded(theme::RADIUS_SM)
+                        .bg(p.hover)
+                        .border_1()
+                        .border_color(p.border)
+                        .child(Icon::new(L::Search).size(px(14.)).flex_shrink_0().text_color(p.text_secondary))
+                        .child(gpui_kit::component::input::Input::new(&search).appearance(false).cleanable(true)),
+                )
+            })
             .child(grid)
+            .when(!any, |d| d.child(div().px_4().pb_3().text_sm().text_color(p.text_secondary).child(t!("No matching commands"))))
             .into_any_element()),
     ]
 }
@@ -2805,24 +3050,9 @@ fn tags(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                 )
                 .child(div().flex_1().text_sm().child(crate::i18n::td(&name)))
                 .child(button(("tag-edit", id as usize), p, t!("Rename"), move |window, cx| {
-                    tag_name_dialog(Some((id, rename_name.clone())), window, cx)
+                    tag_name_dialog(Some((id, rename_name.clone())), Vec::new(), window, cx)
                 }))
-                .child(button(("tag-del", id as usize), p, t!("Delete"), move |window, cx| {
-                    crate::prompt::show(
-                        t!("Delete tag?"),
-                        Some(t!("The tag is removed from all items. Files are not deleted.").to_string()),
-                        None,
-                        vec![
-                            crate::prompt::Button::new(t!("Delete"), crate::prompt::Kind::Danger, move |_, _, cx| {
-                                crate::tags::update(cx, |t| t.remove(id));
-                                Ok(())
-                            }),
-                            crate::prompt::Button::cancel(),
-                        ],
-                        window,
-                        cx,
-                    )
-                })),
+                .child(button(("tag-del", id as usize), p, t!("Delete"), move |window, cx| ask_delete_tag(id, window, cx))),
         );
     }
     vec![
@@ -2832,7 +3062,7 @@ fn tags(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                 L::Tag,
                 t!("Tags").into(),
                 Some(t!("Group files independently of folders using colored tags. Click a color to change it.").into()),
-                Some(button("tag-new", p, t!("New tag"), |window, cx| tag_name_dialog(None, window, cx))),
+                Some(button("tag-new", p, t!("New tag"), |window, cx| tag_name_dialog(None, Vec::new(), window, cx))),
             ))
             .child(div().h(px(1.)).bg(p.divider))
             .child(list)
@@ -2840,7 +3070,31 @@ fn tags(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     ]
 }
 
-const TAG_COLORS: [(&str, u32); 8] = [
+/// "Delete tag" asks first and says how many items have it.
+pub(crate) fn ask_delete_tag(id: u32, window: &mut Window, cx: &mut App) {
+    let store = &cx.global::<crate::tags::Tags>().0;
+    let Some(name) = store.def(id).map(|d| crate::i18n::td(&d.name)) else { return };
+    let message = match store.count_with(id) {
+        0 => t!("No item has this tag.").to_string(),
+        n => t!("Tagged with it: {items}. The tag is removed from them; no files are deleted.").replace("{items}", &crate::i18n::items(n)),
+    };
+    crate::prompt::show(
+        t!("Delete the tag \"{name}\"?").replace("{name}", &name),
+        Some(message),
+        None,
+        vec![
+            crate::prompt::Button::new(t!("Delete"), crate::prompt::Kind::Danger, move |_, _, cx| {
+                crate::tags::update(cx, |t| t.remove(id));
+                Ok(())
+            }),
+            crate::prompt::Button::cancel(),
+        ],
+        window,
+        cx,
+    )
+}
+
+pub(crate) const TAG_COLORS: [(&str, u32); 8] = [
     ("Red", 0xFF453A),
     ("Orange", 0xFF9F0A),
     ("Yellow", 0xFFD60A),
@@ -2851,7 +3105,8 @@ const TAG_COLORS: [(&str, u32); 8] = [
     ("Gray", 0x8E8E93),
 ];
 
-fn tag_name_dialog(existing: Option<(u32, String)>, window: &mut Window, cx: &mut App) {
+/// The name of a new tag, or of the tag `existing`. A new one is given to `give` at once (none: it is only made).
+pub(crate) fn tag_name_dialog(existing: Option<(u32, String)>, give: Vec<std::path::PathBuf>, window: &mut Window, cx: &mut App) {
     let title = if existing.is_some() { t!("Rename tag") } else { t!("New tag") };
     let initial = existing.as_ref().map(|e| e.1.clone()).unwrap_or_default();
     crate::prompt::show(
@@ -2867,7 +3122,8 @@ fn tag_name_dialog(existing: Option<(u32, String)>, window: &mut Window, cx: &mu
                 match existing {
                     Some((id, _)) => crate::tags::update(cx, |t| t.rename(id, &name)),
                     None => crate::tags::update(cx, |t| {
-                        t.add(&name, TAG_COLORS[t.defs.len() % TAG_COLORS.len()].1);
+                        let id = t.add(&name, TAG_COLORS[t.defs.len() % TAG_COLORS.len()].1);
+                        t.toggle(&give, id);
                     }),
                 }
                 Ok(())
@@ -2928,7 +3184,9 @@ fn dev(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             |s, v| s.terminal = v,
         ),
     )];
-    if s.terminal == rf_core::terminal::Terminal::Custom {
+    let custom = s.terminal == rf_core::terminal::Terminal::Custom;
+    if custom || collecting() {
+        let _behind = (!custom).then(|| behind_choice(t!("Terminal"), crate::i18n::t(rf_core::terminal::Terminal::Custom.label())));
         let shown = if s.terminal_custom.is_empty() { t!("Not set: Automatic is used").to_string() } else { s.terminal_custom.clone() };
         let current = s.terminal_custom.clone();
         terminal_cards.push(card(
@@ -3198,9 +3456,10 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         }),
         switch("space-ql", p, ql, move |_, cx| settings::update(cx, |s| s.space_quicklook = !ql)),
     )));
-    if !enabled {
+    if !enabled && !collecting() {
         return v;
     }
+    let _behind = (!enabled).then(|| behind_switch(t!("Use Preview")));
     v.extend(own_group(t!("Preview with Space outside leaf too (other file managers, the desktop)"), cx, |_| {
         let mut wide = vec![card(
             p,
@@ -3256,8 +3515,9 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 |s, v| s.look_backdrop = v,
             ),
         ),
-        card(p, L::PictureInPicture, t!("Always on top"), None, lsw("look-top", p, l.look_topmost, |s, v| s.look_topmost = v)),
-        card(p, L::PanelBottom, t!("Show in the taskbar"), None, lsw("look-taskbar", p, l.look_show_in_taskbar, |s, v| s.look_show_in_taskbar = v)),
+        // (a window cannot ask for either on Linux)
+        win_only(|| card(p, L::PictureInPicture, t!("Always on top"), None, lsw("look-top", p, l.look_topmost, |s, v| s.look_topmost = v))),
+        win_only(|| card(p, L::PanelBottom, t!("Show in the taskbar"), None, lsw("look-taskbar", p, l.look_show_in_taskbar, |s, v| s.look_show_in_taskbar = v))),
         card(
             p,
             L::AppWindow,
@@ -3404,6 +3664,9 @@ pub(crate) fn default_fm_refused() -> bool {
 
 /// The words that say why a build-folder copy cannot be made the default file manager (Settings > Advanced and the setup say them).
 pub(crate) fn default_fm_refusal() -> &'static str {
+    if !cfg!(windows) {
+        return t!("This copy of leaf runs from a build folder (target). The desktop entry would name that file, and a rebuild that fails or a clean would leave no program to open folders. Turn this on from an installed leaf.");
+    }
     t!("This copy of leaf runs from a build folder (target) and leaf-open.exe is not next to it. Every rebuild replaces leaf and a clean removes it, which would leave Windows with no program to open folders. Build leaf-open too (it is built with leaf), or turn this on from an installed leaf.")
 }
 
@@ -3472,6 +3735,12 @@ fn win_only(card: impl FnOnce() -> AnyElement) -> AnyElement {
     if cfg!(windows) { card() } else { div().h_0().mt(px(-8.)).into_any_element() }
 }
 
+/// What the "Download history" card says.
+fn history_text(n: usize) -> String {
+    let text = if n == 1 { t!("1 finished or failed download is remembered (the last {max} are kept)") } else { t!("{n} finished or failed downloads are remembered (the last {max} are kept)") };
+    text.replace("{n}", &n.to_string()).replace("{max}", &leaf_download::store::HISTORY.to_string())
+}
+
 fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
     let start_on = leaf_sys::dialogs::starts_with_windows();
     let load = hybrid::load_snapshot();
@@ -3496,7 +3765,8 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
     let dfm_dev = default_fm_refused();
     // while leaf is the default file manager: archives can be given to it too (only the
     // user can pick the default app, in Windows' own page)
-    let archives = (dfm_on && cfg!(windows)).then(|| {
+    let archives = ((dfm_on || collecting()) && cfg!(windows)).then(|| {
+        let _behind = (!dfm_on).then(|| behind_switch(t!("Set as default file manager")));
         card(
             p,
             L::FileArchive,
@@ -3587,8 +3857,13 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
             p,
             L::ShieldCheck,
             t!("Verify copies"),
-            Some(t!("Each file is compared with its source after copying. Full verification reads the copy back from the disk and takes longer.")),
-            dropdown(
+            Some(if system_copies(s) {
+                t!("Not used while \"Fast file operations\" is off: the system's own engine copies then.")
+            } else {
+                t!("Each file is compared with its source after copying. Full verification reads the copy back from the disk and takes longer.")
+            }),
+            dropdown_unless(
+                system_copies(s),
                 "copy-verify",
                 p,
                 s.copy_verify,
@@ -3604,8 +3879,13 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
             p,
             L::Gauge,
             t!("Copy speed limit"),
-            Some(t!("So copies to a network share or a USB stick don't choke the connection.")),
-            dropdown(
+            Some(if system_copies(s) {
+                t!("Not used while \"Fast file operations\" is off: the system's own engine copies then.")
+            } else {
+                t!("So copies to a network share or a USB stick don't choke the connection.")
+            }),
+            dropdown_unless(
+                system_copies(s),
                 "copy-limit",
                 p,
                 s.copy_speed_limit,
@@ -3673,11 +3953,11 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
         ),
         own_card(t!("Categories"), download_categories_card(p, s)),
         own_card(t!("Connections to one server"), download_servers_card(p, s)),
-        gated(p, s, crate::modules::Module::Downloads, || own_card(t!("Proxy for downloads"), download_proxy_card(p, s))),
-        gated(p, s, crate::modules::Module::Downloads, || own_card(t!("Run the download queue at set times"), download_schedule_card(p, s))),
-        gated(p, s, crate::modules::Module::VideoDl, || own_card(t!("Videos from websites"), crate::videodl::settings_card(p, s))),
-        gated(p, s, crate::modules::Module::Usenet, || own_card(t!("Usenet servers"), crate::usenet::servers_card(p, s))),
-        gated(p, s, crate::modules::Module::Torrent, || own_card(t!("Torrents"), crate::torrent::settings_card(p, s))),
+        gated(p, s, crate::modules::Module::Downloads, t!("Proxy for downloads"), || download_proxy_card(p, s)),
+        gated(p, s, crate::modules::Module::Downloads, t!("Run the download queue at set times"), || download_schedule_card(p, s)),
+        gated(p, s, crate::modules::Module::VideoDl, t!("Videos from websites"), || crate::videodl::settings_card(p, s)),
+        gated(p, s, crate::modules::Module::Usenet, t!("Usenet servers"), || crate::usenet::servers_card(p, s)),
+        gated(p, s, crate::modules::Module::Torrent, t!("Torrents"), || crate::torrent::settings_card(p, s)),
         card(
             p,
             L::Globe,
@@ -3714,7 +3994,7 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
             p,
             L::Clock,
             t!("Download history"),
-            Some(format!("{} {}", crate::downloads::history_len(), t!("finished or failed downloads are remembered (the last 50)")).as_str()),
+            Some(history_text(crate::downloads::history_len()).as_str()),
             button("download-history-clear", p, t!("Clear"), |_, cx| {
                 crate::downloads::clear_history();
                 cx.refresh_windows();
@@ -3988,7 +4268,7 @@ fn about_base(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             L::Monitor,
             t!("About this PC and leaf"),
             Some(t!("System, memory, graphics, drives and leaf's own numbers, to copy as text or as a picture")),
-            button("about-pc", p, t!("Open"), |_, cx| open_page(Page::ThisPc, cx)),
+            button("about-pc", p, t!("Open"), |window, cx| open_page_in(window, Page::ThisPc, cx)),
         ),
         install_card(p),
         update_card(p, &s),
@@ -4223,7 +4503,9 @@ fn index_exclusions(p: &Palette, s: &Settings) -> AnyElement {
         );
     }
     let defaults = leaf_sys::nameindex::default_excluded_names().join(", ");
-    shell(p)
+    let title = t!("Folders left out of the index");
+    note_setting(title, None);
+    let card = shell(p)
         .child(
             h_flex()
                 .min_h(px(48.))
@@ -4241,15 +4523,15 @@ fn index_exclusions(p: &Palette, s: &Settings) -> AnyElement {
                             "{} {defaults}{}. {}",
                             t!("Always:"),
                             if cfg!(windows) { ", Windows" } else { "" },
-                            t!("Searching inside these folders walks the disk. You can also right-click a folder and choose \"Leave out of the search index\".")
+                            t!("Searching inside these folders walks the disk. You can also right-click a folder and choose \"More tools\" > \"Leave out of the search index\".")
                         ))),
                 )
                 .child(button("idx-excl-add", p, t!("Add folder…"), |window, cx| {
                     pick_into(window, cx, t!("Folder to leave out of the index"), PickTarget::IndexExclude)
                 })),
         )
-        .when(!s.index_excluded.is_empty(), |d| d.child(div().h(px(1.)).bg(p.divider)).child(list))
-        .into_any_element()
+        .when(!s.index_excluded.is_empty(), |d| d.child(div().h(px(1.)).bg(p.divider)).child(list));
+    found_mark(title, p, card).into_any_element()
 }
 
 #[cfg(test)]
@@ -4258,7 +4540,7 @@ mod search_tests {
 
     #[test]
     fn settings_are_found_by_every_word_of_the_query() {
-        let f = |title: &str, desc: Option<&str>, page: Page| Found { title: title.into(), desc: desc.map(str::to_string), page, expander: None };
+        let f = |title: &str, desc: Option<&str>, page: Page| Found { title: title.into(), desc: desc.map(str::to_string), page, expander: None, needs: None };
         let all = vec![
             f("Open archives like folders", Some("ZIP, 7z and tar files"), Page::Files),
             f("Preview pane", None, Page::Layout),
@@ -4598,7 +4880,8 @@ fn download_schedule_card(p: &Palette, s: &Settings) -> AnyElement {
             Some(t!("Outside the window downloads wait, and running ones pause until it opens again.").into()),
             Some(sw("download-schedule", p, s.download_schedule, |s, v| s.download_schedule = v)),
         ))
-        .when(s.download_schedule, |d| {
+        .when(s.download_schedule || collecting(), |d| {
+            let _behind = (!s.download_schedule).then(|| behind_switch(t!("Run the download queue at set times")));
             d.child(card_body(p, L::Clock, t!("Start at").into(), None, Some(dropdown("download-start", p, s.download_schedule_start, times(s.download_schedule_start), |s, v| s.download_schedule_start = v))))
                 .child(card_body(
                     p,

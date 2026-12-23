@@ -147,7 +147,10 @@ fn set_state(generation: u64, s: State) {
 
 /// The kill switch: while it is on and the tunnel is not up, connections set to use the VPN are refused.
 pub fn set_kill_switch(on: bool) {
-    KILL_SWITCH.store(on, Ordering::Release);
+    // (a change is a new route: a transfer that is going out directly is closed and asks again)
+    if KILL_SWITCH.swap(on, Ordering::AcqRel) != on {
+        bump_route();
+    }
 }
 
 pub fn kill_switch() -> bool {

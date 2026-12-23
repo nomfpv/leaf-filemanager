@@ -591,7 +591,6 @@ fn start_job(agent: &str, root: Arc<Root>, plan: Plan, reply: Reply, cx: &mut Ap
             }, move |ok, cx| {
                 if ok {
                     crate::tags::follow(cx, &[(from.clone(), to.clone())]);
-                    crate::places::pins_follow(cx, &from, Some(&to));
                 }
             }, reply, cx)
         }

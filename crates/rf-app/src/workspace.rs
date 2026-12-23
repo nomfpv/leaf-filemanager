@@ -139,6 +139,8 @@ pub struct Workspace {
     editing_address: bool,
     /// The Omnibar is in search mode (Ctrl+F / its search button) instead of showing the path.
     search_mode: bool,
+    /// The pane and place the search box was last filled for (`sync_search_box`).
+    box_place: Option<(EntityId, Location)>,
     /// (dark, system appearance) last pushed to the window frame (see render).
     frame_dark: Option<(bool, WindowAppearance)>,
     /// Background material last applied to the window.
@@ -254,6 +256,18 @@ pub struct Workspace {
 pub struct OpenWorkspaces(Vec<(AnyWindowHandle, WeakEntity<Workspace>)>);
 impl Global for OpenWorkspaces {}
 
+/// Whether the user has `share` (as [`leaf_sys::unc::share_of`] gives it) open in a tab of some window, or pinned.
+pub(crate) fn share_in_use(share: &str, cx: &App) -> bool {
+    let is = |p: &Path| leaf_sys::unc::share_of(&p.to_string_lossy()).is_some_and(|s| s == share);
+    if cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.pinned.iter().flatten().any(|p| is(p))) {
+        return true;
+    }
+    let windows = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
+    windows.iter().filter_map(|(_, ws)| ws.upgrade()).any(|ws| {
+        ws.read(cx).tabs.iter().flat_map(|t| std::iter::once(&t.left).chain(t.right.as_ref())).any(|v| v.read(cx).location().path().is_some_and(is))
+    })
+}
+
 #[derive(Clone)]
 struct MainPlacement {
     bounds: [f32; 5],
@@ -356,7 +370,7 @@ fn update_jump_list(places: &crate::places::Places) {
         if TURN.load(Relaxed) != turn {
             return;
         }
-        let tasks = [(labels[0], leaf_sys::jumplist::NEW_WINDOW_ARG), (labels[1], "")];
+        let tasks = [(labels[0], leaf_sys::jumplist::NEW_WINDOW_ARG), (labels[1], crate::cli::NEW_TAB_ARG)];
         let cats = [(labels[2].to_string(), pins), (labels[3].to_string(), recent)];
         if let Err(e) = leaf_sys::jumplist::set(&exe, &tasks, &cats) {
             // (not written: the next look at the places writes it, even when nothing has changed by then)
@@ -482,10 +496,50 @@ fn workspace_of(window: AnyWindowHandle, cx: &App) -> Option<Entity<Workspace>> 
     cx.try_global::<OpenWorkspaces>()?.0.iter().find(|(h, _)| h.window_id() == window.window_id())?.1.upgrade()
 }
 
+/// Whether `window` is a main window (has a status bar).
+pub(crate) fn is_main_window(window: AnyWindowHandle, cx: &App) -> bool {
+    workspace_of(window, cx).is_some()
+}
+
 /// The oldest main window that is still open, with its workspace.
 pub(crate) fn first_main_window(cx: &App) -> Option<(AnyWindowHandle, Entity<Workspace>)> {
     let open = cx.windows();
     cx.try_global::<OpenWorkspaces>()?.0.iter().filter(|(h, _)| open.iter().any(|w| w.window_id() == h.window_id())).find_map(|(h, ws)| Some((*h, ws.upgrade()?)))
+}
+
+/// The main windows in the order they were last in front, the latest at the end.
+#[derive(Default)]
+struct UsedWindows(Vec<WindowId>);
+impl Global for UsedWindows {}
+
+fn window_used(id: WindowId, cx: &mut App) {
+    let used = &mut cx.default_global::<UsedWindows>().0;
+    used.retain(|w| *w != id);
+    used.push(id);
+}
+
+/// `made` (oldest first) as the user would reach for them: the one used last first, then those never in front, newest first.
+fn order_by_use<T: Copy + PartialEq>(made: &[T], used: &[T]) -> Vec<T> {
+    let mut out: Vec<T> = used.iter().rev().copied().filter(|w| made.contains(w)).collect();
+    for w in made.iter().rev() {
+        if !out.contains(w) {
+            out.push(*w);
+        }
+    }
+    out
+}
+
+/// The open main windows, the one in front (or, with another program in front, the one that was last) first.
+pub(crate) fn windows_by_use(cx: &App) -> Vec<(AnyWindowHandle, Entity<Workspace>)> {
+    let open = cx.windows();
+    let list: Vec<(AnyWindowHandle, Entity<Workspace>)> = cx
+        .try_global::<OpenWorkspaces>()
+        .map(|g| g.0.iter().filter(|(h, _)| open.iter().any(|w| w.window_id() == h.window_id())).filter_map(|(h, ws)| Some((*h, ws.upgrade()?))).collect())
+        .unwrap_or_default();
+    let made: Vec<WindowId> = list.iter().map(|(h, _)| h.window_id()).collect();
+    let mut used = cx.try_global::<UsedWindows>().map(|g| g.0.clone()).unwrap_or_default();
+    used.extend(cx.active_window().map(|w| w.window_id()).filter(|id| made.contains(id)));
+    order_by_use(&made, &used).into_iter().filter_map(|id| list.iter().find(|(h, _)| h.window_id() == id).cloned()).collect()
 }
 
 /// The open main windows (not Settings, leaf-look or popups).
@@ -543,6 +597,12 @@ fn session_text(loc: &Location) -> String {
         Location::Remote(v) | Location::RemoteSearch { root: v, .. } if crate::remote::usable(v.scheme()) => v.to_string(),
         _ => String::new(),
     }
+}
+
+/// The place of a pane the session keeps: the one shown, and under Settings the one it showed before.
+fn kept_place(history: &rf_core::history::History) -> Location {
+    let mut places = std::iter::once(history.current()).chain(history.back_entries());
+    places.find(|l| !matches!(l, Location::Settings)).unwrap_or(history.current()).clone()
 }
 
 /// What the session keeps of the tabs: the left pane of each, and for the tabs that are split the right pane with whether it had
@@ -611,29 +671,36 @@ pub fn parse_launch(msg: &str) -> (Location, Option<String>) {
     if m.is_empty() { (Location::Home, None) } else { (Location::Path(PathBuf::from(m)), None) }
 }
 
-/// leaf-look asked for the next or the previous item (an arrow key in its window): the list of the newest window moves its
+/// The window whose list the preview shows (the one it was opened from, or that it follows since), and the one in front last.
+static LOOK_FROM: std::sync::Mutex<Option<EntityId>> = std::sync::Mutex::new(None);
+static FRONT: std::sync::Mutex<Option<EntityId>> = std::sync::Mutex::new(None);
+
+/// Which window an arrow key of the preview steps: `from`, else `front`, else the newest of `open`.
+fn step_pick<T: Copy + PartialEq>(open: &[T], from: Option<T>, front: Option<T>) -> Option<T> {
+    [from, front].into_iter().flatten().find(|w| open.contains(w)).or_else(|| open.last().copied())
+}
+
+/// leaf-look asked for the next or the previous item (an arrow key in its window): the list of the window it was opened from moves its
 /// selection by one and leaf-look is sent the item now selected. Only while leaf-look was opened from our list.
 fn step_quick_look(forward: bool, cx: &mut App) {
     if !crate::folder_view::QUICK_LOOK_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
-    for (handle, ws) in list.into_iter().rev() {
-        let Some(ws) = ws.upgrade() else { continue };
-        let done = handle
-            .update(cx, |_, _, cx| {
-                let view = ws.read(cx).active_tab().clone();
-                view.update(cx, |v, cx| v.step_selection(forward, cx));
-                view.read(cx).preview_target()
-            })
-            .ok();
-        if let Some(target) = done {
-            if let Some((path, e)) = target {
-                *LOOK_FOLLOWED.lock().unwrap() = Some(path.clone());
-                crate::archive_view::look_send(path, e.size, true);
-            }
-            return;
-        }
+    let windows = cx.windows();
+    let open: Vec<_> = list.into_iter().filter(|(h, ws)| ws.upgrade().is_some() && windows.iter().any(|w| w.window_id() == h.window_id())).collect();
+    let ids: Vec<EntityId> = open.iter().map(|(_, ws)| ws.entity_id()).collect();
+    let pick = step_pick(&ids, *LOOK_FROM.lock().unwrap(), *FRONT.lock().unwrap());
+    let Some((handle, ws)) = open.into_iter().find(|(_, ws)| Some(ws.entity_id()) == pick) else { return };
+    let Some(ws) = ws.upgrade() else { return };
+    let target = handle.update(cx, |_, _, cx| {
+        let view = ws.read(cx).active_tab().clone();
+        view.update(cx, |v, cx| v.step_selection(forward, cx));
+        view.read(cx).preview_target()
+    });
+    if let Ok(Some((path, e))) = target {
+        *LOOK_FOLLOWED.lock().unwrap() = Some(path.clone());
+        crate::archive_view::look_send(path, e.size, true);
     }
 }
 
@@ -686,6 +753,9 @@ fn keep_session(id: WindowId, ws: WeakEntity<Workspace>, session: crate::setting
 /// A saved session waiting for the window that opens it (`open_named_session` -> `Workspace::new`).
 static PENDING_NAMED: std::sync::Mutex<Option<crate::settings::NamedSession>> = std::sync::Mutex::new(None);
 
+/// The second pane of a split tab on its way to a new window (`detach_tab` -> `Workspace::new`), and whether it had the focus.
+static PENDING_PANE: std::sync::Mutex<Option<(Location, bool)>> = std::sync::Mutex::new(None);
+
 /// Opens the session saved as `name` in a new window.
 pub fn open_named_session(name: &str, cx: &mut App) {
     let Some(session) = cx.global::<crate::settings::Settings>().saved_sessions.iter().find(|s| s.name == name).cloned() else { return };
@@ -703,16 +773,14 @@ fn remember_named(list: &mut Vec<crate::settings::NamedSession>, session: crate:
     }
 }
 
-/// Selects `file` in the newest window whose current tab shows its folder (and brings that window
+/// Selects `file` in a window whose current tab shows its folder, the one used last first (and brings that window
 /// forward); false when none does.
 pub(crate) fn select_in_open_folder(file: &std::path::Path, cx: &mut App) -> bool {
     let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else { return false };
     let key = |p: &std::path::Path| rf_core::pathkey::path_key_trimmed(p);
     let want = key(dir);
     let name = name.to_string_lossy().into_owned();
-    let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
-    for (handle, ws) in list.into_iter().rev() {
-        let Some(ws) = ws.upgrade() else { continue };
+    for (handle, ws) in windows_by_use(cx) {
         let view = ws.read(cx).active_view();
         let here = matches!(view.read(cx).location(), Location::Path(p) if key(p) == want);
         if !here {
@@ -740,12 +808,77 @@ pub(crate) fn files_changed(cx: &mut App, moves: &[(PathBuf, PathBuf)]) {
         let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
         for (_, ws) in list {
             let Some(ws) = ws.upgrade() else { continue };
+            // the shelf's items keep up too
+            let shelf = ws.read(cx).shelf.clone();
+            shelf.update(cx, |s, cx| s.moved(&moves, cx));
             let views: Vec<_> = ws.read(cx).tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
             for v in views {
-                v.update(cx, |v, cx| v.files_changed(&moves, cx));
+                // a pane showing a renamed or moved folder, or something in it, goes with it
+                let now = location_after(v.read(cx).location(), &moves);
+                v.update(cx, |v, cx| match now {
+                    Some(now) => v.follow_rename(now, cx),
+                    None => v.files_changed(&moves, cx),
+                });
             }
         }
     });
+}
+
+/// An archive was edited (`dir`: the folder inside it, `added`: the names that are new there, `gone`: see
+/// [`crate::archive_view::Gone`]): every pane showing something in it reads it again, those of `dir` with the new items selected,
+/// and one that showed a renamed or deleted folder goes with it.
+pub(crate) fn archive_changed(cx: &mut App, archive: PathBuf, dir: String, added: Vec<String>, gone: crate::archive_view::Gone) {
+    // (deferred, as `files_changed`)
+    cx.defer(move |cx| {
+        let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
+        let shown_dir = dir.split('/').filter(|c| !c.is_empty()).fold(archive.clone(), |p, c| p.join(c));
+        // what left that folder under its name (renamed or deleted)
+        let left: Vec<String> = gone
+            .iter()
+            .filter(|(old, _)| old.parent().is_some_and(|d| rf_core::pathkey::same_path(d, &shown_dir)))
+            .filter_map(|(old, _)| old.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        for (_, ws) in list {
+            let Some(ws) = ws.upgrade() else { continue };
+            let views: Vec<_> = ws.read(cx).tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
+            for v in views {
+                let Some(path) = v.read(cx).location().path().map(Path::to_path_buf) else { continue };
+                let under = |of: &PathBuf| rf_core::pathkey::after_moves(&path, &[(of.clone(), of.clone())]).is_some();
+                if !under(&archive) {
+                    continue;
+                }
+                let elsewhere = gone.iter().find(|(old, _)| under(old)).and_then(|(old, new)| match new {
+                    Some(new) => rf_core::pathkey::after_moves(&path, &[(old.clone(), new.clone())]),
+                    None => old.parent().map(Path::to_path_buf),
+                });
+                v.update(cx, |v, cx| match elsewhere {
+                    Some(to) => v.follow_rename(Location::Path(to), cx),
+                    None if !added.is_empty() && rf_core::pathkey::same_path(&path, &shown_dir) => {
+                        // (the wait ends when the selection changes: the old name must not be in it when its row goes)
+                        v.deselect_names(&left);
+                        v.select_new_when_listed(added.clone(), cx)
+                    }
+                    None => v.soft_reload(cx),
+                });
+            }
+        }
+    });
+}
+
+/// Where `loc` is after `moves` (renames and moves, old and new path); `None`: its folder stayed where it was.
+fn location_after(loc: &Location, moves: &[(PathBuf, PathBuf)]) -> Option<Location> {
+    let after = |p: &Path| rf_core::pathkey::after_moves(p, moves);
+    let now = match loc {
+        Location::Path(p) => Location::Path(after(p)?),
+        Location::Search { root, query } => Location::Search { root: after(root)?, query: query.clone() },
+        Location::DiskUsage(p) => Location::DiskUsage(after(p)?),
+        Location::BuildJunk(p) => Location::BuildJunk(after(p)?),
+        Location::Changes(p) => Location::Changes(after(p)?),
+        Location::Brain(p) => Location::Brain(after(p)?),
+        Location::Duplicates(v) => Location::Duplicates(v.iter().map(|p| after(p).unwrap_or_else(|| p.clone())).collect()),
+        _ => return None,
+    };
+    (now != *loc).then_some(now)
 }
 
 /// leaf moved items on or to servers: every pane that shows the folder of one reads it again, and a search there patches its
@@ -876,6 +1009,19 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
         crate::quick_search::toggle(cx);
         return true;
     }
+    // leaf started again without a folder (Win+E) while another program is in front: its window comes forward, with no new tab
+    if !force_tab {
+        let open = windows_by_use(cx);
+        let in_front = cx.active_window().is_some_and(|a| open.iter().any(|(h, _)| h.window_id() == a.window_id()));
+        let new_window = cx.global::<crate::settings::Settings>().launch_in_new_window;
+        if second_start(!msg.trim().is_empty(), in_front, new_window) == SecondStart::ComeForward {
+            for (handle, _) in open {
+                if handle.update(cx, |_, window, _| window.activate_window()).is_ok() {
+                    return true;
+                }
+            }
+        }
+    }
     let (mut loc, select) = parse_launch(&msg);
     // Off Windows: a folder that is not there opens the nearest one that is (a file or an archive is not "gone")
     if cfg!(not(windows))
@@ -892,10 +1038,9 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
     let list = if cx.global::<crate::settings::Settings>().launch_in_new_window && !force_tab {
         Vec::new()
     } else {
-        cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default()
+        windows_by_use(cx)
     };
-    for (handle, ws) in list.into_iter().rev() {
-        let Some(ws) = ws.upgrade() else { continue };
+    for (handle, ws) in list {
         let (target, sel) = (loc.clone(), select.clone());
         let ok = handle
             .update(cx, |_, window, cx| {
@@ -909,14 +1054,95 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
     }
     *START_SELECT.lock().unwrap() = select;
     let start = launch_window_start(&msg, has_browser_window(cx), loc);
-    crate::open_main_window_made(start, None, None, cx)
+    // (a new tab was asked for and the window comes up as at a start: the tab is added to it)
+    let add_tab = force_tab && start.is_none();
+    let made = crate::open_main_window_made(start, None, None, cx);
+    if made && add_tab {
+        add_start_tab(cx);
+    }
+    made
+}
+
+/// What a second start of leaf does with the windows that are open.
+#[derive(Debug, PartialEq)]
+enum SecondStart {
+    /// What it names (a folder, or Home) opens as the settings say: a tab, or a window of its own.
+    Open,
+    /// The window comes to the front, as it is.
+    ComeForward,
+}
+
+/// Without a folder, a window that is already in front would not change by coming forward: it gets a new Home tab. With "open in
+/// a new window" chosen a window of its own opens either way.
+fn second_start(has_path: bool, in_front: bool, new_window: bool) -> SecondStart {
+    if has_path || in_front || new_window { SecondStart::Open } else { SecondStart::ComeForward }
+}
+
+/// The new Home tab asked for together with the window itself (`--new-tab` without a folder); a window that came up with
+/// nothing but Home has it already.
+pub(crate) fn add_start_tab(cx: &mut App) {
+    let Some((handle, ws)) = first_main_window(cx) else { return };
+    let _ = handle.update(cx, |_, window, cx| {
+        ws.update(cx, |w, cx| {
+            if w.tabs.len() != 1 || *w.active_tab().read(cx).location() != Location::Home {
+                w.open_tab(Location::Home, window, cx);
+            }
+        });
+    });
+}
+
+/// Whether the tab dragged from `from` and dropped on tab `to` ends up behind it: `move_tab` takes it out first, so one coming
+/// from the left lands after the tab it was dropped on. The drop marker stands on that side.
+fn lands_after(from: usize, to: usize) -> bool {
+    from < to
+}
+
+/// The words of the search `loc` shows.
+fn search_words(loc: &Location) -> Option<&str> {
+    match loc {
+        Location::Search { query, .. } | Location::RemoteSearch { query, .. } => Some(query),
+        _ => None,
+    }
+}
+
+/// What the search box holds for a pane: what narrows its list, else the words of the search it shows.
+fn box_text(loc: &Location, filter: &str) -> String {
+    if filter.is_empty() { search_words(loc).unwrap_or_default().to_string() } else { filter.to_string() }
+}
+
+/// Whether the box's text still says what is applied (a `content:` or `modified:` word narrows nothing before Enter).
+fn box_is_current(typed: &str, loc: &Location, filter: &str) -> bool {
+    rf_core::search_date::while_typing(typed) == filter || filter.is_empty() && search_words(loc) == Some(typed.trim())
+}
+
+/// What a chip's click does with the text it left in the search box.
+#[derive(Debug, PartialEq)]
+enum ChipStep {
+    /// Nothing left: the search is over, the folder is shown.
+    End,
+    /// Only the "look in contents" word: the words are still to come.
+    Wait,
+    Run,
+}
+
+fn chip_step(q: &str) -> ChipStep {
+    use rf_core::content_search::{Mode, mode_of};
+    let (mode, words) = mode_of(q);
+    if q.trim().is_empty() {
+        ChipStep::End
+    } else if mode != Mode::Names && words.is_empty() {
+        ChipStep::Wait
+    } else {
+        ChipStep::Run
+    }
 }
 
 /// The folder "Search in ..." looks through: the one shown, or the one of the search shown. `None`: nothing to walk.
 fn search_root(loc: &Location) -> Option<PathBuf> {
     match loc {
         Location::Search { root, .. } => Some(root.clone()),
-        l => l.path().map(Path::to_path_buf),
+        // (inside an archive there is no folder on the disk to walk: the box filters the names listed)
+        l => l.path().filter(|p| crate::archive_view::split(p).is_none()).map(Path::to_path_buf),
     }
 }
 
@@ -1140,6 +1366,8 @@ impl Workspace {
             }
             let focused = window.is_window_active();
             if focused {
+                window_used(window.window_handle().window_id(), cx);
+                *FRONT.lock().unwrap() = Some(cx.entity_id());
                 crate::agents::came_to_front(cx);
             }
             crate::ext::emit(cx, || crate::ext::Event::WindowFocus { focused });
@@ -1163,6 +1391,7 @@ impl Workspace {
             list.retain(|(_, w)| w.upgrade().is_some());
             list.push(entry);
         }
+        window_used(window.window_handle().window_id(), cx);
         let shelf = cx.new(crate::shelf_view::ShelfView::new);
         let shelf_sub = cx.subscribe_in(&shelf, window, |this, _, ev, window, cx| this.on_shelf_event(ev, window, cx));
 
@@ -1183,6 +1412,7 @@ impl Workspace {
             address,
             editing_address: false,
             search_mode: false,
+            box_place: None,
             frame_dark: None,
             applied_backdrop: None,
             backdrop_pref_seen: None,
@@ -1248,7 +1478,15 @@ impl Workspace {
         match start {
             Some(loc) => {
                 let select = START_SELECT.lock().unwrap().take();
-                this.open_tab_selecting(loc, select, window, cx)
+                this.open_tab_selecting(loc, select, window, cx);
+                let second = PENDING_PANE.lock().unwrap().take();
+                if let Some((second, active)) = second {
+                    // ("new tabs in dual pane" may have split it already, with a copy of the left pane)
+                    this.tabs[0].right = None;
+                    this.tabs[0].right_active = false;
+                    this.open_second_pane(0, second, active, window, cx);
+                    this.activate(0, window, cx);
+                }
             }
             // a saved session asked for by name (`open_named_session`): its tabs, its split panes, its active tab
             None if PENDING_NAMED.lock().unwrap().is_some() => {
@@ -1343,8 +1581,8 @@ impl Workspace {
 
     /// The tabs as the session keeps them, now ([`session_record`]).
     fn session_now(&self, cx: &App) -> (Vec<String>, Vec<crate::settings::SessionPane>) {
-        let tabs: Vec<(Location, Option<(Location, bool)>)> =
-            self.tabs.iter().map(|t| (t.left.read(cx).location().clone(), t.right.as_ref().map(|r| (r.read(cx).location().clone(), t.right_active)))).collect();
+        let kept = |v: &Entity<FolderView>| kept_place(&v.read(cx).history);
+        let tabs: Vec<(Location, Option<(Location, bool)>)> = self.tabs.iter().map(|t| (kept(&t.left), t.right.as_ref().map(|r| (kept(r), t.right_active)))).collect();
         session_record(&tabs)
     }
 
@@ -1537,6 +1775,10 @@ impl Workspace {
             // a folder or drive has the sidebar's menu; a recent file a short one of its own
             FolderEvent::HomeMenu(path, true) => this.sidebar_menu(path.clone(), window, cx),
             FolderEvent::HomeMenu(path, false) => this.home_file_menu(path.clone(), window, cx),
+            // a network place has the sidebar's menu; a phone or camera has none there, so just the two ways to open it
+            FolderEvent::PlaceMenu(Location::Remote(v)) => this.net_menu(v.clone(), window, cx),
+            FolderEvent::PlaceMenu(Location::Path(path)) => this.sidebar_menu(path.clone(), window, cx),
+            FolderEvent::PlaceMenu(loc) => this.place_menu(loc.clone(), window, cx),
             FolderEvent::ServerMenu(name) => {
                 let at = crate::hosts_ui::all(cx).iter().find(|h| h.name == *name).and_then(|h| rf_core::vpath::VPath::parse(&h.address()).ok());
                 if let Some(v) = at {
@@ -1601,6 +1843,15 @@ impl Workspace {
         // Settings → "Open new tabs in dual pane"
         if cx.global::<crate::settings::Settings>().dual_pane_new_tabs && self.tabs[ix].left.read(cx).location().path().is_some() {
             self.toggle_dual_pane(window, cx);
+        }
+    }
+
+    /// A tab asked for with a middle or Ctrl click: it comes to the front only with "Always switch to the newly opened tab" on.
+    fn open_tab_aside(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
+        let keep = self.active;
+        self.open_tab(loc, window, cx);
+        if !cx.global::<crate::settings::Settings>().focus_new_tab {
+            self.activate(keep, window, cx);
         }
     }
 
@@ -1763,6 +2014,21 @@ impl Workspace {
             self.filter_input.update(cx, |s, cx| s.set_value(q.clone(), window, cx));
         }
         self.search.update(cx, |s, cx| s.set_value(q, window, cx));
+    }
+
+    /// The search box shows what is applied to the focused pane, however that came about (a folder opened from a filtered list,
+    /// the filter strip cleared, Back). Text that still waits for Enter stays while the place is the same.
+    fn sync_search_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.active_tab().clone();
+        let v = view.read(cx);
+        let place = (view.entity_id(), v.location().clone());
+        let filter = v.filter.query.clone();
+        if self.box_place.as_ref() == Some(&place) && box_is_current(&self.search.read(cx).value(), &place.1, &filter) {
+            return;
+        }
+        let text = box_text(&place.1, &filter);
+        self.box_place = Some(place);
+        self.search.update(cx, |s, cx| s.set_value(text, window, cx));
     }
 
     /// Tells every folder view whether it is on screen (the panes of the active tab): the others do not run git for file changes.
@@ -2065,8 +2331,10 @@ impl Workspace {
             && !crate::folder_view::QUICK_LOOK_OPEN.load(Ordering::Relaxed)
             && let Some((v, size)) = self.active_tab().read(cx).remote_look_target()
         {
-            crate::remote::look(v, size);
-            crate::folder_view::QUICK_LOOK_OPEN.store(true, Ordering::Relaxed);
+            if crate::remote::look(v, size, cx) {
+                *LOOK_FROM.lock().unwrap() = Some(cx.entity_id());
+                crate::folder_view::QUICK_LOOK_OPEN.store(true, Ordering::Relaxed);
+            }
             cx.notify();
             return;
         }
@@ -2092,6 +2360,7 @@ impl Workspace {
             }
             (false, Some((path, size))) => {
                 *LOOK_FOLLOWED.lock().unwrap() = Some(path.clone());
+                *LOOK_FROM.lock().unwrap() = Some(cx.entity_id());
                 // an item inside an archive is extracted first
                 crate::archive_view::look_send(path, size, false);
                 crate::folder_view::QUICK_LOOK_OPEN.store(true, Ordering::Relaxed);
@@ -2154,17 +2423,45 @@ impl Workspace {
             return;
         }
         let br = cx.new(|cx| BulkRename::new(paths, window, cx));
-        self._bulk_sub = Some(cx.subscribe_in(&br, window, |this, _, ev: &BulkRenameEvent, window, cx| match ev {
+        self._bulk_sub = Some(cx.subscribe_in(&br, window, |this, br, ev: &BulkRenameEvent, window, cx| match ev {
             BulkRenameEvent::Close => {
+                let renamed = br.read(cx).renamed();
                 this.bulk = None;
                 this._bulk_sub = None;
-                this.with_tab(cx, |v, cx| v.soft_reload(cx));
+                this.with_tab(cx, |v, cx| v.select_renamed(renamed, cx));
                 this.focus_active(window, cx);
                 cx.notify();
             }
         }));
         self.bulk = Some(br);
         cx.notify();
+    }
+
+    /// What the palette's commands have to act on in the pane that has the keyboard.
+    fn palette_now(&self, cx: &App) -> crate::command_palette::Now {
+        let (undo, redo) = crate::undo::next_labels();
+        // Ask only which formats are on the clipboard so a large picture or slow app does not stall the window;
+        // on Linux even checking spawns a clipboard tool, so leave Paste enabled there.
+        #[cfg(windows)]
+        let (paste_files, paste) = (leaf_sys::clipboard::has_files(), leaf_sys::clipboard::can_paste_into_folder());
+        #[cfg(not(windows))]
+        let (paste_files, paste) = (true, true);
+        let v = self.active_tab().read(cx);
+        let list = matches!(
+            v.location(),
+            Location::Home | Location::Path(_) | Location::Search { .. } | Location::Tag(_) | Location::Library { .. } | Location::Shell { .. } | Location::Remote(_) | Location::RemoteSearch { .. }
+        );
+        crate::command_palette::Now {
+            undo: undo.is_some(),
+            redo: redo.is_some(),
+            list,
+            items: v.item_count() > 0,
+            selected: !v.selected.is_empty(),
+            renamable: v.cursor_entry().is_some() || v.selected.len() > 1,
+            dual: v.dual,
+            paste,
+            paste_files,
+        }
     }
 
     /// The command palette (Ctrl+Shift+P), with past folders among the commands unless the setting turned that off.
@@ -2205,7 +2502,8 @@ impl Workspace {
             Vec::new()
         };
         let tabs = if mode == PaletteMode::Worktrees { self.wt_entries() } else { tabs };
-        let pal = cx.new(|cx| CommandPalette::new(mode, folders, tabs, window, cx));
+        let now = if matches!(mode, PaletteMode::Commands { .. }) { self.palette_now(cx) } else { Default::default() };
+        let pal = cx.new(|cx| CommandPalette::new(mode, folders, tabs, now, window, cx));
         self._palette_sub = Some(cx.subscribe_in(&pal, window, |this, _, ev: &PaletteEvent, window, cx| {
             this.palette = None;
             this._palette_sub = None;
@@ -2302,8 +2600,12 @@ impl Workspace {
     }
 
     fn navigate(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
+        let stays = self.active_tab().read(cx).stays_on(&loc);
         self.active_tab().clone().update(cx, |v, cx| v.navigate(loc, cx));
-        self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        // (the filter of the folder stays, so the text in the box that made it stays too)
+        if !stays {
+            self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        }
         self.focus_active(window, cx);
     }
 
@@ -2332,9 +2634,13 @@ impl Workspace {
                 if let Some(dest) = dest {
                     if moving {
                         // what was moved leaves the shelf when it has left its old place: a job that failed or was cancelled keeps it
+                        self.shelf.update(cx, |s, _| s.moving_off(items, &dest));
                         let shelf = self.shelf.downgrade();
                         crate::status_center::transfer_ended(cx, *kind, items.clone(), dest, move |_, _, cx| {
-                            let _ = shelf.update(cx, |s, cx| s.prune(cx));
+                            // (deferred: after the panes and shelves were told what moved, see `files_changed`)
+                            cx.defer(move |cx| {
+                                let _ = shelf.update(cx, |s, cx| s.moved_off(cx));
+                            });
                         });
                     } else {
                         crate::status_center::transfer(cx, *kind, items.clone(), dest);
@@ -2591,9 +2897,23 @@ impl Workspace {
         }
     }
 
-    /// Up/Down move the highlight; Escape closes the list.
-    fn address_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.editing_address || self.addr_suggest.is_empty() {
+    /// Up/Down move the highlight; Escape closes the list, and with no list ends the edit.
+    fn address_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing_address {
+            return;
+        }
+        if ev.keystroke.key == "escape" {
+            if self.addr_suggest.is_empty() {
+                // (the box shows the open folder again, and the keyboard is the list's)
+                self.editing_address = false;
+                self.focus_active(window, cx);
+            }
+            self.clear_suggestions();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.addr_suggest.is_empty() {
             return;
         }
         let n = self.addr_suggest.len();
@@ -2608,10 +2928,6 @@ impl Workspace {
                 cx.stop_propagation();
                 cx.notify();
             }
-            "escape" => {
-                self.clear_suggestions();
-                cx.notify();
-            }
             _ => {}
         }
     }
@@ -2623,10 +2939,39 @@ impl Workspace {
             Location::Remote(root) | Location::RemoteSearch { root, .. } => Some(Location::RemoteSearch { root: root.clone(), query: q.clone() }),
             l => search_root(l).map(|root| Location::Search { root, query: q.clone() }),
         };
-        let (false, Some(to)) = (q.is_empty(), to) else { return };
+        // where folders cannot be searched (an archive, a library, a tag) the words narrow the list
+        let Some(to) = to else {
+            self.with_tab(cx, |v, cx| v.set_query(q, cx));
+            return;
+        };
+        // (nothing typed, or only `content:` / `regex:`: there is nothing to look for yet)
+        if chip_step(&q) != ChipStep::Run {
+            return;
+        }
         crate::settings::update(cx, |s| remember_search(&mut s.search_history, &q));
         self.active_tab().clone().update(cx, |v, cx| v.navigate(to, cx));
         self.focus_active(window, cx);
+    }
+
+    /// A chip under the search box has written `q` into it.
+    fn apply_chip(&mut self, q: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |s, cx| s.set_value(q.clone(), window, cx));
+        match chip_step(&q) {
+            ChipStep::End => {
+                let v = self.active_tab().read(cx);
+                // (with nothing searched or filtered the box just stays, empty)
+                if matches!(v.location(), Location::Search { .. } | Location::RemoteSearch { .. }) || !v.filter.query.is_empty() {
+                    self.exit_search(window, cx);
+                }
+            }
+            // "Contents" with no words yet: the box holds the mode and takes them
+            ChipStep::Wait => {
+                self.with_tab(cx, |v, cx| v.set_query(q, cx));
+                self.search.update(cx, |s, cx| s.focus(window, cx));
+            }
+            ChipStep::Run => self.run_search(q, window, cx),
+        }
+        cx.notify();
     }
 
     /// Under the empty search box: the searches run before (a click runs one again).
@@ -2637,7 +2982,8 @@ impl Workspace {
         // where Enter cannot search, the box says so instead of offering chips and earlier searches that do nothing
         let loc = self.active_tab().read(cx).location();
         if search_root(loc).is_none() && !matches!(loc, Location::Remote(_) | Location::RemoteSearch { .. }) {
-            let filters = matches!(loc, Location::Library { .. } | Location::Tag(_) | Location::Shell { .. });
+            // (a path with no search root is an archive)
+            let filters = loc.path().is_some() || matches!(loc, Location::Library { .. } | Location::Tag(_) | Location::Shell { .. });
             let text = if filters { t!("Subfolders cannot be searched here. Typing filters this list.") } else { t!("This page cannot be searched.") };
             let note = v_flex().absolute().top(px(38.)).left_0().right_0().py_1().rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(p.border).shadow_lg();
             let note = note.child(div().px_3().py_1().text_sm().text_color(p.text_secondary).child(text)).when(!filters, |d| {
@@ -2689,10 +3035,7 @@ impl Workspace {
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            let q = rf_core::search_date::with_modified(&value, word);
-                            this.search.update(cx, |s, cx| s.set_value(q.clone(), window, cx));
-                            this.run_search(q, window, cx);
-                            cx.notify();
+                            this.apply_chip(rf_core::search_date::with_modified(&value, word), window, cx);
                         }),
                     ),
             );
@@ -2722,10 +3065,7 @@ impl Workspace {
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                let q = with_mode(&value, m);
-                                this.search.update(cx, |s, cx| s.set_value(q.clone(), window, cx));
-                                this.run_search(q, window, cx);
-                                cx.notify();
+                                this.apply_chip(with_mode(&value, m), window, cx);
                             }),
                         ),
                 );
@@ -3106,7 +3446,17 @@ impl Workspace {
                     .on_drag(drag, |d: &TabDrag, _, _, cx| cx.new(|_| d.clone()))
                     // The drop marker of a tab that carries the glass lens must not change its box: the lens is measured from the box, and a
                     // 2 px left border made the pill jump and narrow while a dragged tab hovered the selected one. It gets a tint instead.
-                    .drag_over::<TabDrag>(move |s, _, _, _| if lens_tab { s.bg(accent.opacity(0.22)) } else { s.border_l_2().border_color(accent) })
+                    .drag_over::<TabDrag>(move |s, d, _, _| {
+                        if d.ix == i {
+                            s
+                        } else if lens_tab {
+                            s.bg(accent.opacity(0.22))
+                        } else if lands_after(d.ix, i) {
+                            s.border_r_2().border_color(accent)
+                        } else {
+                            s.border_l_2().border_color(accent)
+                        }
+                    })
                     .on_drop(cx.listener(move |this, d: &TabDrag, window, cx| this.move_tab(d.ix, i, window, cx)))
                     .when_some(tab_dir, |d, dir| {
                         d.drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
@@ -3132,7 +3482,7 @@ impl Workspace {
                 .id("new-tab")
                 .flex_shrink_0()
                 .ml_1()
-                .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("New tab  (Ctrl+T)")).build(w, cx))
+                .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::registry::keyed_tip(t!("New tab  (Ctrl+T)"))).build(w, cx))
                 .size(px(if pill { 32. } else { 28. }))
                 .when(!pill, |d| d.mb(px(2.)))
                 .flex()
@@ -3312,6 +3662,25 @@ impl Workspace {
         self.places.update(cx, |p, cx| p.refresh(cx));
     }
 
+    /// Open, or open in a new tab: for a place with no folder behind it (a phone, a camera).
+    fn place_menu(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::fluent_menu::{Item, Menu, MenuIcon};
+        let me = cx.entity().downgrade();
+        let (a, b) = (loc.clone(), loc);
+        let items = vec![
+            Item::action(t!("Open"), MenuIcon::Lucide(L::SquareArrowOutUpRight), {
+                let me = me.clone();
+                move |w: &mut Window, cx: &mut App| {
+                    let _ = me.update(cx, |ws, cx| ws.navigate(a.clone(), w, cx));
+                }
+            }),
+            Item::action(t!("Open in new tab"), MenuIcon::Lucide(L::SquarePlus), move |w: &mut Window, cx: &mut App| {
+                let _ = me.update(cx, |ws, cx| ws.open_tab(b.clone(), w, cx));
+            }),
+        ];
+        crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
+    }
+
     /// Right-click on a mounted share in the sidebar's Network list: open it, copy its address, disconnect.
     fn net_menu(&mut self, v: rf_core::vpath::VPath, window: &mut Window, cx: &mut Context<Self>) {
         use crate::fluent_menu::{Item, Menu, MenuIcon};
@@ -3365,14 +3734,20 @@ impl Workspace {
         if v.scheme() == "smb" {
             // the system's session with the server (Windows) or the mount (Linux), and the passwords saved for its shares
             let d = c.clone();
+            let trash = c.clone();
             items.push(Item::Separator);
             items.push(Item::action(t!("Disconnect"), MenuIcon::Lucide(L::Unplug), move |_: &mut Window, cx: &mut App| crate::remote::disconnect(&d, cx)));
             let f = c.clone();
             items.push(Item::action(t!("Forget saved password"), MenuIcon::Lucide(L::Lock), move |_: &mut Window, cx: &mut App| crate::hosts_ui::forget_for(&f, cx)));
+            if crate::remote::has_server_trash("smb") {
+                items.push(Item::action(t!("Empty server trash"), MenuIcon::Lucide(L::Trash), move |_: &mut Window, cx: &mut App| crate::remote::empty_trash(trash.clone(), cx)));
+            }
         }
         if matches!(v.scheme(), "sftp" | "ftp" | "ftps" | "dav" | "davs") {
             items.push(Item::Separator);
             let d = c.clone();
+            let e = c.clone();
+            items.push(Item::action(t!("Disconnect"), MenuIcon::Lucide(L::Unplug), move |_: &mut Window, cx: &mut App| crate::remote::disconnect(&e, cx)));
             items.push(Item::action(t!("Forget saved password"), MenuIcon::Lucide(L::Lock), move |_: &mut Window, cx: &mut App| crate::hosts_ui::forget_for(&c, cx)));
             items.push(Item::action(t!("Empty server trash"), MenuIcon::Lucide(L::Trash), move |_: &mut Window, cx: &mut App| crate::remote::empty_trash(d.clone(), cx)));
         }
@@ -3436,11 +3811,82 @@ impl Workspace {
         crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
     }
 
+    /// Right-click on a tag or a library in the sidebar.
+    fn listed_menu(&mut self, place: Location, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::fluent_menu::{Item, Menu, MenuIcon};
+        let (me, me2) = (cx.entity().downgrade(), cx.entity().downgrade());
+        let (a, b) = (place.clone(), place.clone());
+        let mut items = vec![
+            Item::action(t!("Open"), MenuIcon::Lucide(L::SquareArrowOutUpRight), move |w: &mut Window, cx: &mut App| {
+                let _ = me.update(cx, |ws, cx| ws.navigate(a.clone(), w, cx));
+            }),
+            Item::action(t!("Open in new tab"), MenuIcon::Lucide(L::SquarePlus), move |w: &mut Window, cx: &mut App| {
+                let _ = me2.update(cx, |ws, cx| ws.open_tab(b.clone(), w, cx));
+            }),
+        ];
+        if let Location::Tag(id) = place
+            && let Some(def) = cx.global::<crate::tags::Tags>().0.def(id).cloned()
+        {
+            let colors = crate::settings_view::TAG_COLORS
+                .iter()
+                .map(|&(name, color)| {
+                    Item::action(crate::i18n::t(name), MenuIcon::Dot(crate::tags::color(color)), move |_: &mut Window, cx: &mut App| {
+                        crate::tags::update(cx, |t| t.recolor(id, color))
+                    })
+                    .checked(color == def.color)
+                })
+                .collect();
+            let name = def.name.clone();
+            items.push(Item::Separator);
+            items.push(Item::action(t!("Rename tag"), MenuIcon::Lucide(L::Pencil), move |w: &mut Window, cx: &mut App| {
+                crate::settings_view::tag_name_dialog(Some((id, name.clone())), Vec::new(), w, cx)
+            }));
+            items.push(Item::sub(t!("Color"), MenuIcon::Dot(crate::tags::color(def.color)), colors));
+            items.push(Item::action(t!("Delete tag"), MenuIcon::Lucide(L::Trash), move |w: &mut Window, cx: &mut App| crate::settings_view::ask_delete_tag(id, w, cx)));
+        }
+        crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
+    }
+
     /// Right-click on a sidebar folder/drive: the Explorer menu (eject, properties, format…)
     /// plus open in new tab/window and pin/unpin.
     fn sidebar_menu(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let shift = leaf_sys::input::shift_down();
         self.sidebar_menu_at(path, shift, window.mouse_position(), window, cx);
+    }
+
+    /// Right-click on the sidebar's Trash.
+    fn bin_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::fluent_menu::{Item, Menu, MenuIcon};
+        let (open, tab) = (cx.entity().downgrade(), cx.entity().downgrade());
+        let mut items = vec![
+            Item::action(t!("Open").to_string(), MenuIcon::Lucide(L::SquareArrowOutUpRight), move |w, cx| {
+                let _ = open.update(cx, |ws, cx| ws.navigate(Location::RecycleBin, w, cx));
+            }),
+            Item::action(t!("Open in new tab").to_string(), MenuIcon::Lucide(L::SquarePlus), move |w, cx| {
+                let _ = tab.update(cx, |ws, cx| {
+                    let keep = ws.active;
+                    ws.open_tab(Location::RecycleBin, w, cx);
+                    if !cx.global::<crate::settings::Settings>().focus_new_tab {
+                        ws.activate(keep, w, cx);
+                    }
+                });
+            }),
+            Item::Separator,
+            // (grey when it is known to be empty)
+            Item::action(t!("Empty Trash").to_string(), MenuIcon::Lucide(L::Trash), crate::recycle_view::empty_from_sidebar).enabled(self.recycle_count != Some(0)),
+        ];
+        // only Windows' bin has settings of its own
+        if cfg!(windows) {
+            let me = cx.entity().downgrade();
+            items.push(Item::action(t!("Trash settings…").to_string(), MenuIcon::Lucide(L::Settings), move |w, cx| {
+                let _ = me.update(cx, |ws, cx| {
+                    crate::recycle_view::want_settings();
+                    ws.navigate(Location::RecycleBin, w, cx);
+                    cx.refresh_windows();
+                });
+            }));
+        }
+        crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
     }
 
     /// The sidebar's folder menu at `at`; `classic`: Windows' own menu (extended verbs) instead of ours.
@@ -3487,6 +3933,8 @@ impl Workspace {
             .into_iter()
             .map(|e| match e {
                 Entry::Separator => Item::Separator,
+                // (no row of this menu is in a group)
+                Entry::Group(..) => unreachable!("no group here"),
                 Entry::Row(p) => {
                     let (label, ic) = (p.label(&ctx), MenuIcon::Lucide(p.icon));
                     let item = match p.slot {
@@ -3541,14 +3989,28 @@ impl Workspace {
                 }
             })
             .collect();
+        // letting go of a drive (Linux: on Windows Explorer's own verb comes with the entries loaded below)
+        let mut items = items;
+        if let Some(how) = leaf_sys::drives::release_of(&path) {
+            let label = match how {
+                leaf_sys::drives::Release::Eject => t!("Eject"),
+                leaf_sys::drives::Release::Unmount => t!("Unmount"),
+            };
+            let root = path.clone();
+            items.push(Item::Separator);
+            items.push(Item::action(label, MenuIcon::Lucide(L::Eject), move |w, cx| crate::places::release_drive(root.clone(), how, w, cx)));
+        }
         // the row of quick buttons the file list's menu has (issue 53: "Can't do basic functions like copy, cut, delete, rename for
         // the folders at the left pane"). A drive's root can be pasted into, not cut, renamed or deleted.
         let quick = {
             use crate::fluent_menu::Quick;
             let clip = |kind: leaf_sys::fileops::Transfer| {
                 let p = path.clone();
-                move |_: &mut Window, _: &mut App| {
+                move |_: &mut Window, cx: &mut App| {
                     let p = p.clone();
+                    // (a new cut or copy: what was greyed for an earlier one is not cut any more)
+                    crate::cut_marks::clear();
+                    cx.refresh_windows();
                     leaf_sys::sta::run(move |owner| {
                         if let Err(e) = leaf_sys::clipboard::set_files(owner, &[p], kind) {
                             log::warn!("clipboard: {e:#}");
@@ -3559,7 +4021,7 @@ impl Workspace {
             vec![
                 Quick::new(L::Scissors, t!("Cut  (Ctrl+X)"), !root, clip(leaf_sys::fileops::Transfer::Move)),
                 Quick::new(L::Copy, t!("Copy  (Ctrl+C)"), true, clip(leaf_sys::fileops::Transfer::Copy)),
-                Quick::new(L::ClipboardPaste, t!("Paste  (Ctrl+V)"), leaf_sys::clipboard::can_paste(), with(|ws, p, w, cx| {
+                Quick::new(L::ClipboardPaste, t!("Paste  (Ctrl+V)"), leaf_sys::clipboard::can_paste_into_folder(), with(|ws, p, w, cx| {
                     ws.active_tab().clone().update(cx, |v, cx| v.paste_to(p, w, cx))
                 })),
                 Quick::new(L::TextCursorInput, t!("Rename  (F2)"), !root, with(|ws, p, w, cx| ws.rename_place(p, w, cx))),
@@ -3636,9 +4098,10 @@ impl Workspace {
             vec![
                 crate::prompt::Button::new(t!("Rename"), crate::prompt::Kind::Primary, move |text, window, cx| {
                     let name = crate::ops::typed_name(&text.unwrap_or_default()).to_string();
-                    const INVALID: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
-                    if name.is_empty() || name.contains(INVALID) || name.ends_with('.') {
-                        return Err(t!("A file name can't contain any of these characters: \\ / : * ? \" < > | and can't end with a period.").to_string());
+                    // (an empty name gets the same words as before)
+                    let checked = if name.is_empty() { "." } else { name.as_str() };
+                    if let Some(why) = crate::ops::name_refused(checked, None, cfg!(windows)) {
+                        return Err(why.to_string());
                     }
                     if name == old {
                         return Ok(());
@@ -3695,24 +4158,13 @@ impl Workspace {
         );
     }
 
-    /// After a sidebar folder was renamed: its pin follows it, and so does every tab that showed it or a folder inside it.
+    /// After a sidebar folder was renamed: its pin follows it (the tabs that showed it follow with `files_changed`).
     fn place_renamed(&mut self, from: &std::path::Path, to: &std::path::Path, cx: &mut Context<Self>) {
         let pins = self.current_pins(cx);
         if let Some(list) = crate::places::pins_after(&pins, from, Some(to)) {
             crate::settings::update(cx, |s| s.pinned = Some(list));
         }
         self.places.update(cx, |p, cx| p.refresh(cx));
-        for t in &self.tabs {
-            for v in std::iter::once(&t.left).chain(t.right.as_ref()) {
-                let moved = match v.read(cx).location() {
-                    Location::Path(p) => p.strip_prefix(from).ok().map(|rest| to.join(rest)),
-                    _ => None,
-                };
-                if let Some(now) = moved {
-                    v.update(cx, |v, cx| v.navigate(Location::Path(now), cx));
-                }
-            }
-        }
     }
 
     /// Folders dropped on the sidebar's pin area get pinned (files are ignored, as in Explorer).
@@ -3765,12 +4217,20 @@ impl Workspace {
         if self.tabs.len() < 2 || ix >= self.tabs.len() {
             return;
         }
-        let loc = self.tabs[ix].left.read(cx).location().clone();
+        let tab = &self.tabs[ix];
+        let loc = tab.left.read(cx).location().clone();
+        // (a split tab goes with both panes, and the focus where it was)
+        let second = tab.right.as_ref().map(|r| (r.read(cx).location().clone(), tab.right_active));
         self.close_tab(ix, window, cx);
         let mut b = window.bounds();
         b.origin.x += px(48.);
         b.origin.y += px(48.);
-        cx.defer(move |cx| crate::open_main_window(Some(loc), None, Some(WindowBounds::Windowed(b)), cx));
+        cx.defer(move |cx| {
+            *PENDING_PANE.lock().unwrap() = second;
+            crate::open_main_window(Some(loc), None, Some(WindowBounds::Windowed(b)), cx);
+            // (a window that could not open leaves nothing waiting for the next one)
+            PENDING_PANE.lock().unwrap().take();
+        });
     }
 
     /// Right-click on Back/Forward: the history as a menu.
@@ -3821,7 +4281,7 @@ impl Workspace {
     ) -> AnyElement {
         div()
             .id(id)
-            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tooltip_text(id)).build(w, cx))
+            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::registry::keyed_tip(tooltip_text(id))).build(w, cx))
             .size(px(32.))
             .flex_shrink_0()
             .flex()
@@ -3918,7 +4378,7 @@ impl Workspace {
                 .text_color(if on { p.accent } else { p.text_secondary })
                 .when(on, |d| d.bg(p.selection))
                 .hover(|s| s.bg(p.hover))
-                .when(!popups_open, |d| d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::i18n::t(tip)).build(w, cx)))
+                .when(!popups_open, |d| d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::registry::keyed_tip(crate::i18n::t(tip))).build(w, cx)))
                 .child(Icon::new(icon).size(px(15.)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, window, cx| f(this, window, cx)))
@@ -3941,7 +4401,7 @@ impl Workspace {
             .relative()
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if this.search_mode && ev.keystroke.key == "escape" {
-                    this.exit_search(window, cx);
+                    this.escape_search(window, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -4103,6 +4563,7 @@ impl Workspace {
     /// "Search in file contents": the search box with `content:` already in it, for the text to be typed after it.
     fn enter_content_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_search(window, cx);
+        self.with_tab(cx, |v, cx| v.set_query(String::new(), cx));
         self.search.update(cx, |s, cx| s.set_value("content:", window, cx));
     }
 
@@ -4123,8 +4584,27 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Escape in the search box: empties it first (and ends what it searched or filtered), then gives the keyboard back.
+    fn escape_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.read(cx).value().is_empty() {
+            self.search_mode = false;
+            // (a box emptied by hand over a search's results gets the search's words back)
+            self.box_place = None;
+            self.focus_active(window, cx);
+            cx.notify();
+        } else {
+            self.drop_search(window, cx);
+        }
+    }
+
     fn exit_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_mode = false;
+        self.drop_search(window, cx);
+        self.focus_active(window, cx);
+    }
+
+    /// Empties the search box, takes the name filter off and leaves a search's results for its folder.
+    fn drop_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.update(cx, |s, cx| s.set_value("", window, cx));
         if let Some(tab) = self.tabs.get(self.active).map(|t| t.view().clone()) {
             tab.update(cx, |v, cx| {
@@ -4137,7 +4617,6 @@ impl Workspace {
                 }
             });
         }
-        self.focus_active(window, cx);
         cx.notify();
     }
 
@@ -4172,7 +4651,7 @@ impl Workspace {
                 o.pane_target().is_some() || o.remote_writable_dir().is_some()
             })
             && !tab.current_dir().is_some_and(|d| crate::nav_touch::may_hold_archive(&d) && crate::archive_view::split(&d).is_some());
-        let mode = tab.view_mode;
+        let mode = tab.shown_mode();
         let sort_asc = tab.sort.dir == rf_core::SortDir::Asc;
         let sort_label: &'static str = match tab.sort.key {
             rf_core::SortKey::Name => t!("Name"),
@@ -4201,7 +4680,7 @@ impl Workspace {
                 .rounded(px(p.control_radius))
                 .whitespace_nowrap()
                 .text_color(if enabled { p.text_secondary } else { p.text_disabled })
-                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::i18n::t(tip)).build(w, cx))
+                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::registry::keyed_tip(crate::i18n::t(tip))).build(w, cx))
                 .when(enabled, |d| {
                     d.hover(|s| s.bg(p.hover).text_color(p.text))
                         .active(|s| s.bg(p.pressed))
@@ -4222,7 +4701,7 @@ impl Workspace {
                 .rounded(px(p.control_radius))
                 .whitespace_nowrap()
                 .text_color(if enabled { p.text_secondary } else { p.text_disabled })
-                .when(!popups_open, |d| d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::i18n::t(tip)).build(w, cx)))
+                .when(!popups_open, |d| d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::registry::keyed_tip(crate::i18n::t(tip))).build(w, cx)))
                 .child(Icon::new(icon).size(px(16.)))
                 .children(label.map(|l| div().child(crate::i18n::t(l))))
                 .child(Icon::new(L::ChevronDown).size(px(12.)).text_color(p.text_tertiary))
@@ -4317,7 +4796,7 @@ impl Workspace {
             .children(history)
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if this.search_mode && ev.keystroke.key == "escape" {
-                    this.exit_search(window, cx);
+                    this.escape_search(window, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -4499,7 +4978,7 @@ impl Workspace {
                         .text_color(if chosen { p.text } else { p.text_tertiary })
                         .when(chosen, |d| d.bg(p.seg_on))
                         .when(!chosen, |d| d.hover(|s| s.text_color(p.text)))
-                        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tooltip_text(id)).build(w, cx))
+                        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::registry::keyed_tip(tooltip_text(id))).build(w, cx))
                         .child(Icon::new(icon).size(px(16.)))
                         .on_click(move |_, w, cx| run(w, cx))
                 };
@@ -4547,7 +5026,7 @@ impl Workspace {
                     .items_center()
                     .rounded(px(p.control_radius))
                     .whitespace_nowrap()
-                    .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Preview pane  (Alt+P)")).build(w, cx))
+                    .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::registry::keyed_tip(t!("Preview pane  (Alt+P)"))).build(w, cx))
                     .text_color(if preview_open { p.text } else { p.text_secondary })
                     .when(preview_open, |d| d.bg(p.selection))
                     .when(!preview_open, |d| d.hover(|s| s.bg(p.hover).text_color(p.text)))
@@ -4600,7 +5079,7 @@ impl Workspace {
                 .rounded(px(p.control_radius))
                 .whitespace_nowrap()
                 .text_color(p.text_secondary)
-                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::i18n::t(tip)).build(w, cx))
+                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::registry::keyed_tip(crate::i18n::t(tip))).build(w, cx))
                 .hover(|s| s.bg(p.hover).text_color(p.text))
                 .active(|s| s.bg(p.pressed))
                 .on_click(cx.listener(move |this, _, window, cx| run(this, window, cx)))
@@ -4935,6 +5414,8 @@ impl Workspace {
             _ => None,
         };
         let tag_dot = target3.path().filter(|p| p.parent().is_some()).and_then(|p| crate::tags::first_color(p, cx));
+        // tags and libraries have no path, so none of the folder menus below is theirs
+        let listed = matches!(target3, Location::Tag(_) | Location::Library { .. }).then(|| target3.clone());
         h_flex()
             .id(id)
             .flex_shrink_0()
@@ -5031,6 +5512,24 @@ impl Workspace {
                     }),
                 )
             })
+            .when(matches!(target3, Location::RecycleBin), |d| {
+                d.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.bin_menu(window, cx);
+                    }),
+                )
+            })
+            .when_some(listed, |d, place| {
+                d.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.listed_menu(place.clone(), window, cx);
+                    }),
+                )
+            })
             .when_some(net_share, |d, (v, host)| {
                 d.on_mouse_down(
                     MouseButton::Right,
@@ -5047,9 +5546,7 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                    let keep = this.active;
-                    this.open_tab(target2.clone(), window, cx);
-                    this.activate(keep, window, cx);
+                    this.open_tab_aside(target2.clone(), window, cx);
                 }),
             )
             .when_some(drop_dir, |d, dir| {
@@ -5057,6 +5554,33 @@ impl Workspace {
                     .on_drag_move::<ExternalPaths>(crate::folder_view::drop_effect_over(dir.clone()))
                     .on_drop(move |paths: &ExternalPaths, _, cx| drop_files(paths, dir.clone(), cx))
             })
+    }
+
+    fn volume_row(&self, i: usize, v: leaf_sys::drives::Unmounted, p: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let rail = self.sidebar_rail;
+        let name = crate::places::volume_name(&v);
+        let icon = crate::places::volume_icon(&v);
+        h_flex()
+            .id(("sb-volume", i))
+            .flex_shrink_0()
+            .min_h(px(if rail { 36. } else { p.sidebar_row }))
+            .px_2()
+            .gap(px(10.))
+            .items_center()
+            .when(rail, |d| d.justify_center())
+            .rounded(px(p.control_radius))
+            .text_size(px(p.fs))
+            .text_color(p.text_tertiary)
+            .hover(|s| s.bg(p.hover).text_color(p.text_secondary))
+            .child(Icon::new(icon).size(px(if rail { 18. } else { 16. })).flex_shrink_0().text_color(p.text_tertiary))
+            .when(!rail, |d| d.child(div().flex_1().whitespace_nowrap().overflow_hidden().text_ellipsis().child(name)))
+            .on_click(cx.listener(move |_, _, window, cx| {
+                let me = cx.entity().downgrade();
+                let open = move |root: PathBuf, window: &mut Window, cx: &mut App| {
+                    let _ = me.update(cx, |ws, cx| ws.navigate(Location::Path(root), window, cx));
+                };
+                crate::places::mount_volume(v.clone(), open, window, cx);
+            }))
     }
 
     fn render_sidebar(&mut self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -5209,10 +5733,13 @@ impl Workspace {
             let room = self.viewport_h - p.titlebar_h - 48. - p.typebar_h - p.status_h - 56.;
             !drives.is_empty() && rows + heads > room
         });
-        if !drives.is_empty() && rail {
+        let volumes = if shown("drives") { self.places.read(cx).volumes.clone() } else { Vec::new() };
+        // (with the folder tree on, the drives are its roots and only the volumes are listed here: they get the heading too)
+        let listed = !drives.is_empty() || !volumes.is_empty();
+        if listed && rail {
             col = col.child(header(t!("Drives")));
-        } else if !drives.is_empty() {
-            let n = drives.len();
+        } else if listed {
+            let n = if drives.is_empty() { volumes.len() } else { drives.len() };
             col = col.child(
                 header(t!("Drives"))
                     .id("sb-drives-head")
@@ -5260,6 +5787,11 @@ impl Workspace {
                 p,
                 cx,
             ));
+        }
+        // volumes that are there but not mounted: greyed, and a click mounts and opens them
+        let volumes = if drives_folded { Vec::new() } else { volumes };
+        for (i, v) in volumes.into_iter().enumerate() {
+            col = col.child(self.volume_row(i, v, p, cx));
         }
         // phones and cameras under This PC (issue 49: "The phone also doesn't show up as a location in sidebar"); they are no roots of
         // the folder tree, so they are listed with the tree on too
@@ -5442,7 +5974,7 @@ impl Workspace {
             let loc = Location::Tag(d.id);
             let active = cur == loc;
             // how many items wear the tag, at the right (none: no number)
-            let n = cx.global::<crate::tags::Tags>().0.count_with(d.id);
+            let n = crate::tags::shown_count(cx, d.id);
             let item = self.sidebar_item(
                 ("sb-tag", d.id as usize).into(),
                 L::Tag,
@@ -5650,7 +6182,7 @@ impl Workspace {
         out
     }
 
-    fn render_statusbar(&mut self, p: &Palette, strip_bar_w: Option<f32>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_statusbar(&mut self, p: &Palette, strip_bar_w: Option<f32>, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         // the status line's own colours (Index: an inverted readout)
         let p = &p.for_status();
         // Settings > "Selection details": read off the UI thread, asked for only while something is selected
@@ -5668,6 +6200,7 @@ impl Workspace {
         let ms = tab.load_ms;
         let in_folder = tab.location().path().is_some() || matches!(tab.location(), Location::Tag(_) | Location::Library { .. } | Location::Remote(_) | Location::RemoteSearch { .. });
         let git = tab.git.clone();
+        let git_count = tab.git_count;
         // Settings → Developer tools → "Open in editor" button
         let ide_button = {
             let prefs = cx.global::<crate::settings::Settings>();
@@ -5786,8 +6319,21 @@ impl Workspace {
                         .hover(|s| s.bg(p.hover).text_color(p.text))
                         .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Show the git-ignored items")).build(w, cx))
                         .child(format!("{} {}", ignored, t!("ignored items hidden")))
-                        .on_click(|_, _, cx| crate::settings::update(cx, |s| s.hide_ignored = false)),
+                        // (the switch holds for every folder: a click down here asks before it turns it off)
+                        .on_click(|_, window, cx| {
+                            let question = t!("This turns \"Hide git-ignored files\" off for every folder. You can turn it on again in the Layout menu.");
+                            let answer = crate::prompt::ask(t!("Show the git-ignored items?"), question.to_string(), window, cx);
+                            cx.spawn(async move |cx| {
+                                if answer.await.unwrap_or(false) {
+                                    let _ = cx.update(|cx| crate::settings::update(cx, |s| s.hide_ignored = false));
+                                }
+                            })
+                            .detach();
+                        }),
                 );
+            }
+            if let Some(text) = tab.done_note() {
+                left = left.child(dot()).child(text.to_string());
             }
             if let Some(free) = free {
                 left = left.child(dot()).child(div().text_color(p.text_tertiary).child(free));
@@ -5823,6 +6369,13 @@ impl Workspace {
                 left = left.child(s);
                 busy = true;
             }
+        }
+        // a short passing note for this window (e.g. basket add/remove)
+        if let Some(note) = crate::status_note::current(window, cx) {
+            if in_folder {
+                left = left.child(dot());
+            }
+            left = left.child(div().text_color(p.text).overflow_hidden().text_ellipsis().whitespace_nowrap().child(note));
         }
         // a running operation's strip, given what else this bar holds (it takes the room that is left)
         let strip = strip_bar_w.and_then(|bar_w| {
@@ -5896,7 +6449,7 @@ impl Workspace {
                         };
                         let (v1, r1) = (view.clone(), root.clone());
                         let changes = (!g.is_clean()).then(|| {
-                            div().text_color(p.text_tertiary).child(format!("{} {}", g.files.len(), t!("changes")))
+                            div().text_color(p.text_tertiary).child(crate::git_ui::changes_label(git_count))
                         });
                         h_flex()
                             .gap_1()
@@ -6368,7 +6921,8 @@ fn parse_location(text: &str) -> Option<Location> {
     }
     leaf_remote::smb::mark_opened_here(Path::new(t));
     // Environment variables like %USERPROFILE%
-    let expanded = expand_env(t);
+    // (`~` is this PC's home folder, also while a server's folder is open: server addresses were taken above)
+    let expanded = rf_core::tilde::expand(&expand_env(t)).into_owned();
     let mut p = PathBuf::from(&expanded);
     if expanded.starts_with(crate::aliases::PREFIX) {
         // "@name\sub": a folder alias; unknown names fall through as a plain path
@@ -6575,6 +7129,7 @@ impl Drop for Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_search_box(window, cx);
         {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| crate::start_mark("first render"));
@@ -6585,6 +7140,7 @@ impl Render for Workspace {
         if f32::from(window.rem_size()) != rem {
             window.set_rem_size(px(rem));
         }
+        theme::set_text_scale(rem / 16.0);
         // Shortcuts (Ctrl+T, Ctrl+W, …) only reach elements on the focus path: with nothing
         // focused (a window opened from a desktop icon, a closed popup took focus with it) they
         // would do nothing. The current folder takes focus back.
@@ -6857,7 +7413,7 @@ impl Render for Workspace {
         let cards = (surface == crate::transfer_view::Surface::Card)
             .then(|| crate::transfer_view::cards(&self.ops, &p, if show_statusbar { 44.0 } else { 12.0 }, cx))
             .flatten();
-        let status = self.render_statusbar(&p, strip_bar_w, cx);
+        let status = self.render_statusbar(&p, strip_bar_w, window, cx);
         if crate::ext::active() {
             let (count, bytes, _) = self.active_tab().read(cx).selection_summary();
             crate::ext::note_selection(count, bytes, cx);
@@ -6869,7 +7425,7 @@ impl Render for Workspace {
                 filter: Some(tab.filter.query.to_string()).filter(|q| !q.is_empty()),
                 vpn_on: false,
                 sort: tab.sort,
-                view_mode: match tab.view_mode {
+                view_mode: match tab.shown_mode() {
                     ViewMode::Details => crate::ext::ViewKind::Details,
                     ViewMode::Grid => crate::ext::ViewKind::Grid,
                     ViewMode::Columns => crate::ext::ViewKind::Columns,
@@ -7005,6 +7561,7 @@ impl Render for Workspace {
                 let mut last = LOOK_FOLLOWED.lock().unwrap();
                 if last.as_ref() != Some(&path) {
                     *last = Some(path.clone());
+                    *LOOK_FROM.lock().unwrap() = Some(cx.entity_id());
                     crate::archive_view::look_send(path, e.size, true);
                 }
             }
@@ -7294,8 +7851,28 @@ impl Render for Workspace {
                     Location::Path(p) if cfg!(windows) && leaf_remote::smb::unc_share(p).is_some() => crate::hosts_ui::toggle_unc_bookmark(p, cx),
                     _ => return crate::prompt::notice(t!("Bookmark this folder"), t!("This works in a folder on a saved host (Settings > Hosts).").to_string(), window, cx),
                 };
-                if done.is_none() {
-                    crate::prompt::notice(t!("Bookmark this folder"), t!("This server is not in the saved hosts. Add it under Settings > Hosts first.").to_string(), window, cx);
+                if done.is_some() {
+                    return;
+                }
+                // the server is not saved yet: offered, and the folder bookmarked with it
+                match loc {
+                    Location::Remote(v) if crate::remote::writable(&v) => {
+                        let at = v.clone();
+                        crate::hosts_ui::offer_to_save(v, move |hs| {
+                            hs.toggle_bookmark(&at);
+                        }, window, cx)
+                    }
+                    Location::Path(p) => {
+                        let unc = p.to_string_lossy();
+                        let Some((host, path)) = unc.strip_prefix(r"\\").and_then(|r| r.split_once('\\')) else { return };
+                        let path = format!("/{}", path.trim_matches('\\').replace('\\', "/"));
+                        let Ok(v) = rf_core::vpath::VPath::new("smb", host, "/") else { return };
+                        let host = host.to_string();
+                        crate::hosts_ui::offer_to_save(v, move |hs| {
+                            hs.toggle_smb_bookmark(&host, &path);
+                        }, window, cx)
+                    }
+                    _ => crate::prompt::notice(t!("Bookmark this folder"), t!("A folder of this server cannot be bookmarked.").to_string(), window, cx),
                 }
             }))
             .on_action(cx.listener(|this, _: &ShowProjectBrain, _, cx| {
@@ -7646,6 +8223,17 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn the_preview_steps_the_window_it_was_opened_from() {
+        // windows in the order they were opened
+        let open = [1, 2, 3];
+        assert_eq!(super::step_pick(&open, Some(1), Some(2)), Some(1));
+        // that one is gone: the front one
+        assert_eq!(super::step_pick(&open, Some(9), Some(2)), Some(2));
+        assert_eq!(super::step_pick(&open, None, None), Some(3));
+        assert_eq!(super::step_pick::<i32>(&[], Some(1), None), None);
+    }
+
+    #[test]
     fn crumbs() {
         // the names are read on a worker in the app (FolderView::warm_labels); here the same call, first
         leaf_sys::localized::warm(crate::nav_touch::label_paths(&osp(r"C:\Users\user")));
@@ -7854,5 +8442,114 @@ mod hidden_places_tests {
         let paths: Vec<_> = shown.iter().map(|p| p.path.to_string_lossy().into_owned()).collect();
         assert_eq!(paths, [os(r"C:\Users\user\Proton Drive"), os(r"\wsl.localhost\Ubuntu")], "only the hidden one is gone");
         assert_eq!(visible_places(all, &[]).len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod tab_drop_tests {
+    use super::lands_after;
+
+    #[test]
+    fn the_marker_stands_on_the_side_the_tab_lands() {
+        for from in 0..4 {
+            for to in (0..4).filter(|to| *to != from) {
+                // (as `move_tab` does it)
+                let mut tabs = vec![0, 1, 2, 3];
+                let t = tabs.remove(from);
+                tabs.insert(to, t);
+                let at = |x: usize| tabs.iter().position(|v| *v == x).unwrap();
+                assert_eq!(at(from) > at(to), lands_after(from, to), "{from} -> {to}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod follow_rename_tests {
+    use super::location_after;
+    use rf_core::history::Location;
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_pane_follows_its_folder_and_no_other() {
+        let at = |p: &[&str]| p.iter().collect::<PathBuf>();
+        let moves = [(at(&["top", "old"]), at(&["top", "new"]))];
+        let path = |p: &[&str]| Location::Path(at(p));
+        assert_eq!(location_after(&path(&["top", "old"]), &moves), Some(path(&["top", "new"])));
+        assert_eq!(location_after(&path(&["top", "old", "in"]), &moves), Some(path(&["top", "new", "in"])));
+        let search = |p: &[&str]| Location::Search { root: at(p), query: "x".into() };
+        assert_eq!(location_after(&search(&["top", "old"]), &moves), Some(search(&["top", "new"])));
+        for stays in [path(&["top"]), path(&["top", "older"]), path(&["top", "new"]), Location::Home] {
+            assert_eq!(location_after(&stays, &moves), None, "{stays:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod window_order_tests {
+    use super::order_by_use;
+
+    #[test]
+    fn the_window_used_last_comes_first_and_else_the_newest() {
+        assert_eq!(order_by_use(&[1, 2, 3], &[3, 2, 1]), [1, 2, 3]);
+        // (a closed window is no choice; one never in front comes after those that were, newest first)
+        assert_eq!(order_by_use(&[1, 2, 3, 4], &[2, 9]), [2, 4, 3, 1]);
+        assert_eq!(order_by_use(&[1, 2], &[]), [2, 1]);
+    }
+}
+
+#[cfg(test)]
+mod search_chip_tests {
+    use super::{ChipStep, chip_step};
+    use rf_core::content_search::{Mode, with_mode};
+    use rf_core::search_date::with_modified;
+
+    #[test]
+    fn a_chip_that_leaves_the_box_empty_ends_the_search() {
+        assert_eq!(chip_step(&with_modified("modified:today", None)), ChipStep::End);
+        assert_eq!(chip_step(&with_modified("trip modified:today", None)), ChipStep::Run);
+        assert_eq!(chip_step(&with_modified("", Some("week"))), ChipStep::Run);
+    }
+
+    #[test]
+    fn contents_waits_for_words() {
+        for mode in [Mode::Text, Mode::Regex] {
+            assert_eq!(chip_step(&with_mode("", mode)), ChipStep::Wait);
+            assert_eq!(chip_step(&with_mode("word", mode)), ChipStep::Run);
+        }
+        assert_eq!(chip_step(&with_mode("content:", Mode::Names)), ChipStep::End);
+    }
+}
+
+#[cfg(test)]
+mod search_box_tests {
+    use super::{box_is_current, box_text};
+    use rf_core::history::Location;
+
+    #[test]
+    fn the_box_shows_what_is_applied() {
+        let folder = Location::Path("top".into());
+        let search = Location::Search { root: "top".into(), query: "*.txt".into() };
+        assert_eq!((box_text(&folder, ""), box_text(&folder, "ab"), box_text(&search, "")), (String::new(), "ab".into(), "*.txt".into()));
+        assert!(!box_is_current("ab", &folder, ""), "the filter was taken off");
+        assert!(box_is_current("content:ab", &folder, ""), "waits for Enter");
+        assert!(box_is_current("*.txt", &search, ""));
+        assert!(!box_is_current("", &folder, "ab"));
+    }
+}
+
+#[cfg(test)]
+mod second_start_tests {
+    use super::{SecondStart, second_start};
+
+    #[test]
+    fn only_a_window_behind_comes_forward_without_opening_anything() {
+        for in_front in [false, true] {
+            for new_window in [false, true] {
+                assert_eq!(second_start(true, in_front, new_window), SecondStart::Open);
+                let want = if !in_front && !new_window { SecondStart::ComeForward } else { SecondStart::Open };
+                assert_eq!(second_start(false, in_front, new_window), want, "{in_front} {new_window}");
+            }
+        }
     }
 }

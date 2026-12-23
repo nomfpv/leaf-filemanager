@@ -1,6 +1,7 @@
 //! What a job takes and what it leaves out: include and exclude globs, hidden items, `.gitignore` files. The same filter is used
 //! on both sides, and a path left out on EITHER side is left out of the plan altogether (never copied, never removed): a file one
-//! side ignores is never "missing" there.
+//! side ignores is never "missing" there. The one exception: in a one-way job (Mirror, Backup) the destination's `.gitignore`
+//! files never keep a source file out of the copy, they only protect what the destination alone has.
 
 use std::path::Path;
 
@@ -115,6 +116,10 @@ impl GitStack {
 
     pub fn ignores(&self, rel: &str, is_dir: bool) -> bool {
         for (d, g) in self.layers.iter().rev() {
+            // (only the files of folders above the path speak about it)
+            if !d.is_empty() && !rel.strip_prefix(d.as_str()).is_some_and(|r| r.starts_with('/')) {
+                continue;
+            }
             let sub = if d.is_empty() { rel } else { rel.strip_prefix(d.as_str()).and_then(|r| r.strip_prefix('/')).unwrap_or(rel) };
             let m = g.matched(Path::new(sub), is_dir);
             if m.is_ignore() {

@@ -24,8 +24,12 @@ pub(crate) fn second_look(src: &Path, out: &Path, before: &Inspection, fam: Fami
     if let Some(i) = structure(out, fam, opts)?.into_iter().next() {
         return Err(ScrubError::Verify(format!("the second check found {i}")));
     }
-    let needles = needles(src, before, fam);
-    if let Some(hit) = scan(out, fam, &needles)? {
+    // a name the document itself shows (the company in a letterhead) stays there on purpose: it is looked for only in the parts
+    // that are not shown
+    let shown = shown_content(src, fam);
+    let (in_text, elsewhere): (Vec<Needle>, Vec<Needle>) =
+        needles(src, before, fam).into_iter().partition(|n| n.forms.iter().any(|f| memchr::memmem::find(&shown, f).is_some()));
+    if let Some(hit) = scan(out, fam, &elsewhere, &in_text)? {
         return Err(ScrubError::Verify(format!("the second check found “{hit}” from the original still in the cleaned file")));
     }
     Ok(())
@@ -105,15 +109,137 @@ fn needles(src: &Path, before: &Inspection, fam: Family) -> Vec<Needle> {
     out
 }
 
+/// The words a reader sees in a document or PDF: what cleaning keeps. Empty for other kinds and for a file that cannot be read.
+fn shown_content(src: &Path, fam: Family) -> Vec<u8> {
+    const PARTS: [&str; 14] = [
+        "word/document", "word/header", "word/footer", "word/footnotes", "word/endnotes", "word/comments", "xl/sharedStrings", "xl/worksheets/",
+        "xl/comments", "xl/threadedComments/", "ppt/slides/", "ppt/slideLayouts/", "ppt/slideMasters/", "ppt/comments",
+    ];
+    let mut out = Vec::new();
+    match fam {
+        Family::Ooxml | Family::Odf => {
+            let Ok(Ok(mut z)) = fs::File::open(src).map(zip::ZipArchive::new) else { return out };
+            for i in 0..z.len() {
+                let Ok(mut e) = z.by_index(i) else { continue };
+                let name = e.name().map(|c| c.into_owned()).unwrap_or_default();
+                if !(name == "content.xml" || name == "styles.xml" || (name.ends_with(".xml") && PARTS.iter().any(|p| name.starts_with(p)))) {
+                    continue;
+                }
+                let mut b = Vec::new();
+                if (&mut e).take(MAX_UNPACK).read_to_end(&mut b).is_ok() {
+                    shown_text(&b, &mut out);
+                }
+            }
+        }
+        Family::Pdf => {
+            let Ok(doc) = lopdf::Document::load(src) else { return out };
+            for page in doc.get_pages().into_values() {
+                out.extend(doc.get_page_content(page));
+                out.push(0);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The text between the tags of an XML part, not what stands in attributes or in the elements that name a person.
+fn shown_text(xml: &[u8], out: &mut Vec<u8>) {
+    for piece in xml.split(|&c| c == b'<') {
+        let Some(end) = piece.iter().position(|&c| c == b'>') else { continue };
+        let name = piece[..end].split(|c| c.is_ascii_whitespace() || *c == b'/').next().unwrap_or_default();
+        if name.ends_with(b"creator") || name.ends_with(b"author") {
+            continue;
+        }
+        out.extend_from_slice(&piece[end + 1..]);
+        out.push(0);
+    }
+}
+
+/// What of a zip part nobody reads in the document: all of the properties, custom XML and lists of people; of any other part
+/// the authors in attributes and in `creator` / `author` elements.
+fn unshown_part(name: &str, bytes: &[u8]) -> Vec<u8> {
+    const WHOLE: [&str; 6] = ["docProps/", "customXml/", "meta.xml", "xl/persons/", "ppt/authors.xml", "ppt/commentAuthors.xml"];
+    const WHO: [&str; 5] = ["author", "userId", "displayName", "userName", "refreshedBy"];
+    if WHOLE.iter().any(|p| name.starts_with(p)) {
+        return bytes.to_vec();
+    }
+    if !name.ends_with(".xml") {
+        return Vec::new();
+    }
+    // (XML that cannot be read is searched whole: better refused than let through)
+    let Some(doc) = std::str::from_utf8(bytes).ok().and_then(|s| roxmltree::Document::parse(s.trim_start_matches('\u{feff}')).ok()) else {
+        return bytes.to_vec();
+    };
+    let mut out = Vec::new();
+    for n in doc.descendants().filter(|n| n.is_element()) {
+        for a in n.attributes().filter(|a| WHO.contains(&a.name())) {
+            out.extend_from_slice(a.value().as_bytes());
+            out.push(0);
+        }
+        if matches!(n.tag_name().name(), "creator" | "author") {
+            for t in n.descendants().filter(|d| d.is_text()).filter_map(|d| d.text()) {
+                out.extend_from_slice(t.as_bytes());
+                out.push(0);
+            }
+        }
+    }
+    out
+}
+
+/// What of a PDF is on no page: the Info dictionary, the XMP streams and the authors of annotations.
+fn unshown_pdf(doc: &lopdf::Document) -> Vec<u8> {
+    let mut out = Vec::new();
+    let info = match doc.trailer.get(b"Info") {
+        Ok(lopdf::Object::Reference(id)) => doc.get_object(*id).ok(),
+        other => other.ok(),
+    };
+    if let Some(lopdf::Object::Dictionary(d)) = info {
+        for (_, v) in d.iter() {
+            if let lopdf::Object::String(s, _) = v {
+                out.extend_from_slice(s);
+                out.push(0);
+            }
+        }
+    }
+    for o in doc.objects.values() {
+        if let lopdf::Object::Stream(s) = o
+            && matches!(s.dict.get(b"Type"), Ok(lopdf::Object::Name(n)) if n == b"Metadata")
+        {
+            out.extend(s.get_plain_content_with_limit(MAX_UNPACK as usize).unwrap_or_else(|_| s.content.clone()));
+            out.push(0);
+        }
+        annotation_authors(o, &mut out);
+    }
+    out
+}
+
+/// `T` of every annotation in `o` (also one written inside another object). Of a form field `T` is its name: left out.
+fn annotation_authors(o: &lopdf::Object, out: &mut Vec<u8>) {
+    match o {
+        lopdf::Object::Array(a) => a.iter().for_each(|x| annotation_authors(x, out)),
+        lopdf::Object::Dictionary(d) => {
+            let annotation = d.has(b"Rect") && matches!(d.get(b"Subtype"), Ok(lopdf::Object::Name(n)) if !matches!(n.as_slice(), b"Widget" | b"Link" | b"Popup"));
+            if annotation && let Ok(lopdf::Object::String(s, _)) = d.get(b"T") {
+                out.extend_from_slice(s);
+                out.push(0);
+            }
+            d.iter().for_each(|(_, v)| annotation_authors(v, out));
+        }
+        _ => {}
+    }
+}
+
 // ---------------------------------------------------------------- the byte scan
 
 fn hit_in(hay: &[u8], needles: &[Needle]) -> Option<String> {
     needles.iter().find(|n| n.forms.iter().any(|f| memchr::memmem::find(hay, f).is_some())).map(|n| n.show.clone())
 }
 
-/// The raw file in blocks (with an overlap so a value across two blocks is found), then the unpacked parts.
-fn scan(out: &Path, fam: Family, needles: &[Needle]) -> Result<Option<String>> {
-    if needles.is_empty() {
+/// The raw file in blocks (with an overlap so a value across two blocks is found), then the unpacked parts. `in_text` values
+/// are also shown by the document: they are looked for only in what is not shown.
+fn scan(out: &Path, fam: Family, needles: &[Needle], in_text: &[Needle]) -> Result<Option<String>> {
+    if needles.is_empty() && in_text.is_empty() {
         return Ok(None);
     }
     let longest = needles.iter().flat_map(|n| n.forms.iter().map(|f| f.len())).max().unwrap_or(0);
@@ -140,13 +266,17 @@ fn scan(out: &Path, fam: Family, needles: &[Needle]) -> Result<Option<String>> {
                 let mut e = z.by_index(i).map_err(|e| ScrubError::Verify(format!("the cleaned file no longer opens: {e}")))?;
                 let mut b = Vec::new();
                 (&mut e).take(MAX_UNPACK).read_to_end(&mut b).map_err(|e| ScrubError::Verify(format!("an entry of the cleaned file is damaged: {e}")))?;
-                if let Some(h) = hit_in(&b, needles) {
+                let name = e.name().map(|c| c.into_owned()).unwrap_or_default();
+                if let Some(h) = hit_in(&b, needles).or_else(|| hit_in(&unshown_part(&name, &b), in_text)) {
                     return Ok(Some(h));
                 }
             }
         }
         Family::Pdf => {
             let doc = lopdf::Document::load(out).map_err(|e| ScrubError::Verify(format!("the cleaned file no longer opens: {e}")))?;
+            if let Some(h) = hit_in(&unshown_pdf(&doc), in_text) {
+                return Ok(Some(h));
+            }
             for o in doc.objects.values() {
                 if let lopdf::Object::Stream(s) = o {
                     let flate = match s.dict.get(b"Filter") {
@@ -656,12 +786,7 @@ fn pdf(path: &Path) -> Result<Vec<String>> {
     if doc.catalog().is_ok_and(|c| c.has(b"Perms") || c.has(b"DSS")) {
         v.push("signature data".into());
     }
-    for o in doc.objects.values() {
-        let d = match o {
-            Object::Dictionary(d) => d,
-            Object::Stream(s) => &s.dict,
-            _ => continue,
-        };
+    for d in crate::pdf::dicts(&doc) {
         for k in [b"Metadata".as_slice(), b"Thumb", b"PieceInfo", b"LastModified"] {
             if d.has(k) {
                 v.push(format!("a /{} entry", String::from_utf8_lossy(k)));

@@ -218,12 +218,29 @@ impl Workspace {
             crate::prompt::notice(t!("Not in a git repository"), t!("Worktrees lists the worktrees of a git repository. This folder is not in one.").to_string(), window, cx);
             return;
         };
-        if self.wt.root.as_ref().is_none_or(|r| !within(&root, r)) || self.wt.list.is_empty() {
-            self.wt.list = gitread::worktrees(&root).unwrap_or_default();
-            self.wt.root = Some(root);
-            self.wt.at = Some(Instant::now());
+        if self.wt.root.as_ref().is_some_and(|r| within(&root, r)) && !self.wt.list.is_empty() {
+            self.toggle_palette(crate::command_palette::PaletteMode::Worktrees, window, cx);
+            return;
         }
-        self.toggle_palette(crate::command_palette::PaletteMode::Worktrees, window, cx);
+        // (not read yet: git is asked off the interface's thread, and the list opens with the answer)
+        let me = cx.entity().downgrade();
+        let work = cx.background_spawn({
+            let root = root.clone();
+            async move { gitread::worktrees(&root).unwrap_or_default() }
+        });
+        window
+            .spawn(cx, async move |cx| {
+                let list = work.await;
+                let _ = cx.update(|window, cx| {
+                    me.update(cx, |ws, cx| {
+                        ws.wt.list = list;
+                        ws.wt.root = Some(root);
+                        ws.wt.at = Some(Instant::now());
+                        ws.toggle_palette(crate::command_palette::PaletteMode::Worktrees, window, cx);
+                    })
+                });
+            })
+            .detach();
     }
 
     /// The rows of the quick list.
@@ -232,63 +249,93 @@ impl Workspace {
             .list
             .iter()
             .enumerate()
-            .map(|(i, w)| crate::command_palette::TabEntry { label: w.label(), detail: w.path.to_string_lossy().into_owned(), closed: false, id: i })
+            .map(|(i, w)| crate::command_palette::TabEntry { label: w.label(), detail: crate::git_ui::shown_path(&w.path.to_string_lossy()), closed: false, id: i })
             .collect()
     }
 
     /// The command "New worktree…": the branch first, then the folder, then `git worktree add` off the interface's thread.
     pub(super) fn new_worktree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        use crate::prompt::{Button, Choice, Kind};
         let dir = self.active_tab().read(cx).current_dir();
         let Some(root) = dir.as_deref().and_then(leaf_dev::gitignore::repo_root) else {
             crate::prompt::notice(t!("Not in a git repository"), t!("New worktree adds a working folder to a git repository. This folder is not in one.").to_string(), window, cx);
             return;
         };
-        let list = gitread::worktrees(&root).unwrap_or_default();
-        let branches = gitread::local_branches(&root).unwrap_or_default();
-        let main = list.first().map_or_else(|| root.clone(), |w| w.path.clone());
         let me = cx.entity().downgrade();
-        let mode = std::rc::Rc::new(std::cell::Cell::new(0usize));
-        let shown: Vec<&str> = branches.iter().take(12).map(String::as_str).collect();
-        let message = format!(
-            "{}\n{}{}",
-            t!("A new branch starts at the current head. The new worktree is a second working folder; nothing that exists is changed."),
-            t!("Local branches: "),
-            if branches.is_empty() { "-".to_string() } else { format!("{}{}", shown.join(", "), if branches.len() > 12 { ", ..." } else { "" }) },
-        );
-        let choice = Choice { label: t!("Branch").into(), options: vec![t!("New branch").into(), t!("Existing branch").into()], selected: mode.clone() };
-        let next = Button::new(t!("Next"), Kind::Primary, {
-            let (root, main, list, branches, me) = (root.clone(), main.clone(), list.clone(), branches.clone(), me.clone());
-            move |text, window, cx| {
-                let name = text.unwrap_or_default().trim().to_string();
-                let existing = mode.get() == 1;
-                if name.is_empty() || name.starts_with('-') || name.contains(char::is_whitespace) {
-                    return Err(t!("Enter a branch name without spaces").to_string());
-                }
-                let exists = branches.iter().any(|b| *b == name);
-                if existing && !exists {
-                    return Err(t!("There is no local branch with this name").to_string());
-                }
-                if !existing && exists {
-                    return Err(t!("A branch with this name exists: choose Existing branch to check it out").to_string());
-                }
-                if existing && let Some(w) = list.iter().find(|w| w.branch.as_deref() == Some(name.as_str())) {
-                    return Err(format!("{} {}", t!("This branch is already checked out in"), w.path.display()));
-                }
-                let (root, main, me) = (root.clone(), main.clone(), me.clone());
-                window.defer(cx, move |window, cx| folder_dialog(root, main, name, existing, me, window, cx));
-                Ok(())
-            }
+        let work = cx.background_spawn({
+            let root = root.clone();
+            async move { (gitread::worktrees(&root).unwrap_or_default(), gitread::local_branches(&root).unwrap_or_default()) }
         });
-        crate::prompt::show_with(t!("New worktree"), Some(message), Some((String::new(), t!("Branch name").to_string())), vec![choice], vec![next, Button::cancel()], window, cx);
+        window
+            .spawn(cx, async move |cx| {
+                let (list, branches) = work.await;
+                let _ = cx.update(|window, cx| new_worktree_dialog(root, list, branches, me, window, cx));
+            })
+            .detach();
     }
+}
+
+fn new_worktree_dialog(root: PathBuf, list: Vec<Worktree>, branches: Vec<String>, me: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
+    use crate::prompt::{Button, Choice, Kind};
+    let main = list.first().map_or_else(|| root.clone(), |w| w.path.clone());
+    let mode = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let shown: Vec<&str> = branches.iter().take(12).map(String::as_str).collect();
+    let message = format!(
+        "{}\n{}{}",
+        t!("A new branch starts at the current head. The new worktree is a second working folder; nothing that exists is changed."),
+        t!("Local branches: "),
+        if branches.is_empty() { "-".to_string() } else { format!("{}{}", shown.join(", "), if branches.len() > 12 { ", ..." } else { "" }) },
+    );
+    let choice = Choice { label: t!("Branch").into(), options: vec![t!("New branch").into(), t!("Existing branch").into()], selected: mode.clone() };
+    let next = Button::new(t!("Next"), Kind::Primary, {
+        let (root, main, list, branches, me) = (root.clone(), main.clone(), list.clone(), branches.clone(), me.clone());
+        move |text, window, cx| {
+            let name = text.unwrap_or_default().trim().to_string();
+            let existing = mode.get() == 1;
+            if name.is_empty() || name.starts_with('-') || name.contains(char::is_whitespace) {
+                return Err(t!("Enter a branch name without spaces").to_string());
+            }
+            let exists = branches.iter().any(|b| *b == name);
+            if existing && !exists {
+                return Err(t!("There is no local branch with this name").to_string());
+            }
+            if !existing && exists {
+                return Err(t!("A branch with this name exists: choose Existing branch to check it out").to_string());
+            }
+            if existing && let Some(w) = list.iter().find(|w| w.branch.as_deref() == Some(name.as_str())) {
+                return Err(format!("{} {}", t!("This branch is already checked out in"), crate::git_ui::shown_path(&w.path.to_string_lossy())));
+            }
+            let (root, main, me) = (root.clone(), main.clone(), me.clone());
+            window.defer(cx, move |window, cx| folder_dialog(root, main, name, existing, me, window, cx));
+            Ok(())
+        }
+    });
+    crate::prompt::show_with(t!("New worktree"), Some(message), Some((String::new(), t!("Branch name").to_string())), vec![choice], vec![next, Button::cancel()], window, cx);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_now(root: PathBuf, branch: String, existing: bool, f2: PathBuf, folder: PathBuf, me: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
+    let work = cx.background_spawn(async move { gitread::add_worktree(&root, &branch, !existing, &f2) });
+    window
+        .spawn(cx, async move |cx| {
+            let res = work.await;
+            let _ = cx.update(|window, cx| match res {
+                Ok(()) => {
+                    let _ = me.update(cx, |ws, cx| {
+                        ws.wt_forget();
+                        ws.open_tab(Location::Path(folder), window, cx);
+                    });
+                }
+                Err(text) => crate::prompt::notice(t!("The worktree could not be added"), text, window, cx),
+            });
+        })
+        .detach();
 }
 
 fn folder_dialog(root: PathBuf, main: PathBuf, branch: String, existing: bool, me: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
     use crate::prompt::{Button, Kind};
     let start = default_folder(&main, &branch);
     let go = Button::new(t!("Create"), Kind::Primary, move |text, window, cx| {
-        let folder = PathBuf::from(text.unwrap_or_default().trim().trim_matches('"'));
+        let folder = PathBuf::from(rf_core::tilde::expand(text.unwrap_or_default().trim().trim_matches('"')).into_owned());
         if folder.as_os_str().is_empty() || folder.is_relative() {
             return Err(t!("Enter the full path of the new folder").to_string());
         }
@@ -296,21 +343,10 @@ fn folder_dialog(root: PathBuf, main: PathBuf, branch: String, existing: bool, m
             return Err(t!("The folder exists and is not empty. Choose a folder that does not exist yet.").to_string());
         }
         let (root, branch, me, f2) = (root.clone(), branch.clone(), me.clone(), folder.clone());
-        let work = cx.background_spawn(async move { gitread::add_worktree(&root, &branch, !existing, &f2) });
-        window
-            .spawn(cx, async move |cx| {
-                let res = work.await;
-                let _ = cx.update(|window, cx| match res {
-                    Ok(()) => {
-                        let _ = me.update(cx, |ws, cx| {
-                            ws.wt_forget();
-                            ws.open_tab(Location::Path(folder), window, cx);
-                        });
-                    }
-                    Err(text) => crate::prompt::notice(t!("The worktree could not be added"), text, window, cx),
-                });
-            })
-            .detach();
+        let handle = window.window_handle();
+        crate::git_ui::with_filters(root.clone(), cx, move |cx| {
+            let _ = handle.update(cx, |_, window, cx| add_now(root, branch, existing, f2, folder, me, window, cx));
+        });
         Ok(())
     });
     crate::prompt::show(

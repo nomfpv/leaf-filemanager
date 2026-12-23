@@ -131,6 +131,19 @@ pub fn disconnect_smb(v: &VPath) -> bool {
     smb_in_use().is_some_and(|f| f.disconnect(v.host()))
 }
 
+/// "Disconnect" of an SFTP, FTP or WebDAV server: its sessions are closed and its passwords of this run forgotten. `true`: one
+/// was open.
+pub fn disconnect(v: &VPath) -> bool {
+    let port = |default| v.port().unwrap_or(default);
+    match v.scheme() {
+        "sftp" => sftp_backend().disconnect(v.host(), port(22)),
+        "ftp" | "ftps" => ftp_backend().disconnect(v.host(), port(21)),
+        "dav" => dav_backend().disconnect(v.host(), port(80)),
+        "davs" => dav_backend().disconnect(v.host(), port(443)),
+        _ => false,
+    }
+}
+
 /// Serves `sftp://`, `ftp://`, `ftps://`, `dav://` and `davs://` from now on. Nothing connects here; the backend is made on its
 /// first use.
 pub fn register(cfg: Config, prompter: Arc<dyn Prompter>) {

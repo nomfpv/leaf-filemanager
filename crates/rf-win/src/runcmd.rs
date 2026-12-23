@@ -91,6 +91,7 @@ pub fn find_with(
 ) -> Option<Found> {
     for r in readings {
         let program = addrcmd::expand_vars(r.program.trim(), &|n| std::env::var(n).ok());
+        let program = rf_core::tilde::expand(&program).into_owned();
         if program.is_empty() {
             continue;
         }

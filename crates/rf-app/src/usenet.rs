@@ -200,8 +200,9 @@ impl leaf_nzb::dial::RouteSource for LiveRoute {
     }
 }
 
-fn dialer(s: &Settings) -> leaf_nzb::dial::RouteDialer<VpnNet, LiveRoute> {
-    set_route(s);
+/// Takes the route as it is at each dial. It never writes it: a job's copy of the settings is as old as the job, and the
+/// rule that counts is the one set now.
+fn dialer() -> leaf_nzb::dial::RouteDialer<VpnNet, LiveRoute> {
     leaf_nzb::dial::RouteDialer { net: VpnNet, route: LiveRoute }
 }
 
@@ -226,6 +227,8 @@ struct SavedJob {
     sort: bool,
     priority: JobPriority,
     paused: bool,
+    /// Held by the Downloads page's "Pause all".
+    held: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -263,12 +266,13 @@ fn store() -> std::sync::MutexGuard<'static, Store> {
     STORE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn persist() {
+pub(crate) fn persist() {
     let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     let mut st = store();
     for s in &mut st.active {
         if let Some(l) = live.iter().find(|l| l.key == s.key) {
             s.paused = l.paused.load(Ordering::Relaxed) && !l.by_schedule && !crate::status_center::held_by_all(&l.paused);
+            s.held = crate::status_center::held_by_page(&l.paused);
             s.priority = l.priority;
         }
     }
@@ -427,7 +431,7 @@ fn start_named(path: PathBuf, name: String, dest: PathBuf, sort: bool, cx: &mut 
         });
     }
     let title = clean.strip_suffix(".nzb").or_else(|| clean.strip_suffix(".NZB")).unwrap_or(&clean).trim().to_string();
-    let job = SavedJob { key, nzb, folder: None, transient, title, dest, sort, priority: JobPriority::Normal, paused: false };
+    let job = SavedJob { key, nzb, folder: None, transient, title, dest, sort, priority: JobPriority::Normal, paused: false, held: false };
     store().active.push(job.clone());
     persist();
     run_job(job, cx);
@@ -450,6 +454,7 @@ fn restore(cx: &mut App) {
 
 fn run_job(job: SavedJob, cx: &mut App) {
     crate::download_schedule::note_started();
+    set_route(cx.global::<Settings>());
     let s = cx.global::<Settings>().clone();
     let key = job.key;
     let live = Live { key, title: job.title.clone(), paused: Arc::default(), limit: Arc::new(AtomicU64::new(u64::from(s.download_speed_limit) << 20)), by_schedule: false, priority: job.priority };
@@ -468,7 +473,8 @@ fn run_job(job: SavedJob, cx: &mut App) {
         let job = job.clone();
         Box::new(move |ok, cx| {
             let id = id_cell.get();
-            let folder = done_folder.lock().unwrap_or_else(|e| e.into_inner()).take();
+            // (a copy: the Downloads page reads the same place for as long as it lists the job)
+            let folder = done_folder.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let was_failed = failed.load(Ordering::Relaxed);
             LIVE.lock().unwrap_or_else(|e| e.into_inner()).retain(|l| l.key != key);
             {
@@ -502,14 +508,15 @@ fn run_job(job: SavedJob, cx: &mut App) {
                     crate::status_center::set_extras(cx, id, None, Some(f.clone()), None);
                     crate::workspace::select_in_open_folder(f, cx);
                 }
-            } else if was_failed {
+            } else {
+                // (failed or cancelled)
                 let retry: crate::status_center::ResultAction = (
                     t!("Retry").to_string(),
                     std::rc::Rc::new(move |cx: &mut App| {
                         crate::status_center::remove(cx, id);
-                        store().active.push(SavedJob { paused: false, ..job.clone() });
+                        store().active.push(SavedJob { paused: false, held: false, ..job.clone() });
                         persist();
-                        run_job(SavedJob { paused: false, ..job.clone() }, cx);
+                        run_job(SavedJob { paused: false, held: false, ..job.clone() }, cx);
                     }),
                 );
                 crate::status_center::set_result(cx, id, None, Some(retry));
@@ -519,7 +526,6 @@ fn run_job(job: SavedJob, cx: &mut App) {
     let saved_folder = got.clone();
     let id = crate::status_center::start_with_id(cx, title, move |tr| work(&tr, &work_job, &s, &limit, &got, (&fail_flag, &skip_flag)), Some(on_done));
     id_cell.set(id);
-    crate::status_center::set_pausable(cx, id);
     // (the download page lists it, and the history of transfers keeps it; the NZB file is what "Retry" starts again from)
     crate::status_center::set_transfer(
         cx,
@@ -533,6 +539,20 @@ fn run_job(job: SavedJob, cx: &mut App) {
             saved: Some(std::sync::Arc::new(move || saved_folder.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect())),
         },
     );
+    if let Some(flag) = crate::status_center::pause_flag(cx, id) {
+        // (as for the downloads: the saved queue reads this flag from now on, and a user's pause is set before "Pause all" looks)
+        if let Some(l) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|l| l.key == key) {
+            l.paused = flag.clone();
+        }
+        if job.paused {
+            flag.store(true, Ordering::Relaxed);
+        }
+        crate::status_center::set_pausable(cx, id);
+        if job.held {
+            crate::status_center::hold_again(cx, id);
+        }
+        persist();
+    }
     if id != 0 {
         let page_queue: std::rc::Rc<dyn Fn(crate::status_center::QueueAct)> = std::rc::Rc::new(move |act| queue_act(key, act));
         crate::status_center::set_download_queue(cx, id, page_queue);
@@ -723,7 +743,7 @@ impl leaf_nzb::Host for Link<'_> {
 /// Where a job's files wait until they are complete.
 fn incomplete_dir(s: &Settings) -> PathBuf {
     let custom = s.usenet_incomplete_folder.trim();
-    if custom.is_empty() { crate::downloads::default_folder(s).join("incomplete") } else { PathBuf::from(custom) }
+    if custom.is_empty() { crate::downloads::default_folder(s).join("incomplete") } else { PathBuf::from(rf_core::tilde::expand(custom).into_owned()) }
 }
 
 fn work(tr: &Tracker, job: &SavedJob, s: &Settings, limit: &Arc<AtomicU64>, folder: &Arc<Mutex<Option<PathBuf>>>, (failed, skipped): (&AtomicBool, &AtomicBool)) -> anyhow::Result<bool> {
@@ -731,7 +751,7 @@ fn work(tr: &Tracker, job: &SavedJob, s: &Settings, limit: &Arc<AtomicU64>, fold
         l.paused = tr.paused.clone();
     }
     // (came back paused: it waits in the line, which passes it over, until it is resumed)
-    if job.paused {
+    if job.paused || job.held {
         tr.paused.store(true, Ordering::Relaxed);
     }
     let Some(_turn) = leaf_nzb::queue::wait_turn(job.key, &tr.cancel, &tr.paused, &leaf_download::queue::is_open, |place| {
@@ -758,7 +778,7 @@ fn work(tr: &Tracker, job: &SavedJob, s: &Settings, limit: &Arc<AtomicU64>, fold
     }
     let servers: Vec<leaf_nzb::Server> = s.usenet_servers.iter().filter(|v| v.enabled && !v.host.trim().is_empty()).map(engine_server).collect();
     if servers.is_empty() {
-        return fail(t!("No Usenet server is set up. Add one in Settings > Downloads > Usenet servers.").to_string());
+        return fail(t!("No Usenet server is set up. Add one in Settings > Advanced > Downloads > Usenet servers.").to_string());
     }
     let name = leaf_nzb::nzb::safe_name(if nzb.title.is_empty() { &job.title } else { &nzb.title });
     let name = if name.is_empty() { format!("usenet-{}", job.key) } else { name };
@@ -779,7 +799,7 @@ fn work(tr: &Tracker, job: &SavedJob, s: &Settings, limit: &Arc<AtomicU64>, fold
     let ctl = leaf_nzb::engine::Control { cancel: tr.cancel.clone(), paused: tr.paused.clone(), limit: limit.clone() };
     let link = Link { tr, step: Mutex::new(Step::Download), label: Mutex::new(String::new()), total: AtomicU64::new(spec.nzb.bytes()) };
     (tr.on_progress)(0, 0, Some(t!("Connecting").to_string()));
-    let d = dialer(s);
+    let d = dialer();
     match leaf_nzb::run(&spec, &servers, &d, &ctl, &link) {
         Ok(done) => {
             match done.folder {
@@ -804,7 +824,7 @@ fn fail_text(e: &leaf_nzb::Error, kept: &Path) -> String {
     use leaf_nzb::engine::Error as D;
     let kept_line = format!("{} {}", t!("What was downloaded is kept in"), kept.display());
     let (what, detail) = match e {
-        leaf_nzb::Error::Download(D::NoServers) => (t!("No Usenet server is set up. Add one in Settings > Downloads > Usenet servers.").to_string(), None),
+        leaf_nzb::Error::Download(D::NoServers) => (t!("No Usenet server is set up. Add one in Settings > Advanced > Downloads > Usenet servers.").to_string(), None),
         leaf_nzb::Error::Download(D::Crashed) => (t!("The download stopped because of an error in leaf").to_string(), None),
         leaf_nzb::Error::Download(D::NoRoom(_)) => (t!("There is not enough free space on this PC for this download").to_string(), None),
         leaf_nzb::Error::Download(D::Unreachable(d)) => (t!("No Usenet server could be used: the sign-in was refused or the server did not answer").to_string(), Some(d.clone())),
@@ -912,7 +932,7 @@ pub fn init(cx: &mut App) {
     cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(Duration::from_secs(10)).await;
-            let folder = cx.update(|cx| cx.global::<Settings>().usenet_watch_folder.trim().to_string());
+            let folder = cx.update(|cx| rf_core::tilde::expand(cx.global::<Settings>().usenet_watch_folder.trim()).into_owned());
             if folder.is_empty() {
                 continue;
             }
@@ -1006,13 +1026,13 @@ fn test_key(s: &UsenetServer) -> String {
 
 /// The Test button: connects (by the same route as the downloads: the VPN rule holds) and signs in.
 fn test_server(server: UsenetServer, cx: &mut App) {
-    let s = cx.global::<Settings>().clone();
+    set_route(cx.global::<Settings>());
     let key = test_key(&server);
     TESTS.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), t!("Testing…").to_string());
     cx.refresh_windows();
     let task = cx.background_spawn(async move {
         let engine = engine_server(&server);
-        match leaf_nzb::nntp::test(&engine, &dialer(&s)) {
+        match leaf_nzb::nntp::test(&engine, &dialer()) {
             Ok(()) => t!("Connected and signed in.").to_string(),
             Err(leaf_nzb::nntp::Error::Wait(_)) => t!("Not tested: Usenet waits for the VPN, which is not connected.").to_string(),
             Err(leaf_nzb::nntp::Error::Auth(_)) => t!("The server refused the user name or password.").to_string(),
@@ -1195,7 +1215,7 @@ pub fn servers_card(p: &Palette, s: &Settings) -> AnyElement {
     let vpn_control = if !s.vpn_signed_in && on {
         h_flex()
             .gap_2()
-            .child(button("usenet-vpn-page", p, t!("VPN settings"), |_, cx| crate::settings_view::open_page(crate::settings_view::Page::Vpn, cx)))
+            .child(button("usenet-vpn-page", p, t!("VPN settings"), |window, cx| crate::settings_view::open_page_in(window, crate::settings_view::Page::Vpn, cx)))
             .child(switch("usenet-vpn-only", p, on, move |window, cx| toggle_vpn_only(on, window, cx)))
             .into_any_element()
     } else {
@@ -1269,7 +1289,7 @@ pub fn demo(cx: &mut App) {
     });
     let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
     let dest = dir.join("downloads");
-    let job = SavedJob { key, nzb, folder: None, transient: false, title: "Example.Release.2026".into(), dest, sort: false, priority: JobPriority::Normal, paused: true };
+    let job = SavedJob { key, nzb, folder: None, transient: false, title: "Example.Release.2026".into(), dest, sort: false, priority: JobPriority::Normal, paused: true, held: false };
     store().active.push(job.clone());
     run_job(job, cx);
 }

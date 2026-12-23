@@ -59,6 +59,11 @@ pub struct LookWindow {
     pub(crate) hwnd: isize,
     /// Her yüklemede artar: içerik geçiş animasyonu yeniden başlar.
     load_gen: u64,
+    /// The file leaf follows on a server: its changes come as messages, so the folder watch leaves it alone (a reload would
+    /// lose the place in it).
+    tailed: Option<PathBuf>,
+    /// The title without the note that following ended (see `tail`).
+    followed_title: Option<SharedString>,
     /// Otomatik yeniden yükleme: dosyanın klasörü izlenir.
     _watch: Option<leaf_sys::watch::DirWatch>,
     _watch_task: Option<Task<()>>,
@@ -74,8 +79,25 @@ pub struct LookWindow {
     programmatic: (f32, f32),
     /// Kullanıcı pencereyi elle boyutladıysa o boyut (bu pencere açık kaldıkça korunur).
     user_size: Option<(f32, f32)>,
+    /// The same for the compact cards (a folder, a track: `Prepared::resizable` false), kept apart so that neither takes the
+    /// other's place.
+    user_card_size: Option<(f32, f32)>,
+    /// What is shown is no compact card.
+    resizable: bool,
     /// Az önce biz boyutladık: bu süre içindeki boyut değişikliği bizimdir, kullanıcının değil.
     resizing_until: Option<std::time::Instant>,
+}
+
+/// The size the window takes for new content, and the share of the work area it may fill. `user`: the size the user gave it for
+/// content of this sort, which wins over the content's own; `None`: the window stays exactly as it is, because it has that size
+/// already or is maximized.
+fn next_size(current: (f32, f32), preferred: (f32, f32), ratio: f32, user: Option<(f32, f32)>, maximized: bool) -> Option<((f32, f32), f32)> {
+    match user {
+        _ if maximized => None,
+        Some(u) if (u.0 - current.0).abs() <= 2.0 && (u.1 - current.1).abs() <= 2.0 => None,
+        Some(u) => Some((u, 1.0)),
+        None => Some((preferred, ratio)),
+    }
 }
 
 /// Dosyanın klasöründe değişiklik oldu: yeniden yüklensin mi? Silinme ya da geri gelme her zaman
@@ -185,7 +207,11 @@ impl LookWindow {
                 && !window.is_maximized()
                 && ((now.0 - this.programmatic.0).abs() > 2.0 || (now.1 - this.programmatic.1).abs() > 2.0)
             {
-                this.user_size = Some(now);
+                if this.resizable {
+                    this.user_size = Some(now);
+                } else {
+                    this.user_card_size = Some(now);
+                }
                 this.programmatic = now;
             }
         }));
@@ -227,10 +253,14 @@ impl LookWindow {
             _hide: None,
             _settle: None,
             _loading: None,
+            tailed: None,
+            followed_title: None,
             _subs: subs,
             viewer,
             programmatic: (0.0, 0.0),
             user_size: None,
+            user_card_size: None,
+            resizable: true,
             resizing_until: None,
         };
         let b = window.bounds();
@@ -283,18 +313,28 @@ impl LookWindow {
         }));
     }
 
-    fn apply(&mut self, prepared: Prepared, resize: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply(&mut self, mut prepared: Prepared, resize: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.overlay_titlebar = prepared.overlay_titlebar;
         self.drag_by_body = prepared.drag_by_body;
-        // a size the user chose stays exactly as it is (re-applying it would lose the few pixels
-        // between the window's reported size and its frame)
-        let keep_user_size = self.user_size.is_some() && prepared.resizable;
+        // a size the user chose comes back after a card, and while the window has it, stays exactly as it is (re-applying it would
+        // lose the few pixels between the window's reported size and its frame)
+        self.resizable = prepared.resizable;
+        let user = if prepared.resizable { self.user_size } else { self.user_card_size };
+        let shown = window.bounds().size;
+        let keep_user_size = match next_size((f32::from(shown.width), f32::from(shown.height)), prepared.preferred, prepared.fit_ratio, user, window.is_maximized()) {
+            Some((size, ratio)) => {
+                (prepared.preferred, prepared.fit_ratio) = (size, ratio);
+                false
+            }
+            None => true,
+        };
         if resize && !window.is_fullscreen() && !keep_user_size {
             let b = window.bounds();
             let cur = (f32::from(b.size.width), f32::from(b.size.height));
             // (a size the user dragged to is recorded by the bounds observer, see `new`)
             let w = leaf_sys::look::win::work_area_of(self.hwnd);
-            let work = Rect { x: w[0], y: w[1], w: w[2], h: w[3] };
+            let screen = super::screen_rect(window.display(cx).or_else(|| cx.primary_display()));
+            let work = geometry::work_area(Rect { x: w[0], y: w[1], w: w[2], h: w[3] }, screen);
             let size = geometry::fit(prepared.preferred, work, prepared.fit_ratio);
             let old = Rect { x: f32::from(b.origin.x), y: f32::from(b.origin.y), w: cur.0, h: cur.1 };
             let r = geometry::relocate(old, size, work);
@@ -308,6 +348,7 @@ impl LookWindow {
             self.programmatic = size;
         }
         self.title = prepared.title.into();
+        self.followed_title = None;
         self.load(window, cx);
     }
 
@@ -367,7 +408,7 @@ impl LookWindow {
                 if reload {
                     let _ = this.update_in(cx, |v, window, cx| {
                         // (not under the editor: a change on disk is asked about when the edits are saved)
-                        if v.path == path && !v.viewer.editing(cx) {
+                        if v.path == path && v.tailed.as_ref() != Some(&path) && !v.viewer.editing(cx) {
                             v.reload_viewer(false, window, cx);
                         }
                     });
@@ -413,6 +454,30 @@ impl LookWindow {
             v.path = path;
             v.reload_viewer(true, window, cx);
         });
+    }
+
+    /// The followed file shown here changed (or following just started). A viewer that cannot take that in reads it again,
+    /// whatever "Reload when the file changes" says.
+    pub(crate) fn tail(&mut self, step: super::ipc::TailStep, window: &mut Window, cx: &mut Context<Self>) {
+        self.tailed = Some(self.path.clone());
+        // "Disconnect" on the server: what was read stays, and the title says it no longer grows
+        if step == super::ipc::TailStep::Ended {
+            if self.followed_title.is_none() {
+                self.followed_title = Some(self.title.clone());
+                self.title = format!("{} ({})", self.title, t!("disconnected, no longer followed")).into();
+                window.set_window_title(&self.title);
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(title) = self.followed_title.take() {
+            self.title = title;
+            window.set_window_title(&self.title);
+            cx.notify();
+        }
+        if !self.viewer.editing(cx) && !self.viewer.tail(step, cx) && step != super::ipc::TailStep::Open {
+            self.reload_viewer(false, window, cx);
+        }
     }
 
     /// F5 / Yeniden yükle: aynı dosya, aynı boyut.
@@ -539,10 +604,13 @@ impl LookWindow {
                     cx.defer(super::LookManager::pin_current);
                 }),
             ))
-            .child(self.button("look-top", L::Layers, t!("Keep on top").into(), self.topmost, p).on_click(cx.listener(|v, _, _, cx| {
-                let on = !v.topmost;
-                v.set_topmost(on, cx);
-            })))
+            // (not on Linux: a window cannot ask to stay on top there)
+            .when(cfg!(windows), |d| {
+                d.child(self.button("look-top", L::Layers, t!("Keep on top").into(), self.topmost, p).on_click(cx.listener(|v, _, _, cx| {
+                    let on = !v.topmost;
+                    v.set_topmost(on, cx);
+                })))
+            })
             .child(self.button("look-share", L::Share, t!("Share").into(), false, p).on_click(cx.listener(|v, _, window, cx| v.share(window, cx))))
             .child(
                 self.button("look-openwith", L::AppWindow, t!("Open with").into(), false, p)
@@ -758,6 +826,12 @@ impl Render for LookWindow {
                 }
                 let k = ev.keystroke.key.as_str();
                 let m = &ev.keystroke.modifiers;
+                // (the open menu goes first, the window only with the next Esc)
+                if v.more_open && k == "escape" {
+                    v.more_open = false;
+                    cx.notify();
+                    return;
+                }
                 // While a file is being edited its keys are the editor's (Space and the arrows must not close or step): only Esc,
                 // which the editor passes on when it has nothing to close, and the modified keys (Ctrl+S) reach the viewer.
                 if v.viewer.editing(cx) {
@@ -821,7 +895,26 @@ impl Render for LookWindow {
                     )
                 }
             })
-            .when_some(more, |d, m| d.child(m))
+            .when_some(more, |d, m| {
+                // click-away layer under the menu: a press outside closes it and does nothing else (also on "⋯", which would
+                // otherwise open it again)
+                let away = cx.listener(|v: &mut Self, _: &MouseDownEvent, _, cx| {
+                    v.more_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                });
+                let away = std::rc::Rc::new(away);
+                let right = away.clone();
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, move |ev, window, cx| away(ev, window, cx))
+                        .on_mouse_down(MouseButton::Right, move |ev, window, cx| right(ev, window, cx)),
+                )
+                .child(m)
+            })
             .when(self.hint && !self.viewer.editing(cx), |d| {
                 // (a video has its controls at the bottom: the line stands above them)
                 let lift = if self.viewer.name() == "video" { 64. } else { 10. };
@@ -852,7 +945,20 @@ impl Render for LookWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{BAR_AWAY_LOOKS, BarAway, should_reload};
+    use super::{BAR_AWAY_LOOKS, BarAway, next_size, should_reload};
+
+    #[test]
+    fn the_users_size_comes_back_after_a_folder_card() {
+        let user = Some((900.0, 700.0));
+        // on a folder card's size, a picture follows: back to the user's size, not the picture's
+        assert_eq!(next_size((520.0, 210.0), (400.0, 300.0), 0.8, user, false), Some(((900.0, 700.0), 1.0)));
+        // maximized: left alone, with and without a size of the user's
+        assert_eq!(next_size((1920.0, 1040.0), (400.0, 300.0), 0.8, user, true), None);
+        assert_eq!(next_size((1920.0, 1040.0), (400.0, 300.0), 0.8, None, true), None);
+        // at the user's size already: left as it is
+        assert_eq!(next_size((900.0, 701.0), (400.0, 300.0), 0.8, user, false), None);
+        assert_eq!(next_size((520.0, 210.0), (400.0, 300.0), 0.8, None, false), Some(((400.0, 300.0), 0.8)));
+    }
 
     #[test]
     fn the_bar_goes_after_the_pointer_was_away_a_few_looks_in_a_row() {

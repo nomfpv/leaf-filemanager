@@ -80,18 +80,8 @@ pub enum Section {
     More,
 }
 
-/// Whether a block of the menu has a separator before it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Sep {
-    None,
-    /// Always, also when the block has nothing (as the hand-written menu did).
-    Always,
-    /// Only when the block has something.
-    IfAny,
-}
-
 impl Section {
-    /// The blocks of the menu, top to bottom; a separator may stand between two of them.
+    /// The blocks of the menu, top to bottom; a separator stands between two that have something.
     pub const fn block(self) -> u8 {
         match self {
             Section::View | Section::Open => 0,
@@ -104,14 +94,19 @@ impl Section {
     }
 }
 
-/// The separator before block `b`.
-pub const fn sep_before(block: u8) -> Sep {
-    match block {
-        0 => Sep::None,
-        3 | 4 => Sep::IfAny,
-        _ => Sep::Always,
-    }
+/// A submenu that rows gather in ([`MenuPlace::group`]). With only one of its rows in a menu, that row stands in the menu itself.
+#[derive(Clone, Copy, Debug)]
+pub struct Group {
+    /// The English text of the submenu's row.
+    pub label: &'static str,
+    pub icon: L,
 }
+
+/// The things one does now and then with a file or a folder.
+pub const MORE_TOOLS: Group = Group { label: "More tools", icon: L::Wrench };
+
+/// The block the submenu of [`MORE_TOOLS`] stands at the end of: before "Your actions" and "Show more options".
+const TOOLS_BLOCK: u8 = 3;
 
 /// One of the switches of Settings > Right-click menu: it hides every row that names it. Stored in `settings.toml` `[menu]` under `key`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -227,10 +222,12 @@ pub struct MenuPlace {
     pub switch: Option<Switch>,
     /// The entry opens a submenu.
     pub sub: bool,
+    /// The submenu it stands in; `None`: the menu itself.
+    pub group: Option<Group>,
 }
 
 pub const fn place(slot: Slot, label: &'static str, icon: L, targets: Targets, section: Section, order: u16) -> MenuPlace {
-    MenuPlace { slot, label, icon, hint: "", targets, section, order, when: None, switch: None, sub: false }
+    MenuPlace { slot, label, icon, hint: "", targets, section, order, when: None, switch: None, sub: false, group: None }
 }
 
 impl MenuPlace {
@@ -248,6 +245,10 @@ impl MenuPlace {
     }
     pub const fn sub(mut self) -> Self {
         self.sub = true;
+        self
+    }
+    pub const fn group(mut self, group: Group) -> Self {
+        self.group = Some(group);
         self
     }
 
@@ -364,8 +365,8 @@ pub static MENU_ONLY: &[MenuPlace] = &[
     place(K::Sort, "Sort", L::ArrowUpDown, T::BACKGROUND, S::View, 20).sub(),
     place(K::GroupBy, "Group by", L::ListTree, T::BACKGROUND, S::View, 30).sub(),
     place(K::New, "New", L::CirclePlus, T::BACKGROUND, S::Organize, 30).sub(),
-    place(K::Unpin, "Unpin from sidebar", L::PinOff, T::BACKGROUND, S::Organize, 50).when(|c| c.pinned),
-    place(K::Pin, "Pin to sidebar", L::Pin, T::BACKGROUND, S::Organize, 50).when(|c| !c.pinned),
+    place(K::Unpin, "Unpin from sidebar", L::PinOff, T::BACKGROUND, S::Organize, 50).switch(SW_PIN).when(|c| c.pinned),
+    place(K::Pin, "Pin to sidebar", L::Pin, T::BACKGROUND, S::Organize, 50).switch(SW_PIN).when(|c| !c.pinned),
     // ---- files and folders
     place(K::OpenNewTab, "Open in new tab", L::SquarePlus, T::FILE.or(T::FOLDER), S::Open, 20).switch(SW_NEW_TAB).when(|c| c.single_dir || c.single_archive),
     place(K::OpenNewWindow, "Open in new window", L::AppWindow, T::FILE.or(T::FOLDER), S::Open, 30).switch(SW_NEW_WINDOW).when(|c| c.single_dir || c.single_archive),
@@ -375,12 +376,12 @@ pub static MENU_ONLY: &[MenuPlace] = &[
     place(K::CopyPathAs, "Copy path as", L::ClipboardCopy, T::ITEMS, S::CopyPath, 20).sub().switch(SW_COPY_PATH),
     place(K::Shortcut, "Create shortcut", L::Link, T::ITEMS, S::Organize, 50).switch(SW_SHORTCUT).when(|c| !c.in_archive),
     place(K::FolderWithSelection, "New folder with selection", L::FolderInput, T::ITEMS, S::Organize, 60).when(|c| !c.in_search && !c.in_archive),
-    place(K::DiskUsage, "Show disk usage", L::ChartPie, T::FOLDER, S::Organize, 70).when(|c| !c.archive_path && !c.ftp),
+    place(K::DiskUsage, "Show disk usage", L::ChartPie, T::FOLDER, S::Organize, 70).group(MORE_TOOLS).when(|c| !c.archive_path && !c.ftp),
     place(K::Unpin, "Unpin from sidebar", L::PinOff, T::FOLDER, S::Organize, 100).switch(SW_PIN).when(|c| c.pinned),
     place(K::Pin, "Pin to sidebar", L::Pin, T::FOLDER, S::Organize, 100).switch(SW_PIN).when(|c| !c.pinned),
-    place(K::Alias, "Add alias", L::AtSign, T::FOLDER, S::Organize, 110).when(|c| !c.archive_path),
-    place(K::IndexOut, "Leave out of the search index", L::SearchSlash, T::FOLDER, S::Organize, 120).when(|c| c.name_index && !c.archive_path),
-    place(K::Flatten, "Flatten folder", L::FolderTree, T::FOLDER, S::Organize, 130).when(|c| c.show_flatten && !c.in_archive),
+    place(K::Alias, "Add alias", L::AtSign, T::FOLDER, S::Organize, 110).group(MORE_TOOLS).when(|c| !c.archive_path),
+    place(K::IndexOut, "Leave out of the search index", L::SearchSlash, T::FOLDER, S::Organize, 120).group(MORE_TOOLS).when(|c| c.name_index && !c.archive_path),
+    place(K::Flatten, "Flatten folder", L::FolderTree, T::FOLDER, S::Organize, 130).group(MORE_TOOLS).when(|c| c.show_flatten && !c.in_archive),
     place(K::Wallpaper, "Set as desktop background", L::Monitor, T::FILE, S::Organize, 160).when(|c| c.image),
     place(K::RunAdmin, "Run as administrator", L::ShieldCheck, T::FILE, S::Organize, 170).when(|c| !c.image && c.runnable && !c.in_archive),
     place(K::InstallFont, "Install font", L::Type, T::ITEMS, S::Organize, 180).when(|c| c.fonts),
@@ -389,13 +390,14 @@ pub static MENU_ONLY: &[MenuPlace] = &[
     place(K::Tags, "Tags", L::Tag, T::ITEMS, S::Pack, 30).sub().switch(SW_TAGS).when(|c| !c.in_archive),
     place(K::Nearby, "Send with Nearby", L::Send, T::ITEMS, S::Pack, 50).sub().when(|c| !c.in_archive && c.nearby),
     place(K::BulkRename, "Bulk rename…", L::PencilLine, T::MULTI, S::Pack, 60).hint("F2").when(|c| !c.in_search && !c.in_archive),
-    place(K::DiskUsage, "Show disk usage", L::ChartPie, T::BACKGROUND, S::Organize, 80).when(|c| !c.in_search && !c.archive_path && !c.ftp),
+    place(K::DiskUsage, "Show disk usage", L::ChartPie, T::BACKGROUND, S::Organize, 80).group(MORE_TOOLS).when(|c| !c.in_search && !c.archive_path && !c.ftp),
     place(K::Git, "Git", L::GitBranch, T::BACKGROUND, S::Tools, 30).sub().when(|c| !c.in_search && !c.archive_path),
     place(K::YourActions, "Your actions", L::Zap, T::BACKGROUND.or(T::ITEMS), S::YourActions, 10).sub().when(|c| c.own_actions),
     place(K::More, "Show more options", L::Ellipsis, T::BACKGROUND.or(T::ITEMS), S::More, 10).sub(),
     // ---- the Recycle Bin page (a row, or the page itself)
     place(K::BinRestore, "Restore", L::Undo2, T::RECYCLE_ITEM, S::Open, 10),
     place(K::BinDelete, "Delete permanently", L::TrashOff, T::RECYCLE_ITEM, S::Open, 20).hint("Shift+Del"),
+    place(K::Properties, "Details", L::Info, T::RECYCLE_ITEM, S::Organize, 5).hint("Alt+Enter"),
     place(K::BinSettings, "Trash settings…", L::Settings, T::RECYCLE_ITEM, S::Organize, 10),
     // ---- a folder or drive of the sidebar (no switch of Settings reaches this menu except Tags)
     place(K::Open, "Open", L::SquareArrowOutUpRight, T::SIDEBAR, S::Open, 10),
@@ -418,31 +420,35 @@ pub fn places() -> impl Iterator<Item = &'static MenuPlace> {
 }
 
 /// One line of the menu.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Entry {
     Separator,
     Row(&'static MenuPlace),
+    /// A submenu of rows.
+    Group(Group, Vec<&'static MenuPlace>),
 }
 
 /// What the menu shows in this situation, top to bottom, separators in.
 pub fn plan(ctx: &MenuContext) -> Vec<Entry> {
     let mut rows: Vec<&'static MenuPlace> = places().filter(|p| p.shown(ctx)).collect();
     rows.sort_by_key(|p| (p.section.block(), p.order));
+    // the grouped rows leave their places for the submenu, unless there is only one of them
+    let mut tools: Vec<&'static MenuPlace> = Vec::new();
+    if rows.iter().filter(|p| p.group.is_some()).count() > 1 {
+        (tools, rows) = rows.into_iter().partition(|p| p.group.is_some());
+    }
     let mut out = Vec::with_capacity(rows.len() + 6);
-    let mut first = true;
-    // (the menus of the Recycle Bin and the sidebar have no empty block between their separators)
-    let lean = matches!(ctx.target, Target::RecycleItem | Target::Sidebar);
     for block in 0..=5u8 {
         let mine: Vec<&&'static MenuPlace> = rows.iter().filter(|p| p.section.block() == block).collect();
-        match sep_before(block) {
-            Sep::Always if !first && (!lean || !mine.is_empty()) => out.push(Entry::Separator),
-            Sep::IfAny if !mine.is_empty() && !first => out.push(Entry::Separator),
-            _ => {}
-        }
-        if !mine.is_empty() {
-            first = false;
+        let group = (block == TOOLS_BLOCK).then(|| std::mem::take(&mut tools)).filter(|t| !t.is_empty());
+        // a separator between two blocks that have something: never two in a row, none at the start or the end
+        if (!mine.is_empty() || group.is_some()) && !out.is_empty() {
+            out.push(Entry::Separator);
         }
         out.extend(mine.into_iter().map(|p| Entry::Row(*p)));
+        if let Some(t) = group {
+            out.push(Entry::Group(t[0].group.expect("only grouped rows are in it"), t));
+        }
     }
     out
 }
@@ -462,20 +468,22 @@ pub fn switches() -> Vec<Switch> {
 /// The menu as text, one line for each entry: `label[ >] | Icon[ | hint]`, a separator as `-`.
 #[cfg(test)]
 pub fn render(ctx: &MenuContext) -> String {
+    let line = |p: &MenuPlace| {
+        let sub = if p.sub { " >" } else { "" };
+        let hint = if p.hint.is_empty() { String::new() } else { format!(" | {}", p.hint) };
+        format!("{}{sub} | {:?}{hint}\n", p.label(ctx), p.icon)
+    };
     let mut s = String::new();
     for e in plan(ctx) {
         match e {
             Entry::Separator => s.push_str("-\n"),
-            Entry::Row(p) => {
-                s.push_str(&p.label(ctx));
-                if p.sub {
-                    s.push_str(" >");
+            Entry::Row(p) => s.push_str(&line(p)),
+            // (its rows indented under it)
+            Entry::Group(g, rows) => {
+                s.push_str(&format!("{} > | {:?}\n", g.label, g.icon));
+                for p in rows {
+                    s.push_str(&format!("  {}", line(p)));
                 }
-                s.push_str(&format!(" | {:?}", p.icon));
-                if !p.hint.is_empty() {
-                    s.push_str(&format!(" | {}", p.hint));
-                }
-                s.push('\n');
             }
         }
     }
@@ -528,7 +536,16 @@ mod tests {
 
     /// One file selected, in a folder on disk.
     fn file() -> MenuContext {
-        MenuContext { target: Target::File, count: 1, has_files: true, send_to_fits: true, show_flatten: true, name_index: true, ..Default::default() }
+        MenuContext {
+            target: Target::File,
+            count: 1,
+            has_files: true,
+            send_to_fits: true,
+            show_flatten: true,
+            name_index: true,
+            tags_defined: true,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -593,6 +610,22 @@ mod tests {
             MenuContext { cloud_place: true, tags_defined: true, prefs: MenuPrefs { tags: false, ..Default::default() }, ..side },
             "sidebar",
         );
+    }
+
+    #[test]
+    fn a_group_with_one_row_has_no_submenu_and_the_switches_reach_the_background() {
+        // in search results only "Copy as context" is left of the background's tools: it stands in the menu itself
+        let text = render(&MenuContext { in_search: true, ..Default::default() });
+        assert!(!text.contains("More tools"), "{text}");
+        assert!(text.lines().any(|l| l.starts_with("Copy as context")), "{text}");
+        let off = MenuContext { prefs: MenuPrefs { pin: false, terminal: false, ..Default::default() }, ..Default::default() };
+        let text = render(&off);
+        assert!(!text.contains("Pin to sidebar") && !text.contains("Open in terminal"), "{text}");
+        // (an item's menu keeps "Tags" with no tag: "New tag…" is in it; the sidebar's folders have no row then)
+        let untagged = render(&MenuContext { tags_defined: false, ..file() });
+        assert!(untagged.contains("Tags"), "{untagged}");
+        let untagged = render(&MenuContext { target: Target::Sidebar, ..Default::default() });
+        assert!(!untagged.contains("Tags"), "{untagged}");
     }
 
     #[test]

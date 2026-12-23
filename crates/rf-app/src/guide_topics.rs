@@ -142,6 +142,7 @@ pub static TOPICS: &[Topic] = &[
         &[
             "Press Ctrl+L or Alt+D. The keyboard goes to the address bar.",
             "Type or paste the path, for example C:\\Users\\user\\Documents, and press Enter.",
+            "~ stands for your home folder, for example ~/Downloads.",
             "You can also press Ctrl+Shift+P and type a path there: the first row says \"Go to:\".",
         ],
         &["Settings > Files and folders, \"Show the full path in the address bar\": the path shows as text instead of clickable parts."],
@@ -208,7 +209,7 @@ pub static TOPICS: &[Topic] = &[
         "Open a folder by a short name",
         &["alias", "shortcut", "bookmark", "@"],
         &[
-            "Right-click the folder and choose \"Add alias…\".",
+            "Right-click the folder and choose \"More tools\" > \"Add alias…\".",
             "Type the short name it should have.",
             "Later, press Ctrl+L, type @ and the name, and press Enter.",
         ],
@@ -597,7 +598,7 @@ pub static TOPICS: &[Topic] = &[
         "Find what uses the disk",
         &["disk usage", "storage", "space", "treemap", "sunburst", "big files", "what is taking space", "wiztree", "windirstat"],
         &[
-            "Right-click a folder or a drive, or an empty spot in a folder, and choose \"Show disk usage\".",
+            "Right-click a folder or a drive, or an empty spot in a folder, and choose \"More tools\" > \"Show disk usage\".",
             "Wait while the folder is counted. The biggest items come first.",
             "Switch between Treemap, Sunburst and Skyline, and between Size and Size on disk.",
             "Right-click an item for Open, Open in new tab and Show in folder.",
@@ -1230,7 +1231,7 @@ pub static TOPICS: &[Topic] = &[
             "A command of a part that is off is not offered. \"What leaf can do\" lists it with a note.",
             "To walk through the choices again, press Ctrl+Shift+P and choose \"Setup guide\".",
         ],
-        &["Nothing changes in the setup guide until you reach its end."],
+        &["Every choice in the setup guide applies at once and can be undone."],
         Go::Page(Page::Modules),
     ),
     t(

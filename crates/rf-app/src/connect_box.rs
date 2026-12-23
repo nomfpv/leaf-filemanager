@@ -523,6 +523,19 @@ impl Render for ConnectBox {
         if matches!(selected, Some("ftp" | "dav")) {
             body = body.child(quiet(t!("Not encrypted: the password crosses the network as it is.").to_string()));
         }
+        // where what is deleted goes on this server: a hidden folder nobody sees must be told about
+        if let Some(way) = selected.filter(|w| crate::remote::has_server_trash(w)) {
+            let note = if self.old.as_ref().is_some_and(|o| o.no_trash) {
+                t!("Deleting on this server is final: its server trash is off (Settings > Hosts).")
+            } else {
+                match way {
+                    "smb" => t!("Deleted items go into the hidden folder .leaf-trash at the top of each share. \"Empty server trash\" on the server's menu deletes them for good."),
+                    "dav" | "davs" => t!("Deleted items go into the hidden folder .leaf-trash at the top of the server's folder. \"Empty server trash\" on the server's menu deletes them for good."),
+                    _ => t!("Deleted items go into the hidden folder .leaf-trash in the folder you log in to. \"Empty server trash\" on the server's menu deletes them for good."),
+                }
+            };
+            body = body.child(quiet(note.to_string()));
+        }
         if typed.is_some() && !self.all_ways && !nothing {
             body = body.child(
                 div().id("connect-all").text_xs().text_color(p.accent).cursor_pointer().child(t!("Other ways to connect")).on_click(cx.listener(|this, _, _, cx| {

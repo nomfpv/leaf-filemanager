@@ -45,17 +45,6 @@ pub fn search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// `~` and `~/x` with the home folder in place.
-fn expand_tilde(p: &str) -> PathBuf {
-    if p == "~" {
-        return dirs::home_dir().unwrap_or_else(|| PathBuf::from(p));
-    }
-    match (p.strip_prefix("~/"), dirs::home_dir()) {
-        (Some(rest), Some(h)) => h.join(rest),
-        _ => PathBuf::from(p),
-    }
-}
-
 /// The application entries: (name, id) and the `Exec` line.
 fn desktop_entries() -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -155,7 +144,7 @@ pub fn find_with(
             continue;
         }
         let hit = if program.contains('/') || program == "~" {
-            let p = expand_tilde(program);
+            let p = PathBuf::from(rf_core::tilde::expand(program).into_owned());
             let p = if p.is_absolute() { p } else { work_dir.join(p) };
             Some(p).filter(|p| is_file(p))
         } else {

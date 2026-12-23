@@ -201,7 +201,7 @@ pub(crate) fn render(p: &Palette, window: &Window, cx: &mut Context<Workspace>) 
                 .hover(|s| s.bg(p.hover).text_color(p.text))
                 .on_click(cx.listener(|ws, _, window, cx| {
                     close(window, cx);
-                    crate::settings_view::open_page(crate::settings_view::Page::WhatsNew, cx);
+                    crate::settings_view::open_page_in(window, crate::settings_view::Page::WhatsNew, cx);
                     ws.show_settings_here(window, cx);
                 })),
         )

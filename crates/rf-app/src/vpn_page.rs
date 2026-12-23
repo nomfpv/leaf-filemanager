@@ -139,7 +139,7 @@ pub fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         t!("Hosts"),
         Some(t!("An SFTP or FTP host goes through the VPN when \"Through VPN\" is ticked in its host dialog (Settings > Hosts).")),
         button("vpn-hosts", p, t!("Hosts"), |window, cx| {
-            crate::settings_view::open_page(crate::settings_view::Page::Hosts, cx);
+            crate::settings_view::open_page_in(window, crate::settings_view::Page::Hosts, cx);
             window.refresh();
         }),
     ));
@@ -168,7 +168,8 @@ pub fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         }
     };
     v.push(card(p, L::Network, t!("Let other programs use the VPN"), Some(&proxy_desc), sw("vpn-socks", p, s.vpn_socks, |s, v| s.vpn_socks = v)));
-    if s.vpn_socks {
+    if s.vpn_socks || crate::settings_view::collecting() {
+        let _behind = (!s.vpn_socks).then(|| crate::settings_view::behind_switch(t!("Let other programs use the VPN")));
         if let Some(port) = proxy.port {
             v.push(card(
                 p,

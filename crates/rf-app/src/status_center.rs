@@ -71,6 +71,8 @@ pub struct OpState {
     /// Its engine waits while `paused` is set (set by the code that starts it, see [`set_pausable`]). A job that does not look at
     /// the flag cannot be held by "Pause all": it is listed as "cannot pause, finishing".
     pausable: bool,
+    /// Its engine looks at `cancel`, or may get one: a job that must not be cut has no Cancel (see [`start_uncancellable`]).
+    cancellable: bool,
     /// A cut-off copy or move that waits to be resumed: "Clear" and the history limit leave its row.
     resumable: bool,
     /// The journal of the cut-off job this row offers or carries on: it is not listed a second time.
@@ -84,15 +86,84 @@ pub struct OpState {
 struct AllPause {
     since: Instant,
     held: Vec<u64>,
+    /// New downloads are held too, and for whom.
+    downloads: Option<Holder>,
+    /// New copies, moves and other jobs are held too.
+    others: bool,
+}
+
+/// Which "Pause all" holds a job: the status bar's (every job; a restart starts without it) or the Downloads page's (downloads
+/// only; still held after a restart).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holder {
+    Bar,
+    Page,
+}
+
+impl AllPause {
+    /// For whom a job that starts now is held; `None`: it runs.
+    fn holds_new(&self, download: bool) -> Option<Holder> {
+        if download { self.downloads } else { self.others.then_some(Holder::Bar) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Mark {
+    paused: bool,
+    /// `None` on a paused job: the user paused it, or the schedule did.
+    held: Option<Holder>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Press {
+    PauseAll(Holder),
+    ResumeAll(Holder),
+    /// The job's own pause button.
+    ByHand,
+}
+
+/// What a press does to one job that can wait (`download`: one the Downloads page lists).
+fn pressed(m: Mark, press: Press, download: bool) -> Mark {
+    match press {
+        Press::PauseAll(Holder::Page) if !download => m,
+        Press::PauseAll(by) if !m.paused => Mark { paused: true, held: Some(by) },
+        // (the page takes over what the bar holds, so that it stays held after a restart)
+        Press::PauseAll(Holder::Page) if m.held == Some(Holder::Bar) => Mark { held: Some(Holder::Page), ..m },
+        Press::ResumeAll(by) if m.held.is_some() && (by == Holder::Bar || download) => Mark { paused: false, held: None },
+        Press::PauseAll(_) | Press::ResumeAll(_) => m,
+        Press::ByHand => Mark { paused: !m.paused, held: None },
+    }
 }
 
 /// The pause flags "Pause all" set: the saved download and Usenet lists do not write them as a pause of the user's (a restart
 /// starts without it).
-static HELD_FLAGS: std::sync::Mutex<Vec<Arc<AtomicBool>>> = std::sync::Mutex::new(Vec::new());
+static HELD_FLAGS: std::sync::Mutex<Vec<(Arc<AtomicBool>, Holder)>> = std::sync::Mutex::new(Vec::new());
+
+fn held_flags() -> std::sync::MutexGuard<'static, Vec<(Arc<AtomicBool>, Holder)>> {
+    HELD_FLAGS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn holder_of(flag: &Arc<AtomicBool>) -> Option<Holder> {
+    held_flags().iter().find(|(f, _)| Arc::ptr_eq(f, flag)).map(|(_, by)| *by)
+}
+
+/// Writes who holds the flag (`None`: nobody).
+fn set_holder(flag: &Arc<AtomicBool>, by: Option<Holder>) {
+    let mut flags = held_flags();
+    flags.retain(|(f, _)| !Arc::ptr_eq(f, flag));
+    if let Some(by) = by {
+        flags.push((flag.clone(), by));
+    }
+}
 
 /// Whether "Pause all" (not the user's own pause button) holds this pause flag.
 pub fn held_by_all(flag: &Arc<AtomicBool>) -> bool {
-    HELD_FLAGS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|f| Arc::ptr_eq(f, flag))
+    holder_of(flag).is_some()
+}
+
+/// Whether the Downloads page's "Pause all" holds this pause flag: the saved queues keep that over a restart.
+pub fn held_by_page(flag: &Arc<AtomicBool>) -> bool {
+    holder_of(flag) == Some(Holder::Page)
 }
 
 /// What the status bar's switch and its list say about "Pause all".
@@ -194,6 +265,7 @@ impl OpState {
             lock_paths: Vec::new(),
             note: None,
             pausable: false,
+            cancellable: true,
             resumable: false,
             journal: None,
             dl: None,
@@ -202,6 +274,11 @@ impl OpState {
 
     fn secs(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
+    }
+
+    /// Undo takes back the newest step only: offered while that is still this operation's.
+    fn can_undo(&self) -> bool {
+        self.undo_mark.as_ref().and_then(|m| m.lock().ok().and_then(|g| g.clone())).is_some_and(|p| crate::undo::last_made(&p))
     }
 }
 
@@ -308,6 +385,11 @@ impl Ops {
         self.ops.iter().filter(|o| o.phase == OpPhase::Running).count()
     }
 
+    /// What the running operations are called, oldest first.
+    pub(crate) fn running_titles(&self) -> Vec<String> {
+        self.ops.iter().filter(|o| o.phase == OpPhase::Running).map(|o| o.words.clone().unwrap_or_else(|| o.title.clone())).collect()
+    }
+
     /// What the taskbar buttons show: the running operations' progress, yellow when all are
     /// paused, red while a failure is unseen.
     fn taskbar(&self) -> leaf_sys::taskbar_progress::State {
@@ -349,36 +431,74 @@ impl Ops {
         self.all_paused.is_some() || self.ops.iter().any(|o| o.phase == OpPhase::Running && !o.paused.load(Ordering::Relaxed))
     }
 
-    /// "Pause all": every running job that can wait is held (the ones already paused by the user are left as they are).
-    fn all_paused_on(&mut self) {
-        if self.all_paused.is_some() {
-            return;
-        }
-        let mut held = Vec::new();
-        for op in self.ops.iter_mut().filter(|o| o.phase == OpPhase::Running && o.pausable) {
-            if !op.paused.load(Ordering::Relaxed) {
-                op.paused.store(true, Ordering::Relaxed);
-                op.stats.pause();
-                held.push(op.id);
-                HELD_FLAGS.lock().unwrap_or_else(|e| e.into_inner()).push(op.paused.clone());
+    /// "Pause all" / "Resume all" of the status bar or the Downloads page: [`pressed`] on every running job that can wait.
+    fn press_all(&mut self, press: Press) {
+        match press {
+            Press::PauseAll(by) => {
+                let all = self.all_paused.get_or_insert_with(|| AllPause { since: Instant::now(), held: Vec::new(), downloads: None, others: false });
+                if by == Holder::Bar {
+                    all.others = true;
+                    all.downloads.get_or_insert(by);
+                } else {
+                    all.downloads = Some(by);
+                }
             }
+            Press::ResumeAll(Holder::Page) => {
+                if let Some(all) = &mut self.all_paused {
+                    all.downloads = None;
+                }
+            }
+            Press::ResumeAll(Holder::Bar) | Press::ByHand => {}
         }
-        self.all_paused = Some(AllPause { since: Instant::now(), held });
-    }
-
-    /// "Resume all": the jobs it held go on; the others were not its to touch.
-    fn all_paused_off(&mut self) {
-        let Some(all) = self.all_paused.take() else { return };
-        for id in all.held {
-            if let Some(op) = self.ops.iter_mut().find(|o| o.id == id) {
-                if op.paused.load(Ordering::Relaxed) {
-                    op.paused.store(false, Ordering::Relaxed);
+        let Some(all) = &mut self.all_paused else { return };
+        for op in self.ops.iter_mut().filter(|o| o.phase == OpPhase::Running && o.pausable) {
+            let before = Mark { paused: op.paused.load(Ordering::Relaxed), held: holder_of(&op.paused) };
+            let after = pressed(before, press, op.dl.is_some());
+            if after.paused != before.paused {
+                op.paused.store(after.paused, Ordering::Relaxed);
+                if after.paused {
+                    op.stats.pause();
+                } else {
                     let t = op.secs();
                     op.stats.resume(t);
                 }
             }
+            if after.held != before.held {
+                set_holder(&op.paused, after.held);
+                all.held.retain(|h| *h != op.id);
+                if after.held.is_some() {
+                    all.held.push(op.id);
+                }
+            }
         }
-        HELD_FLAGS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        match press {
+            Press::ResumeAll(Holder::Bar) => {
+                self.all_paused = None;
+                held_flags().clear();
+            }
+            // the page's "Resume all" leaves the switch on only while it still holds something else
+            Press::ResumeAll(Holder::Page) if !self.holds_any() || self.all_paused.as_ref().is_some_and(|a| !a.others) => self.all_paused = None,
+            _ => {}
+        }
+    }
+
+    /// Some running job is held by a "Pause all".
+    fn holds_any(&self) -> bool {
+        self.all_paused.as_ref().is_some_and(|a| self.ops.iter().any(|o| o.phase == OpPhase::Running && a.held.contains(&o.id)))
+    }
+
+    /// The hold of downloads that came back after a restart (it holds no new job) ends with the last of them.
+    fn settle(&mut self) {
+        if self.all_paused.as_ref().is_some_and(|a| !a.others && a.downloads.is_none()) && !self.holds_any() {
+            self.all_paused = None;
+        }
+    }
+
+    /// Whose "Pause all" holds downloads now: the bar's when it holds any of them, else the page's; `None`: none is held.
+    pub fn downloads_held(&self) -> Option<Holder> {
+        let all = self.all_paused.as_ref()?;
+        let held = |by: Holder| self.ops.iter().any(|o| o.phase == OpPhase::Running && o.dl.is_some() && all.held.contains(&o.id) && holder_of(&o.paused) == Some(by));
+        [Holder::Bar, Holder::Page].into_iter().find(|by| held(*by))
     }
 
     /// What the switch shows; `None` while it is off.
@@ -390,7 +510,7 @@ impl Ops {
             .filter(|o| o.phase == OpPhase::Running && all.held.contains(&o.id))
             .map(|o| (o.title.clone(), o.secs() as f32))
             .collect();
-        let cannot = self.ops.iter().filter(|o| o.phase == OpPhase::Running && !o.pausable).map(|o| o.title.clone()).collect();
+        let cannot = self.ops.iter().filter(|o| o.phase == OpPhase::Running && !o.pausable && (all.others || o.dl.is_some())).map(|o| o.title.clone()).collect();
         Some(PauseAllView { secs: all.since.elapsed().as_secs_f32(), held, cannot })
     }
 
@@ -399,6 +519,7 @@ impl Ops {
     /// it leaves nothing behind.
     fn ended_one(&mut self) {
         crate::recycle_view::bin_changed();
+        self.settle();
         if self.running() > 0 {
             return;
         }
@@ -467,6 +588,7 @@ impl Ops {
                 bars: Vec::new(),
                 paused: false,
                 pausable: true,
+                cancellable: true,
                 question: None,
                 stage: Stage::Hidden,
                 collapsed: false,
@@ -486,13 +608,14 @@ impl Ops {
 
     fn pause_toggled(&mut self, id: u64) {
         if let Some(op) = self.ops.iter_mut().find(|o| o.id == id) {
-            let now_paused = !op.paused.load(Ordering::Relaxed);
+            let before = Mark { paused: op.paused.load(Ordering::Relaxed), held: holder_of(&op.paused) };
+            let now_paused = pressed(before, Press::ByHand, op.dl.is_some()).paused;
             op.paused.store(now_paused, Ordering::Relaxed);
             // the user's own click takes the job out of what "Pause all" holds
             if let Some(all) = &mut self.all_paused {
                 all.held.retain(|h| *h != id);
             }
-            HELD_FLAGS.lock().unwrap_or_else(|e| e.into_inner()).retain(|f| !Arc::ptr_eq(f, &op.paused));
+            set_holder(&op.paused, None);
             if now_paused {
                 op.stats.pause();
             } else {
@@ -500,6 +623,7 @@ impl Ops {
                 op.stats.resume(t);
             }
         }
+        self.settle();
     }
 
     /// Stops operation `id`. Gives back the reply of the question it was waiting on, if any
@@ -541,7 +665,7 @@ impl Ops {
     pub(crate) fn toggle_pause(&mut self, id: u64, cx: &mut Context<Self>) {
         self.pause_toggled(id);
         // (a download that was paused comes back paused after a restart)
-        crate::downloads::persist_soon();
+        persist_marks();
         cx.notify();
     }
 
@@ -618,6 +742,8 @@ pub(crate) struct OpView {
     pub paused: bool,
     /// Its engine waits while paused: only then is a pause button drawn.
     pub pausable: bool,
+    /// It can be stopped: only then is a Cancel button drawn.
+    pub cancellable: bool,
     /// Names waiting for an answer: how many.
     pub question: Option<usize>,
     pub stage: Stage,
@@ -648,7 +774,7 @@ impl OpState {
         let question = self.question.as_ref().filter(|q| q.pending()).map(|q| q.count);
         let stage = xfer::card_stage(&xfer::CardIn { outcome, ran_ms, since_end_ms, asking: question.is_some(), dismissed: self.dismissed });
         let pace = if running && !paused { self.stats.pace(self.secs(), (self.done, self.total), b) } else { Pace::default() };
-        let can_undo = self.undo_mark.as_ref().and_then(|m| m.lock().ok().and_then(|g| g.clone())).is_some_and(|p| crate::undo::last_made(&p));
+        let can_undo = self.can_undo();
         OpView {
             id: self.id,
             words: self.words.clone().unwrap_or_else(|| self.title.clone()),
@@ -661,6 +787,7 @@ impl OpState {
             bars: if stage == Stage::Running { self.stats.bars(self.secs()) } else { Vec::new() },
             paused,
             pausable: self.pausable,
+            cancellable: self.cancellable,
             question,
             stage,
             collapsed: self.collapsed,
@@ -734,6 +861,23 @@ pub fn start_with(
     on_done: Option<OnDone>,
 ) {
     start_with_id(cx, title, work, on_done);
+}
+
+/// [`start_with`] for a job that must not be cut in the middle (a commit): it shows no Cancel.
+pub fn start_uncancellable(
+    cx: &mut App,
+    title: String,
+    work: impl FnOnce(Arc<Tracker>) -> anyhow::Result<bool> + Send + 'static,
+    on_done: Option<OnDone>,
+) {
+    let id = start_with_id(cx, title, work, on_done);
+    let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
+    entity.update(cx, |ops, cx| {
+        if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id) {
+            op.cancellable = false;
+        }
+        cx.notify();
+    });
 }
 
 /// [`start_with`] giving the operation's id (0 when there is no Status Center), for
@@ -1146,6 +1290,12 @@ pub fn transfer_ex(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf
     transfer_inner(cx, kind, sources, dest, if record { Record::New } else { Record::No }, None);
 }
 
+/// `sources` as (those the job is for, those a move would leave where they are: they are in `dest` already). A copy takes all of
+/// them: into their own folder it makes a second one.
+fn split_stayers(kind: Transfer, sources: Vec<std::path::PathBuf>, dest: &Path) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+    sources.into_iter().partition(|s| kind != Transfer::Move || !s.parent().is_some_and(|p| rf_core::pathkey::same_path(p, dest)))
+}
+
 #[allow(clippy::type_complexity)]
 fn transfer_inner(
     cx: &mut App,
@@ -1155,6 +1305,17 @@ fn transfer_inner(
     record: Record,
     after: Option<Box<dyn FnOnce(bool, Vec<std::path::PathBuf>, &mut App)>>,
 ) {
+    // moved into the folder they are in: the engines skip them, and the job then said "Completed" though nothing happened
+    let (sources, stayed) = split_stayers(kind, sources, &dest);
+    if sources.is_empty() && !stayed.is_empty() {
+        let text = if stayed.len() == 1 {
+            t!("It is already in this folder, so nothing was moved.")
+        } else {
+            t!("They are already in this folder, so nothing was moved.")
+        };
+        crate::hosts_ui::notice_anywhere(t!("Move"), text.to_string(), cx);
+        return;
+    }
     // to another drive: the selection's size against the target's free space first (asks before starting when it will not fit)
     if crate::space_check::needed(kind, &sources, &dest) {
         return measure_then_run(cx, kind, sources, dest, record, after);
@@ -1222,6 +1383,9 @@ fn transfer_run(
 ) {
     // into a folder inside an archive: add to the archive (copy semantics; RAR/ISO refuse)
     if let Some((archive, inner)) = crate::archive_view::split(&dest) {
+        if crate::archive_view::refuse_read_only(cx, &archive) {
+            return;
+        }
         crate::archive_view::add_into(cx, archive, inner, sources);
         if kind == Transfer::Move {
             crate::archive_view::say_originals_stay(cx);
@@ -1410,41 +1574,78 @@ fn offer_admin(cx: &mut App, id: u64, retry: impl Fn(&mut App) + 'static) {
 }
 
 /// The job's engine waits while its pause flag is set, so "Pause all" can hold it. While "Pause all" is on, a job that starts
-/// and can wait is held at once.
+/// and can wait is held at once. A download is marked with [`set_transfer`] first: the page's "Pause all" holds only those.
 pub fn set_pausable(cx: &mut App, id: u64) {
     let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
     entity.update(cx, |ops, cx| {
-        let on = ops.all_paused.is_some();
         if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id) {
             op.pausable = true;
-            if on && !op.paused.load(Ordering::Relaxed) {
+            let download = op.dl.is_some();
+            if let Some(all) = &mut ops.all_paused
+                && let Some(by) = all.holds_new(download)
+                && !op.paused.load(Ordering::Relaxed)
+            {
                 op.paused.store(true, Ordering::Relaxed);
                 op.stats.pause();
-                HELD_FLAGS.lock().unwrap_or_else(|e| e.into_inner()).push(op.paused.clone());
-                if let Some(all) = &mut ops.all_paused {
-                    all.held.push(id);
-                }
+                set_holder(&op.paused, Some(by));
+                all.held.push(id);
             }
         }
         cx.notify();
     });
 }
 
-/// "Pause all" / "Resume all": the command and the status bar's switch.
-pub fn set_pause_all(cx: &mut App, on: bool) {
+/// The pause flag of a job, for the saved queue that keeps it.
+pub fn pause_flag(cx: &App, id: u64) -> Option<Arc<AtomicBool>> {
+    let entity = cx.try_global::<OpsGlobal>().map(|g| g.0.clone())?;
+    entity.read(cx).ops.iter().find(|o| o.id == id).map(|o| o.paused.clone())
+}
+
+/// A download the page's "Pause all" held when leaf was closed is held again, for "Resume all" to let go. New jobs are not
+/// held by this.
+pub fn hold_again(cx: &mut App, id: u64) {
     let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
     entity.update(cx, |ops, cx| {
-        if on {
-            ops.all_paused_on();
-        } else {
-            ops.all_paused_off();
+        if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id) {
+            if !op.paused.swap(true, Ordering::Relaxed) {
+                op.stats.pause();
+            }
+            set_holder(&op.paused, Some(Holder::Page));
+            let all = ops.all_paused.get_or_insert_with(|| AllPause { since: Instant::now(), held: Vec::new(), downloads: None, others: false });
+            if !all.held.contains(&id) {
+                all.held.push(id);
+            }
         }
-        // (the saved download list does not keep this as a pause of the user's)
-        crate::downloads::persist_soon();
         cx.notify();
     });
+}
+
+/// Writes the pause marks into the saved queues.
+fn persist_marks() {
+    crate::downloads::persist_soon();
+    crate::usenet::persist();
+    crate::torrent::persist();
+}
+
+/// "Pause all" / "Resume all": the command and the status bar's switch.
+pub fn set_pause_all(cx: &mut App, on: bool) {
+    press(cx, if on { Press::PauseAll(Holder::Bar) } else { Press::ResumeAll(Holder::Bar) });
+}
+
+/// "Pause all" / "Resume all" of the Downloads page: downloads only, never a copy, a move or another job.
+pub fn set_pause_downloads(cx: &mut App, on: bool) {
+    press(cx, if on { Press::PauseAll(Holder::Page) } else { Press::ResumeAll(Holder::Page) });
+}
+
+fn press(cx: &mut App, press: Press) {
+    let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
+    let hold_new = entity.update(cx, |ops, cx| {
+        ops.press_all(press);
+        cx.notify();
+        ops.all_paused.as_ref().is_some_and(|a| a.downloads.is_some())
+    });
     // the Usenet queue holds its waiting jobs back too, as its own "Pause all" does (only when the user had not paused it already)
-    if on {
+    if hold_new {
         if !leaf_nzb::queue::all_paused() {
             crate::usenet::pause_all(true);
             USENET_BY_ALL.store(true, Ordering::Relaxed);
@@ -1452,6 +1653,7 @@ pub fn set_pause_all(cx: &mut App, on: bool) {
     } else if USENET_BY_ALL.swap(false, Ordering::Relaxed) {
         crate::usenet::pause_all(false);
     }
+    persist_marks();
 }
 
 static USENET_BY_ALL: AtomicBool = AtomicBool::new(false);
@@ -1916,16 +2118,40 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
     id.store(start_with_id(cx, title, work, Some(done)), Ordering::Relaxed);
 }
 
-/// Shows what an extraction left out; false when everything came out.
+/// Shows what an extraction left out or wrote under another name; false when everything came out (renamed or not).
 pub(crate) fn say_left_out(cx: &mut App, stats: &rf_archive::ExtractStats) -> bool {
-    let Some(msg) = left_out_message(stats) else { return false };
+    let left = left_out_message(stats);
+    let incomplete = left.is_some();
+    let lines: Vec<String> = left.into_iter().chain(renamed_message(stats.renamed)).collect();
+    if lines.is_empty() {
+        return false;
+    }
+    let msg = lines.join("\n\n");
     if let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+        let title = if incomplete { t!("Not everything was extracted") } else { t!("Extracted under new names") };
         // (deferred: this may run inside that window's own update)
         cx.defer(move |cx| {
-            let _ = w.update(cx, |_, window, cx| crate::prompt::notice(t!("Not everything was extracted"), msg, window, cx));
+            let _ = w.update(cx, |_, window, cx| crate::prompt::notice(title, msg, window, cx));
         });
     }
-    true
+    incomplete
+}
+
+/// Nothing is written over: what found its name taken is beside the old one as "name (2)", and that has to be said.
+fn renamed_message(renamed: u64) -> Option<String> {
+    (renamed > 0).then(|| format!("{}: {renamed}", t!("Files that got another name, such as \"name (2)\", because theirs was taken")))
+}
+
+#[cfg(test)]
+mod renamed_message_tests {
+    // (not `super::*`: that brings gpui's own `test` attribute in with the toolkit's prelude)
+    use super::renamed_message;
+
+    #[test]
+    fn new_names_are_counted_and_none_is_silence() {
+        assert_eq!(renamed_message(0), None);
+        assert!(renamed_message(3).is_some_and(|m| m.ends_with(": 3")));
+    }
 }
 
 /// [`start`] for a job that extracts: what `work` puts into the slot as left out is said when it ends.
@@ -1934,11 +2160,24 @@ pub(crate) fn start_extracting(
     title: String,
     work: impl FnOnce(Arc<Tracker>, &parking_lot::Mutex<Option<rf_archive::ExtractStats>>) -> anyhow::Result<bool> + Send + 'static,
 ) {
+    start_extracting_then(cx, title, work, |_| {});
+}
+
+/// [`start_extracting`] with `then` run after a job that succeeded.
+pub(crate) fn start_extracting_then(
+    cx: &mut App,
+    title: String,
+    work: impl FnOnce(Arc<Tracker>, &parking_lot::Mutex<Option<rf_archive::ExtractStats>>) -> anyhow::Result<bool> + Send + 'static,
+    then: impl FnOnce(&mut App) + 'static,
+) {
     let left: Arc<parking_lot::Mutex<Option<rf_archive::ExtractStats>>> = Arc::default();
     let left_w = left.clone();
     let done: OnDone = Box::new(move |ok, cx| {
         if let Some(s) = left.lock().take().filter(|_| ok) {
             say_left_out(cx, &s);
+        }
+        if ok {
+            then(cx);
         }
     });
     start_with(cx, title, move |t| work(t, &left_w), Some(done));
@@ -2212,6 +2451,10 @@ pub(crate) fn trash_for_revert(p: &std::path::Path, t: &Arc<Tracker>) -> Result<
 /// "Revert this file" of the Changes page: the file's current content goes to the Trash (a job like any delete, undoable), then
 /// git puts the HEAD version back.
 pub fn revert_file(cx: &mut App, root: std::path::PathBuf, rel: String) {
+    crate::git_ui::with_filters(root.clone(), cx, move |cx| revert_file_allowed(cx, root, rel));
+}
+
+fn revert_file_allowed(cx: &mut App, root: std::path::PathBuf, rel: String) {
     let path = root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
     let title = format!("{} {}", t!("Reverting:"), rf_core::history::display_name(&path));
     let mark = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
@@ -2262,7 +2505,12 @@ pub fn revert_with_trash(
 }
 
 pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, record: bool) {
-    delete_inner(cx, paths, permanent, record, None);
+    delete_inner(cx, paths, permanent, record, None, None);
+}
+
+/// [`delete`], with `after` told how it went (the list selects the next row).
+pub fn delete_then(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, after: OnDone) {
+    delete_inner(cx, paths, permanent, true, Some(after), None);
 }
 
 /// An undo's or redo's delete to the bin: only what `pick` answers goes, its text is the job's error, and `done` hears what was
@@ -2273,10 +2521,10 @@ pub struct DeleteReplay {
 }
 
 pub fn delete_replay(cx: &mut App, paths: Vec<std::path::PathBuf>, replay: DeleteReplay) {
-    delete_inner(cx, paths, false, false, Some(replay));
+    delete_inner(cx, paths, false, false, None, Some(replay));
 }
 
-fn delete_inner(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, record: bool, replay: Option<DeleteReplay>) {
+fn delete_inner(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, record: bool, after: Option<OnDone>, replay: Option<DeleteReplay>) {
     let title = if permanent {
         format!("{} {}", t!("Permanently deleting:"), crate::i18n::items(paths.len()))
     } else {
@@ -2308,6 +2556,9 @@ fn delete_inner(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, r
         (names, sizes, paths.len())
     });
     let on_done: Option<OnDone> = Some(Box::new(move |ok, cx: &mut App| {
+        if let Some(after) = after {
+            after(ok, cx);
+        }
         // a pinned folder that was deleted leaves the sidebar, only now: a failed or cancelled delete keeps it
         crate::places::pins_follow_deleted(cx, &asked);
         if ok && permanent {
@@ -2400,6 +2651,11 @@ pub fn sync_taskbar(ops: &Entity<Ops>, cx: &mut App) {
         State::Error(v) => State::Error((v * 1000.0).round() / 1000.0),
         s => s,
     };
+    // (Linux: the launcher entry is the app's, not a window's: no handle is needed, and it is there with no window open too)
+    if !cfg!(windows) {
+        leaf_sys::taskbar_progress::set(0, state);
+        return;
+    }
     let windows = crate::workspace::main_windows(cx);
     // (a window opened meanwhile gets the state too)
     if LAST.with(|l| l.get()) == (state, windows.len()) {
@@ -2578,6 +2834,7 @@ pub fn render_flyout(ops: &Entity<Ops>, p: &Palette, top: Pixels, cx: &App) -> O
                             ),
                     )
                     .children(update)
+                    .children(crate::admin::status_row(p))
                     .child(body),
             )
             .into_any_element(),
@@ -2634,6 +2891,35 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette) -> AnyElement {
             div().flex_1().max_w(px(6.)).h(px(22. * b.max(0.06))).rounded(px(1.)).bg(p.accent).opacity(0.35 + 0.65 * b)
         }))
     });
+    // what the finished card offered stays on the row
+    let done = op.phase == OpPhase::Done;
+    let row_button = |id: &'static str, label: &'static str| {
+        div()
+            .id((id, op.id as usize))
+            .flex_shrink_0()
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .px_2()
+            .rounded(theme::RADIUS_SM)
+            .text_xs()
+            .text_color(p.accent)
+            .cursor_pointer()
+            .hover(|s| s.bg(p.pressed))
+            .tab_index(0)
+            .child(label)
+    };
+    let open = op.open_dest.clone().filter(|_| done).map(|dir| {
+        row_button("op-open", t!("Open destination")).on_click(move |_, _, cx| crate::workspace::route_ipc(dir.to_string_lossy().into_owned(), cx))
+    });
+    let undo = (done && op.can_undo()).then(|| {
+        let ops = ops.clone();
+        row_button("op-undo", t!("Undo")).on_click(move |_, _, cx| {
+            crate::undo::undo(cx);
+            ops.update(cx, |_, cx| cx.notify());
+        })
+    });
+    let buttons = (open.is_some() || undo.is_some()).then(|| h_flex().gap_1().children(open).children(undo));
     let icon_color = match &op.phase {
         OpPhase::Running => p.accent,
         OpPhase::Done => gpui_kit::rgb(0x30D158).into(),
@@ -2702,7 +2988,8 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette) -> AnyElement {
                                 .child(label.clone())
                                 .on_click(move |_, _, cx| run(cx))
                         })),
-                ),
+                )
+                .children(buttons),
         )
         .when(running && op.pausable, |d| {
             d.child(
@@ -2724,7 +3011,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette) -> AnyElement {
                     }),
             )
         })
-        .child(
+        .when(!running || op.cancellable, |d| d.child(
             div()
                 .id(("op-x", op.id as usize))
                 .size(px(24.))
@@ -2749,7 +3036,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette) -> AnyElement {
                         })
                     }
                 }),
-        )
+        ))
         .into_any_element()
 }
 
@@ -2775,13 +3062,45 @@ fn fmt_duration_with(secs: f32, (sec, min, hour): (&str, &str, &str)) -> String 
 
 #[cfg(test)]
 mod tests {
-    use super::{OpPhase, OpState, Ops, Ordering, Question, fmt_duration_with};
+    use super::{Holder, Mark, OpPhase, OpState, Ops, Ordering, Press, Question, fmt_duration_with, pressed};
     use rf_core::transfer::{self as xfer, Stage};
     use leaf_sys::fastcopy::Resolve;
     use std::time::{Duration, Instant};
 
     fn op(id: u64, title: &str, phase: OpPhase, done: u32, total: u32) -> OpState {
         OpState { total, done, phase, ..OpState::new(id, title.into(), Default::default(), Default::default(), Default::default()) }
+    }
+
+    #[test]
+    fn page_and_bar_pause_all_hold_and_let_go_only_what_is_theirs() {
+        use Holder::{Bar, Page};
+        use Press::{ByHand, PauseAll, ResumeAll};
+        let after = |m: Mark, presses: &[Press], download: bool| presses.iter().fold(m, |m, p| pressed(m, *p, download));
+        let runs = Mark { paused: false, held: None };
+        // paused by the user's own button, or by the schedule
+        let other = Mark { paused: true, held: None };
+        let by = |by| Mark { paused: true, held: Some(by) };
+
+        // the page holds downloads only
+        assert_eq!(after(runs, &[PauseAll(Page)], true), by(Page));
+        assert_eq!(after(runs, &[PauseAll(Page)], false), runs);
+        // each "Resume all" lets go what either holds; the page's never a copy
+        for (pause, resume) in [(Page, Page), (Page, Bar), (Bar, Page), (Bar, Bar)] {
+            assert_eq!(after(runs, &[PauseAll(pause), ResumeAll(resume)], true), runs, "{pause:?} {resume:?}");
+        }
+        assert_eq!(after(runs, &[PauseAll(Bar), ResumeAll(Page)], false), by(Bar));
+        assert_eq!(after(runs, &[PauseAll(Bar), ResumeAll(Bar)], false), runs);
+        // the page takes over the bar's hold of a download (kept over a restart), never the other way round
+        assert_eq!(after(runs, &[PauseAll(Bar), PauseAll(Page)], true), by(Page));
+        assert_eq!(after(runs, &[PauseAll(Page), PauseAll(Bar)], true), by(Page));
+        assert_eq!(after(runs, &[PauseAll(Bar), PauseAll(Page)], false), by(Bar));
+        // what the user or the schedule paused stays theirs
+        for presses in [[PauseAll(Page), ResumeAll(Page)], [PauseAll(Bar), ResumeAll(Bar)], [PauseAll(Bar), ResumeAll(Page)]] {
+            assert_eq!(after(other, &presses, true), other, "{presses:?}");
+        }
+        // the job's own button takes it out of the hold
+        assert_eq!(after(runs, &[PauseAll(Page), ByHand], true), runs);
+        assert_eq!(after(runs, &[PauseAll(Bar), ByHand, ByHand, ResumeAll(Bar)], true), other);
     }
 
     #[test]
@@ -3362,4 +3681,20 @@ pub fn update_toast(p: &Palette, picker: bool) -> Option<AnyElement> {
             )
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod stayers_tests {
+    // (named imports: `super::*` would bring gpui's own `test` attribute along and shadow the standard one)
+    use super::{Transfer, split_stayers};
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_move_leaves_out_what_is_in_the_folder_already() {
+        let dest = PathBuf::from("base").join("here");
+        let (stays, comes) = (dest.join("a.txt"), PathBuf::from("base").join("there").join("b.txt"));
+        let both = vec![stays.clone(), comes.clone()];
+        assert_eq!(split_stayers(Transfer::Move, both.clone(), &dest), (vec![comes], vec![stays]));
+        assert_eq!(split_stayers(Transfer::Copy, both.clone(), &dest), (both, vec![]));
+    }
 }

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use gpui_kit::assets::IconName as L;
 use gpui_kit::*;
+use leaf_sys::drives::{Release, ReleaseError, Unmounted};
 use leaf_sys::{Drive, DriveKind, KnownFolder};
 
 /// The drives to list, less those the user hides by the folder they are mounted at (Linux; on Windows the backend drops the
@@ -13,6 +14,48 @@ pub(crate) fn without_hidden(drives: Vec<Drive>, hidden: &[String]) -> Vec<Drive
         return drives;
     }
     drives.into_iter().filter(|d| !hidden.iter().any(|h| std::path::Path::new(h) == d.root)).collect()
+}
+
+/// The name of a volume that is not mounted: its label, else its size.
+pub fn volume_name(v: &Unmounted) -> String {
+    if v.label.is_empty() { format!("{} {}", rf_core::format::size(v.size), crate::t!("volume")) } else { v.label.clone() }
+}
+
+pub fn volume_icon(v: &Unmounted) -> L {
+    if v.removable { L::Usb } else { L::HardDrive }
+}
+
+/// Mounts a volume off the UI thread; `then` gets the folder it shows in (to open it).
+pub fn mount_volume(v: Unmounted, then: impl FnOnce(PathBuf, &mut Window, &mut App) + 'static, window: &mut Window, cx: &mut App) {
+    let work = cx.background_spawn(async move { leaf_sys::drives::mount_volume(&v.device) });
+    window
+        .spawn(cx, async move |cx| {
+            let got = work.await;
+            let _ = cx.update(|window, cx| match got {
+                Ok(root) => then(root, window, cx),
+                Err(e) => crate::prompt::notice(crate::t!("The drive could not be mounted"), e, window, cx),
+            });
+        })
+        .detach();
+}
+
+/// "Eject" / "Unmount" of a drive's menu.
+pub fn release_drive(root: PathBuf, how: Release, window: &mut Window, cx: &mut App) {
+    let work = cx.background_spawn(async move { leaf_sys::drives::release(&root) });
+    window
+        .spawn(cx, async move |cx| {
+            let Err(e) = work.await else { return };
+            let title = match how {
+                Release::Eject => crate::t!("The drive could not be ejected"),
+                Release::Unmount => crate::t!("The drive could not be unmounted"),
+            };
+            let why = match e {
+                ReleaseError::Busy => crate::t!("The drive is in use. Close the files and programs that use it, then try again.").to_string(),
+                ReleaseError::Failed(words) => words,
+            };
+            let _ = cx.update(|window, cx| crate::prompt::notice(title, why, window, cx));
+        })
+        .detach();
 }
 
 /// Drive display name with the generic fallback labels translated ("Yerel Disk (C:)").
@@ -127,6 +170,8 @@ fn load_cloud_and_wsl() -> Vec<Pinned> {
 
 pub struct Places {
     pub drives: Vec<Drive>,
+    /// Volumes that are not mounted (Linux; Windows mounts them itself).
+    pub volumes: Vec<Unmounted>,
     pub cloud: Vec<Pinned>,
     pub pinned: Vec<Pinned>,
     pub recent: Vec<Recent>,
@@ -148,7 +193,7 @@ pub struct Places {
 impl Places {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let mut this =
-            Self { drives: Vec::new(), cloud: Vec::new(), pinned: Vec::new(), recent: Vec::new(), libraries: Vec::new(), network: Vec::new(), servers: None, devices: Vec::new(), loaded: false, extras_loaded: false, _task: None, _disco: None };
+            Self { drives: Vec::new(), volumes: Vec::new(), cloud: Vec::new(), pinned: Vec::new(), recent: Vec::new(), libraries: Vec::new(), network: Vec::new(), servers: None, devices: Vec::new(), loaded: false, extras_loaded: false, _task: None, _disco: None };
         this.refresh(cx);
         this.discover_servers(cx);
         // the drives the user hides (Settings > Files and folders, a drive's own menu) leave and come back at once
@@ -176,6 +221,19 @@ impl Places {
                 cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
                 let now = leaf_sys::drives::drive_mask();
                 beat += 1;
+                // (a list the backend keeps: reading it waits for nothing)
+                let volumes = leaf_sys::drives::unmounted();
+                if this
+                    .update(cx, |p, cx| {
+                        if p.volumes != volumes {
+                            p.volumes = volumes;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
                 // (with an extension registered the drives are also read every half minute, so it hears of free space changing)
                 if now != mask || (beat % 10 == 0 && crate::ext::active()) {
                     mask = now;
@@ -353,6 +411,7 @@ impl Places {
                     crate::ext::note_drives(&space, cx);
                 }
                 p.drives = drives;
+                p.volumes = leaf_sys::drives::unmounted();
                 p.libraries = libraries;
                 p.network = network;
                 p.loaded = true;
@@ -437,6 +496,20 @@ pub fn pins_follow(cx: &mut App, from: &std::path::Path, to: Option<&std::path::
     }
 }
 
+/// The user's pins after `moves` (renames and moves, old and new path, a whole batch at once). `None` when no pin is touched.
+pub fn pins_moved(pins: &[std::path::PathBuf], moves: &[(std::path::PathBuf, std::path::PathBuf)]) -> Option<Vec<std::path::PathBuf>> {
+    let now: Vec<_> = pins.iter().map(|p| rf_core::pathkey::after_moves(p, moves).unwrap_or_else(|| p.clone())).collect();
+    (now != pins).then_some(now)
+}
+
+/// Applies [`pins_moved`] to the user's own pin list; called for every rename and move (`tags::follow`).
+pub fn pins_follow_moves(cx: &mut App, moves: &[(std::path::PathBuf, std::path::PathBuf)]) {
+    let Some(list) = cx.global::<crate::settings::Settings>().pinned.clone() else { return };
+    if let Some(next) = pins_moved(&list, moves) {
+        crate::settings::update(cx, move |s| s.pinned = Some(next));
+    }
+}
+
 /// Which of `pins` went with a delete of `deleted`: those on or inside a deleted item that are `gone` now.
 fn pins_gone(pins: &[std::path::PathBuf], deleted: &[std::path::PathBuf], gone: impl Fn(&std::path::Path) -> bool) -> Vec<std::path::PathBuf> {
     pins.iter().filter(|p| deleted.iter().any(|d| p.starts_with(d)) && gone(p)).cloned().collect()
@@ -453,7 +526,7 @@ pub fn pins_follow_deleted(cx: &mut App, deleted: &[std::path::PathBuf]) {
 
 #[cfg(test)]
 mod pins_follow_tests {
-    use super::{pins_after, pins_gone};
+    use super::{pins_after, pins_gone, pins_moved};
     use crate::test_paths::osp;
     use std::path::Path;
 
@@ -463,6 +536,15 @@ mod pins_follow_tests {
         let pins = [osp(r"C:\a\Work"), osp(r"C:\a\Work\kept"), osp(r"D:\Photos")];
         let gone = |p: &Path| p != pins[1];
         assert_eq!(pins_gone(&pins, &[osp(r"C:\a\Work")], gone), [pins[0].clone()]);
+    }
+
+    /// A bulk rename that swaps two names must not send a pin there and back.
+    #[test]
+    fn pins_follow_a_whole_batch_at_once() {
+        let pins = vec![osp(r"C:\a\one"), osp(r"C:\a\two\inner"), osp(r"D:\Photos")];
+        let moves = [(osp(r"C:\a\one"), osp(r"C:\a\two")), (osp(r"C:\a\two"), osp(r"C:\a\one"))];
+        assert_eq!(pins_moved(&pins, &moves), Some(vec![osp(r"C:\a\two"), osp(r"C:\a\one\inner"), osp(r"D:\Photos")]));
+        assert_eq!(pins_moved(&pins, &[(osp(r"E:\x"), osp(r"E:\y"))]), None);
     }
 
     #[test]

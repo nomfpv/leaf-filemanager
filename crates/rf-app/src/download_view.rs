@@ -46,7 +46,7 @@ pub enum St {
     Vpn,
     Done,
     Cancelled,
-    /// The reason, in leaf's words.
+    /// The reason, in leaf's words: the whole of it (the column shows the first line, the tooltip all).
     Failed(String),
 }
 
@@ -73,7 +73,15 @@ impl St {
             St::Done => t!("Done").to_string(),
             St::Cancelled => t!("Cancelled").to_string(),
             St::Failed(why) if why.is_empty() => t!("Failed").to_string(),
-            St::Failed(why) => format!("{} {why}", t!("Failed:")),
+            St::Failed(why) => format!("{} {}", t!("Failed:"), why.lines().next().unwrap_or_default().trim()),
+        }
+    }
+
+    /// [`Self::word`] with nothing cut off.
+    fn full(&self) -> String {
+        match self {
+            St::Failed(why) if !why.is_empty() => format!("{} {why}", t!("Failed:")),
+            _ => self.word(),
         }
     }
 }
@@ -128,7 +136,7 @@ fn state_of(phase: &OpPhase, paused: bool, current: Option<&str>) -> St {
     match phase {
         OpPhase::Done => St::Done,
         OpPhase::Cancelled => St::Cancelled,
-        OpPhase::Failed(e) => St::Failed(e.lines().next().unwrap_or_default().trim().to_string()),
+        OpPhase::Failed(e) => St::Failed(e.trim().to_string()),
         OpPhase::Running => match current {
             Some(c) if is_vpn_text(c) => St::Vpn,
             _ if paused => St::Paused,
@@ -171,7 +179,7 @@ fn row_of_record(r: &Record, via: Via) -> Row {
     let st = match r.result {
         Outcome::Done => St::Done,
         Outcome::Cancelled => St::Cancelled,
-        Outcome::Failed => St::Failed(r.reason.as_deref().and_then(|s| s.lines().next()).unwrap_or_default().trim().to_string()),
+        Outcome::Failed => St::Failed(r.reason.as_deref().unwrap_or_default().trim().to_string()),
     };
     Row {
         key: Key::Rec(r.at_ms, r.what.clone()),
@@ -569,15 +577,10 @@ impl DownloadView {
         self.rows_changed(cx);
     }
 
+    /// "Pause all" / "Resume all" of this page: downloads only, never a copy, with the same marks as the status bar's, so both
+    /// show the truth. A download the user paused by itself stays paused.
     fn pause_all(&mut self, pause: bool, cx: &mut Context<Self>) {
-        let ops = self.ops(cx);
-        for r in &self.rows {
-            let Some(id) = r.op else { continue };
-            let want = if pause { matches!(r.st, St::Running | St::Queued | St::Vpn) } else { r.st == St::Paused };
-            if want {
-                ops.update(cx, |o, cx| o.toggle_pause(id, cx));
-            }
-        }
+        crate::status_center::set_pause_downloads(cx, pause);
         self.rows_changed(cx);
     }
 
@@ -764,7 +767,7 @@ impl DownloadView {
             n += 1;
         }
         for line in text.lines().map(|l| l.trim().trim_matches('"')).filter(|l| !l.is_empty()) {
-            let p = PathBuf::from(line);
+            let p = PathBuf::from(rf_core::tilde::expand(line).into_owned());
             if crate::usenet::is_nzb(&p) {
                 crate::usenet::start(p, dest.clone(), true, cx);
                 n += 1;
@@ -804,7 +807,7 @@ impl DownloadView {
     }
 
     fn open_settings(window: &mut Window, cx: &mut App) {
-        crate::settings_view::open_page(crate::settings_view::Page::Advanced, cx);
+        crate::settings_view::open_page_in(window, crate::settings_view::Page::Advanced, cx);
         window.dispatch_action(Box::new(GoSettings), cx);
     }
 
@@ -957,7 +960,9 @@ impl Render for DownloadView {
         let can_retry = picked.iter().any(Self::can_retry);
         let ended = picked.iter().any(|r| !r.st.active());
         let any_ended = self.rows.iter().any(|r| !r.st.active());
-        let any_live = self.rows.iter().any(|r| r.op.is_some() && r.st.active());
+        let held = self.ops(cx).read(cx).downloads_held();
+        // (also what the status bar holds: the page's "Pause all" keeps it over a restart)
+        let can_pause = held == Some(crate::status_center::Holder::Bar) || self.rows.iter().any(|r| r.op.is_some() && r.st.active() && r.st != St::Paused);
         let total_speed: f64 = self.rows.iter().filter_map(|r| r.speed).sum();
         let limit = cx.global::<crate::settings::Settings>().download_speed_limit;
 
@@ -1021,8 +1026,8 @@ impl Render for DownloadView {
             )
             .child(button("dl-add", L::Plus, t!("Add"), true, compact, &p).on_click(cx.listener(|this, _, window, cx| this.add(window, cx))))
             .child(button("dl-add-many", L::ListPlus, t!("Add several"), true, compact, &p).on_click(cx.listener(|this, _, window, cx| this.add_several(window, cx))))
-            .child(button("dl-pause-all", L::Pause, t!("Pause all"), any_live, compact, &p).on_click(cx.listener(|this, _, _, cx| this.pause_all(true, cx))))
-            .child(button("dl-resume-all", L::Play, t!("Resume all"), self.rows.iter().any(|r| r.st == St::Paused), compact, &p).on_click(cx.listener(|this, _, _, cx| this.pause_all(false, cx))))
+            .child(button("dl-pause-all", L::Pause, t!("Pause all"), can_pause, compact, &p).on_click(cx.listener(|this, _, _, cx| this.pause_all(true, cx))))
+            .child(button("dl-resume-all", L::Play, t!("Resume all"), held.is_some(), compact, &p).on_click(cx.listener(|this, _, _, cx| this.pause_all(false, cx))))
             .child(button("dl-clear", L::ListX, t!("Clear finished"), any_ended, compact, &p).on_click(cx.listener(|this, _, _, cx| this.clear_finished(cx))))
             .child(
                 h_flex()
@@ -1142,7 +1147,7 @@ impl Render for DownloadView {
                                         .text_color(state_color)
                                         .child(r.st.word())
                                         .when(matches!(r.st, St::Failed(_)), {
-                                            let word = r.st.word();
+                                            let word = r.st.full();
                                             move |d| d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(word.clone()).build(w, cx))
                                         })
                                         .into_any_element(),

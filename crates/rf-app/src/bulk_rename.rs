@@ -9,7 +9,7 @@
 //! Embed: `cx.new(|cx| BulkRename::new(paths, window, cx))`, subscribe to [`BulkRenameEvent::Close`].
 //! The view renders only the card; the caller positions it as an overlay.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -207,6 +207,8 @@ pub struct BulkRename {
     skip_problems: bool,
     applying: bool,
     errors: Vec<String>,
+    /// The new names of what this dialog renamed, for the list to select when it closes.
+    renamed: Vec<String>,
     note: Option<String>,
     _subs: Vec<Subscription>,
     _plan: Option<Task<()>>,
@@ -276,6 +278,7 @@ impl BulkRename {
             skip_problems: false,
             applying: false,
             errors: Vec::new(),
+            renamed: Vec::new(),
             note: None,
             _subs: Vec::new(),
             _plan: None,
@@ -550,7 +553,7 @@ impl BulkRename {
     }
 
     /// Runs the batch in the Status Center, like undo / redo. What has to happen afterwards
-    /// (the undo entry, tags following their files, failures being reported) runs in its
+    /// (tags following their files, failures being reported; the undo entry is made by the job itself) runs in its
     /// `on_done`, so it does not depend on this dialog still being there. Closing the dialog is
     /// not offered while the batch runs.
     pub(crate) fn apply(&mut self, cx: &mut Context<Self>) {
@@ -563,14 +566,18 @@ impl BulkRename {
         type Res = Result<crate::rename_exec::Outcome, String>;
         let result: Arc<std::sync::Mutex<Option<Res>>> = Arc::default();
         let slot = result.clone();
+        let id_cell = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let id_for_done = id_cell.clone();
         let me = cx.entity().downgrade();
         let title = format!("{} {}", t!("Bulk rename:"), crate::i18n::items(self.summary.rename));
         let id = crate::status_center::start_with_id(
             cx,
             title,
-            move |_| {
-                let r = crate::rename_exec::apply_batch(&rows, skip, crate::rename_exec::journal_dir().as_deref(), &mut crate::rename_exec::native_rename);
+            move |tr| {
+                let progress = |done: usize, total: usize, name: &str| (tr.on_progress)(total as u32, done as u32, (!name.is_empty()).then(|| name.to_string()));
+                let r = crate::rename_exec::apply_batch_cancellable(&rows, skip, crate::rename_exec::journal_dir().as_deref(), &mut crate::rename_exec::native_rename, &tr.cancel, &progress);
                 // the Status Center keeps the failures too (the dialog may be gone by the time it ends)
+                let cancelled = matches!(&r, Ok(out) if out.cancelled);
                 let failure = match &r {
                     Ok(out) if out.failed.is_empty() => None,
                     Ok(out) => {
@@ -579,24 +586,34 @@ impl BulkRename {
                     }
                     Err(e) => Some(e.clone()),
                 };
+                // recorded here, on the job's thread: the record reads every renamed item
+                if let Ok(out) = &r
+                    && !out.done.is_empty()
+                {
+                    crate::undo::push(crate::undo::UndoOp::BulkRenamed { pairs: out.done.clone() });
+                }
                 *slot.lock().unwrap() = Some(r);
                 match failure {
-                    None => Ok(true),
+                    None => Ok(!cancelled),
                     Some(f) => Err(anyhow::anyhow!(f)),
                 }
             },
             Some(Box::new(move |_, cx| {
                 let result = result.lock().unwrap().take();
-                if let Some(Ok(out)) = &result
-                    && !out.done.is_empty()
-                {
-                    // (the tags of the renamed files follow them, all at once: names may have swapped places)
-                    crate::tags::follow(cx, &out.done);
-                    crate::undo::push(crate::undo::UndoOp::BulkRenamed { pairs: out.done.clone() });
+                if let Some(Ok(out)) = &result {
+                    if !out.done.is_empty() {
+                        // (the tags of the renamed files follow them, all at once: names may have swapped places)
+                        crate::tags::follow(cx, &out.done);
+                    }
+                    if out.cancelled {
+                        let done_title = format!("{} {}", t!("Bulk rename:"), crate::organizer::plural(out.done.len(), t!("1 item renamed"), t!("{n} items renamed")));
+                        crate::status_center::set_result(cx, id_for_done.get(), Some(done_title), None);
+                    }
                 }
                 let _ = me.update(cx, |v, cx| v.finished(result, cx));
             })),
         );
+        id_cell.set(id);
         if id == 0 {
             self.applying = false;
             self.errors = vec![t!("The rename could not be started").to_string()];
@@ -613,10 +630,17 @@ impl BulkRename {
                     crate::usage::bump(crate::usage::Counter::BulkRenames, 1);
                     crate::usage::bump(crate::usage::Counter::FilesRenamed, out.done.len() as u64);
                 }
-                if out.failed.is_empty() {
+                self.renamed.extend(out.done.iter().filter_map(|(_, to)| to.file_name()).map(|n| n.to_string_lossy().into_owned()));
+                if out.failed.is_empty() && out.skipped.is_empty() {
                     cx.emit(BulkRenameEvent::Close);
                 } else {
-                    self.errors = out.failed.iter().map(|f| f.line()).collect();
+                    // the table keeps only what is still to do: what has its new name (or was left under a temporary one,
+                    // which its line says) goes
+                    let gone: HashSet<PathBuf> = out.done.iter().map(|(from, _)| from.clone()).chain(out.failed.iter().filter(|f| f.left_at.is_some()).map(|f| f.path.clone())).collect();
+                    self.drop_items(&gone);
+                    self.errors = out.failed.iter().map(|f| f.line()).chain(out.skipped).collect();
+                    self.loaded = false;
+                    self.reload(cx);
                 }
             }
             Some(Err(e)) => {
@@ -627,6 +651,23 @@ impl BulkRename {
             None => self.errors = vec![t!("The rename ended unexpectedly: check the folder").to_string()],
         }
         cx.notify();
+    }
+
+    /// The new names of what was renamed.
+    pub(crate) fn renamed(&self) -> Vec<String> {
+        self.renamed.clone()
+    }
+
+    /// Takes these items (by their path before the batch) out of the dialog.
+    fn drop_items(&mut self, gone: &HashSet<PathBuf>) {
+        // (items, facts and rows stand in the same order)
+        let keep: Vec<bool> = self.facts.iter().map(|f| !gone.contains(&f.path)).collect();
+        let mut at = keep.iter();
+        Arc::make_mut(&mut self.items).retain(|_| *at.next().unwrap_or(&true));
+        let mut at = keep.iter();
+        Arc::make_mut(&mut self.rows).retain(|_| *at.next().unwrap_or(&true));
+        Arc::make_mut(&mut self.facts).retain(|f| !gone.contains(&f.path));
+        self.summary = Summary::of(&self.rows);
     }
 
     /// Reads the folder listings again (after the folder changed under the preview).
@@ -1064,12 +1105,10 @@ impl BulkRename {
                     })))
                     .into_any_element()
             }
-            Field::Modified | Field::Created => h_flex().gap_2().items_center().child(boxed(60., &c.text, p)).child(word(p, t!("days ago:"))).into_any_element(),
+            Field::Modified | Field::Created => h_flex().gap_2().items_center().child(boxed(60., &c.text, p)).child(word(p, t!("days"))).into_any_element(),
             Field::Name | Field::Extension => boxed(150., &c.text, p).into_any_element(),
         };
-        let is_age = matches!(field, Field::Modified | Field::Created);
-        let mut line = h_flex().gap_2().items_center().child(word(p, t!("Only if"))).child(div().w(px(150.)).flex_shrink_0().child(field_box));
-        line = if is_age { line.child(value).child(div().flex_shrink_0().child(op_box)) } else { line.child(div().flex_shrink_0().child(op_box)).child(value) };
+        let line = h_flex().gap_2().items_center().child(word(p, t!("Only if"))).child(div().w(px(150.)).flex_shrink_0().child(field_box)).child(div().flex_shrink_0().child(op_box)).child(value);
         line.child(icon_button(SharedString::from(format!("br-cdel-{i}")), L::X, t!("Remove condition"), true, p).on_click(cx.listener(move |v, _, _, cx| {
             if let Some(s) = v.steps.get_mut(i) {
                 s.cond = None;

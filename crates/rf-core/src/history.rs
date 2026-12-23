@@ -305,6 +305,10 @@ impl History {
         }
         self.forward.clear();
     }
+    /// The place shown got another name: it is replaced where it stands, Back and Forward stay as they are.
+    pub fn replace(&mut self, to: Location) {
+        self.current = to.cleaned();
+    }
     pub fn can_back(&self) -> bool {
         !self.back.is_empty()
     }
@@ -472,8 +476,11 @@ pub fn clean_path(p: &Path) -> PathBuf {
         let mut it = body.split(B).filter(|x| !x.is_empty());
         match (it.next(), it.next()) {
             (Some(server), Some(share)) => {
-                let after_share = body.find(share).map_or(body.len(), |i| i + share.len());
-                (format!("{B}{B}{server}{B}{share}"), body[after_share..].to_string())
+                // Cut by position after `server` and `share`, not by `find(share)`,
+                // which matches inside `server` when the share name appears there (e.g. `\\truenas\nas`).
+                let after_server = &body.trim_start_matches(B)[server.len()..];
+                let rest = &after_server.trim_start_matches(B)[share.len()..];
+                (format!("{B}{B}{server}{B}{share}"), rest.to_string())
             }
             (Some(server), None) => return PathBuf::from(format!("{B}{B}{server}")),
             _ => return p.to_path_buf(),
@@ -527,6 +534,25 @@ mod clean_tests {
         assert_eq!(c("||?|C:|a/b".replace('|', "\\").as_str()), "||?|C:|a/b");
         assert_eq!(c("C:/Fotoğraflar/Tatil"), "C:|Fotoğraflar|Tatil");
         assert_eq!(c("klasör/alt"), "klasör|alt");
+    }
+
+    #[test]
+    #[cfg_attr(not(windows), ignore = "Windows UNC paths")]
+    fn clean_unc_paths_where_share_matches_server() {
+        let c = |s: &str| clean_path(Path::new(s)).to_string_lossy().replace('\\', "|");
+        assert_eq!(c(r"\\truenas\nas"), "||truenas|nas");
+        assert_eq!(c(r"\\truenas\nas\sub\.."), "||truenas|nas");
+        assert_eq!(c(r"\\data\data"), "||data|data");
+        assert_eq!(c(r"\\srv\s"), "||srv|s");
+        assert_eq!(c("//srv/s/x"), "||srv|s|x");
+        // doubled separators
+        assert_eq!(c(r"\\\\truenas\\\\nas\\\\sub\\\\.."), "||truenas|nas");
+        assert_eq!(c(r"\\data\\data\\a\\b\\"), "||data|data|a|b");
+        assert_eq!(c("///srv///s///x/"), "||srv|s|x");
+        // upper and lower case
+        assert_eq!(c(r"\\TrueNAS\NAS"), "||TrueNAS|NAS");
+        assert_eq!(c(r"\\TrueNAS\nas\Sub\.."), "||TrueNAS|nas");
+        assert_eq!(c(r"\\DATA\data\File"), "||DATA|data|File");
     }
 }
 

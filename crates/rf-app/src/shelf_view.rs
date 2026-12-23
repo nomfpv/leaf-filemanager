@@ -5,7 +5,7 @@
 //! The view only holds the list; the workspace performs the transfer (it knows the active folder).
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName as L;
 use gpui_kit::component::{Icon, h_flex, v_flex};
@@ -30,12 +30,14 @@ pub struct ShelfView {
     shelf: Shelf,
     /// Those of the items that are folders (asked of the disk when they are added, not guessed from the name).
     dirs: HashSet<PathBuf>,
+    /// The items a "Move here" from the shelf is moving now, and where to: once there they leave it instead of following.
+    leaving: Option<(Vec<PathBuf>, PathBuf)>,
     _prune: Option<Task<()>>,
 }
 
 impl ShelfView {
     pub fn new(_cx: &mut Context<Self>) -> Self {
-        Self { shelf: Shelf::default(), dirs: HashSet::new(), _prune: None }
+        Self { shelf: Shelf::default(), dirs: HashSet::new(), leaving: None, _prune: None }
     }
 
     pub fn add(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) -> usize {
@@ -52,6 +54,26 @@ impl ShelfView {
         })
         .detach();
         n
+    }
+
+    /// "Move here" from the shelf begins: `items` go into `dest`.
+    pub fn moving_off(&mut self, items: &[PathBuf], dest: &Path) {
+        self.leaving = Some((items.to_vec(), dest.to_path_buf()));
+    }
+
+    /// The "Move here" ended (after its moves were told to [`Self::moved`]): what did not move stays on the shelf.
+    pub fn moved_off(&mut self, cx: &mut Context<Self>) {
+        self.leaving = None;
+        self.prune(cx);
+    }
+
+    /// leaf renamed or moved `moves` (old and new path): the items keep up.
+    pub fn moved(&mut self, moves: &[(PathBuf, PathBuf)], cx: &mut Context<Self>) {
+        let off = self.leaving.as_ref().map(|(items, dest)| (items.as_slice(), dest.as_path()));
+        if self.shelf.follow(moves, off) {
+            self.dirs = self.dirs.drain().map(|d| rf_core::pathkey::after_moves(&d, moves).unwrap_or(d)).collect();
+            cx.notify();
+        }
     }
 
     /// Drops items that were deleted/moved elsewhere (stats on a background thread).

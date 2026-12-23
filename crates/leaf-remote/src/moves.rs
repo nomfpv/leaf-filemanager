@@ -201,7 +201,7 @@ impl Move<'_> {
         let start = run.out.done.len();
         let mut all = true;
         for name in &listed {
-            match (names::vchild(from, name), names::vchild(&to, name)) {
+            match (names::address_child(from, name), names::target_child(&to, name)) {
                 (Ok(s), Ok(d)) => all &= self.node(run, &s, &d, replace, depth + 1),
                 (Err(why), _) | (_, Err(why)) => {
                     run.out.kept.push((from.clone(), format!("{name}: {why}")));

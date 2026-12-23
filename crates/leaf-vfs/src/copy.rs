@@ -6,9 +6,10 @@
 //! - a name that is there already asks the conflict callback (skip, replace, keep both, cancel);
 //! - the modification time is kept when the target can set it;
 //! - links are never followed (a link in the tree is skipped and reported);
-//! - every name read from the source is checked before it becomes part of a target path (`names::vchild`: no `..`, no
-//!   separators, no drive letters or streams, no device names...), and the target's parent must be the folder it goes into; a
-//!   bad name is left out and reported in `CopyReport::refused`. With both, a copy cannot wander out of the target folder.
+//! - every name read from the source is checked before it becomes part of a target path (`names::target_child`: no `..`, no
+//!   separators, and for a target on this PC no drive letters or streams, no device names...), and the target's parent must
+//!   be the folder it goes into; a bad name is left out and reported in `CopyReport::refused`. With both, a copy cannot wander
+//!   out of the target folder.
 
 use std::io::{Read, Write};
 
@@ -194,7 +195,7 @@ impl<'a> Copy<'a> {
         self.from_fs.list(from, 1024, self.cancelled, &mut |b| children.extend(b))?;
         for e in children {
             // the source's names are not trusted: checked before they become part of a target path
-            let (src, dst) = match (names::vchild(from, &e.name), names::vchild(&to, &e.name)) {
+            let (src, dst) = match (names::address_child(from, &e.name), names::target_child(&to, &e.name)) {
                 (Ok(s), Ok(d)) => (s, d),
                 (Err(why), _) | (_, Err(why)) => {
                     self.report.refused.push((from.clone(), e.name.to_string(), why));
@@ -207,7 +208,15 @@ impl<'a> Copy<'a> {
                 continue;
             }
             let meta = Meta::from_entry(&e);
-            self.item(&src, &meta, &dst)?;
+            if let Err(err) = self.item(&src, &meta, &dst) {
+                // a server that does not take this one name: the others go on, this one is reported
+                let ends = matches!(err, FsError::Cancelled | FsError::Offline(_) | FsError::Auth(_));
+                if ends || dst.scheme() == "file" || !names::picky(&e.name) {
+                    return Err(err);
+                }
+                log::warn!("copy: the target did not take a name ({err})");
+                self.report.refused.push((from.clone(), e.name.to_string(), "the server did not take it"));
+            }
         }
         if self.opts.keep_mtime && self.to_fs.caps().set_times && m.modified_ms > 0 {
             let _ = self.to_fs.set_meta(&to, &MetaChange { modified_ms: Some(m.modified_ms), mode: None });

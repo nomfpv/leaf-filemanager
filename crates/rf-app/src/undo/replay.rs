@@ -49,29 +49,49 @@ fn marks_of<'a>(paths: impl Iterator<Item = &'a PathBuf>, mark: fn(&Path) -> Opt
 fn mark_copy(src: &Path, made: &Path) -> Option<u64> {
     // (first: what is written while the two are compared then shows at undo)
     let mark = mark_whole(made)?;
-    let mut inside = vec![PathBuf::new()];
-    while let Some(rel) = inside.pop() {
-        let of = |base: &Path| fileops::verbatim(&if rel.as_os_str().is_empty() { base.to_path_buf() } else { base.join(&rel) });
-        let b = of(made).symlink_metadata().ok()?;
-        // (a link copied as what it points at is compared with that)
-        let a = if b.file_type().is_symlink() { of(src).symlink_metadata() } else { of(src).metadata() }.ok()?;
-        if a.is_dir() != b.is_dir() {
-            return None;
-        }
-        if b.is_dir() {
-            for e in std::fs::read_dir(of(made)).ok()? {
-                inside.push(rel.join(e.ok()?.file_name()));
-            }
-        } else {
-            // (the copy keeps the source's time; FAT and exFAT keep it to 2 s)
-            let (x, y) = (a.modified().ok()?, b.modified().ok()?);
-            let apart = x.duration_since(y).unwrap_or_else(|e| e.duration());
-            if a.len() != b.len() || apart > std::time::Duration::from_secs(2) {
+    let top = fileops::verbatim(made).symlink_metadata().ok()?;
+    if !alike(&of_source(src, &top)?, &top) {
+        return None;
+    }
+    // folder by folder, each listed once: on Windows a listing carries every entry's size and time, so no file is asked singly
+    let mut inside = if top.is_dir() { vec![(src.to_path_buf(), made.to_path_buf())] } else { Vec::new() };
+    while let Some((src, made)) = inside.pop() {
+        let listed: HashMap<_, _> = std::fs::read_dir(fileops::verbatim(&src)).ok()?.map(|e| e.map(|e| (e.file_name(), e))).collect::<Result<_, _>>().ok()?;
+        for e in std::fs::read_dir(fileops::verbatim(&made)).ok()? {
+            let e = e.ok()?;
+            let name = e.file_name();
+            let b = e.metadata().ok()?;
+            let a = match listed.get(&name).and_then(|s| s.metadata().ok()) {
+                Some(a) if b.is_symlink() || !a.is_symlink() => a,
+                // (a link in the source, or a name the file system matches in another case)
+                _ => of_source(&src.join(&name), &b)?,
+            };
+            if !alike(&a, &b) {
                 return None;
+            }
+            if b.is_dir() {
+                inside.push((src.join(&name), made.join(&name)));
             }
         }
     }
     Some(mark)
+}
+
+/// The source of a copied item, asked singly. (A link copied as what it points at is compared with that.)
+fn of_source(src: &Path, made: &std::fs::Metadata) -> Option<std::fs::Metadata> {
+    let src = fileops::verbatim(src);
+    if made.is_symlink() { src.symlink_metadata() } else { src.metadata() }.ok()
+}
+
+/// Whether a copy's item still is what its source is: the same kind, and for a file the same size and time.
+fn alike(src: &std::fs::Metadata, made: &std::fs::Metadata) -> bool {
+    if src.is_dir() || made.is_dir() {
+        return src.is_dir() && made.is_dir();
+    }
+    // (the copy keeps the source's time; FAT and exFAT keep it to 2 s)
+    let (Ok(x), Ok(y)) = (src.modified(), made.modified()) else { return false };
+    let apart = x.duration_since(y).unwrap_or_else(|e| e.duration());
+    src.len() == made.len() && apart <= std::time::Duration::from_secs(2)
 }
 
 fn copy_marks(pairs: &[(PathBuf, PathBuf)]) -> Marks {
@@ -115,8 +135,9 @@ impl Item {
         let same_id = self.id.is_some() && self.id == now.id;
         self.dir == now.dir
             && if cfg!(windows) {
-                // (FAT and some shares give no number that survives a rename: size and time then, a folder's creation time)
-                same_id || if self.dir { self.born.is_some() && self.born == now.born } else { (self.len, self.time) == (now.len, now.time) }
+                // A program that saves by swapping in a new file (Word, many editors) leaves a new number, size and time, but
+                // Windows hands the creation time on. FAT and some shares give no number that survives a rename: size and time
+                same_id || self.born.is_some() && self.born == now.born || !self.dir && (self.len, self.time) == (now.len, now.time)
             } else {
                 // (a number is handed out again after a delete: the creation time tells the two apart, where there is one)
                 same_id && self.born == now.born
@@ -915,11 +936,20 @@ mod tests {
         // the item keeps being itself under another name
         std::fs::rename(&new, &old).unwrap();
         assert!(still_renamed(&old, &new, &old));
-        // another one takes the name (made while the first still exists, so it cannot get the same number)
-        std::fs::write(&new, b"somebody else's").unwrap();
-        assert!(!still_renamed(&old, &new, &new));
         assert!(Item::at(&dir.join("y")).is_some_and(|d| d.len == 0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// By hand: on a real disk Windows may hand a creation time on to the next file of a name.
+    #[test]
+    fn a_file_saved_by_swapping_in_a_new_one_is_still_the_renamed_item_on_windows() {
+        let at = |secs| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
+        let was = Item { id: Some((1, 1)), born: at(10), dir: false, len: 4, time: at(10) };
+        let saved = Item { id: Some((1, 2)), len: 9, time: at(20), ..was.clone() };
+        assert_eq!(was.is(&saved), cfg!(windows));
+        // another file, made at another time
+        assert!(!was.is(&Item { born: at(20), ..saved.clone() }));
+        assert!(!was.is(&Item { dir: true, ..was.clone() }));
     }
 
     #[test]

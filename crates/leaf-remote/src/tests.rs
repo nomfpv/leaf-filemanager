@@ -1174,6 +1174,70 @@ fn empty_trash_removes_names_this_pc_cannot_have() {
     assert_eq!(fs.stat(&item).err(), Some(FsError::NotFound));
 }
 
+/// "Empty server trash" deletes for good: whatever the server lists in the trash (names with separators or `..`, a link to a
+/// folder outside), every remove stays inside `.leaf-trash`. On SMB every share's trash is found.
+#[test]
+fn emptying_the_trash_never_leaves_it() {
+    use std::sync::Mutex;
+    struct Hostile(leaf_vfs::MemFs, VPath, Mutex<Vec<VPath>>);
+    impl Fs for Hostile {
+        fn caps(&self) -> leaf_vfs::Caps {
+            self.0.caps()
+        }
+        fn list(&self, d: &VPath, b: usize, c: &dyn Fn() -> bool, on: &mut dyn FnMut(Vec<leaf_vfs::Entry>)) -> Result<usize, FsError> {
+            if *d == self.1 {
+                let bad = ["..", ".", "", "../keep", "a/../../keep", "..\\keep", "/home/u/keep", "a\0b"];
+                on(bad.iter().map(|n| leaf_vfs::Entry::new(n, leaf_vfs::EntryKind::Dir, 0, 0, 0, rf_core::attrs::DIRECTORY)).collect());
+            }
+            self.0.list(d, b, c, on)
+        }
+        fn stat(&self, p: &VPath) -> Result<leaf_vfs::Meta, FsError> {
+            self.0.stat(p)
+        }
+        fn open_read(&self, p: &VPath, o: u64) -> Result<Box<dyn std::io::Read + Send>, FsError> {
+            self.0.open_read(p, o)
+        }
+        fn open_write(&self, p: &VPath, o: leaf_vfs::WriteOpts) -> Result<Box<dyn leaf_vfs::WriteSink>, FsError> {
+            self.0.open_write(p, o)
+        }
+        fn mkdir(&self, p: &VPath) -> Result<(), FsError> {
+            self.0.mkdir(p)
+        }
+        fn rename(&self, a: &VPath, b: &VPath, r: bool) -> Result<(), FsError> {
+            self.0.rename(a, b, r)
+        }
+        fn remove(&self, p: &VPath, recursive: bool) -> Result<(), FsError> {
+            self.2.lock().unwrap().push(p.clone());
+            self.0.remove(p, recursive)
+        }
+        fn set_meta(&self, p: &VPath, m: &leaf_vfs::MetaChange) -> Result<(), FsError> {
+            self.0.set_meta(p, m)
+        }
+    }
+    let home = VPath::parse("mem://h/home/u").unwrap();
+    let trash = crate::trash::root(&home);
+    let fs = Hostile(leaf_vfs::MemFs::new(), trash.clone(), Mutex::default());
+    let keep = home.join("keep").join("k.txt");
+    fs.0.put_file(&keep, b"keep".to_vec(), 0);
+    fs.0.put_file(&trash.join("stamp").join("old.txt"), b"old".to_vec(), 0);
+    fs.0.put_link(&trash.join("out"), "/home/u/keep");
+    crate::trash::empty(&fs, &home, &|| false).unwrap();
+    let removed = fs.2.lock().unwrap().clone();
+    let inside = format!("{}/", trash.path());
+    assert!(!removed.is_empty() && removed.iter().all(|p| *p == trash || p.path().starts_with(&inside)), "{removed:?}");
+    assert!(fs.0.stat(&keep).is_ok());
+
+    // two shares with something in their trash, one without
+    let shares = leaf_vfs::MemFs::new();
+    let top = VPath::parse("mem://s/").unwrap();
+    shares.put_file(&crate::trash::root(&top.join("media")).join("t").join("a"), b"12".to_vec(), 0);
+    shares.put_file(&crate::trash::root(&top.join("docs")).join("t").join("b"), b"345".to_vec(), 0);
+    shares.put_dir(&top.join("empty"), 0);
+    let homes = crate::trash::share_homes(&shares, &top, &|| false).unwrap();
+    let held = crate::trash::held(&shares, &homes, &|| false).unwrap();
+    assert_eq!(held.iter().map(|(h, n, b)| (h.name(), *n, *b)).collect::<Vec<_>>(), [("docs", 1, 3), ("media", 1, 2)]);
+}
+
 /// REM-24: "not found" from inside a folder is not "the folder is deleted".
 #[test]
 fn delete_for_good_reports_a_folder_that_stays() {

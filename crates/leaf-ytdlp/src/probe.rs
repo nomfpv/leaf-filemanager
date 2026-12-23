@@ -1,7 +1,7 @@
 //! Asking yt-dlp what an address holds: `--simulate --dump-single-json`, 20 seconds at most.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -92,7 +92,7 @@ pub(crate) fn classify(stderr: &str) -> Error {
     }
 }
 
-fn ask(exe: &Path, url: &str, extra: &[&str], no_generic: bool, cookies_from: Option<&str>, proxy: Option<&Proxy>) -> Result<Value, Error> {
+fn ask(exe: &Path, url: &str, extra: &[&str], no_generic: bool, cookies_from: Option<&str>, proxy: Option<&Proxy>, cancel: &AtomicBool) -> Result<Value, Error> {
     let mut c = command(exe);
     if let Some(p) = proxy {
         // (the config file and, as a second layer, the environment: see `args::proxy_env`)
@@ -107,11 +107,11 @@ fn ask(exe: &Path, url: &str, extra: &[&str], no_generic: bool, cookies_from: Op
         c.args(["--use-extractors", "default,-generic"]);
     }
     c.arg("--").arg(url);
-    let (code, out, err) = run_limited(c, LIMIT, CAP)?;
+    let (code, out, err) = run_limited(c, LIMIT, CAP, cancel)?;
     match code {
         None => Err(Error::TimedOut),
         Some(0) => serde_json::from_str(&out).map_err(|e| Error::Failed(e.to_string())),
-        Some(_) if no_generic && err.contains("no such option") => ask(exe, url, extra, false, cookies_from, proxy),
+        Some(_) if no_generic && err.contains("no such option") => ask(exe, url, extra, false, cookies_from, proxy, cancel),
         Some(_) => Err(classify(&match proxy {
             Some(p) => redact(&err, p.address),
             None => err,
@@ -172,13 +172,14 @@ fn through(address: &str) -> std::io::Result<Proxy<'_>> {
 }
 
 /// What the address holds. `Err(Unsupported)`: yt-dlp does not handle it (go on as a plain download). `Err(Drm)`: refused.
-/// `proxy`: everything the question sends goes through it (leaf's VPN), or nothing is asked.
-pub fn probe(exe: &Path, url: &str, cookies_from: Option<&str>, proxy: Option<&str>) -> Result<Probe, Error> {
+/// `proxy`: everything the question sends goes through it (leaf's VPN), or nothing is asked. `cancel`: yt-dlp is stopped at once
+/// (the answer is then an error nobody shows).
+pub fn probe(exe: &Path, url: &str, cookies_from: Option<&str>, proxy: Option<&str>, cancel: &AtomicBool) -> Result<Probe, Error> {
     if is_drm_host(url) {
         return Err(Error::Drm);
     }
     let proxy = proxy.map(through).transpose().map_err(|e| Error::Start(e.to_string()))?;
-    let v = ask(exe, url, &["--no-playlist"], true, cookies_from, proxy.as_ref())?;
+    let v = ask(exe, url, &["--no-playlist"], true, cookies_from, proxy.as_ref(), cancel)?;
     let mut p = Probe::default();
     match playlist_of(&v) {
         Some(list) => p.playlist = Some(list),
@@ -187,7 +188,7 @@ pub fn probe(exe: &Path, url: &str, cookies_from: Option<&str>, proxy: Option<&s
     // a video that is also in a list (`watch?v=..&list=..`): the list is looked at too, so "all N" can be offered
     let l = url.to_ascii_lowercase();
     if p.video.is_some() && (l.contains("list=") || l.contains("/playlist")) {
-        if let Ok(v) = ask(exe, url, &["--yes-playlist"], true, cookies_from, proxy.as_ref())
+        if let Ok(v) = ask(exe, url, &["--yes-playlist"], true, cookies_from, proxy.as_ref(), cancel)
             && let Some(list) = playlist_of(&v).filter(|l| l.count > 1)
         {
             p.playlist = Some(list);
@@ -213,7 +214,7 @@ mod tests {
             let _ = tx.send(first[0]);
         });
         // (an address of a site yt-dlp has an extractor for, on a documentation host that never answers)
-        let r = super::probe(&exe, "peertube:192.0.2.1:9c9de5e8-0a1e-484a-b099-e80766180a6d", None, Some(&format!("socks5h://u:pw-4411@127.0.0.1:{port}")));
+        let r = super::probe(&exe, "peertube:192.0.2.1:9c9de5e8-0a1e-484a-b099-e80766180a6d", None, Some(&format!("socks5h://u:pw-4411@127.0.0.1:{port}")), &Default::default());
         assert!(r.is_err());
         assert!(!format!("{r:?}").contains("pw-4411"));
         // (the first byte of a SOCKS5 greeting)

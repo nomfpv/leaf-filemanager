@@ -22,6 +22,7 @@ fn context(s: &Settings) -> MenuContext {
         show_flatten: s.show_flatten,
         name_index: s.name_index,
         own_actions: true,
+        tags_defined: true,
         ..Default::default()
     }
 }
@@ -97,6 +98,10 @@ fn lines(v: View<'_>, part: Part) -> Vec<Line> {
                 let hit = part == Part::Row(r.slot) || (part == Part::Terminal && r.slot == Slot::Terminal);
                 out.push(entry(r.icon, &r.label(&ctx), r.hint, r.sub, hit));
             }
+            Entry::Group(g, rows) => {
+                let hit = rows.iter().any(|r| part == Part::Row(r.slot));
+                out.push(entry(g.icon, crate::i18n::t(g.label), "", true, hit));
+            }
         }
     }
     out
@@ -171,6 +176,21 @@ fn aside(v: View<'_>, part: Part) -> Option<AnyElement> {
         Part::Row(Slot::More) if s.menu.shell_submenu => {
             ring(v, true, flyout(v, &[(t!("Scan for viruses"), false), (t!("Open in photo app"), false)])).into_any_element()
         }
+        // the submenu the flatten command is in
+        Part::Row(Slot::Flatten) => {
+            let ctx = context(s);
+            let rows: Vec<(String, bool)> = menu_model::plan(&ctx)
+                .into_iter()
+                .filter_map(|e| match e {
+                    Entry::Group(_, rows) => Some(rows),
+                    _ => None,
+                })
+                .flatten()
+                .map(|r| (r.label(&ctx), r.slot == Slot::Flatten))
+                .collect();
+            let items: Vec<(&str, bool)> = rows.iter().map(|(label, lit)| (label.as_str(), *lit)).collect();
+            ring(v, true, flyout(v, &items)).into_any_element()
+        }
         Part::Row(Slot::YourActions) => flyout(v, &[(t!("Resize pictures"), false), (t!("Upload to nas.example.com"), false)]).into_any_element(),
         Part::Terminal => {
             let custom = s.terminal == rf_core::terminal::Terminal::Custom;
@@ -240,7 +260,16 @@ mod tests {
 
     #[test]
     fn the_switches_of_the_menu_take_rows_away() {
-        let rows = |s: &Settings| menu_model::plan(&context(s)).iter().filter(|e| matches!(e, Entry::Row(_))).count();
+        let rows = |s: &Settings| {
+            menu_model::plan(&context(s))
+                .iter()
+                .map(|e| match e {
+                    Entry::Separator => 0,
+                    Entry::Row(_) => 1,
+                    Entry::Group(_, rows) => rows.len(),
+                })
+                .sum::<usize>()
+        };
         let mut s = Settings::default();
         let all = rows(&s);
         s.menu.pin = false;

@@ -43,6 +43,16 @@ pub enum DefaultView {
     Adaptive,
 }
 
+/// The look a default grid has (the Layout menu's Grid, Cards and List).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DefaultGrid {
+    #[default]
+    Tiles,
+    Cards,
+    List,
+}
+
 /// Checking copies after they are written (our engine).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -260,7 +270,7 @@ pub struct MenuPrefs {
     pub terminal: bool,
     /// Explorer's "Send to" (the SendTo folder's entries and the drives) in the first menu. Issue 117.
     pub send_to: bool,
-    /// Shell extensions under "Show more options" (off = listed at the bottom of the menu).
+    /// Shell extensions under "Show more options" (off = up to 8 at the bottom of the menu, the rest under it).
     pub shell_submenu: bool,
     /// The quick actions (cut, copy, paste...) at the top of the menu as a row of icons (true) or as ordinary entries with a label.
     pub quick_row: bool,
@@ -548,6 +558,11 @@ pub struct Settings {
     /// The accent: a name from the theme's set ("" = its first), or "windows" (Windows' own). `accent_color`, when set, wins.
     pub accent: String,
     pub default_view: DefaultView,
+    /// With `default_view` = grid: tiles, cards or list. This and the two sizes are set by "Make default for all folders".
+    pub default_grid_style: DefaultGrid,
+    /// The "Size" slider's step where a folder has no layout of its own: the details list's rows and the grid's tiles.
+    pub default_row_size: u8,
+    pub default_grid_size: u8,
     pub show_hidden: bool,
     /// Inside a git repository the list leaves out what `.gitignore` (and the other git excludes) ignores.
     pub hide_ignored: bool,
@@ -573,10 +588,10 @@ pub struct Settings {
     /// The last searches run with Enter (newest first, ten at most): offered under the empty
     /// search box.
     pub search_history: Vec<String>,
-    /// Buttons of the command bar that are hidden ("new", "cut", "copy", "paste", "rename",
+    /// Buttons of the command bar that are hidden ("new", "cut", "copy", "rename",
     /// "share", "delete", "props", "filter", "sort", "view", "preview").
     pub toolbar_hidden: Vec<String>,
-    /// Buttons of the command bar that are off unless asked for ("newfolder", "terminal",
+    /// Buttons of the command bar that are off unless asked for ("terminal",
     /// "hidden", "refresh").
     pub toolbar_extra: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1022,6 +1037,9 @@ impl Default for Settings {
             visibility: Visibility::Standard,
             accent: String::new(),
             default_view: DefaultView::Adaptive,
+            default_grid_style: DefaultGrid::Tiles,
+            default_row_size: 1,
+            default_grid_size: 2,
             show_hidden: false,
             hide_ignored: false,
             preview_open: true,

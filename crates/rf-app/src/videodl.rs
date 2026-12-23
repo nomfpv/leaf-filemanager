@@ -109,6 +109,13 @@ pub fn update(cx: &mut App) {
     );
 }
 
+/// The video jobs that run or wait, and the pages still being asked about: "when the downloads are done" waits for them.
+static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn live_count() -> usize {
+    LIVE.load(Ordering::Relaxed)
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------
 // the way in: an address typed, pasted, dropped or given on the command line
 
@@ -131,8 +138,13 @@ pub fn route(cx: &mut App, req: Request, after: After, batch: bool) {
     let on_done: crate::status_center::OnDone = {
         let id_cell = id_cell.clone();
         let req = req.clone();
-        Box::new(move |_, cx| {
+        Box::new(move |ok, cx| {
+            LIVE.fetch_sub(1, Ordering::Relaxed);
             crate::status_center::remove(cx, id_cell.get());
+            // (cancelled: nothing follows, neither the question nor a download)
+            if !ok {
+                return;
+            }
             let outcome = result.lock().unwrap_or_else(|e| e.into_inner()).take();
             let outcome = match outcome {
                 Some(Asked::NoVpn) => return notice(cx, t!("Video page"), no_vpn_text().to_string()),
@@ -160,11 +172,13 @@ pub fn route(cx: &mut App, req: Request, after: After, batch: bool) {
         move |tr| {
             (tr.on_progress)(0, 0, Some(t!("Asking yt-dlp what is on this page").to_string()));
             *work_result.lock().unwrap_or_else(|e| e.into_inner()) = probe_limited(&tr, &exe, &url, None, through_vpn);
-            Ok(true)
+            Ok(!tr.cancel.load(Ordering::Relaxed))
         },
         Some(on_done),
     );
     id_cell.set(id);
+    // (0: no job was started, so nothing would count it down)
+    LIVE.fetch_add(usize::from(id != 0), Ordering::Relaxed);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -310,8 +324,12 @@ pub fn from_browser(url: String, cookies_from: Option<String>, cx: &mut App) {
     let (work_result, url, cookies_probe) = (result.clone(), req.url.clone(), cookies_from.clone());
     let on_done: crate::status_center::OnDone = {
         let id_cell = id_cell.clone();
-        Box::new(move |_, cx| {
+        Box::new(move |ok, cx| {
+            LIVE.fetch_sub(1, Ordering::Relaxed);
             crate::status_center::remove(cx, id_cell.get());
+            if !ok {
+                return;
+            }
             let outcome = match result.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 Some(Asked::NoVpn | Asked::NoProxy) => return notice(cx, t!("Video page"), no_vpn_text().to_string()),
                 Some(Asked::Answer(r)) => Some(r),
@@ -332,11 +350,12 @@ pub fn from_browser(url: String, cookies_from: Option<String>, cx: &mut App) {
         move |tr| {
             (tr.on_progress)(0, 0, Some(t!("Asking yt-dlp what is on this page").to_string()));
             *work_result.lock().unwrap_or_else(|e| e.into_inner()) = probe_limited(&tr, &exe, &url, cookies_probe.as_deref(), through_vpn);
-            Ok(true)
+            Ok(!tr.cancel.load(Ordering::Relaxed))
         },
         Some(on_done),
     );
     id_cell.set(id);
+    LIVE.fetch_add(usize::from(id != 0), Ordering::Relaxed);
 }
 
 /// leaf's words for what yt-dlp said went wrong; its own line goes second.
@@ -398,7 +417,7 @@ pub fn start_media(cx: &mut App, m: MediaRequest, after: After) {
         exe,
         parallel: s.download_parallel.clamp(1, 16) as usize,
         limit: u64::from(s.download_speed_limit) << 20,
-        categories: if m.req.sort && s.download_sort { s.download_categories.iter().map(|c| (c.folder.clone(), c.exts.clone())).collect() } else { Vec::new() },
+        categories: crate::downloads::categories_for(&m.req, s),
         through_vpn: m.req.vpn.unwrap_or(s.vpn_downloads),
         ffmpeg: yt::find_ffmpeg().is_some(),
     };
@@ -413,9 +432,11 @@ pub fn start_media(cx: &mut App, m: MediaRequest, after: After) {
         let m = m.clone();
         Box::new(move |ok, cx| {
             let id = id_cell.get();
-            let v = std::mem::take(&mut *arrived.lock().unwrap_or_else(|e| e.into_inner()));
+            LIVE.fetch_sub(1, Ordering::Relaxed);
+            let v = crate::downloads::arrived_now(&arrived);
             crate::downloads::remember_ended(&m.req, ok);
             if ok {
+                crate::download_schedule::note_finished();
                 if let Some(p) = v.first() {
                     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     let more = if v.len() > 1 { format!(" (+{})", v.len() - 1) } else { String::new() };
@@ -425,8 +446,8 @@ pub fn start_media(cx: &mut App, m: MediaRequest, after: After) {
                 if let Some(after) = after {
                     after(v, cx);
                 }
-            } else if failed.load(Ordering::Relaxed) {
-                // a failed download keeps the parts it has: Retry carries on from them
+            } else {
+                // a failed download keeps the parts it has and Retry carries on from them; after a cancel it starts over
                 let retry: crate::status_center::ResultAction = (
                     t!("Retry").to_string(),
                     Rc::new(move |cx: &mut App| {
@@ -441,7 +462,10 @@ pub fn start_media(cx: &mut App, m: MediaRequest, after: After) {
     let saved = crate::downloads::saved_of(&got);
     let id = crate::status_center::start_with_id(cx, title, move |tr| work(&tr, &work_m, plan, &got, &fail_flag), Some(on_done));
     id_cell.set(id);
-    crate::status_center::set_pausable(cx, id);
+    if id != 0 {
+        LIVE.fetch_add(1, Ordering::Relaxed);
+        crate::download_schedule::note_started();
+    }
     // (the download page lists it, and the history of transfers keeps it)
     crate::status_center::set_transfer(
         cx,
@@ -455,6 +479,7 @@ pub fn start_media(cx: &mut App, m: MediaRequest, after: After) {
             saved: Some(saved),
         },
     );
+    crate::status_center::set_pausable(cx, id);
 }
 
 /// leaf's VPN proxy as yt-dlp takes it, when the VPN is up and lets other programs use it.
@@ -783,7 +808,7 @@ pub fn settings_card(p: &crate::theme::Palette, s: &Settings) -> AnyElement {
                         Some((initial, if cfg!(windows) { "C:\\Tools\\yt-dlp.exe".to_string() } else { "/usr/local/bin/yt-dlp".to_string() })),
                         vec![
                             crate::prompt::Button::new(t!("Save"), crate::prompt::Kind::Primary, |value, _, cx| {
-                                let v = value.unwrap_or_default().trim().trim_matches('"').to_string();
+                                let v = rf_core::tilde::expand(value.unwrap_or_default().trim().trim_matches('"')).into_owned();
                                 if !v.is_empty() && !Path::new(&v).is_file() {
                                     return Err(t!("There is no program at this path").to_string());
                                 }
@@ -858,7 +883,7 @@ fn probe_limited(tr: &Tracker, exe: &Path, url: &str, cookies_from: Option<&str>
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    let r = yt::probe(exe, url, cookies_from, proxy.as_deref());
+    let r = yt::probe(exe, url, cookies_from, proxy.as_deref(), &tr.cancel);
     RUNNING.fetch_sub(1, Ordering::SeqCst);
     Some(Asked::Answer(r))
 }

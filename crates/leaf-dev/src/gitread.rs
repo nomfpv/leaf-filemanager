@@ -122,6 +122,11 @@ pub fn revert_file(root: &Path, rel: &str, put_away: &dyn Fn(&Path) -> Result<()
         return Err("The file name is not valid".into());
     }
     let full = root.join(rel);
+    let mut c = Command::new("git");
+    crate::checkpoint::clean_env(&mut c);
+    c.arg("-C").arg(root).arg("--no-pager");
+    // (asked first: a refused restore must not have moved the file away)
+    leaf_proc::git::args(&mut c, root, &["restore", "--source=HEAD", "--staged", "--worktree", "--", rel])?;
     if full.symlink_metadata().is_ok() {
         put_away(&full)?;
         // (a put-away that kept nothing, e.g. a cancelled Trash step, must never let git write over the file)
@@ -129,9 +134,6 @@ pub fn revert_file(root: &Path, rel: &str, put_away: &dyn Fn(&Path) -> Result<()
             return Err("The current version did not reach the Trash; nothing was changed".into());
         }
     }
-    let mut c = Command::new("git");
-    crate::checkpoint::clean_env(&mut c);
-    c.arg("-C").arg(root).args(["--no-pager", "restore", "--source=HEAD", "--staged", "--worktree", "--"]).arg(rel);
     // (a path is a path: "[ab].txt" must never restore a.txt and b.txt too)
     c.env("GIT_TERMINAL_PROMPT", "0").env("GIT_LITERAL_PATHSPECS", "1").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     #[cfg(windows)]
@@ -148,7 +150,15 @@ pub fn revert_file(root: &Path, rel: &str, put_away: &dyn Fn(&Path) -> Result<()
 /// takes longer than `timeout`.
 pub(crate) fn run(dir: &Path, args: &[&str], timeout: Duration, cap: usize) -> Option<(Vec<u8>, bool)> {
     let _turn = leaf_proc::GIT.enter();
-    let (mut child, tree) = leaf_proc::spawn_helper_tree(git(dir).args(args)).ok()?;
+    run_now(dir, args, timeout, cap)
+}
+
+/// [`run`] without waiting for a turn: for the short reads of refs that a click waits for (worktrees, branches), which must
+/// not stand behind a long `git log` or `status`.
+fn run_now(dir: &Path, args: &[&str], timeout: Duration, cap: usize) -> Option<(Vec<u8>, bool)> {
+    let mut c = git(dir);
+    leaf_proc::git::args(&mut c, dir, args).ok()?;
+    let (mut child, tree) = leaf_proc::spawn_helper_tree(&mut c).ok()?;
     let mut out = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
@@ -421,7 +431,7 @@ impl Worktree {
 
 /// Every worktree of the repository at `root`, the main one first (`git worktree list --porcelain`).
 pub fn worktrees(root: &Path) -> Option<Vec<Worktree>> {
-    let (raw, _) = run(root, &["worktree", "list", "--porcelain", "-z"], TIMEOUT, MAX_OUT)?;
+    let (raw, _) = run_now(root, &["worktree", "list", "--porcelain", "-z"], TIMEOUT, MAX_OUT)?;
     Some(parse_worktrees(&raw))
 }
 
@@ -460,13 +470,14 @@ pub fn parse_worktrees(raw: &[u8]) -> Vec<Worktree> {
 
 /// The local branches of the repository, by name.
 pub fn local_branches(root: &Path) -> Option<Vec<String>> {
-    let (raw, _) = run(root, &["for-each-ref", "--format=%(refname:short)", "refs/heads"], Duration::from_secs(5), MAX_OUT)?;
+    let (raw, _) = run_now(root, &["for-each-ref", "--format=%(refname:short)", "refs/heads"], Duration::from_secs(5), MAX_OUT)?;
     Some(String::from_utf8_lossy(&raw).lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
 }
 
 /// The branch checked out at `root`, `None` on a detached head.
 pub fn current_branch(root: &Path) -> Option<String> {
-    run_text(root, &["symbolic-ref", "--short", "-q", "HEAD"]).filter(|b| !b.is_empty())
+    let (raw, _) = run_now(root, &["symbolic-ref", "--short", "-q", "HEAD"], Duration::from_secs(5), 64 * 1024)?;
+    Some(String::from_utf8_lossy(&raw).trim().to_string()).filter(|b| !b.is_empty())
 }
 
 /// One commit of the log: when (unix seconds) and its subject line.
@@ -524,7 +535,9 @@ pub fn restore_deleted(root: &Path, rel: &str) -> Result<PathBuf, String> {
         return Err("A file of that name is there again; nothing was changed".into());
     }
     let spec = format!("HEAD:{rel}");
-    let (bytes, cut) = run(root, &["show", "--end-of-options", &spec], Duration::from_secs(20), 256 * 1024 * 1024).ok_or("HEAD does not have this file")?;
+    // as a checkout would write it (line ends, git-crypt, LFS): a filter the user has not allowed refuses here
+    leaf_proc::git::args(&mut Command::new("git"), root, &["cat-file", "--filters", &spec])?;
+    let (bytes, cut) = run(root, &["cat-file", "--filters", &spec], Duration::from_secs(20), 256 * 1024 * 1024).ok_or("HEAD does not have this file")?;
     if cut {
         return Err("The file is too big to restore from here".into());
     }
@@ -562,12 +575,14 @@ pub fn add_worktree(root: &Path, branch: &str, new_branch: bool, folder: &Path) 
     }
     let mut c = Command::new("git");
     crate::checkpoint::clean_env(&mut c);
-    c.arg("-C").arg(root).args(["--no-pager", "worktree", "add"]);
+    c.arg("-C").arg(root).arg("--no-pager");
+    let mut args: Vec<&std::ffi::OsStr> = vec!["worktree".as_ref(), "add".as_ref()];
     if new_branch {
-        c.arg("-b").arg(branch).arg("--").arg(folder);
+        args.extend(["-b".as_ref(), branch.as_ref(), "--".as_ref(), folder.as_os_str()]);
     } else {
-        c.arg("--").arg(folder).arg(branch);
+        args.extend(["--".as_ref(), folder.as_os_str(), branch.as_ref()]);
     }
+    leaf_proc::git::args(&mut c, root, &args)?;
     c.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     {
@@ -610,6 +625,61 @@ pub fn add_worktree(root: &Path, branch: &str, new_branch: bool, folder: &Path) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The outer config's `diff.submodule=diff` must not make a diff run inside a nested repository, with that one's programs.
+    #[test]
+    fn a_nested_repositorys_diff_program_does_not_run() {
+        let base = std::env::temp_dir().join(format!("leaf-read-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (dir, sub) = (base.join("repo"), base.join("repo").join("sub"));
+        std::fs::create_dir_all(&sub).unwrap();
+        let git = |d: &Path, args: &[&str]| std::process::Command::new("git").arg("-C").arg(d).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).output();
+        if git(&dir, &["init", "-q"]).is_err() {
+            return;
+        }
+        assert!(git(&sub, &["init", "-q"]).unwrap().status.success());
+        std::fs::write(sub.join("f"), "a\n").unwrap();
+        for (d, args) in [(&sub, &["add", "f"][..]), (&sub, &["commit", "-qm", "a"]), (&dir, &["add", "sub"]), (&dir, &["commit", "-qm", "x"])] {
+            assert!(git(d, args).unwrap().status.success(), "{args:?}");
+        }
+        std::fs::write(sub.join("f"), "b\n").unwrap();
+        assert!(git(&sub, &["commit", "-qam", "b"]).unwrap().status.success());
+        let marker = base.join("ran").to_string_lossy().replace('\\', "/");
+        assert!(git(&sub, &["config", "diff.external", &format!("echo x >> '{marker}' #")]).unwrap().status.success());
+        assert!(git(&dir, &["config", "diff.submodule", "diff"]).unwrap().status.success());
+        assert!(diff_file(&dir, "sub", None, 3).is_some());
+        assert!(!base.join("ran").exists(), "the nested repository's program ran");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// DEV-3: what Changes, Review and the Home widget read starts no program named in the repository's `.git/config`.
+    #[test]
+    fn reading_runs_no_program_of_the_repository() {
+        let base = std::env::temp_dir().join(format!("leaf-read-evil-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&dir).args(args).output();
+        if git(&["init", "-q"]).is_err() {
+            return;
+        }
+        std::fs::write(dir.join(".gitattributes"), "*.txt filter=leafevil diff=leafevil\n").unwrap();
+        std::fs::write(dir.join("f.txt"), "a\n").unwrap();
+        assert!(git(&["add", "-A"]).unwrap().status.success());
+        assert!(git(&["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "x"]).unwrap().status.success());
+        let marker = base.join("ran").to_string_lossy().replace('\\', "/");
+        // (git runs these through its shell: whatever follows `#` is ignored)
+        let evil = format!("echo x >> '{marker}' #");
+        for k in ["core.fsmonitor", "diff.external", "diff.leafevil.textconv", "diff.leafevil.command", "filter.leafevil.clean", "filter.leafevil.process"] {
+            assert!(git(&["config", k, &evil]).unwrap().status.success());
+        }
+        std::fs::write(dir.join("f.txt"), "bb\n").unwrap();
+        assert!(status(&dir).is_some_and(|c| c.iter().any(|c| c.path == "f.txt")));
+        assert!(diff_file(&dir, "f.txt", None, 3).is_some());
+        assert!(log(&dir, 5).is_some());
+        assert!(!base.join("ran").exists(), "a program from the repository's config ran");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn revert_keeps_the_current_content_and_restores_head() {

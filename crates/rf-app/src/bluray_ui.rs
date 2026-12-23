@@ -254,7 +254,7 @@ fn tracks_dialog(o: Rc<Opened>, k: usize, window: &mut Window, cx: &mut App) {
         if typed.is_empty() {
             return Err(t!("Enter a file name").into());
         }
-        let mut target = PathBuf::from(typed);
+        let mut target = PathBuf::from(rf_core::tilde::expand(typed).into_owned());
         if target.is_relative() {
             target = folder.join(target);
         }

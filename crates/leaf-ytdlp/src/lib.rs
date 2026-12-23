@@ -16,6 +16,7 @@ pub use run::{Event, Progress, RunCtl, RunEnd, WORK_PREFIX, key_for, list_begin,
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Debug)]
@@ -93,8 +94,9 @@ pub(crate) fn command(exe: &Path) -> Command {
     c
 }
 
-/// Runs `c` for at most `limit`; stdout and stderr (each capped) when it ends, `None` for the status when it was killed.
-pub(crate) fn run_limited(mut c: Command, limit: Duration, cap: usize) -> Result<(Option<i32>, String, String), Error> {
+/// Runs `c` for at most `limit` or until `cancel`; stdout and stderr (each capped) when it ends, `None` for the status when it was
+/// killed.
+pub(crate) fn run_limited(mut c: Command, limit: Duration, cap: usize, cancel: &AtomicBool) -> Result<(Option<i32>, String, String), Error> {
     use std::io::Read;
     c.stdout(Stdio::piped()).stderr(Stdio::piped());
     let (mut child, tree) = leaf_proc::spawn_helper_tree(&mut c).map_err(|e| Error::Start(e.to_string()))?;
@@ -113,7 +115,7 @@ pub(crate) fn run_limited(mut c: Command, limit: Duration, cap: usize) -> Result
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s.code().unwrap_or(-1)),
-            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(40)),
+            Ok(None) if start.elapsed() < limit && !cancel.load(Ordering::Relaxed) => std::thread::sleep(Duration::from_millis(40)),
             _ => {
                 run::kill_tree(&mut child, &tree);
                 break None;
@@ -129,7 +131,7 @@ pub(crate) fn run_limited(mut c: Command, limit: Duration, cap: usize) -> Result
 pub fn version(exe: &Path) -> Option<String> {
     let mut c = command(exe);
     c.arg("--version");
-    let (code, out, _) = run_limited(c, Duration::from_secs(15), 4096).ok()?;
+    let (code, out, _) = run_limited(c, Duration::from_secs(15), 4096, &AtomicBool::new(false)).ok()?;
     (code == Some(0)).then(|| out.trim().to_string()).filter(|v| !v.is_empty())
 }
 
@@ -143,7 +145,7 @@ pub fn can_self_update(exe: &Path) -> bool {
 pub fn self_update(exe: &Path) -> (bool, String) {
     let mut c = command(exe);
     c.arg("-U");
-    match run_limited(c, Duration::from_secs(180), 64 << 10) {
+    match run_limited(c, Duration::from_secs(180), 64 << 10, &AtomicBool::new(false)) {
         Ok((code, out, err)) => {
             let text: Vec<&str> = out.lines().chain(err.lines()).map(str::trim).filter(|l| !l.is_empty()).collect();
             let tail = text[text.len().saturating_sub(3)..].join("\n");

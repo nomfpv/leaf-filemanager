@@ -74,8 +74,8 @@ pub(crate) fn cmp_label(field: Field, cmp: Cmp) -> &'static str {
     match (field, cmp) {
         (Field::Size, Cmp::Greater) => t!("is larger than"),
         (Field::Size, Cmp::Less) => t!("is smaller than"),
-        (_, Cmp::Greater) => t!("older"),
-        (_, Cmp::Less) => t!("newer"),
+        (_, Cmp::Greater) => t!("older than"),
+        (_, Cmp::Less) => t!("newer than"),
     }
 }
 
@@ -141,6 +141,10 @@ pub struct EditorView {
     /// needs the window).
     pending_dest: Option<String>,
     protected: ProtectedPaths,
+    /// Cached refusal verdict for `(folder, subfolders)`, resolved off the UI thread.
+    folder_refusal: Option<rf_core::organize::Refusal>,
+    refusal_gen: u64,
+    _refusal_task: Option<Task<()>>,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
@@ -203,11 +207,15 @@ impl EditorView {
             samples: Vec::new(),
             pending_dest: None,
             protected: super::protected(),
+            folder_refusal: None,
+            refusal_gen: 0,
+            _refusal_task: None,
             focus,
             _subs: subs,
             _tasks: Vec::new(),
         };
         me.reload_sample(cx);
+        me.reload_refusal(cx);
         me
     }
 
@@ -284,6 +292,15 @@ impl EditorView {
         })
     }
 
+    /// The destination box: a folder or folder template may start with `~`, a new name is a name.
+    fn dest_text(&self, cx: &App) -> String {
+        let text = self.dest.read(cx).value().trim().to_string();
+        match self.action {
+            ActKind::MoveTo | ActKind::MoveToTemplate => rf_core::tilde::expand(&text).into_owned(),
+            ActKind::Rename | ActKind::Recycle => text,
+        }
+    }
+
     /// The rule as filled in, or what is wrong with it.
     fn build(&self, cx: &App) -> Result<Rule, String> {
         let folder = self.folder.clone().ok_or_else(|| crate::i18n::td(RuleProblem::FolderNotAbsolute.text()))?;
@@ -291,7 +308,7 @@ impl EditorView {
         for row in &self.conds {
             conditions.push(self.condition_of(row, cx)?);
         }
-        let dest = self.dest.read(cx).value().trim().to_string();
+        let dest = self.dest_text(cx);
         let action = match self.action {
             ActKind::MoveTo => Action::MoveTo { folder: PathBuf::from(dest) },
             ActKind::MoveToTemplate => Action::MoveToTemplate { template: dest },
@@ -310,7 +327,7 @@ impl EditorView {
             auto: self.auto,
         };
         rule.validate().map_err(|p| problem_text(&p))?;
-        if let Some(why) = super::refusal(&self.protected, &rule.folder, rule.subfolders) {
+        if let Some(why) = self.protected.refuse(&rule.folder, rule.subfolders).or(self.folder_refusal) {
             return Err(crate::i18n::td(why.text()));
         }
         // a fixed destination in a protected place (Windows, Program Files, AppData ...)
@@ -355,6 +372,34 @@ impl EditorView {
         self._tasks.push(t);
     }
 
+    /// Resolves whether the chosen folder is protected off the UI thread and caches the verdict.
+    fn reload_refusal(&mut self, cx: &mut Context<Self>) {
+        self.refusal_gen += 1;
+        let generation = self.refusal_gen;
+        self._refusal_task = None;
+        let Some(folder) = self.folder.clone() else {
+            self.folder_refusal = None;
+            return;
+        };
+        if let Some(why) = self.protected.refuse(&folder, self.subfolders) {
+            self.folder_refusal = Some(why);
+            return;
+        }
+        self.folder_refusal = None;
+        let protected = self.protected.clone();
+        let subfolders = self.subfolders;
+        let work = cx.background_spawn(async move { super::refusal(&protected, &folder, subfolders) });
+        self._refusal_task = Some(cx.spawn(async move |this, cx| {
+            let why = work.await;
+            let _ = this.update(cx, |v, cx| {
+                if v.refusal_gen == generation {
+                    v.folder_refusal = why;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     fn pick_folder(&mut self, for_dest: bool, cx: &mut Context<Self>) {
         let (tx, rx) = futures::channel::oneshot::channel::<Option<PathBuf>>();
         let title = if for_dest { t!("Choose the destination folder") } else { t!("Choose the folder to watch") };
@@ -370,6 +415,7 @@ impl EditorView {
                     v.folder = Some(path);
                     v.error = None;
                     v.reload_sample(cx);
+                    v.reload_refusal(cx);
                 }
                 cx.notify();
             });
@@ -431,7 +477,7 @@ impl EditorView {
     /// A rule for the example only: conditions that do not parse are left out, a missing name is fine.
     fn build_loose(&self, cx: &App) -> Option<Rule> {
         let folder = self.folder.clone()?;
-        let dest = self.dest.read(cx).value().trim().to_string();
+        let dest = self.dest_text(cx);
         if dest.is_empty() && self.action != ActKind::Recycle {
             return None;
         }
@@ -548,7 +594,7 @@ impl Render for EditorView {
         }
 
         // --- folder
-        let refusal = self.folder.as_ref().and_then(|f| super::refusal(&self.protected, f, self.subfolders));
+        let refusal = self.folder_refusal;
         let folder_row = h_flex()
             .gap_2()
             .items_center()
@@ -697,14 +743,12 @@ impl Render for EditorView {
                     .flex_1()
                     .min_w_0()
                     .child(div().flex_1().min_w_0().child(input_box(&row.text, &p)))
-                    .child(div().text_sm().text_color(p.text_secondary).child(t!("days ago:")))
+                    .child(div().text_sm().text_color(p.text_secondary).child(t!("days")))
                     .into_any_element(),
                 Field::Name | Field::Extension => div().flex_1().min_w_0().child(input_box(&row.text, &p)).into_any_element(),
             };
-            let is_age = matches!(field, Field::Modified | Field::Created);
-            // (Turkish puts the number first: "30 günden daha eski")
-            let mut line = h_flex().gap_2().items_start().child(div().w(px(FIELD_COL)).flex_shrink_0().child(field_box));
-            line = if is_age { line.child(value).child(div().flex_shrink_0().child(op_box)) } else { line.child(div().flex_shrink_0().child(op_box)).child(value) };
+            // read in order, as the rule's card says it: "Date modified, older than, 30, days"
+            let line = h_flex().gap_2().items_start().child(div().w(px(FIELD_COL)).flex_shrink_0().child(field_box)).child(div().flex_shrink_0().child(op_box)).child(value);
             cond_rows = cond_rows.child(
                 line
                     .child(
@@ -817,6 +861,7 @@ impl Render for EditorView {
                 .children(refusal.map(|r| div().text_xs().text_color(p.danger).child(crate::i18n::td(r.text()))))
                 .child(checkbox("ed-sub", t!("Files in subfolders too").into(), self.subfolders, &p).on_click(cx.listener(|this, _, _, cx| {
                     this.subfolders = !this.subfolders;
+                    this.reload_refusal(cx);
                     cx.notify();
                 }))),
         );

@@ -23,7 +23,9 @@ pub fn handle(req: String, ack: leaf_sys::handover::Ack, cx: &mut App) {
     let mut ack = ack;
     if let Some(path) = req.strip_prefix("show:") {
         let path = std::path::PathBuf::from(path.trim());
-        let shown = path.is_absolute() && path.exists() && crate::workspace::route_ipc_shown(format!("{}{}", crate::workspace::SELECT_PREFIX, path.display()), cx);
+        // a program's path on a share the user is not on: refused before anything looks at it (a look already sends the login)
+        let foreign = leaf_sys::unc::share_of(&path.to_string_lossy()).is_some_and(|s| !crate::workspace::share_in_use(&s, cx));
+        let shown = !foreign && path.is_absolute() && path.exists() && crate::workspace::route_ipc_shown(format!("{}{}", crate::workspace::SELECT_PREFIX, path.display()), cx);
         if shown {
             cx.activate(true);
         }

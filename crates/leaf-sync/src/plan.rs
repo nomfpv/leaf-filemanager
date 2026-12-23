@@ -5,6 +5,7 @@ use std::io::Read;
 use std::path::Path;
 
 use leaf_vfs::{Fs, FsError, Kind, VPath, copy::MAX_DEPTH, names};
+use serde::{Deserialize, Serialize};
 
 use crate::filter::{Filter, GitStack};
 use crate::state::State;
@@ -91,6 +92,7 @@ pub struct Counts {
     pub bytes: u64,
 }
 
+#[derive(Clone)]
 pub struct Plan {
     pub job: Job,
     pub left_root: VPath,
@@ -169,6 +171,22 @@ impl Plan {
         }
     }
 
+    /// The caller renamed what the right side had at row `i` out of the job's way (a one-way share): the record forgets it and is
+    /// saved at once, so that a run that fails after this never leaves it to be read as "removed on the right" once changes go
+    /// both ways, nor the right side as one that lost its files.
+    pub fn moved_aside(&mut self, i: usize, state_dir: &Path) {
+        let Some(row) = self.rows.get(i) else { return };
+        let (key, files) = (row.key.clone(), if row.is_dir() { row.files } else { 1 });
+        let under = format!("{key}/");
+        let recorded = self.state.entries.iter().filter(|(k, s)| !s.dir && (**k == key || k.starts_with(&under))).count() as u64;
+        self.state.forget(&key);
+        self.state.right_files = self.state.right_files.saturating_sub(recorded);
+        self.right_files = self.right_files.saturating_sub(files);
+        if let Err(e) = self.state.save(state_dir, &self.job.id) {
+            log::warn!("sync: the state of job {} could not be saved: {e}", self.job.id);
+        }
+    }
+
     /// Nothing to do.
     pub fn is_empty(&self) -> bool {
         self.rows.iter().all(|r| matches!(r.action, Action::Skip))
@@ -180,7 +198,11 @@ impl Plan {
         if r.fixed {
             return vec![Action::Skip];
         }
+        // skip comes right after what was planned: one click leaves a row alone, never turns a copy around
         let mut v = vec![r.proposed];
+        if r.proposed != Action::Skip {
+            v.push(Action::Skip);
+        }
         let usable = |s: Option<Info>| s.is_some_and(|s| !s.link);
         if !r.is_dir() {
             if usable(r.left) && !v.contains(&Action::ToRight) {
@@ -189,9 +211,6 @@ impl Plan {
             if usable(r.right) && !v.contains(&Action::ToLeft) {
                 v.push(Action::ToLeft);
             }
-        }
-        if !v.contains(&Action::Skip) {
-            v.push(Action::Skip);
         }
         v
     }
@@ -223,6 +242,8 @@ struct Scan {
     refused: Vec<String>,
     files: u64,
     missing: bool,
+    /// The `.gitignore` files read, by their folder.
+    ignores: BTreeMap<String, String>,
 }
 
 pub(crate) fn key_of(rel: &str, fold: bool) -> String {
@@ -234,7 +255,7 @@ pub(crate) fn folds(l: &VPath, r: &VPath) -> bool {
     cfg!(any(windows, target_os = "macos")) && (l.scheme() == "file" || r.scheme() == "file")
 }
 
-fn is_part(name: &str) -> bool {
+pub(crate) fn is_part(name: &str) -> bool {
     name.starts_with('.') && name.ends_with(".leaf-part")
 }
 
@@ -247,7 +268,9 @@ pub(crate) fn join(root: &VPath, rel: &str) -> Result<VPath, &'static str> {
     Ok(p)
 }
 
-fn scan(which: &str, fs: &dyn Fs, root: &VPath, filter: &Filter, fold: bool, cancelled: &dyn Fn() -> bool) -> Result<Scan, Error> {
+/// `source`: set for the destination of a one-way job (Mirror, Backup). Its own `.gitignore` files then only leave out what
+/// the source does not have: they never keep a source file out of the copy.
+fn scan(which: &str, fs: &dyn Fs, root: &VPath, filter: &Filter, fold: bool, source: Option<&BTreeMap<String, Item>>, cancelled: &dyn Fn() -> bool) -> Result<Scan, Error> {
     let mut s = Scan::default();
     match fs.stat(root) {
         Ok(m) if m.kind == Kind::Dir => {}
@@ -263,8 +286,9 @@ fn scan(which: &str, fs: &dyn Fs, root: &VPath, filter: &Filter, fold: bool, can
         Err(e) => return Err(Error::new(format!("The {which} folder could not be read"), e.to_string())),
     }
     let mut git = GitStack::default();
-    let mut stack: Vec<(VPath, String, usize)> = vec![(root.clone(), String::new(), 0)];
-    while let Some((dir, rel, depth)) = stack.pop() {
+    // (the last value: the folder is one a `.gitignore` ignores, looked into only because the source has it too)
+    let mut stack: Vec<(VPath, String, usize, bool)> = vec![(root.clone(), String::new(), 0, false)];
+    while let Some((dir, rel, depth, ignored_above)) = stack.pop() {
         if cancelled() {
             return Err(cancelled_error());
         }
@@ -291,6 +315,7 @@ fn scan(which: &str, fs: &dyn Fs, root: &VPath, filter: &Filter, fold: bool, can
                 let mut text = String::new();
                 if r.by_ref().take(1 << 20).read_to_string(&mut text).is_ok() {
                     git.push(&rel, &text);
+                    s.ignores.insert(rel.clone(), text);
                 }
             }
         }
@@ -314,7 +339,8 @@ fn scan(which: &str, fs: &dyn Fs, root: &VPath, filter: &Filter, fold: bool, can
             let link = e.link || e.is_symlink();
             let info = Info { dir: e.is_dir() && !link, link, size: if e.is_dir() { 0 } else { e.size }, mtime_ms: e.modified_ms };
             let key = key_of(&child_rel, fold);
-            if filter.leaves_out(&child_rel, &name, info.dir, e.is_hidden()) || filter.gitignore && git.ignores(&child_rel, info.dir) {
+            let ignored = filter.gitignore && (ignored_above || git.ignores(&child_rel, info.dir));
+            if filter.leaves_out(&child_rel, &name, info.dir, e.is_hidden()) || ignored && !source.is_some_and(|src| src.contains_key(&key)) {
                 s.out.insert(key);
                 continue;
             }
@@ -329,12 +355,25 @@ fn scan(which: &str, fs: &dyn Fs, root: &VPath, filter: &Filter, fold: bool, can
                 if depth + 1 >= MAX_DEPTH {
                     return Err(Error::new(format!("The {which} folder goes deeper than {MAX_DEPTH} levels"), child_rel));
                 }
-                stack.push((child, child_rel.clone(), depth + 1));
+                stack.push((child, child_rel.clone(), depth + 1, ignored));
             }
             s.items.insert(key, Item { rel: child_rel, info });
         }
     }
     Ok(s)
+}
+
+/// Leaves out of `s` what the other side's `.gitignore` files ignore too: a side without the file (or with an older one) must
+/// not have items that are ignored on the other removed as "not there".
+fn leave_out_ignored(s: &mut Scan, other: &BTreeMap<String, String>) {
+    let mut git = GitStack::default();
+    // (in the order of the paths: a folder comes before what is in it, so the deepest file has the last word)
+    for (dir, text) in other {
+        git.push(dir, text);
+    }
+    let ignored: Vec<String> = s.items.iter().filter(|(_, i)| git.ignores(&i.rel, i.info.dir)).map(|(k, _)| k.clone()).collect();
+    s.out.extend(ignored);
+    s.files = s.items.iter().filter(|(k, i)| !i.info.dir && !i.info.link && !under(k, &s.out)).count() as u64;
 }
 
 fn cancelled_error() -> Error {
@@ -394,12 +433,159 @@ pub fn plan_anyway(job: &Job, left_fs: &dyn Fs, right_fs: &dyn Fs, state_dir: &P
 /// confirmation (it removes a large share of a side) is an error too, so the caller leaves a notice instead of running it.
 pub fn plan_scheduled(job: &Job, left_fs: &dyn Fs, right_fs: &dyn Fs, state_dir: &Path, cancelled: &dyn Fn() -> bool) -> Result<Plan, Error> {
     let p = plan_with(job, left_fs, right_fs, state_dir, cancelled, false)?;
-    // no record of an earlier run (a new job, other folders or mode, other filters, or a state file that could not be read): the
-    // missing-side check is off and nobody has seen a preview, so nothing may be removed unattended
+    refuse_unattended(&p)?;
+    Ok(p)
+}
+
+/// A share sync removes this many files without asking, however small the folder (they go to the Trash or `.leaf-sync-trash`).
+pub const SHARE_FREE_REMOVALS: u64 = 10;
+
+/// What a share sync holds back until the user says it is meant.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    /// A side that had files at the last run and has none now.
+    #[serde(default)]
+    pub left_empty: bool,
+    #[serde(default)]
+    pub right_empty: bool,
+    /// The removals: `L/` or `R/` (the side removed from) and the row's key, with the files the row takes.
+    #[serde(default)]
+    pub removals: BTreeMap<String, u64>,
+    /// The first few removed paths, for the question.
+    #[serde(default)]
+    pub names: Vec<String>,
+    /// The files all removals take together.
+    #[serde(default)]
+    pub files: u64,
+}
+
+impl Held {
+    /// Whether what the user allowed covers all of `now`: nothing more than was shown goes.
+    fn covers(&self, now: &Held) -> bool {
+        (self.left_empty || !now.left_empty)
+            && (self.right_empty || !now.right_empty)
+            && now.removals.iter().all(|(k, n)| self.removals.get(k).is_some_and(|had| n <= had))
+    }
+}
+
+/// The plan of a share's sync, which runs by itself. A side that is not there is refused. An emptied side, or more than
+/// [`SHARE_FREE_REMOVALS`] files that are also a large share of a side, comes back as [`Held`] and the plan must not run until
+/// `allowed` (what the user confirmed) covers it.
+///
+/// `keep_own`: a one-way share, where the right side is another person's: the second value is the rows that would replace or
+/// remove something they changed or made there themselves since the last run, for the caller to put aside first. Their removals
+/// are turned into skips here, so they do not count as removals (a row that replaces stays as it is).
+pub fn plan_share(job: &Job, left_fs: &dyn Fs, right_fs: &dyn Fs, state_dir: &Path, cancelled: &dyn Fn() -> bool, keep_own: bool, allowed: Option<&Held>) -> Result<(Plan, Vec<usize>, Option<Held>), Error> {
+    // (made without the missing or empty side check: it is made here, where an emptied folder can be confirmed)
+    let mut p = plan_with(job, left_fs, right_fs, state_dir, cancelled, true)?;
+    p.anyway = false;
+    for (which, missing, needed) in [
+        ("left", p.left_missing, p.state.left_files > 0 || job.mode != Mode::TwoWay),
+        ("right", p.right_missing, p.state.right_files > 0),
+    ] {
+        if missing && needed {
+            let mut e = Error::new(format!("The {which} folder is not there. The drive may not be connected; nothing was changed"), String::new());
+            e.side_gone = true;
+            return Err(e);
+        }
+    }
+    let own = if keep_own { own_on_right(&p, left_fs, right_fs, cancelled)? } else { Vec::new() };
+    for &i in &own {
+        if p.rows[i].action == Action::DeleteRight {
+            p.rows[i].action = Action::Skip;
+        }
+    }
+    refuse_without_record(&p)?;
+    let mut held = Held {
+        left_empty: p.state.left_files > 0 && p.left_files == 0,
+        right_empty: p.state.right_files > 0 && p.right_files == 0,
+        ..Held::default()
+    };
+    for r in &p.rows {
+        let side = match r.action {
+            Action::DeleteLeft => "L",
+            Action::DeleteRight => "R",
+            _ => continue,
+        };
+        let files = if r.is_dir() { r.files } else { 1 };
+        held.removals.insert(format!("{side}/{}", r.key), files);
+        held.files += files;
+        if held.names.len() < 5 {
+            held.names.push(r.rel.clone());
+        }
+    }
+    let ask = held.left_empty || held.right_empty || held.files > SHARE_FREE_REMOVALS && p.delete_share() > crate::ASK_SHARE;
+    let held = (ask && !allowed.is_some_and(|a| a.covers(&held))).then_some(held);
+    Ok((p, own, held))
+}
+
+/// The rows of `p` whose right side holds something the last run did not leave there.
+fn own_on_right(p: &Plan, left_fs: &dyn Fs, right_fs: &dyn Fs, cancelled: &dyn Fn() -> bool) -> Result<Vec<usize>, Error> {
+    let fold = folds(&p.left_root, &p.right_root);
+    let as_left = |key: &str, i: &Info| p.state.entries.get(key).is_some_and(|s| !s.dir && meta_eq(i, s.r_size, s.r_mtime));
+    let bad = |w: &'static str| Error::new("A name cannot be used", w);
+    let mut own = Vec::new();
+    for (i, row) in p.rows.iter().enumerate() {
+        let Some(r) = row.right.filter(|r| !r.link) else { continue };
+        match row.action {
+            Action::ToRight if !r.dir && !as_left(&row.key, &r) => {
+                // the same bytes under another time are nobody's work: nothing to keep
+                if row.left.is_some_and(|l| l.size == r.size) {
+                    let a = hash(left_fs, &join(&p.left_root, &row.left_rel).map_err(bad)?, cancelled);
+                    let b = hash(right_fs, &join(&p.right_root, &row.right_rel).map_err(bad)?, cancelled);
+                    if matches!((a, b), (Ok(a), Ok(b)) if a == b) {
+                        continue;
+                    }
+                }
+                own.push(i);
+            }
+            Action::DeleteRight if !r.dir => {
+                if !as_left(&row.key, &r) {
+                    own.push(i);
+                }
+            }
+            // a folder that goes as a whole: kept as a whole when any file in it is theirs
+            Action::DeleteRight if row.whole => {
+                let mut stack = vec![(join(&p.right_root, &row.right_rel).map_err(bad)?, row.key.clone())];
+                'walk: while let Some((dir, key)) = stack.pop() {
+                    let mut entries = Vec::new();
+                    right_fs
+                        .list(&dir, 1024, cancelled, &mut |b| entries.extend(b))
+                        .map_err(|e| Error::new("The right folder could not be read", e.to_string()))?;
+                    for e in entries {
+                        let name = e.name.to_string();
+                        if is_part(&name) || e.link || e.is_symlink() {
+                            continue;
+                        }
+                        let child = format!("{key}/{}", key_of(&name, fold));
+                        if e.is_dir() {
+                            stack.push((names::vchild(&dir, &name).map_err(bad)?, child));
+                        } else if !as_left(&child, &Info { dir: false, link: false, size: e.size, mtime_ms: e.modified_ms }) {
+                            own.push(i);
+                            break 'walk;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(own)
+}
+
+/// No record of an earlier run (a new job, other folders or mode, other filters, or a state file that could not be read): the
+/// missing-side check is off and nobody has seen a preview, so nothing may be removed unattended.
+fn refuse_without_record(p: &Plan) -> Result<(), Error> {
     let c = p.counts();
     if c.delete_left + c.delete_right > 0 && p.state.entries.is_empty() && p.state.left_files == 0 && p.state.right_files == 0 {
         return Err(Error::new("The scheduled run was not started: this job has no record of an earlier run and the run would remove files. Run the job by hand once and look at the preview", String::new()));
     }
+    Ok(())
+}
+
+/// What a run nobody watches refuses to do.
+fn refuse_unattended(p: &Plan) -> Result<(), Error> {
+    refuse_without_record(p)?;
     if p.needs_second_ask() {
         let share = (p.delete_share() * 100.0).round() as u32;
         return Err(Error::new(
@@ -407,7 +593,7 @@ pub fn plan_scheduled(job: &Job, left_fs: &dyn Fs, right_fs: &dyn Fs, state_dir:
             String::new(),
         ));
     }
-    Ok(p)
+    Ok(())
 }
 
 fn plan_with(job: &Job, left_fs: &dyn Fs, right_fs: &dyn Fs, state_dir: &Path, cancelled: &dyn Fn() -> bool, anyway: bool) -> Result<Plan, Error> {
@@ -415,8 +601,17 @@ fn plan_with(job: &Job, left_fs: &dyn Fs, right_fs: &dyn Fs, state_dir: &Path, c
     let fold = folds(&lroot, &rroot);
     let filter = Filter::of(job);
     let state = State::load(state_dir, &job.id);
-    let l = scan("left", left_fs, &lroot, &filter, fold, cancelled)?;
-    let r = scan("right", right_fs, &rroot, &filter, fold, cancelled)?;
+    let two_way = job.mode == Mode::TwoWay;
+    let mut l = scan("left", left_fs, &lroot, &filter, fold, None, cancelled)?;
+    let mut r = scan("right", right_fs, &rroot, &filter, fold, (!two_way).then_some(&l.items), cancelled)?;
+
+    if filter.gitignore {
+        // (one way, the destination's rules say nothing about the source)
+        if two_way {
+            leave_out_ignored(&mut l, &r.ignores);
+        }
+        leave_out_ignored(&mut r, &l.ignores);
+    }
 
     // a missing or empty side that had files at the last run: the drive is not there, the share is not mounted...
     let gone = |which: &str, s: &Scan, before: u64| -> Result<(), Error> {
@@ -449,7 +644,6 @@ fn plan_with(job: &Job, left_fs: &dyn Fs, right_fs: &dyn Fs, state_dir: &Path, c
     let mut same = Vec::new();
     // each path's spelling on the left and on the right (parents come before their children)
     let mut spell: BTreeMap<String, (String, String)> = BTreeMap::new();
-    let two_way = job.mode == Mode::TwoWay;
 
     for key in keys {
         if under(key, &out) {

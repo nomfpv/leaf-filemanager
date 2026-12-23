@@ -15,7 +15,7 @@ use crate::folder::{Folder, err_kind};
 use crate::store::{INVITE_LIFE_MS, Invite, InviteRec, PeerRec, Role, ShareRec, Store, random_hex, sha256_hex};
 use crate::transport::{Link, Quic, RecvHalf, SendHalf, Transport};
 use crate::ext_msg;
-use crate::wire::{self, Notice, Op, Open, OpenReply, PROTO, PairConfirm, Reply, Request};
+use crate::wire::{self, HostState, Notice, Op, Open, OpenReply, PROTO, PairConfirm, Reply, Request};
 
 /// How long a user has to confirm the code.
 const PAIR_TIME: Duration = Duration::from_secs(180);
@@ -79,6 +79,8 @@ pub trait ShareListener: Send + Sync {
     fn joined(&self, share: &str, result: Result<(), String>);
     /// A share stopped by itself (a refusal of the sync, the friend left): for a notice.
     fn paused(&self, share: &str, name: &str, reason: &str);
+    /// Files of share `name` were changed on both PCs; each line says where the older version went.
+    fn kept_apart(&self, _share: &str, _name: &str, _files: &[String]) {}
     /// A message for the app's extensions from the friend with device id `friend_id`, already checked (allowed, small, not too often).
     fn ext_message(&self, _friend_id: &str, _friend_name: &str, _kind: u16, _payload: Vec<u8>) {}
     /// The link to a friend came up (`up`) or went down; `friend_id` is the friend's device id.
@@ -88,7 +90,14 @@ pub trait ShareListener: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
     InSync,
+    /// Connected, and nothing has said yet that both folders are the same.
+    Connected,
+    /// The last sync did not get everything across.
+    Failed,
     Syncing { files: u64 },
+    /// On a joined share: the sharing PC is syncing, or has paused the share.
+    PeerSyncing,
+    PeerPaused,
     /// Not connected; the address being dialed, or where the friend was last seen (may be empty).
     Waiting { address: String },
     /// A shared folder nobody joined yet.
@@ -112,9 +121,15 @@ pub struct ShareInfo {
     pub peer_ext: bool,
     pub address: String,
     pub friend_can_write: bool,
+    /// On a joined share: the sharing PC keeps what is changed here while changes are not sent.
+    pub keeps_own: bool,
     pub state: State,
     pub last_sync_ms: i64,
     pub last_result: String,
+    /// What the last sync held back and waits to be confirmed ([`ShareService::allow_held`]).
+    pub held: Option<leaf_sync::Held>,
+    /// Files changed on both PCs and kept apart, not yet dismissed ([`ShareService::dismiss_kept`]).
+    pub kept_apart: Vec<String>,
     /// Extension messages from this friend are passed on to the app.
     pub allow_ext: bool,
 }
@@ -127,9 +142,23 @@ pub(crate) struct Session {
     ext_tx: Mutex<ext_msg::Limiter>,
     /// The other leaf said in its hello that it understands extension messages.
     peer_ext: AtomicBool,
+    /// The other leaf takes [`Notice::Status`].
+    wants_status: bool,
 }
 
 impl Session {
+    pub(crate) async fn tell(&self, state: HostState) {
+        if self.wants_status {
+            self.notice(&Notice::Status { state }).await;
+        }
+    }
+
+    pub(crate) async fn tell_kept(&self, files: Vec<String>) {
+        if self.wants_status {
+            self.notice(&Notice::Kept { files }).await;
+        }
+    }
+
     async fn notice(&self, n: &Notice) {
         let mut s = self.ctl.lock().await;
         if let Err(e) = wire::write_frame(&mut *s, n).await {
@@ -144,6 +173,8 @@ pub(crate) struct Live {
     pub(crate) stop: Arc<AtomicBool>,
     pub(crate) syncing: Option<u64>,
     joining: bool,
+    /// On a joined share: what the sharing PC last said over this link (an older leaf says nothing).
+    peer: Option<HostState>,
     _watch: Option<leaf_sys::tree_watch::TreeWatch>,
 }
 
@@ -280,6 +311,7 @@ impl ShareService {
             let mut store = lock(&self.inner.store);
             let key = path_key(folder);
             if let Some(s) = store.shares.iter().find(|s| s.role == Role::Host && path_key(&s.folder) == key) {
+                crate::folder::write_mark(folder, &s.id);
                 return Ok(s.id.clone());
             }
             if let Some(s) = store.shares.iter().find(|s| overlap(&key, &path_key(&s.folder))) {
@@ -294,9 +326,15 @@ impl ShareService {
                 role: Role::Host,
                 peer: None,
                 friend_can_write: true,
+                keeps_own: false,
                 paused: None,
+                held: None,
+                allowed: None,
                 last_sync_ms: 0,
                 last_result: String::new(),
+                last_failed: false,
+                kept_apart: Vec::new(),
+                relocated: false,
                 exclude: Vec::new(),
                 invites: Vec::new(),
                 allow_ext: false,
@@ -304,6 +342,7 @@ impl ShareService {
             store.save();
             id
         };
+        crate::folder::write_mark(folder, &id);
         self.inner.ensure_transport()?;
         self.inner.activate(&id);
         self.inner.listener.changed();
@@ -341,8 +380,17 @@ impl ShareService {
         Ok(Invite { device: self.inner.me.id.clone(), share: share.to_string(), secret, expires_ms, address, name }.to_text())
     }
 
-    /// Joins a friend's shared folder into `folder` (made when missing). The end comes to [`ShareListener::joined`].
+    /// Joins a friend's shared folder into `folder` (made when missing). The end comes to [`ShareListener::joined`]. A folder with
+    /// something in it is refused: the first sync would send it all to the other PC (see [`ShareService::join_existing`]).
     pub fn join(&self, invite: &str, folder: &Path) -> Result<String, String> {
+        if has_content(folder) {
+            return Err(format!("{} already has files in it; they would be sent to the other PC", folder.display()));
+        }
+        self.join_existing(invite, folder)
+    }
+
+    /// [`ShareService::join`] into a folder that may have files: only after the user chose that, knowing they are sent.
+    pub fn join_existing(&self, invite: &str, folder: &Path) -> Result<String, String> {
         let inv = Invite::parse(invite)?;
         if inv.expires_ms <= crate::now_ms() {
             return Err("The invite ran out (an invite is good for 24 hours). Ask your friend for a new one".into());
@@ -363,7 +411,7 @@ impl ShareService {
         std::fs::create_dir_all(folder).map_err(|e| format!("The folder could not be made ({e})"))?;
         let t = self.inner.ensure_transport()?;
         let share = inv.share.clone();
-        lock(&self.inner.live).insert(share.clone(), Live { wake: Arc::new(Notify::new()), stop: Arc::new(AtomicBool::new(false)), syncing: None, joining: true, _watch: None });
+        lock(&self.inner.live).insert(share.clone(), Live { wake: Arc::new(Notify::new()), stop: Arc::new(AtomicBool::new(false)), syncing: None, joining: true, peer: None, _watch: None });
         self.inner.listener.changed();
         let inner = self.inner.clone();
         let folder = folder.to_path_buf();
@@ -392,6 +440,9 @@ impl ShareService {
             let mut store = lock(&self.inner.store);
             let Some(s) = store.get_mut(share) else { return };
             s.paused = paused.then(String::new);
+            // (Pause and Resume never confirm anything: what was held back is looked at again)
+            s.held = None;
+            s.allowed = None;
             store.save();
         }
         if paused {
@@ -400,6 +451,82 @@ impl ShareService {
             }
         } else {
             self.inner.wake(share);
+        }
+        self.inner.listener.changed();
+    }
+
+    /// The user looked at what a paused share held back ([`ShareInfo::held`]) and it is meant: the next sync may do that, once.
+    pub fn allow_held(&self, share: &str) {
+        {
+            let mut store = lock(&self.inner.store);
+            let Some(s) = store.get_mut(share) else { return };
+            let Some(held) = s.held.take() else { return };
+            s.allowed = Some(held);
+            s.paused = None;
+            store.save();
+        }
+        self.inner.wake(share);
+        self.inner.listener.changed();
+    }
+
+    /// Points a share whose folder was moved or renamed at its new place. Only the folder that carries this share's mark is taken,
+    /// and only when the old place no longer does: any other folder would be merged with the friend's without a word.
+    pub fn relocate(&self, share: &str, folder: &Path) -> Result<(), String> {
+        let meta = std::fs::symlink_metadata(folder).map_err(|e| format!("The folder cannot be read ({e})"))?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err("Only a folder can be shared (not a file or a link)".into());
+        }
+        if lock(&self.inner.live).get(share).is_some_and(|l| l.syncing.is_some()) {
+            return Err("A sync is running; try again when it has ended".into());
+        }
+        {
+            let mut store = lock(&self.inner.store);
+            let old = store.get(share).ok_or("The shared folder is not there any more")?.folder.clone();
+            let key = path_key(folder);
+            if key == path_key(&old) {
+                return Ok(());
+            }
+            if crate::folder::mark_of(folder).as_deref() != Some(share) {
+                return Err("This is not that shared folder. Choose the folder itself where it was moved or renamed to (for another folder, leave and share or join again)".into());
+            }
+            if crate::folder::mark_of(&old).as_deref() == Some(share) {
+                return Err(format!("The shared folder is still at {}", old.display()));
+            }
+            if let Some(s) = store.shares.iter().find(|s| s.id != share && overlap(&key, &path_key(&s.folder))) {
+                return Err(format!("That place is inside a shared folder, or holds one ({})", s.folder.display()));
+            }
+            let Some(s) = store.get_mut(share) else { return Ok(()) };
+            s.folder = folder.to_path_buf();
+            s.relocated = true;
+            s.held = None;
+            s.allowed = None;
+            // (a pause for the missing folder ends with it; the user's own pause stays)
+            if s.role == Role::Host && s.paused.as_ref().is_some_and(|r| !r.is_empty()) {
+                s.paused = None;
+            }
+            store.save();
+        }
+        // the watch and the connection were for the old place
+        if let Some(l) = lock(&self.inner.live).remove(share) {
+            l.stop.store(true, Ordering::Relaxed);
+            l.wake.notify_one();
+        }
+        if let Some(sess) = lock(&self.inner.sessions).remove(share) {
+            sess.link.close();
+        }
+        self.inner.ensure_transport()?;
+        self.inner.activate(share);
+        self.inner.listener.changed();
+        Ok(())
+    }
+
+    /// The user has read which files were kept apart.
+    pub fn dismiss_kept(&self, share: &str) {
+        {
+            let mut store = lock(&self.inner.store);
+            let Some(s) = store.get_mut(share) else { return };
+            s.kept_apart.clear();
+            store.save();
         }
         self.inner.listener.changed();
     }
@@ -486,17 +613,28 @@ impl ShareService {
             l.wake.notify_waiters();
             l.wake.notify_one();
         }
-        if let Some(sess) = lock(&self.inner.sessions).remove(share) {
+        let telling = lock(&self.inner.sessions).remove(share);
+        if let Some(sess) = telling.clone() {
+            let inner = self.inner.clone();
             self.inner.rt.spawn(async move {
                 sess.notice(&Notice::Left).await;
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 sess.link.close();
+                // (only now: closing the transport ends the link, and the other PC would never hear of the leaving)
+                inner.maybe_close_transport();
             });
+        }
+        if let Some(rec) = &rec
+            && crate::folder::mark_of(&rec.folder).as_deref() == Some(share)
+        {
+            let _ = std::fs::remove_file(rec.folder.join(crate::folder::MARK));
         }
         if rec.is_some() {
             let _ = std::fs::remove_file(self.inner.cfg.state_dir.join("state").join(format!("{share}.state")));
         }
-        self.inner.maybe_close_transport();
+        if telling.is_none() {
+            self.inner.maybe_close_transport();
+        }
         self.inner.listener.changed();
     }
 
@@ -517,6 +655,27 @@ impl ShareService {
             rt.shutdown_timeout(Duration::from_secs(2));
         }
     }
+}
+
+/// Whether `folder` is there and holds something (or cannot be looked into, so nobody knows that it does not).
+pub fn has_content(folder: &Path) -> bool {
+    match std::fs::read_dir(folder) {
+        // (a mark left behind alone is an empty folder)
+        Ok(mut entries) => entries.any(|e| e.map_or(true, |e| e.file_name() != crate::folder::MARK)),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// `parent/name`, or the first of `name (2)`, `name (3)`... that is not there or is an empty folder.
+pub fn free_folder(parent: &Path, name: &str) -> PathBuf {
+    let mut p = parent.join(name);
+    for n in 2..1000 {
+        if !has_content(&p) {
+            break;
+        }
+        p = parent.join(format!("{name} ({n})"));
+    }
+    p
 }
 
 impl Drop for ShareService {
@@ -541,8 +700,20 @@ impl Inner {
             State::NoFriend
         } else if !connected {
             State::Waiting { address: address.clone() }
-        } else {
+        } else if s.role == Role::Guest {
+            match l.and_then(|l| l.peer) {
+                Some(HostState::Syncing) => State::PeerSyncing,
+                Some(HostState::Synced) => State::InSync,
+                Some(HostState::Failed) => State::Failed,
+                Some(HostState::Paused) => State::PeerPaused,
+                None => State::Connected,
+            }
+        } else if s.last_failed {
+            State::Failed
+        } else if s.last_sync_ms > 0 {
             State::InSync
+        } else {
+            State::Connected
         };
         ShareInfo {
             id: s.id.clone(),
@@ -555,11 +726,50 @@ impl Inner {
             peer_ext: connected && self.session(&s.id).is_some_and(|x| x.peer_ext.load(Ordering::Relaxed)),
             address,
             friend_can_write: s.friend_can_write,
+            keeps_own: s.keeps_own,
             state,
             last_sync_ms: s.last_sync_ms,
             last_result: s.last_result.clone(),
+            held: s.held.clone(),
+            kept_apart: s.kept_apart.clone(),
             allow_ext: s.allow_ext,
         }
+    }
+
+    /// On a joined share: the sharing PC said how its sync stands.
+    fn host_says(&self, share: &str, state: HostState) {
+        if let Some(l) = lock(&self.live).get_mut(share) {
+            l.peer = Some(state);
+        }
+        if matches!(state, HostState::Synced | HostState::Failed) {
+            let mut store = lock(&self.store);
+            if let Some(s) = store.get_mut(share) {
+                s.last_failed = state == HostState::Failed;
+                if state == HostState::Synced {
+                    s.last_sync_ms = crate::now_ms();
+                    s.last_result = String::new();
+                }
+                store.save();
+            }
+        }
+        self.listener.changed();
+    }
+
+    /// Notes files changed on both sides for the row and the notice (the newest few).
+    pub(crate) fn kept_apart(&self, share: &str, files: &[String]) {
+        const SHOWN: usize = 10;
+        let name = {
+            let mut store = lock(&self.store);
+            let Some(s) = store.get_mut(share) else { return };
+            s.kept_apart.extend(files.iter().take(SHOWN).cloned());
+            let extra = s.kept_apart.len().saturating_sub(SHOWN);
+            s.kept_apart.drain(..extra);
+            let name = s.name.clone();
+            store.save();
+            name
+        };
+        self.listener.kept_apart(share, &name, files);
+        self.listener.changed();
     }
 
     /// An extension message arrived on `share`'s link: passed on only when both switches allow it, it is small and not too frequent.
@@ -601,6 +811,33 @@ impl Inner {
         };
         self.listener.paused(share, &name, reason);
         self.listener.changed();
+    }
+
+    /// The friend left this PC's share: they are forgotten, so that they do not come back by themselves and another can be
+    /// invited.
+    fn friend_left(&self, share: &str, fingerprint: &str) {
+        let who = {
+            let mut store = lock(&self.store);
+            let Some(s) = store.get_mut(share) else { return };
+            // (someone else's by now: nothing of theirs is touched)
+            if s.peer.as_ref().is_none_or(|p| p.fingerprint != fingerprint) {
+                return;
+            }
+            let who = s.peer.take().map(|p| p.name).unwrap_or_default();
+            s.invites.clear();
+            s.held = None;
+            s.allowed = None;
+            who
+        };
+        self.pause(share, &format!("{who} left this shared folder; the files here stay"));
+    }
+
+    /// [`Inner::pause`] for something the user can confirm.
+    pub(crate) fn hold(&self, share: &str, reason: &str, held: leaf_sync::Held) {
+        if let Some(s) = lock(&self.store).get_mut(share) {
+            s.held = Some(held);
+        }
+        self.pause(share, reason);
     }
 
     fn ensure_transport(self: &Arc<Self>) -> Result<Arc<dyn Transport>, String> {
@@ -685,17 +922,11 @@ impl Inner {
     /// Starts what a share needs: its folder watch, and its sync loop (the sharing PC) or its dialing (the friend's).
     fn activate(self: &Arc<Self>, id: &str) {
         let Some(rec) = lock(&self.store).get(id).cloned() else { return };
+        crate::folder::mark_if_unmarked(&rec.folder, id);
         let wake = Arc::new(Notify::new());
         let stop = Arc::new(AtomicBool::new(false));
-        let w = wake.clone();
-        let watch = match leaf_sys::tree_watch::watch_tree(&rec.folder, Duration::from_millis(500), move |_| w.notify_one()) {
-            Ok(w) => Some(w),
-            Err(e) => {
-                log::warn!("share: {} cannot be watched ({e:#}); it syncs on connect and every 15 minutes", rec.folder.display());
-                None
-            }
-        };
-        lock(&self.live).insert(id.to_string(), Live { wake: wake.clone(), stop: stop.clone(), syncing: None, joining: false, _watch: watch });
+        lock(&self.live).insert(id.to_string(), Live { wake: wake.clone(), stop: stop.clone(), syncing: None, joining: false, peer: None, _watch: None });
+        self.watch(id, rec.folder.clone(), wake.clone(), stop.clone());
         let inner = self.clone();
         let id = id.to_string();
         match rec.role {
@@ -709,6 +940,31 @@ impl Inner {
                 self.rt.spawn(async move { inner2.dial_loop(id2, dw, stop2).await });
                 self.rt.spawn(async move { inner.guest_notify_loop(id, wake, dial_wake, stop).await });
             }
+        }
+    }
+
+    /// Sets up the folder watch on a thread of its own: Linux takes one watch per subfolder, too long for the caller (the UI
+    /// thread, when a folder is shared).
+    fn watch(self: &Arc<Self>, id: &str, folder: PathBuf, wake: Arc<Notify>, stop: Arc<AtomicBool>) {
+        let (inner, id) = (self.clone(), id.to_string());
+        let run = move || {
+            let w = wake.clone();
+            let watch = match leaf_sys::tree_watch::watch_tree(&folder, Duration::from_millis(500), move |_| w.notify_one()) {
+                Ok(w) => w,
+                Err(e) => {
+                    log::warn!("share: {} cannot be watched ({e:#}); it syncs on connect and every 15 minutes", folder.display());
+                    return;
+                }
+            };
+            // (left, stopped or pointed elsewhere meanwhile: the watch is for nobody)
+            if let Some(l) = lock(&inner.live).get_mut(&id).filter(|l| Arc::ptr_eq(&l.stop, &stop)) {
+                l._watch = Some(watch);
+                // what changed while the watch was being set up
+                wake.notify_one();
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("leaf-share-watch".into()).spawn(run) {
+            log::warn!("share: no thread for a folder watch: {e}");
         }
     }
 
@@ -761,6 +1017,11 @@ impl Inner {
             }
             // (a resume, a new address: dial now)
             dial_wake.notify_one();
+            // something changed here: "in sync" is not known until the sharing PC says so again
+            let was_synced = lock(&self.live).get_mut(&id).is_some_and(|l| l.peer == Some(HostState::Synced) && l.peer.take().is_some());
+            if was_synced {
+                self.listener.changed();
+            }
             if let Some(sess) = self.session(&id) {
                 sess.notice(&Notice::Changed).await;
             }
@@ -829,6 +1090,9 @@ impl Inner {
         if let Some(old) = lock(&self.sessions).insert(id.to_string(), sess) {
             old.link.close();
         }
+        if let Some(l) = lock(&self.live).get_mut(id) {
+            l.peer = None;
+        }
         self.link_event(id, true);
         self.listener.changed();
     }
@@ -842,7 +1106,7 @@ impl Inner {
             anyhow::bail!("another device answered at {}", peer.address);
         }
         let (mut s, mut r) = link.open().await?;
-        wire::write_frame(&mut s, &Open::Resume { proto: PROTO, share: rec.id.clone(), name: self.cfg.name.clone(), ext: true }).await?;
+        wire::write_frame(&mut s, &Open::Resume { proto: PROTO, share: rec.id.clone(), name: self.cfg.name.clone(), ext: true, status: true, moved: rec.relocated }).await?;
         let reply: OpenReply = match tokio::time::timeout(HELLO_TIME, wire::read_frame(&mut r)).await {
             Ok(Ok(r)) => r,
             _ => {
@@ -850,14 +1114,28 @@ impl Inner {
                 anyhow::bail!("the other PC did not take the connection (it may have paused or stopped sharing the folder)");
             }
         };
-        let OpenReply::Welcome { name, can_write, ext: host_ext, .. } = reply else {
+        let OpenReply::Welcome { name, can_write, ext: host_ext, keeps_own, takes_moved, .. } = reply else {
             link.close();
             anyhow::bail!("an unexpected answer");
         };
+        // an older leaf there would read what is not at the new place as removed here: nothing is served to it
+        if rec.relocated && !takes_moved {
+            link.close();
+            self.pause(&rec.id, "This folder was moved: the other PC needs a newer leaf before it can sync from the new place");
+            return Ok(());
+        }
         {
             let mut store = lock(&self.store);
+            // (the folder was pointed elsewhere while this connected: that one dials for itself)
+            if store.get(&rec.id).is_none_or(|s| s.folder != rec.folder) {
+                drop(store);
+                link.close();
+                anyhow::bail!("the shared folder changed while connecting");
+            }
             if let Some(s) = store.get_mut(&rec.id) {
+                s.relocated = false;
                 s.friend_can_write = can_write;
+                s.keeps_own = keeps_own;
                 if let Some(p) = s.peer.as_mut() {
                     p.name = name;
                 }
@@ -870,7 +1148,7 @@ impl Inner {
 
     /// The friend's side of a connection: answers the sharing PC's file requests and hears its notices.
     fn start_guest_session(self: &Arc<Self>, id: &str, folder: PathBuf, link: Arc<dyn Link>, ctl: SendHalf, mut ctl_recv: RecvHalf, peer_ext: bool) {
-        let sess = Arc::new(Session { link: link.clone(), ctl: tokio::sync::Mutex::new(ctl), ext_rx: Mutex::default(), ext_tx: Mutex::default(), peer_ext: AtomicBool::new(peer_ext) });
+        let sess = Arc::new(Session { link: link.clone(), ctl: tokio::sync::Mutex::new(ctl), ext_rx: Mutex::default(), ext_tx: Mutex::default(), peer_ext: AtomicBool::new(peer_ext), wants_status: false });
         self.put_session(id, sess.clone());
         let (inner, share) = (self.clone(), id.to_string());
         self.rt.spawn(async move {
@@ -892,13 +1170,20 @@ impl Inner {
                         inner.listener.changed();
                     }
                     Notice::Changed | Notice::Unknown => {}
+                    Notice::Status { state } => inner.host_says(&share, state),
+                    Notice::Kept { files } => inner.kept_apart(&share, &files),
                     Notice::Ext { kind, hex } => inner.ext_in(&share, &sess, kind, &hex),
                 }
             }
         });
         let share = id.to_string();
         self.rt.spawn(async move {
-            let folder = match tokio::task::spawn_blocking(move || Folder::new(&folder)).await {
+            let id = share.clone();
+            let marked = move || {
+                crate::folder::mark_if_unmarked(&folder, &id);
+                Folder::new(&folder)
+            };
+            let folder = match tokio::task::spawn_blocking(marked).await {
                 Ok(Ok(f)) => Some(Arc::new(f)),
                 Ok(Err(e)) => {
                     log::warn!("share: the shared folder cannot be used: {e}");
@@ -928,7 +1213,7 @@ impl Inner {
         let refused = || "The other PC did not take the invite: it may have run out or been used already. Ask your friend for a new one".to_string();
         let broken = |e: anyhow::Error| format!("The connection broke off ({e:#})");
         let (mut s, mut r) = link.open().await.map_err(broken)?;
-        wire::write_frame(&mut s, &Open::Join { proto: PROTO, share: inv.share.clone(), secret: inv.secret.clone(), name: self.cfg.name.clone(), ext: true }).await.map_err(broken)?;
+        wire::write_frame(&mut s, &Open::Join { proto: PROTO, share: inv.share.clone(), secret: inv.secret.clone(), name: self.cfg.name.clone(), ext: true, status: true }).await.map_err(broken)?;
         let mut reply: OpenReply = match tokio::time::timeout(HELLO_TIME, wire::read_frame(&mut r)).await {
             Ok(Ok(x)) => x,
             _ => {
@@ -949,7 +1234,7 @@ impl Inner {
                 }
             };
         }
-        let OpenReply::Welcome { name, folder: shared_name, can_write, ext: host_ext } = reply else {
+        let OpenReply::Welcome { name, folder: shared_name, can_write, ext: host_ext, keeps_own, .. } = reply else {
             link.close();
             return Err(refused());
         };
@@ -962,15 +1247,22 @@ impl Inner {
                 role: Role::Guest,
                 peer: Some(PeerRec { id: inv.device.clone(), fingerprint: fp, name, address: inv.address.clone() }),
                 friend_can_write: can_write,
+                keeps_own,
                 paused: None,
+                held: None,
+                allowed: None,
                 last_sync_ms: 0,
                 last_result: String::new(),
+                last_failed: false,
+                kept_apart: Vec::new(),
+                relocated: false,
                 exclude: Vec::new(),
                 invites: Vec::new(),
                 allow_ext: false,
             });
             store.save();
         }
+        crate::folder::write_mark(&folder, &inv.share);
         lock(&self.live).remove(&inv.share);
         self.activate(&inv.share);
         self.start_guest_session(&inv.share, folder, link, s, r, host_ext);
@@ -1014,7 +1306,7 @@ impl Inner {
             return;
         };
         match open {
-            Open::Resume { proto, share, name, ext: guest_ext } if proto == PROTO => {
+            Open::Resume { proto, share, name, ext: guest_ext, status, moved } if proto == PROTO => {
                 let ok = {
                     let mut store = lock(&self.store);
                     match store.get_mut(&share) {
@@ -1023,7 +1315,8 @@ impl Inner {
                                 p.address = link.remote_address();
                                 p.name = name;
                             }
-                            let w = OpenReply::Welcome { name: self.cfg.name.clone(), folder: rec.name.clone(), can_write: rec.friend_can_write, ext: true };
+                            rec.relocated |= moved;
+                            let w = OpenReply::Welcome { name: self.cfg.name.clone(), folder: rec.name.clone(), can_write: rec.friend_can_write, ext: true, keeps_own: true, takes_moved: true };
                             store.save();
                             Some(w)
                         }
@@ -1039,9 +1332,9 @@ impl Inner {
                     link.close();
                     return;
                 }
-                self.start_host_session(&share, link, s, r, guest_ext);
+                self.start_host_session(&share, link, s, r, guest_ext, status);
             }
-            Open::Join { proto, share, secret, name, ext: guest_ext } if proto == PROTO => {
+            Open::Join { proto, share, secret, name, ext: guest_ext, status } if proto == PROTO => {
                 let good = {
                     let mut store = lock(&self.store);
                     let hash = sha256_hex(&secret);
@@ -1078,7 +1371,17 @@ impl Inner {
                         return;
                     };
                     rec.peer = Some(PeerRec { id: kit::id_of(&fp), fingerprint: fp.clone(), name, address: link.remote_address() });
-                    let w = OpenReply::Welcome { name: self.cfg.name.clone(), folder: rec.name.clone(), can_write: rec.friend_can_write, ext: true };
+                    // a new friend starts from nothing: what an earlier one's folder held says nothing about this one's, and
+                    // nothing may be removed on its account. The pause for "left" ends; the user's own pause stays.
+                    rec.paused = rec.paused.take().filter(String::is_empty);
+                    rec.held = None;
+                    rec.allowed = None;
+                    rec.last_sync_ms = 0;
+                    rec.last_result = String::new();
+                    rec.last_failed = false;
+                    rec.relocated = false;
+                    leaf_sync::forget_state(&self.cfg.state_dir.join("state"), &share);
+                    let w = OpenReply::Welcome { name: self.cfg.name.clone(), folder: rec.name.clone(), can_write: rec.friend_can_write, ext: true, keeps_own: true, takes_moved: true };
                     store.save();
                     w
                 };
@@ -1086,15 +1389,15 @@ impl Inner {
                     link.close();
                     return;
                 }
-                self.start_host_session(&share, link, s, r, guest_ext);
+                self.start_host_session(&share, link, s, r, guest_ext, status);
             }
             _ => link.close(),
         }
     }
 
     /// The sharing PC's side of a connection: hears the friend's notices; syncs on connect.
-    fn start_host_session(self: &Arc<Self>, id: &str, link: Arc<dyn Link>, ctl: SendHalf, mut ctl_recv: RecvHalf, peer_ext: bool) {
-        let sess = Arc::new(Session { link, ctl: tokio::sync::Mutex::new(ctl), ext_rx: Mutex::default(), ext_tx: Mutex::default(), peer_ext: AtomicBool::new(peer_ext) });
+    fn start_host_session(self: &Arc<Self>, id: &str, link: Arc<dyn Link>, ctl: SendHalf, mut ctl_recv: RecvHalf, peer_ext: bool, wants_status: bool) {
+        let sess = Arc::new(Session { link, ctl: tokio::sync::Mutex::new(ctl), ext_rx: Mutex::default(), ext_tx: Mutex::default(), peer_ext: AtomicBool::new(peer_ext), wants_status });
         self.put_session(id, sess.clone());
         self.wake(id);
         let (inner, share) = (self.clone(), id.to_string());
@@ -1103,12 +1406,14 @@ impl Inner {
                 match n {
                     Notice::Changed => inner.wake(&share),
                     Notice::Left => {
-                        let who = lock(&inner.store).get(&share).and_then(|s| s.peer.as_ref().map(|p| p.name.clone())).unwrap_or_default();
-                        inner.pause(&share, &format!("{who} left this shared folder; the files here stay"));
+                        let fingerprint = sess.link.peer_fingerprint();
                         sess.link.close();
+                        // (first: the word that the link is down still needs to know whose it was)
+                        inner.drop_session(&share, &sess);
+                        inner.friend_left(&share, &fingerprint);
                         break;
                     }
-                    Notice::CanWrite { .. } | Notice::Unknown => {}
+                    Notice::CanWrite { .. } | Notice::Status { .. } | Notice::Kept { .. } | Notice::Unknown => {}
                     Notice::Ext { kind, hex } => inner.ext_in(&share, &sess, kind, &hex),
                 }
             }

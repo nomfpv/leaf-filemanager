@@ -315,6 +315,11 @@ pub fn volume_caps(path: &Path) -> (bool, bool) {
     (flags & 0x10 != 0, flags & 0x2_0000 != 0)
 }
 
+/// The computer's name, as other devices should see it.
+pub fn host_name() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into())
+}
+
 /// The path a folder is shared as on the network (`\\PC\Paylaşım`), from the LanmanServer share list
 /// (REG_MULTI_SZ values holding `Path=...`). Case-insensitive; admin shares (ending in `$`) are ignored.
 /// None when not shared or the list is not readable.

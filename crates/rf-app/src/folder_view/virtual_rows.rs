@@ -177,6 +177,9 @@ impl FolderView {
                     && rows.parents == v.parents;
                 if !same {
                     v.install_rows(rows, cx);
+                    if matches!(v.location(), Location::Tag(_)) {
+                        crate::tags::refresh_now(cx);
+                    }
                 }
             });
         }));

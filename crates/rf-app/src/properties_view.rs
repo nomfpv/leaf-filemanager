@@ -151,6 +151,15 @@ impl Attrs {
             f.commit();
         }
     }
+    /// What the disk says goes into every box the user has not touched; a tick not yet applied stays (the count of a big
+    /// selection ends long after the window opened).
+    fn fill(&mut self, found: [Option<bool>; 6]) {
+        for (flag, v) in self.all().into_iter().zip(found) {
+            if !flag.changed() {
+                *flag = Flag::load(v);
+            }
+        }
+    }
 }
 
 /// Folds one item's attribute bits into the selection's tri-states.
@@ -270,12 +279,32 @@ pub struct PropsView {
     frame_dark: Option<bool>,
     cancel: Arc<AtomicBool>,
     focus: FocusHandle,
+    /// The new name whose changed extension the user said yes to.
+    ext_ok: Option<String>,
 }
 
 impl Drop for PropsView {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
+}
+
+/// The rename of the name box: never onto an item that has the name (`std::fs::rename` replaces one). `Ok(false)`: the system's
+/// own question was answered with no.
+fn rename_to(from: &Path, name: &str) -> Result<bool, String> {
+    let taken = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => t!("An item with this name already exists").to_string(),
+        _ => e.to_string(),
+    };
+    // (letter case only: the same item where case is not told apart, which the list's rename knows how to do)
+    if name.eq_ignore_ascii_case(&file_name(from)) {
+        return leaf_sys::fileops::rename(from, name).map_err(|e| match e.downcast_ref::<std::io::Error>() {
+            Some(e) if e.kind() == std::io::ErrorKind::AlreadyExists => t!("An item with this name already exists").to_string(),
+            _ => format!("{e:#}"),
+        });
+    }
+    leaf_sys::fileops::rename_no_replace(from, &from.with_file_name(name)).map_err(taken)?;
+    Ok(true)
 }
 
 fn file_name(p: &Path) -> String {
@@ -367,6 +396,7 @@ impl PropsView {
             cancel: Default::default(),
             focus: cx.focus_handle(),
             locked: false,
+            ext_ok: None,
         };
         v.load(window, cx);
         window.focus(&v.focus, cx);
@@ -516,7 +546,7 @@ impl PropsView {
                         .update(cx, |v, cx| {
                             v.totals = Some(t);
                             if first || done {
-                                v.attrs = attrs_from(acc);
+                                v.attrs.fill(acc);
                             }
                             cx.notify();
                         })
@@ -795,9 +825,10 @@ impl PropsView {
     fn link_now(&self, cx: &App) -> Option<leaf_sys::shortcut::Details> {
         let mut d = self.link.clone()?;
         if let Some(i) = &self.link_inputs {
-            d.target = i.target.read(cx).value().trim().to_string();
+            // (Windows would keep a `~` in the shortcut as it stands)
+            d.target = rf_core::tilde::expand(i.target.read(cx).value().trim()).into_owned();
             d.args = i.args.read(cx).value().to_string();
-            d.working_dir = i.dir.read(cx).value().trim().to_string();
+            d.working_dir = rf_core::tilde::expand(i.dir.read(cx).value().trim()).into_owned();
             d.comment = i.comment.read(cx).value().to_string();
         }
         Some(d)
@@ -861,6 +892,26 @@ impl PropsView {
                 cx.notify();
                 return;
             }
+        }
+        // "Warn when the extension changes": asked here as in the list
+        if let Some(n) = &new_name
+            && !self.is_dir()
+            && self.ext_ok.as_ref() != Some(n)
+            && cx.global::<crate::settings::Settings>().warn_extension_change
+            && crate::ops::extension_changes(&file_name(&self.paths[0]), n)
+        {
+            let n = n.clone();
+            let answer = crate::ops::ask_extension(window, cx);
+            cx.spawn_in(window, async move |this, cx| {
+                if answer.await.unwrap_or(false) {
+                    let _ = this.update_in(cx, |v, window, cx| {
+                        v.ext_ok = Some(n);
+                        v.apply(close, window, cx);
+                    });
+                }
+            })
+            .detach();
+            return;
         }
         // attribute bits to set / clear, compression and encryption to switch
         let a = self.attrs;
@@ -945,13 +996,11 @@ impl PropsView {
             let mut renamed = None;
             if let Some(n) = new_name {
                 let from = paths[0].clone();
-                let to = from.with_file_name(&n);
-                if to.exists() && !n.eq_ignore_ascii_case(&file_name(&from)) {
-                    return Err(t!("An item with this name already exists").to_string());
+                if rename_to(&from, &n)? {
+                    let to = from.with_file_name(&n);
+                    renamed = Some((from, to.clone()));
+                    paths[0] = to;
                 }
-                std::fs::rename(&from, &to).map_err(|e| e.to_string())?;
-                renamed = Some((from, to.clone()));
-                paths[0] = to;
             }
             Ok::<_, String>((paths, renamed))
         });
@@ -1089,7 +1138,8 @@ impl PropsView {
         }
         if info.is_dir {
             pages.push((Page::Sharing, t!("Sharing")));
-            if self.drive.is_none() && !is_root(path) {
+            // (only "Change icon" is on it, and Linux has no dialog for that: leaf's list does not draw `.directory` icons either)
+            if cfg!(windows) && self.drive.is_none() && !is_root(path) {
                 pages.push((Page::Customize, t!("Customize")));
             }
         } else {
@@ -1476,7 +1526,10 @@ impl PropsView {
                     h_flex()
                         .gap_4()
                         .py_1()
-                        .child(link_button(p, "lnk-icon", L::Palette, t!("Change icon…")).on_click(cx.listener(move |v, _, window, cx| v.pick_icon(icon_start.clone(), true, window, cx))))
+                        // (Windows' own dialog: there is none on Linux)
+                        .when(cfg!(windows), |d| {
+                            d.child(link_button(p, "lnk-icon", L::Palette, t!("Change icon…")).on_click(cx.listener(move |v, _, window, cx| v.pick_icon(icon_start.clone(), true, window, cx))))
+                        })
                         .child(link_button(p, "lnk-open", L::FolderOpen, t!("Open file location")).on_click(move |_, _, cx| {
                             let dir = t2.parent().map(Path::to_path_buf).unwrap_or_else(|| t2.clone());
                             crate::workspace::route_ipc(dir.to_string_lossy().into_owned(), cx);
@@ -2329,18 +2382,35 @@ impl Render for PropsView {
                             .on_click(cx.listener(|v, _, window, cx| v.apply(false, window, cx))),
                     ),
             )
+            .children(crate::prompt::current(window, cx))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ARCHIVE, AtomicBool, NOT_INDEXED, Path, READONLY, attrs_from, is_pe, is_root, merge_attrs, signable, title_bar_content_width, walk};
+    use super::{ARCHIVE, Attrs, AtomicBool, NOT_INDEXED, Path, READONLY, attrs_from, is_pe, is_root, merge_attrs, signable, title_bar_content_width, walk};
 
     #[test]
     fn title_bar_content_leaves_room_for_window_controls() {
         assert_eq!(title_bar_content_width(500.0), 370.0);
         assert_eq!(title_bar_content_width(420.0), 290.0);
         assert_eq!(title_bar_content_width(150.0), 80.0);
+    }
+
+    #[test]
+    fn the_end_of_the_count_keeps_a_tick() {
+        // ticked while counting: read-only on, so far off
+        let mut a = attrs_from([Some(false); 6]);
+        a.readonly.toggle();
+        a.fill([None, Some(true), Some(false), Some(false), Some(false), Some(false)]);
+        assert!(a.readonly.changed() && a.readonly.now == Some(true));
+        assert!(!a.hidden.changed() && a.hidden.now == Some(true));
+        // and one ticked before the first item was read
+        let mut a = Attrs::default();
+        a.hidden.toggle();
+        a.fill([Some(true); 6]);
+        a.fill([None; 6]);
+        assert_eq!((a.hidden.now, a.hidden.changed(), a.readonly.now), (Some(true), true, None));
     }
 
     #[test]
@@ -2367,6 +2437,28 @@ mod tests {
     }
 
     #[test]
+    fn a_change_of_case_never_replaces_another_file() {
+        let d = std::env::temp_dir().join(format!("rf-props-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.txt"), b"small").unwrap();
+        // (where case does not count, this writes into a.txt: one file, and the rename is of its case only)
+        std::fs::write(d.join("A.txt"), b"big").unwrap();
+        let two = std::fs::read_dir(&d).unwrap().count() == 2;
+        let r = super::rename_to(&d.join("a.txt"), "A.txt");
+        if two {
+            assert!(r.is_err(), "{r:?}");
+            assert_eq!(std::fs::read(d.join("a.txt")).unwrap(), b"small");
+        }
+        assert_eq!(std::fs::read(d.join("A.txt")).unwrap(), b"big");
+        // another name that is taken
+        std::fs::write(d.join("b.txt"), b"b").unwrap();
+        assert!(super::rename_to(&d.join("b.txt"), "A.txt").is_err());
+        assert_eq!(std::fs::read(d.join("A.txt")).unwrap(), b"big");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn walking_a_tree() {
         let d = std::env::temp_dir().join(format!("rf-props-walk-{}", std::process::id()));
         std::fs::create_dir_all(d.join("a/b")).unwrap();
@@ -2387,4 +2479,23 @@ struct PermView {
     can: bool,
     is_link: bool,
     acl: Option<String>,
+}
+
+#[cfg(test)]
+mod rename_to_tests {
+    use super::rename_to;
+
+    #[test]
+    fn a_rename_never_replaces() {
+        let dir = std::env::temp_dir().join(format!("leaf-props-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"a").unwrap();
+        std::fs::write(dir.join("b.txt"), b"b").unwrap();
+        assert!(rename_to(&dir.join("a.txt"), "b.txt").is_err());
+        assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"b");
+        assert_eq!(rename_to(&dir.join("a.txt"), "c.txt"), Ok(true));
+        assert_eq!(std::fs::read(dir.join("c.txt")).unwrap(), b"a");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

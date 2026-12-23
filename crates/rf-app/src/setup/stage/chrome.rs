@@ -247,12 +247,10 @@ pub fn commands(d: &Draw, w: f32, h: f32) -> AnyElement {
     let extra = |key: &str| s.toolbar_extra.iter().any(|h| h == key);
     let has_sel = !d.shot.selected.is_empty();
     // (key, off unless asked for, icon, name, needs a selection)
-    let all: [(&str, bool, L, &str, bool); 16] = [
+    let all: [(&str, bool, L, &str, bool); 14] = [
         ("new", false, L::FolderPlus, t!("New folder"), false),
-        ("newfolder", true, L::FolderPlus, "", false),
         ("copy", false, L::Copy, t!("Copy"), true),
         ("cut", false, L::Scissors, t!("Cut"), true),
-        ("paste", false, L::ClipboardPaste, "", false),
         ("rename", false, L::TextCursorInput, t!("Rename"), true),
         ("delete", false, L::Trash, t!("Delete"), true),
         ("share", false, L::Share2, "", true),

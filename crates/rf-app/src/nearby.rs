@@ -38,8 +38,11 @@ enum Ev {
     Receiving(Offer),
     Progress(u64, u64, u64),
     Finished(u64, TransferResult),
+    /// One LocalSend file is in place.
+    Received(u64, String),
     Code(String, String),
-    Paired(String),
+    /// A pairing ended: with whom, and whether both now trust each other.
+    Paired(String, bool),
     Visibility(Visibility),
     Status(NetStatus),
     /// A click on one of our toasts: its argument (`nearby:yes:<key>`, `nearby:no:<key>`, `nearby:show:<key>`, `nearby:open:<path>`).
@@ -77,6 +80,9 @@ impl LsListener for LsL {
     fn progress(&self, transfer: u64, done: u64, total: u64) {
         let _ = self.0.unbounded_send(Ev::Progress(transfer, done, total));
     }
+    fn received(&self, transfer: u64, path: &str) {
+        let _ = self.0.unbounded_send(Ev::Received(transfer, path.to_string()));
+    }
     fn finished(&self, transfer: u64, r: LsResult) {
         let _ = self.0.unbounded_send(Ev::Finished(transfer, TransferResult { ok: r.ok, cancelled: r.cancelled, error: r.error, paths: r.paths }));
     }
@@ -103,8 +109,8 @@ impl NearbyListener for Listener {
     fn pairing_code(&self, peer: String, code: String) {
         let _ = self.0.unbounded_send(Ev::Code(peer, code));
     }
-    fn paired(&self, peer: String, _ok: bool) {
-        let _ = self.0.unbounded_send(Ev::Paired(peer));
+    fn paired(&self, peer: String, ok: bool) {
+        let _ = self.0.unbounded_send(Ev::Paired(peer, ok));
     }
     fn speed_measured(&self, peer: String, result: SpeedResult) {
         let _ = self.0.unbounded_send(Ev::Speed(peer, result));
@@ -177,6 +183,8 @@ pub struct NearbyService {
     events: Option<mpsc::UnboundedSender<Ev>>,
     /// Settings > Nearby is on screen: see [`page_seen`].
     viewing: Option<Viewing>,
+    /// The pairings this side said no to: their end is not news.
+    declined: std::collections::HashSet<String>,
     /// The speed tests running now (by device), and the last result with each device in this run.
     measuring: std::collections::HashSet<String>,
     speeds: HashMap<String, SpeedResult>,
@@ -244,12 +252,13 @@ fn ls_start(cx: &mut App) {
 
 /// Receiving from LocalSend devices follows its setting (and the name they see follows the device name).
 fn ls_apply(cx: &mut App) {
-    let receive = cx.global::<Settings>().nearby_localsend_receive;
+    // (the shared-folders module switched off: nothing is received, as its page with the switch is gone then)
+    let receive = cx.global::<Settings>().nearby_localsend_receive && crate::modules::enabled_in(cx.global::<Settings>(), crate::modules::Module::Shares);
     let Some(ls) = (if receive { localsend(cx) } else { cx.global::<NearbyService>().ls.clone() }) else { return };
     let s = cx.global::<Settings>();
     ls.set_alias(&name_of(s));
     ls.set_pin(Some(&s.nearby_localsend_pin));
-    let want = s.nearby_localsend_receive;
+    let want = receive;
     if want == ls.is_receiving() {
         return;
     }
@@ -297,7 +306,7 @@ fn start(w: Started, cx: &mut App) {
     let Some(dir) = settings::app_dir().map(|d| d.join("nearby")) else { return };
     let config = Config {
         name: w.name.clone(),
-        os: "windows".into(),
+        os: std::env::consts::OS.into(),
         state_dir: dir.to_string_lossy().into_owned(),
         inbox: w.inbox.clone(),
         auto_accept_trusted: w.auto_accept_trusted,
@@ -354,13 +363,13 @@ fn name_of(s: &Settings) -> String {
     if !name.is_empty() {
         return name.to_string();
     }
-    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into())
+    leaf_sys::fileinfo::host_name()
 }
 
 fn inbox_of(s: &Settings) -> PathBuf {
     let custom = s.nearby_inbox.trim();
     if !custom.is_empty() {
-        return PathBuf::from(custom);
+        return PathBuf::from(rf_core::tilde::expand(custom).into_owned());
     }
     dirs::download_dir().or_else(|| dirs::home_dir().map(|h| h.join("Downloads"))).unwrap_or_default()
 }
@@ -396,6 +405,11 @@ fn on_event(ev: Ev, cx: &mut App) {
                 let _ = tx.send(Step::Progress(done, total));
             }
         }
+        // (marked as from another computer at once: the rest of its batch may never arrive)
+        Ev::Received(transfer, path) => {
+            let from = cx.global::<NearbyService>().incoming.get(&transfer).cloned().unwrap_or_default();
+            std::thread::spawn(move || mark_tree(std::path::Path::new(&path), &format!("nearby://{from}")));
+        }
         Ev::Finished(transfer, result) => {
             let from = cx.global_mut::<NearbyService>().incoming.remove(&transfer);
             if let Some(from) = from
@@ -419,7 +433,13 @@ fn on_event(ev: Ev, cx: &mut App) {
             let name = f.peers.iter().find(|p| p.id == peer).map(|p| p.name.clone()).unwrap_or_else(|| peer.clone());
             ask(Question::Pair { peer, name, code }, cx);
         }
-        Ev::Paired(peer) => {
+        Ev::Paired(peer, ok) => {
+            let f = cx.global_mut::<NearbyService>();
+            if !f.declined.remove(&peer) && !ok {
+                let name = f.peers.iter().find(|p| p.id == peer).map(|p| p.name.clone()).unwrap_or_else(|| peer.clone());
+                let msg = t!("Not paired: the other device could not be reached, said no or did not answer.");
+                crate::status_center::start_with_id(cx, format!("{}: {name}", t!("Pair")), move |_| Err(anyhow::anyhow!(msg)), None);
+            }
             forget_question(&Question::Pair { peer, name: String::new(), code: String::new() }.key(), cx);
             cx.refresh_windows();
         }
@@ -541,26 +561,41 @@ fn ask(q: Question, cx: &mut App) {
 }
 
 fn answer(q: &Question, yes: bool, cx: &mut App) {
+    if yes && !matches!(q, Question::Pair { .. }) {
+        return take_into(q, inbox_of(cx.global::<Settings>()), cx);
+    }
     forget_question(&q.key(), cx);
     if let Question::Ls(r) = q {
-        if yes {
-            ls_accept(r, inbox_of(cx.global::<Settings>()), cx);
-        } else if let Some(ls) = cx.global::<NearbyService>().ls.clone() {
+        if let Some(ls) = cx.global::<NearbyService>().ls.clone() {
             ls.decline(r.id);
         }
         return;
     }
     let Some(n) = cx.global::<NearbyService>().nearby.clone() else { return };
     match q {
-        Question::Offer(o) if yes => {
-            let dest = inbox_of(cx.global::<Settings>());
+        Question::Offer(o) => n.reject(o.id),
+        Question::Pair { peer, .. } => {
+            if !yes {
+                cx.global_mut::<NearbyService>().declined.insert(peer.clone());
+            }
+            n.confirm_pairing(peer.clone(), yes);
+        }
+        Question::Ls(_) => {}
+    }
+}
+
+/// Takes what a device offers (either engine) into `dest`.
+fn take_into(q: &Question, dest: PathBuf, cx: &mut App) {
+    forget_question(&q.key(), cx);
+    match q {
+        Question::Ls(r) => ls_accept(r, dest, cx),
+        Question::Offer(o) => {
+            let Some(n) = cx.global::<NearbyService>().nearby.clone() else { return };
             n.accept(o.id, dest.to_string_lossy().into_owned());
             cx.global_mut::<NearbyService>().incoming.insert(o.transfer, o.from_name.clone());
             track(cx, o.transfer, format!("{}: {}", t!("Receiving with Nearby"), o.from_name), Some(dest));
         }
-        Question::Offer(o) => n.reject(o.id),
-        Question::Pair { peer, .. } => n.confirm_pairing(peer.clone(), yes),
-        Question::Ls(_) => {}
+        Question::Pair { .. } => {}
     }
 }
 
@@ -596,7 +631,10 @@ fn ask_pin(alias: String, wrong: bool, reply: std::sync::mpsc::Sender<Option<Str
 /// Takes a LocalSend request into `dest`, when the drive has room for it (else it is declined and a card says why).
 fn ls_accept(r: &LsRequest, dest: PathBuf, cx: &mut App) {
     let Some(ls) = cx.global::<NearbyService>().ls.clone() else { return };
-    let root = dest.ancestors().last().map(PathBuf::from).unwrap_or_default();
+    // (Windows answers for a drive's root; elsewhere "/" says nothing about the disk a folder lies on: the folder itself is asked,
+    // or the nearest one above it that is there)
+    let at = if cfg!(windows) { dest.ancestors().last() } else { dest.ancestors().find(|p| p.is_dir()) };
+    let root = at.map(PathBuf::from).unwrap_or_default();
     let free = leaf_sys::volume::volume_info(&root).ok().filter(|v| v.total > 0).map(|v| v.free);
     let title = format!("{}: {}", t!("Receiving with Nearby"), r.from);
     if let Some(free) = free
@@ -612,8 +650,8 @@ fn ls_accept(r: &LsRequest, dest: PathBuf, cx: &mut App) {
     track(cx, r.transfer, title, Some(dest));
 }
 
-/// "Choose folder…" on a LocalSend request: the files go where the user points (the question stays when the choice is cancelled).
-fn choose_folder(r: LsRequest, cx: &mut App) {
+/// "Choose folder…" on an offer of files: they go where the user points (the question stays when the choice is cancelled).
+fn choose_folder(q: Question, cx: &mut App) {
     let (tx, rx) = futures::channel::oneshot::channel::<Option<PathBuf>>();
     let title = t!("Choose the folder for received files");
     leaf_sys::sta::run(move |owner| {
@@ -622,8 +660,13 @@ fn choose_folder(r: LsRequest, cx: &mut App) {
     cx.spawn(async move |cx| {
         if let Ok(Some(path)) = rx.await {
             let _ = cx.update(|cx| {
-                forget_question(&Question::Ls(r.clone()).key(), cx);
-                ls_accept(&r, path, cx);
+                // (given up while the folder was chosen: nothing would ever arrive, and its card would wait for ever)
+                if cx.global::<NearbyService>().questions.iter().any(|x| x.key() == q.key()) {
+                    take_into(&q, path, cx);
+                } else {
+                    let msg = t!("The other device stopped waiting. Send the files again.");
+                    crate::status_center::start_with_id(cx, t!("Receiving with Nearby").to_string(), move |_| Err(anyhow::anyhow!(msg)), None);
+                }
             });
         }
     })
@@ -880,10 +923,7 @@ impl Render for QuestionView {
         let Some(q) = questions.first().cloned() else { return div().into_any_element() };
         let waiting = questions.len() - 1;
         let (title, lines, code, no, yes) = texts(&q);
-        let choose = match &q {
-            Question::Ls(r) => Some(r.clone()),
-            _ => None,
-        };
+        let choose = (!matches!(q, Question::Pair { .. })).then(|| q.clone());
         let (qn, qy) = (q.clone(), q);
         // over glass a wash, or the plain fill until the glass runs (never a see-through window with nothing behind it)
         let fill = self.glass.as_ref().map(|g| crate::glass_watch::panel_fill(p.dark, g.fallback())).or_else(|| crate::theme::popup_fill(&p));
@@ -908,7 +948,7 @@ impl Render for QuestionView {
                     .gap_2()
                     .justify_end()
                     .child(crate::settings_view::button("nearby-no", &p, no, move |_, cx| answer(&qn, false, cx)))
-                    .children(choose.map(|r| crate::settings_view::button("nearby-choose", &p, t!("Choose folder…"), move |_, cx| choose_folder(r.clone(), cx))))
+                    .children(choose.map(|c| crate::settings_view::button("nearby-choose", &p, t!("Choose folder…"), move |_, cx| choose_folder(c.clone(), cx))))
                     .child(primary("nearby-yes", &p, yes, move |_, cx| answer(&qy, true, cx))),
             );
         // the window is as tall as what it says, growing upwards (its bottom stays above the taskbar)
@@ -1052,9 +1092,10 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     )];
     v.extend(ls_cards(p, s, cx));
     v.extend(crate::share_ui::settings_cards(p, s, cx));
-    if !on {
+    if !on && !crate::settings_view::collecting() {
         return v;
     }
+    let _behind = (!on).then(|| crate::settings_view::behind_switch(t!("Use Nearby")));
     let (nearby, peers, problem) = cx.try_global::<NearbyService>().map(|f| (f.nearby.clone(), f.peers.clone(), f.problem.clone())).unwrap_or_default();
     if let Some(problem) = problem {
         v.push(card(p, L::TriangleAlert, t!("Can't look for nearby devices"), Some(problem.as_str()), div().into_any_element()));
@@ -1095,7 +1136,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             crate::prompt::show(
                 t!("Device name"),
                 Some(t!("Other devices see this PC by this name. Leave it empty to use the computer's name.").to_string()),
-                Some((current, std::env::var("COMPUTERNAME").unwrap_or_default())),
+                Some((current, leaf_sys::fileinfo::host_name())),
                 vec![ok, crate::prompt::Button::cancel()],
                 window,
                 cx,

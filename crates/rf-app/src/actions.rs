@@ -46,7 +46,6 @@ gpui_kit::actions!(
         PasteItems,
         PasteIntoSelected,
         PasteShortcut,
-        CreateShortcut,
         DeleteItems,
         DeletePermanently,
         DuplicateItems,
@@ -173,6 +172,20 @@ gpui_kit::actions!(
         NewBasket,
         CopyBasketAsContext,
         CopyBasketAsMentions,
+        CreateArchive,
+        ExtractHere,
+        ExtractToFolder,
+        ChooseTags,
+        CreateShortcut,
+        NewFolderWithSelection,
+        ShowDiskUsage,
+        FlattenFolder,
+        EditFolderAlias,
+        LeaveOutOfIndex,
+        SetAsBackground,
+        RunAsAdministrator,
+        InstallFont,
+        PinOrUnpin,
     ]
 );
 
@@ -188,6 +201,9 @@ pub struct RunCustomAction {
 }
 
 pub const FOLDER_CTX: &str = "FolderView";
+/// The Settings page, drawn inside the file list's context: Enter and Space are bound there (open, look), and a binding is
+/// matched before the focused control hears the key.
+pub const SETTINGS_CTX: &str = "SettingsPage";
 /// The controls of a Home widget in Customize mode. Left and Right are bound to the file list's selection moves in
 /// [`FOLDER_CTX`], and a binding is matched before any key listener is asked, so the controls' own key handler (Left / Right move the
 /// widget) never saw them. `NoAction` in this nearer context lets the keys through to it.
@@ -257,6 +273,7 @@ pub fn rebind_user(cx: &mut App) {
 pub fn bind(cx: &mut App) {
     cx.bind_keys(crate::registry::default_bindings());
     cx.bind_keys(["left", "right", "alt-left", "alt-right"].map(|k| KeyBinding::new(k, gpui_kit::NoAction, Some(HOME_CONTROLS_CTX))));
+    cx.bind_keys(["enter", "space"].map(|k| KeyBinding::new(k, gpui_kit::NoAction, Some(SETTINGS_CTX))));
     bind_layout_shifted(cx);
 }
 /// GPUI reports Shift+digit as the layout's shifted character without Shift (Turkish Q:

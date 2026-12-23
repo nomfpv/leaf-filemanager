@@ -160,7 +160,7 @@ pub static MODULES: &[Spec] = &[
         needs: None,
         helpers: &[],
         restart_note: "",
-        tips: &["A job is a pair of folders and a rule: mirror, update or back up.", "Right-click a folder > Sync with... makes one; Preview shows what would change first.", "Give a job a schedule and it runs while leaf runs."],
+        tips: &["A job is a pair of folders and a rule: mirror, update or back up.", "Right-click a folder > More tools > Sync with... makes one; Preview shows what would change first.", "Give a job a schedule and it runs while leaf runs."],
     },
     Spec {
         module: Module::Shares,
@@ -173,7 +173,7 @@ pub static MODULES: &[Spec] = &[
         needs: None,
         helpers: &[],
         restart_note: "A service that was off starts again at the next start.",
-        tips: &["Nearby shows this PC to devices around you; turn it on below.", "Right-click a folder > Share with a friend... shares it with another leaf.", "What you receive lands in the inbox folder set on this page."],
+        tips: &["Nearby shows this PC to devices around you; turn it on below.", "Right-click a folder > More tools > Share with a friend... shares it with another leaf.", "What you receive lands in the inbox folder set on this page."],
     },
     Spec {
         module: Module::Downloads,
@@ -362,6 +362,7 @@ pub fn of_command(id: &str) -> Option<Module> {
         | "CopyBasketAsMentions" | "ShowProjectBrain" | "OpenDocker" | "ToggleHideIgnored" => Module::Dev,
         "ReviewChanges" | "ShowAgents" | "NewLane" | "EndLane" | "ShowAgentRules" | "ProtectFromAgents" | "AllowAgentsHere" => Module::Agents,
         "ConvertToVideo" | "MountImage" | "EjectImage" | "MountDiscs" => Module::Media,
+        "ShowDiskUsage" => Module::DiskUsage,
         _ => return None,
     })
 }
