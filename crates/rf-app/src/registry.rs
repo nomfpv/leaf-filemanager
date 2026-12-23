@@ -456,6 +456,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     c!(CreateArchive, Files, "Create archive…", "Packs the selected items into an archive: you choose its name, format, compression level, password and part size.", Archive, [], keywords: &["compress", "zip", "7z", "rar", "tar", "pack"], since: "0.10.0"),
     c!(ExtractHere, Files, "Extract here", "Extracts the selected archives into the folder they are in.", FolderDown, [], keywords: &["unzip", "unpack", "unrar", "decompress", "zip", "7z", "rar"], since: "0.10.0"),
     c!(ExtractToFolder, Files, "Extract to a new folder", "Extracts each selected archive into a new folder named after it, next to it.", FolderInput, [], keywords: &["unzip", "unpack", "unrar", "decompress", "zip", "7z", "rar"], since: "0.10.0"),
+    c!(ChooseTags, Files, "Tags…", "Opens a small menu at the selected item to add or take away tags.", Tag, [], keywords: &["tag", "label", "colour", "color", "mark"], since: "0.10.0"),
     // ---- on the page only
     c!(OpenSelected, Navigation, "Open", "Opens the selected file or folder.", FolderOpen, [f("enter")], places: Places::PAGE_MENU, menu: &[place(K::Open, "Open", L::SquareArrowOutUpRight, T::ITEMS, S::Open, 10).hint("Enter")]),
     c!(FocusNextPane, Navigation, "Next part of the window", "Moves the keyboard to the next part: address bar, folder tree, file list.", ArrowRight, [f("tab")], places: PAGE_ONLY),

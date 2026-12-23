@@ -5203,6 +5203,19 @@ impl FolderView {
         Some(MenuRow { row, ctx, items, dir, list_dir })
     }
 
+    /// "Tags…": the menu's Tags entries in a small menu at the selected row.
+    fn choose_tags(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = self.menu_row(Slot::Tags, t!("Tags"), cx) else { return };
+        let me = cx.entity().downgrade();
+        let items = crate::ctx_menu::tag_items(&me, &at.items, cx);
+        if items.is_empty() {
+            say(cx, t!("Tags").to_string(), t!("There are no tags yet. Make one in Settings > Tags.").to_string());
+            return;
+        }
+        let pos = self.keyboard_menu_point().unwrap_or_else(|| window.mouse_position());
+        crate::fluent_menu::show(crate::fluent_menu::Menu { quick: Vec::new(), items }, pos, window, cx);
+    }
+
     /// Copying leaves the links of a server out of the selection: said, not done in silence.
     pub(crate) fn note_links_left_out(&self, cx: &mut Context<Self>) {
         if self.on_server() && self.selected.iter().any(|&i| self.entries.get(i as usize).is_some_and(|e| e.link)) {
@@ -7576,6 +7589,7 @@ impl Render for FolderView {
                     crate::status_center::extract_to(cx, at.items, crate::status_center::ExtractTo::Named);
                 }
             }))
+            .on_action(cx.listener(|this, _: &ChooseTags, window, cx| this.choose_tags(window, cx)))
             .on_action(cx.listener(|this, _: &ShowContextMenu, window, cx| {
                 let bg = this.selected.is_empty();
                 this.menu_at = this.keyboard_menu_point();

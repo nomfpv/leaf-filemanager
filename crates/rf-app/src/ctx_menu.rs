@@ -1013,7 +1013,7 @@ fn own_new_items(me: &Me) -> Vec<Item> {
     ]
 }
 
-fn tag_items(me: &Me, items: &[PathBuf], cx: &App) -> Vec<Item> {
+pub(crate) fn tag_items(me: &Me, items: &[PathBuf], cx: &App) -> Vec<Item> {
     let store = &cx.global::<crate::tags::Tags>().0;
     store
         .defs

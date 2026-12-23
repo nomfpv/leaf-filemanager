@@ -106,6 +106,7 @@ To write it again: `LEAF_WRITE_FEATURES=1 cargo test -p rf-app features_md`.
 | Create archive | Packs the selected items into an archive: you choose its name, format, compression level, password and part size. |  |
 | Extract here | Extracts the selected archives into the folder they are in. |  |
 | Extract to a new folder | Extracts each selected archive into a new folder named after it, next to it. |  |
+| Tags | Opens a small menu at the selected item to add or take away tags. |  |
 | Redo | Does again what Undo took back. | `Ctrl+Y` |
 
 ## Copying paths

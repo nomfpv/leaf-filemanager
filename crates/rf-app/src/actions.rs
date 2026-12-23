@@ -175,6 +175,7 @@ gpui_kit::actions!(
         CreateArchive,
         ExtractHere,
         ExtractToFolder,
+        ChooseTags,
     ]
 );
 
