@@ -139,6 +139,7 @@ mod recycle_settings_view;
 mod recycle_text;
 mod remote;
 mod remote_search;
+mod remote_sizes;
 mod hosts_ui;
 mod settings_bundle;
 mod recycle_view;

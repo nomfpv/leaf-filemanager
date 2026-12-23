@@ -682,6 +682,8 @@ pub struct FolderView {
     /// Folder sizes for the Size column: clicked ("Boyutu hesapla") or all visible ones
     /// (Settings → "Calculate folder sizes").
     folder_sizes: std::collections::HashMap<PathBuf, DirSize>,
+    /// Sizes asked for of folders on a server.
+    remote_sizes: std::collections::HashMap<rf_core::vpath::VPath, crate::remote_sizes::Sizing>,
     /// Settings > "Selection details": what was read for the selection with this key (None while it is being read).
     sel_stats: Option<(u64, Option<Arc<crate::selection_stats::Stats>>)>,
     _fresh_tick: Option<Task<()>>,
@@ -947,6 +949,7 @@ impl FolderView {
             column_cache: Default::default(),
             column_pending: HashSet::new(),
             folder_sizes: Default::default(),
+            remote_sizes: Default::default(),
             sel_stats: None,
             _fresh_tick: None,
             _sel_stats_task: None,
@@ -1333,6 +1336,8 @@ impl FolderView {
         // (a customised folder's icon may have changed without its time or attributes: ask for those again)
         crate::image_cache::refresh_folder_icons();
         self.column_cache.clear();
+        // (a size measured on a server is of before the change; it is asked for again, never measured by itself)
+        self.remote_sizes.retain(|_, s| s.running());
         // F5 measures folder sizes afresh (deep changes don't move a folder's own date)
         if let Some(p) = self.location().path() {
             leaf_sys::foldersize::shared_cache().invalidate(p);
@@ -1860,6 +1865,7 @@ impl FolderView {
             self.props_reset();
             self.sortx_reset();
             self.folder_sizes.clear();
+            self.remote_sizes.clear();
             self.video_lengths.clear();
             self.size_queue.clear();
             for (b, _) in self.size_batches.drain(..) {
@@ -4668,6 +4674,18 @@ impl FolderView {
         None
     }
 
+    /// A click on the size of a folder on a server: measures it; while it runs, stops it.
+    fn click_remote_size(&mut self, dir: rf_core::vpath::VPath, cx: &mut Context<Self>) {
+        if self.remote_sizes.get(&dir).is_some_and(|s| s.running()) {
+            self.remote_sizes.remove(&dir);
+        } else {
+            let key = dir.clone();
+            let s = crate::remote_sizes::Sizing::start(dir.clone(), cx, move |v: &mut Self| v.remote_sizes.get_mut(&key));
+            self.remote_sizes.insert(dir, s);
+        }
+        cx.notify();
+    }
+
     fn folder_size(&mut self, p: PathBuf, cx: &mut Context<Self>) -> DirSize {
         if let Some(v) = self.folder_sizes.get(&p) {
             return *v;
@@ -5697,6 +5715,19 @@ impl FolderView {
                 }
             });
             let calc_link = dir_path.filter(|_| dir_size.is_none());
+            // (a folder on a server: its size only when asked for, whatever the setting says)
+            let server_dir = (show_size && self.on_server() && self.entries[ei as usize].is_dir() && !self.entries[ei as usize].is_symlink()).then(|| self.remote_of(ei)).flatten();
+            let server_size = server_dir.map(|d| {
+                let s = self.remote_sizes.get(&d);
+                let text = s.map_or_else(|| t!("Calculate size").to_string(), |s| s.text());
+                let tip: Option<String> = match s.map(|s| &s.state) {
+                    Some(crate::remote_sizes::State::Running(_)) => Some(t!("Stop measuring").to_string()),
+                    Some(crate::remote_sizes::State::Failed(e)) => Some(e.clone()),
+                    Some(crate::remote_sizes::State::Done(_)) => None,
+                    None => Some(t!("Calculate size").to_string()),
+                };
+                (d, text, tip)
+            });
             // a folder whose size is not measured shows how many items it holds ("24 items", the mockups'); a click still measures it
             let child_count = calc_link.clone().and_then(|d| self.child_count(d, cx));
             let e = &self.entries[ei as usize];
@@ -5976,6 +6007,24 @@ impl FolderView {
             });
             let size_cell = show_size.then(|| {
                 let cell = div().w(px(cw[3])).flex_shrink_0().px_2().flex().justify_end().whitespace_nowrap().overflow_hidden();
+                if let Some((dir, text, tip)) = server_size {
+                    let link = div().id(("server-size", vi)).text_size(px(p.fs_small)).text_color(p.text_secondary).overflow_hidden().text_ellipsis().child(text);
+                    return cell.child(match tip {
+                        // (measured: nothing more to click)
+                        None => link,
+                        Some(tip) => link
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(p.accent).underline())
+                            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.click_remote_size(dir.clone(), cx);
+                                }),
+                            ),
+                    });
+                }
                 match calc_link {
                     // "Boyutu hesapla": measures just this folder (doesn't select the row)
                     Some(dir) => cell.child(
