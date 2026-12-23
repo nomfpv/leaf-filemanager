@@ -353,7 +353,13 @@ fn run_job(job: SavedJob, cx: &mut App) {
                     crate::status_center::set_extras(cx, id, None, Some(p.clone()), None);
                     crate::workspace::select_in_open_folder(p, cx);
                 }
-            } else if failed.load(Ordering::Relaxed) {
+            } else {
+                // a cancelled job is added anew: what is at its place now is written into only when it is still as leaf left
+                // it, as for a torrent added again. A failed one goes on where it was.
+                let mut job = job.clone();
+                if !failed.load(Ordering::Relaxed) {
+                    (job.at, job.fresh) = (None, true);
+                }
                 let retry: crate::status_center::ResultAction = (
                     t!("Retry").to_string(),
                     std::rc::Rc::new(move |cx: &mut App| {
@@ -366,7 +372,7 @@ fn run_job(job: SavedJob, cx: &mut App) {
                 crate::status_center::set_result(cx, id, None, Some(retry));
             }
             // (cancelled: what was downloaded stays in the folder, and leaf's copy of the .torrent file stays for "Retry"
-            // on the Downloads page until no entry there names it, see `prune_copies`)
+            // until no entry of the Downloads page names it, see `prune_copies`)
         })
     };
     let saved = got.clone();

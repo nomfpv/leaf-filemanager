@@ -446,8 +446,8 @@ pub fn start_media(cx: &mut App, m: MediaRequest, after: After) {
                 if let Some(after) = after {
                     after(v, cx);
                 }
-            } else if failed.load(Ordering::Relaxed) {
-                // a failed download keeps the parts it has: Retry carries on from them
+            } else {
+                // a failed download keeps the parts it has and Retry carries on from them; after a cancel it starts over
                 let retry: crate::status_center::ResultAction = (
                     t!("Retry").to_string(),
                     Rc::new(move |cx: &mut App| {

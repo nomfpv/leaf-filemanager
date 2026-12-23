@@ -505,7 +505,8 @@ fn run_job(job: SavedJob, cx: &mut App) {
                     crate::status_center::set_extras(cx, id, None, Some(f.clone()), None);
                     crate::workspace::select_in_open_folder(f, cx);
                 }
-            } else if was_failed {
+            } else {
+                // (failed or cancelled)
                 let retry: crate::status_center::ResultAction = (
                     t!("Retry").to_string(),
                     std::rc::Rc::new(move |cx: &mut App| {

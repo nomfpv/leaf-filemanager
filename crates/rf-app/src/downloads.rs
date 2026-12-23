@@ -485,7 +485,6 @@ pub fn start_with(cx: &mut App, req: Request, after: Option<Box<dyn FnOnce(Vec<P
         Box::new(move |ok, cx| {
             let id = id_cell.get();
             let v = arrived_now(&arrived);
-            let was_failed = failed.load(Ordering::Relaxed);
             // the saved list: it is no longer waiting; the last 50 that ended are kept
             LIVE.lock().unwrap_or_else(|e| e.into_inner()).retain(|l| l.key != key);
             {
@@ -509,8 +508,8 @@ pub fn start_with(cx: &mut App, req: Request, after: Option<Box<dyn FnOnce(Vec<P
                 if let Some(after) = after {
                     after(v, cx);
                 }
-            } else if was_failed {
-                // a failed download keeps its partial file: Retry carries on from it
+            } else {
+                // a failed download keeps its partial file and Retry carries on from it; a cancelled one starts over
                 let retry: crate::status_center::ResultAction = (
                     t!("Retry").to_string(),
                     std::rc::Rc::new(move |cx: &mut App| {
