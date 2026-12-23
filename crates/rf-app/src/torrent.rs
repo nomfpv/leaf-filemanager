@@ -72,13 +72,28 @@ struct SavedJob {
     dest: PathBuf,
     /// The files chosen (by their place in the torrent), once the question was answered: not asked again after a restart.
     only: Option<Vec<usize>>,
+    /// Where the result is being put, once that is known.
+    at: Option<PathBuf>,
+    /// Nothing has been written yet: what has the torrent's name in the folder is not this job's.
+    fresh: bool,
+}
+
+/// Where a torrent was put: added again, it goes on there instead of under a free name.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct PastPlace {
+    hash: String,
+    path: PathBuf,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Store {
     active: Vec<SavedJob>,
+    places: Vec<PastPlace>,
 }
+
+const PLACES: usize = 200;
 
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(store_path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()));
 static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
@@ -127,7 +142,7 @@ pub fn start_magnet(magnet: String, dest: PathBuf, cx: &mut App) -> bool {
     crate::downloads::restore_all(cx);
     let Ok((name, hash)) = leaf_torrent::describe(&Source::Magnet(magnet.clone())) else { return false };
     let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
-    let job = SavedJob { key, magnet: Some(magnet), file: None, title: name.unwrap_or_else(|| short(&hash)), dest, only: None };
+    let job = SavedJob { key, magnet: Some(magnet), file: None, title: name.unwrap_or_else(|| short(&hash)), dest, only: None, at: None, fresh: true };
     store().active.push(job.clone());
     persist();
     run_job(job, cx);
@@ -144,7 +159,7 @@ pub fn start_file(path: PathBuf, dest: PathBuf, cx: &mut App) {
         std::fs::copy(&path, c).is_ok()
     });
     let title = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| t!("Torrent").to_string());
-    let job = SavedJob { key, magnet: None, file: Some(copy.unwrap_or(path)), title, dest, only: None };
+    let job = SavedJob { key, magnet: None, file: Some(copy.unwrap_or(path)), title, dest, only: None, at: None, fresh: true };
     store().active.push(job.clone());
     persist();
     run_job(job, cx);
@@ -311,6 +326,8 @@ fn run_job(job: SavedJob, cx: &mut App) {
             let id = id_cell.get();
             LIVE.fetch_sub(1, Ordering::Relaxed);
             let path = done_path.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            // (what the run learned, the files chosen and the place, goes into a Retry)
+            let job = store().active.iter().find(|a| a.key == key).cloned().unwrap_or_else(|| job.clone());
             store().active.retain(|a| a.key != key);
             persist();
             if ok {
@@ -374,6 +391,7 @@ struct Link<'a> {
     tr: &'a Tracker,
     label: Mutex<String>,
     key: u64,
+    hash: String,
 }
 
 impl leaf_torrent::Host for Link<'_> {
@@ -411,6 +429,20 @@ impl leaf_torrent::Host for Link<'_> {
         persist();
         Some(picked)
     }
+
+    fn placed(&self, result: &Path) {
+        {
+            let mut st = store();
+            if let Some(a) = st.active.iter_mut().find(|a| a.key == self.key) {
+                a.at = Some(result.to_path_buf());
+                a.fresh = false;
+            }
+            st.places.retain(|p| p.path != result);
+            st.places.insert(0, PastPlace { hash: self.hash.clone(), path: result.to_path_buf() });
+            st.places.truncate(PLACES);
+        }
+        persist();
+    }
 }
 
 fn work(tr: &Tracker, job: &SavedJob, got: &Arc<Mutex<Option<PathBuf>>>, failed: &AtomicBool) -> anyhow::Result<bool> {
@@ -431,8 +463,11 @@ fn work(tr: &Tracker, job: &SavedJob, got: &Arc<Mutex<Option<PathBuf>>>, failed:
         return fail(format!("{} {}\n{e}", t!("The folder could not be made:"), job.dest.display()));
     }
     let ctl = leaf_torrent::Control { cancel: tr.cancel.clone(), paused: tr.paused.clone(), limit: LIMIT.clone() };
-    let link = Link { tr, label: Mutex::new(String::new()), key: job.key };
-    match leaf_torrent::run(&leaf_torrent::Spec { source, dest: job.dest.clone(), only: job.only.clone() }, &ctl, &link) {
+    let hash = leaf_torrent::describe(&source).map(|(_, hash)| hash).unwrap_or_default();
+    let known = store().places.iter().filter(|p| p.hash == hash && !hash.is_empty()).map(|p| p.path.clone()).collect();
+    let link = Link { tr, label: Mutex::new(String::new()), key: job.key, hash };
+    let spec = leaf_torrent::Spec { source, dest: job.dest.clone(), only: job.only.clone(), at: job.at.clone(), fresh: job.fresh, known };
+    match leaf_torrent::run(&spec, &ctl, &link) {
         Ok(done) => {
             *got.lock().unwrap_or_else(|e| e.into_inner()) = Some(done.path);
             Ok(true)

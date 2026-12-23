@@ -4,7 +4,7 @@
 //! running torrent is put into it again (what is on disk is checked and kept).
 
 use std::num::NonZeroU32;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -139,6 +139,52 @@ pub(crate) fn restart() {
     GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
+/// The results the running jobs write to (a name is taken before its files are there).
+static CLAIMED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// One job's hold on its result path, given back when dropped.
+struct Place(PathBuf);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut held = CLAIMED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = held.iter().position(|p| *p == self.0) {
+            held.remove(i);
+        }
+    }
+}
+
+/// Where a torrent's result goes. `only`: the single file's path inside its folder (none: several files, a folder of the
+/// torrent's `name`). A job that goes on keeps its place. A new one takes the place this torrent had before, else its own
+/// name, and when something is there, a free one: the engine writes into whatever it finds, so an existing file or folder is
+/// never handed to it. A single file cannot be renamed, so it goes into a folder of a free name.
+fn place_of(spec: &Spec, name: &str, only: Option<&Path>) -> Place {
+    let mut held = CLAIMED.lock().unwrap_or_else(|e| e.into_inner());
+    let natural = spec.dest.join(only.unwrap_or(Path::new(name)));
+    let taken = |p: &Path, held: &[PathBuf]| held.iter().any(|h| h == p) || std::fs::symlink_metadata(p).is_ok();
+    let chosen = if let Some(at) = &spec.at {
+        at.clone()
+    } else if !spec.fresh {
+        natural
+    } else if let Some(k) = spec.known.iter().find(|k| k.starts_with(&spec.dest) && !held.contains(k)) {
+        k.clone()
+    } else if !taken(&natural, &held) {
+        natural
+    } else {
+        let stem = match only {
+            Some(f) => f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| name.to_string()),
+            None => name.to_string(),
+        };
+        let folder = (1..).map(|i| spec.dest.join(if i == 1 { stem.clone() } else { format!("{stem} ({i})") })).find(|p| !taken(p, &held) && !held.iter().any(|h| h.starts_with(p))).expect("an endless range");
+        match only {
+            Some(f) => folder.join(f),
+            None => folder,
+        }
+    };
+    held.push(chosen.clone());
+    Place(chosen)
+}
+
 struct JobGuard;
 
 impl Drop for JobGuard {
@@ -192,6 +238,7 @@ fn stop_reason(ctl: &Control, tunnel: bool, generation: u64) -> Option<Result<Ro
 async fn job(spec: &Spec, parsed: &Parsed, ctl: &Control, host: &dyn Host) -> Result<Done, Error> {
     // (asked once, also when the route changes and the torrent is put into the engine again)
     let mut chosen: Option<Vec<usize>> = spec.only.clone();
+    let mut place: Option<Place> = None;
     let mut seen = Progress { step: Step::WaitingForVpn, name: parsed.name.clone(), done_bytes: 0, total_bytes: 0, peers: 0, tunnel: true };
     loop {
         let tunnel = loop {
@@ -211,7 +258,7 @@ async fn job(spec: &Spec, parsed: &Parsed, ctl: &Control, host: &dyn Host) -> Re
         };
         seen.tunnel = tunnel;
         let (session, generation) = session_for(tunnel, ctl.limit.load(Ordering::Relaxed)).await?;
-        match round(&session, generation, tunnel, spec, parsed, ctl, host, &mut seen, &mut chosen).await? {
+        match round(&session, generation, tunnel, spec, parsed, ctl, host, &mut seen, &mut chosen, &mut place).await? {
             Round::Done(d) => return Ok(d),
             Round::Again => continue,
         }
@@ -228,7 +275,7 @@ fn add_of(tunnel: bool, parsed: &Parsed, info: Option<&[u8]>) -> AddTorrent<'sta
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn round(session: &Arc<Session>, generation: u64, tunnel: bool, spec: &Spec, parsed: &Parsed, ctl: &Control, host: &dyn Host, seen: &mut Progress, chosen: &mut Option<Vec<usize>>) -> Result<Round, Error> {
+async fn round(session: &Arc<Session>, generation: u64, tunnel: bool, spec: &Spec, parsed: &Parsed, ctl: &Control, host: &dyn Host, seen: &mut Progress, chosen: &mut Option<Vec<usize>>, place: &mut Option<Place>) -> Result<Round, Error> {
     let engine_err = |e: anyhow::Error| Error::Engine(format!("{e:#}"));
     // 1. what the torrent holds (a magnet link: asked from the first peers, which can take a while)
     seen.step = if parsed.info.is_some() { Step::Checking } else { Step::Metadata };
@@ -262,11 +309,6 @@ async fn round(session: &Arc<Session>, generation: u64, tunnel: bool, spec: &Spe
     };
     let name = safe_name(&name);
     let name = if name.is_empty() { format!("torrent-{}", &parsed.hash[..12]) } else { name };
-    // a single file goes straight into the folder; several get a folder named after the torrent
-    let (folder, result) = match files.as_slice() {
-        [(only, _)] => (spec.dest.clone(), spec.dest.join(only)),
-        _ => (spec.dest.join(&name), spec.dest.join(&name)),
-    };
     seen.name = Some(name.clone());
     // several files: which of them (asked once; the answer may wait for the user, so not on a thread the engine needs)
     if files.len() > 1 && chosen.is_none() {
@@ -291,10 +333,21 @@ async fn round(session: &Arc<Session>, generation: u64, tunnel: bool, spec: &Spe
         None => total,
     };
     seen.total_bytes = total;
+    // a single file goes straight into the folder; several get a folder named after the torrent
+    let single = match files.as_slice() {
+        [(only, _)] => Some(only.as_path()),
+        _ => None,
+    };
+    let result = place.get_or_insert_with(|| place_of(spec, &name, single)).0.clone();
+    let folder = match single {
+        Some(f) => result.ancestors().nth(f.components().count()).unwrap_or(&spec.dest).to_path_buf(),
+        None => result.clone(),
+    };
+    host.placed(&result);
     // 2. into the engine for real
     let opts = AddTorrentOptions {
         output_folder: Some(folder.to_string_lossy().into_owned()),
-        // (a download that was started before goes on from what is there: the pieces on disk are checked first)
+        // (the place is this torrent's own, see `place_of`: what is there is checked piece by piece and carried on)
         overwrite: true,
         only_files: only,
         initial_peers: test_peers().or((!peers.is_empty()).then_some(peers)),
@@ -415,7 +468,8 @@ mod tests {
         });
         *TEST_PEERS.lock().unwrap() = Some(vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))]);
 
-        let spec = Spec { source: Source::File(torrent), dest: dest.clone(), only: None };
+        let again = torrent.clone();
+        let spec = Spec { source: Source::File(torrent), dest: dest.clone(), only: None, at: None, fresh: true, known: Vec::new() };
         let ctl = Control::default();
         let host = Quiet(AtomicBool::new(false));
         // the rule is on and there is no VPN: nothing starts; turning the rule off lets it go
@@ -433,6 +487,18 @@ mod tests {
         let done = done.unwrap();
         assert_eq!(done.path, dest.join("data.bin"));
         assert_eq!(std::fs::read(&done.path).unwrap(), data);
+        // somebody's own file of that name: left as it is, the torrent gets a folder of a free name
+        std::fs::write(dest.join("data.bin"), b"mine").unwrap();
+        crate::set_route(Route { vpn_only: false, through_vpn: false });
+        let spec = Spec { source: Source::File(again), dest: dest.clone(), only: None, at: None, fresh: true, known: Vec::new() };
+        let other = run(&spec, &ctl, &host).unwrap();
+        crate::set_route(Route { vpn_only: true, through_vpn: false });
+        assert_eq!(other.path, dest.join("data").join("data.bin"));
+        assert_eq!(std::fs::read(dest.join("data.bin")).unwrap(), b"mine");
+        assert_eq!(std::fs::read(&other.path).unwrap(), data);
+        // added again with leaf's record of it: it goes on at that place
+        let known = Spec { known: vec![other.path.clone()], ..spec };
+        assert_eq!(place_of(&known, "data.bin", Some(Path::new("data.bin"))).0, other.path);
         // the last job went: the engine stops
         std::thread::sleep(Duration::from_millis(2500));
         assert!(runtime().block_on(async { ENGINE.lock().await.is_none() }));
