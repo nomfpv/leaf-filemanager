@@ -1,4 +1,5 @@
-//! `smb://host/share/dir` and `nfs://host/export/dir` on Linux, through the desktop's own mount: gvfs (`gio mount`, when the gvfs
+//! `nfs://host/export/dir` on Linux, and `smb://host/share/dir` for a server leaf's own SMB client (`smbfs`) cannot serve
+//! (SMB 1, a domain sign-in without passwords), through the desktop's own mount: gvfs (`gio mount`, when the gvfs
 //! backend of the scheme is installed) or, on KDE, kio-fuse (see `leaf_sys::network::mount_path`, which picks). An `smb://` share
 //! that wants a login gets leaf's own password dialog or the password saved in the keyring (gvfs route, `smb::mount_with_login`),
 //! and its files are read and written through the folder the mount makes. The address stays the `smb://` form everywhere; only
@@ -162,6 +163,26 @@ impl GvfsFs {
         Ok(if rest.is_empty() { p } else { p.join(rest) })
     }
 
+    /// Refuses to remove, rename or re-date a share or export itself, or a folder above one: they are the server's own list,
+    /// and the top of a mount is everything in it (removing it would empty the export on the server).
+    fn item(&self, v: &VPath) -> Result<(), FsError> {
+        let segments: Vec<&str> = v.segments().collect();
+        let mut top = 1;
+        if v.scheme() == "nfs"
+            && let Some(exports) = self.exports_of(v)?
+        {
+            match nfs_place(&exports, &segments) {
+                NfsPlace::Inside(n) => top = n,
+                _ => return Err(FsError::Denied),
+            }
+        }
+        // (what was mounted by its own address is a mount's top too, also when the exports cannot be listed)
+        if segments.len() <= top || self.known.lock().unwrap_or_else(|e| e.into_inner()).contains_key(v) {
+            return Err(FsError::Denied);
+        }
+        Ok(())
+    }
+
     fn local(&self, v: &VPath) -> Result<VPath, FsError> {
         Ok(LocalFs::address(&self.resolve(v)?))
     }
@@ -215,18 +236,46 @@ impl Fs for GvfsFs {
     }
 
     fn rename(&self, from: &VPath, to: &VPath, replace: bool) -> Result<(), FsError> {
+        self.item(from)?;
+        self.item(to)?;
         LocalFs.rename(&self.local(from)?, &self.local(to)?, replace)
     }
 
     fn remove(&self, p: &VPath, recursive: bool) -> Result<(), FsError> {
+        self.item(p)?;
         LocalFs.remove(&self.local(p)?, recursive)
     }
 
     fn set_meta(&self, p: &VPath, m: &MetaChange) -> Result<(), FsError> {
+        self.item(p)?;
         LocalFs.set_meta(&self.local(p)?, m)
     }
 
     fn free_space(&self, p: &VPath) -> Result<Option<Space>, FsError> {
         LocalFs.free_space(&self.local(p)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nfs_an_export_is_never_removed_or_renamed() {
+        let dir = std::env::temp_dir().join(format!("leaf-nfs-guard-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/keep"), b"keep").unwrap();
+        let fs = GvfsFs::default();
+        let export = VPath::parse("nfs://nas.example.com/volume1/data").unwrap();
+        fs.exports.lock().unwrap().insert("nas.example.com".into(), (Instant::now(), vec!["/volume1/data".into()]));
+        fs.known.lock().unwrap().insert(export.clone(), dir.clone());
+        for p in [export.clone(), export.parent().unwrap()] {
+            assert_eq!(fs.remove(&p, true), Err(FsError::Denied));
+            assert_eq!(fs.rename(&p, &export.join("x"), false), Err(FsError::Denied));
+        }
+        assert!(dir.join("sub/keep").exists());
+        fs.remove(&export.join("sub"), true).unwrap();
+        assert!(!dir.join("sub").exists() && dir.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
