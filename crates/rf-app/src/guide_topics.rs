@@ -1230,7 +1230,7 @@ pub static TOPICS: &[Topic] = &[
             "A command of a part that is off is not offered. \"What leaf can do\" lists it with a note.",
             "To walk through the choices again, press Ctrl+Shift+P and choose \"Setup guide\".",
         ],
-        &["Nothing changes in the setup guide until you reach its end."],
+        &["Every choice in the setup guide applies at once and can be undone."],
         Go::Page(Page::Modules),
     ),
     t(

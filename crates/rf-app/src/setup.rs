@@ -849,15 +849,23 @@ fn live_window(p: &Palette, window: &mut Window, cx: &mut App) -> Div {
     frame(p, content)
 }
 
+/// Whether every setting of the guide is still as leaf comes.
+fn all_default(cx: &mut App) -> bool {
+    let look = look_now(cx);
+    let (keys, look_keys) = all_keys();
+    !differs(cx.global::<Settings>(), &Settings::default(), &keys) && !differs_look(&look, &LookSettings::default(), &look_keys)
+}
+
 fn start_page(p: &Palette, window: &mut Window, cx: &mut App) -> AnyElement {
     let preview = live_window(p, window, cx);
     let changed = changed_since_start(cx);
+    let untouched = all_default(cx);
     let st = cx.global::<Setup>();
     let s = cx.global::<Settings>();
     let (all, short) = (visible(s, false, &st.empty).len(), visible(s, true, &st.empty).len());
     let (saved, saved_essentials) = parse_step(&s.setup_step);
-    // (someone who has leaf set up already loses nothing by skipping)
-    let skip_label = if st.from.setup_done { t!("Skip") } else { t!("Skip, use the defaults") };
+    // (someone who has leaf set up already loses nothing by skipping; "use the defaults" only while that is what skipping leaves)
+    let skip_label = if st.from.setup_done || !untouched { t!("Skip") } else { t!("Skip, use the defaults") };
     let count = |n: usize| t!("{n} steps").replace("{n}", &n.to_string());
     let way = |id: &'static str, icon: L, title: &'static str, desc: String, essentials: bool| {
         div()
