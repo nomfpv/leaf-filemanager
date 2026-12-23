@@ -302,6 +302,11 @@ impl Ops {
         self.ops.iter().filter(|o| o.phase == OpPhase::Running).count()
     }
 
+    /// What the running operations are called, oldest first.
+    pub(crate) fn running_titles(&self) -> Vec<String> {
+        self.ops.iter().filter(|o| o.phase == OpPhase::Running).map(|o| o.words.clone().unwrap_or_else(|| o.title.clone())).collect()
+    }
+
     /// What the taskbar buttons show: the running operations' progress, yellow when all are
     /// paused, red while a failure is unseen.
     fn taskbar(&self) -> leaf_sys::taskbar_progress::State {

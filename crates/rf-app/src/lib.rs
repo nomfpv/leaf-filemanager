@@ -332,6 +332,9 @@ fn open_placed(
     true
 }
 
+/// Whether [`quit_when_idle`] is waiting already (every window that closes asks again).
+static WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Quits now, or once running copy/move/delete operations finish (closing the window must not
 /// cut a copy in half). A window opened meanwhile (second launch) cancels the quit.
 pub(crate) fn quit_when_idle(cx: &mut App) {
@@ -343,24 +346,45 @@ pub(crate) fn quit_when_idle(cx: &mut App) {
         save_and_quit(cx);
         return;
     }
-    cx.spawn(async move |cx| loop {
-        cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
-        let done = cx.update(|cx| {
-            if workspace::any_main_window(cx) {
-                return Some(false);
+    if WAITING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        // what the notification-area icon says while there is no window (`None`: no icon was asked for)
+        let mut tip: Option<String> = None;
+        loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+            let done = cx.update(|cx| {
+                if workspace::any_main_window(cx) {
+                    return Some(false);
+                }
+                if !busy(cx) {
+                    return Some(true);
+                }
+                // (closing the window must not leave the work with nothing to show for it)
+                let titles = cx.try_global::<status_center::OpsGlobal>().map_or_else(Vec::new, |g| g.0.read(cx).running_titles());
+                if let Some(now) = background::working_tip(&titles)
+                    && tip.as_ref() != Some(&now)
+                {
+                    background::show_working(&now);
+                    if tip.is_none() {
+                        background::say_working(&titles[0]);
+                    }
+                    tip = Some(now);
+                }
+                None
+            });
+            let Some(quit) = done else { continue };
+            WAITING.store(false, std::sync::atomic::Ordering::Relaxed);
+            if tip.is_some() {
+                background::end_working();
             }
-            (!busy(cx)).then_some(true)
-        });
-        match done {
-            Some(true) => {
+            if quit {
                 cx.update(save_and_quit);
-                break;
-            }
-            Some(false) => {
+            } else {
                 background::stays();
-                break;
             }
-            None => {}
+            break;
         }
     })
     .detach();
