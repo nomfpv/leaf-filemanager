@@ -596,7 +596,7 @@ impl DownloadView {
         if !matches!(r.st, St::Failed(_) | St::Cancelled) {
             return false;
         }
-        r.retry.is_some() || (r.op.is_none() && matches!(r.via, Via::Web | Via::Usenet | Via::Torrent) && !r.from.is_empty())
+        r.retry.is_some() || (r.op.is_none() && matches!(r.via, Via::Web | Via::Video | Via::Usenet | Via::Torrent) && !r.from.is_empty())
     }
 
     fn retry(&mut self, cx: &mut Context<Self>) {
@@ -609,9 +609,8 @@ impl DownloadView {
                 run(cx);
                 started += 1;
                 gone.push(r.clone());
-            } else if r.via == Via::Web {
-                let url = crate::downloads::past_url(&r.from, &r.folder).unwrap_or_else(|| r.from.clone());
-                crate::videodl::route(cx, crate::downloads::Request::new(url, r.folder.clone()), None, true);
+            } else if matches!(r.via, Via::Web | Via::Video) {
+                crate::videodl::route(cx, crate::downloads::past_request(&r.from, &r.folder), None, true);
                 started += 1;
                 gone.push(r.clone());
             } else if r.via == Via::Usenet && crate::usenet::is_nzb(Path::new(&r.from)) {

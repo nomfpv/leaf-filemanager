@@ -50,6 +50,13 @@ pub struct Past {
     pub ok: bool,
     /// Seconds since 1970.
     pub when: u64,
+    /// The download's own VPN choice and checksum, for "Retry".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verify: bool,
 }
 
 struct Writer {

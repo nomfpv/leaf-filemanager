@@ -491,12 +491,9 @@ pub fn start_with(cx: &mut App, req: Request, after: Option<Box<dyn FnOnce(Vec<P
             {
                 let mut st = store();
                 st.forget(key);
-                if ok || was_failed {
-                    let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                    st.remember(Past { url: req.url.clone(), dest: req.dest.clone(), ok, when });
-                }
             }
-            persist_soon();
+            // (also a cancelled one: its "Retry" needs the VPN choice and the checksum)
+            remember_ended(&req, ok);
             if ok {
                 crate::download_schedule::note_finished();
                 if let Some(p) = v.first() {
@@ -557,6 +554,30 @@ pub fn start_with(cx: &mut App, req: Request, after: Option<Box<dyn FnOnce(Vec<P
 pub fn saved_of(arrived: &Arc<Mutex<Vec<PathBuf>>>) -> crate::xfer_history::Saved {
     let arrived = arrived.clone();
     Arc::new(move || arrived.lock().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
+/// Keeps an ended download (a video too) for "Retry" on the Downloads page.
+pub fn remember_ended(req: &Request, ok: bool) {
+    let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    store().remember(Past { url: req.url.clone(), dest: req.dest.clone(), ok, when, vpn: req.vpn, sha256: req.sha256.clone(), verify: req.verify });
+    persist_soon();
+}
+
+/// What "Retry" starts again for a row of the Downloads page (`plain`: its address without the query, `dest`: its folder): the
+/// whole address with the VPN choice and checksum it had, when that download is still remembered.
+pub fn past_request(plain: &str, dest: &Path) -> Request {
+    let kept = store();
+    let same = |url: &str, d: &Path| crate::xfer_history::plain_url(url) == plain && (d == dest || dest.starts_with(d));
+    let found = kept
+        .active
+        .iter()
+        .find(|s| same(&s.url, &s.dest))
+        .map(|s| (&s.url, s.vpn, &s.sha256, s.verify))
+        .or_else(|| kept.history.iter().find(|p| same(&p.url, &p.dest)).map(|p| (&p.url, p.vpn, &p.sha256, p.verify)));
+    match found {
+        Some((url, vpn, sha256, verify)) => Request { vpn, sha256: sha256.clone(), verify, ..Request::new(url.clone(), dest.to_path_buf()) },
+        None => Request::new(plain.to_string(), dest.to_path_buf()),
+    }
 }
 
 /// The whole address of a download of the saved list (running, or one of the last that ended), for "Retry" and "Copy the address": the

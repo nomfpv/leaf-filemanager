@@ -202,7 +202,7 @@ fn a_saved_queue_comes_back_and_resumes_byte_identical() {
     store.active.push(store::Saved { key: 7, url: url(&srv, "/f.bin"), dest: dir.clone(), sha256: None, verify: false, paused: true, browser: false, sort: false, subfolder: None, vpn: None });
     let many = store::HISTORY as u64 + 10;
     for i in 0..many {
-        store.remember(store::Past { url: format!("http://h/{i}"), dest: dir.clone(), ok: i % 2 == 0, when: i });
+        store.remember(store::Past { url: format!("http://h/{i}"), dest: dir.clone(), ok: i % 2 == 0, when: i, vpn: (i % 2 == 0).then_some(true), sha256: None, verify: false });
     }
     store.save(&file);
     // the next start: the list is read back, the history holds the last ones, and the saved download carries on from its part

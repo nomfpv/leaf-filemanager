@@ -415,6 +415,7 @@ pub fn start_media(cx: &mut App, m: MediaRequest, after: After) {
         Box::new(move |ok, cx| {
             let id = id_cell.get();
             let v = std::mem::take(&mut *arrived.lock().unwrap_or_else(|e| e.into_inner()));
+            crate::downloads::remember_ended(&m.req, ok);
             if ok {
                 if let Some(p) = v.first() {
                     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
