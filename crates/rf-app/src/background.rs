@@ -74,6 +74,11 @@ pub fn working_tip(titles: &[String]) -> Option<String> {
     })
 }
 
+/// The icon's tip while leaf stays only to show the sleep or shut down notice.
+pub fn notice_tip() -> String {
+    t!("leaf: waiting to say that the downloads are done").to_string()
+}
+
 /// leaf has no window but still works: the icon is there until the work is done, whatever the background setting says.
 pub fn show_working(tip: &str) {
     if !side_process() {

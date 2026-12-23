@@ -352,6 +352,7 @@ pub(crate) fn quit_when_idle(cx: &mut App) {
     cx.spawn(async move |cx| {
         // what the notification-area icon says while there is no window (`None`: no icon was asked for)
         let mut tip: Option<String> = None;
+        let mut said = false;
         loop {
             cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
             let done = cx.update(|cx| {
@@ -363,14 +364,17 @@ pub(crate) fn quit_when_idle(cx: &mut App) {
                 }
                 // (closing the window must not leave the work with nothing to show for it)
                 let titles = cx.try_global::<status_center::OpsGlobal>().map_or_else(Vec::new, |g| g.0.read(cx).running_titles());
-                if let Some(now) = background::working_tip(&titles)
+                // (with no job left, a notice that is still to come is what leaf stays for)
+                let now = background::working_tip(&titles).or_else(|| download_schedule::notice_pending(cx).then(background::notice_tip));
+                if let Some(now) = now
                     && tip.as_ref() != Some(&now)
                 {
                     background::show_working(&now);
-                    if tip.is_none() {
-                        background::say_working(&titles[0]);
-                    }
                     tip = Some(now);
+                }
+                if !said && let Some(job) = titles.first() {
+                    background::say_working(job);
+                    said = true;
                 }
                 None
             });
