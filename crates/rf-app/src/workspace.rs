@@ -5603,6 +5603,7 @@ impl Workspace {
         let ms = tab.load_ms;
         let in_folder = tab.location().path().is_some() || matches!(tab.location(), Location::Tag(_) | Location::Library { .. } | Location::Remote(_) | Location::RemoteSearch { .. });
         let git = tab.git.clone();
+        let git_count = tab.git_count;
         // Settings → Developer tools → "Open in editor" button
         let ide_button = {
             let prefs = cx.global::<crate::settings::Settings>();
@@ -5831,7 +5832,7 @@ impl Workspace {
                         };
                         let (v1, r1) = (view.clone(), root.clone());
                         let changes = (!g.is_clean()).then(|| {
-                            div().text_color(p.text_tertiary).child(format!("{} {}", g.files.len(), t!("changes")))
+                            div().text_color(p.text_tertiary).child(crate::git_ui::changes_label(git_count))
                         });
                         h_flex()
                             .gap_1()

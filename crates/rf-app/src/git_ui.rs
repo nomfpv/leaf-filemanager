@@ -2,11 +2,12 @@
 //! button offers Pull / Push / Sync / Fetch, the branch button switches or creates branches.
 //! Network operations run in the Status Center with git's progress lines.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName as L;
 use gpui_kit::*;
-use leaf_sys::git::{self, CheckoutMode};
+use leaf_sys::git::{self, CheckoutMode, FileState};
 
 use crate::fluent_menu::{self, Item, Menu, MenuIcon};
 use crate::folder_view::FolderView;
@@ -80,6 +81,23 @@ fn run_op(cx: &mut App, title: String, root: PathBuf, op: fn(&Path, &mut dyn FnM
         },
         Some(Box::new(move |_, cx| refresh(&view, cx))),
     );
+}
+
+/// The number of changed files the Changes page lists, from git's folder marks: ignored entries are not changes. The marks
+/// hold an untracked folder as one entry, so with one there the page's own list (`listed`) is counted.
+pub(crate) fn change_count(files: &HashMap<PathBuf, FileState>, is_folder: impl Fn(&Path) -> bool, listed: impl FnOnce() -> Option<usize>) -> usize {
+    let changed = || files.iter().filter(|(_, s)| **s != FileState::Ignored);
+    if changed().any(|(p, s)| *s == FileState::Untracked && is_folder(p))
+        && let Some(n) = listed()
+    {
+        return n;
+    }
+    changed().count()
+}
+
+/// "1 change", "3 changes".
+pub(crate) fn changes_label(n: usize) -> String {
+    format!("{n} {}", if n == 1 { t!("change") } else { t!("changes") })
 }
 
 /// The end of a job that can be cancelled: stopped is not failed.
@@ -401,4 +419,21 @@ fn new_branch_dialog(view: View, root: PathBuf, window: &mut Window, cx: &mut Ap
         window,
         cx,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    // (not `use super::*`: the toolkit's glob brings an attribute named `test` that shadows the real one)
+    use super::{FileState, HashMap, PathBuf, change_count};
+
+    #[test]
+    fn ignored_entries_are_no_changes_and_an_untracked_folder_counts_its_files() {
+        let files = |list: &[(&str, FileState)]| list.iter().map(|(p, s)| (PathBuf::from(p), *s)).collect::<HashMap<_, _>>();
+        let one = files(&[("src/main.rs", FileState::Modified), ("target", FileState::Ignored), ("a.log", FileState::Ignored)]);
+        assert_eq!(change_count(&one, |_| false, || None), 1);
+        let folder = files(&[("src/main.rs", FileState::Modified), ("new", FileState::Untracked)]);
+        assert_eq!(change_count(&folder, |p| p.ends_with("new"), || Some(4)), 4);
+        // (no list: what the marks say)
+        assert_eq!(change_count(&folder, |p| p.ends_with("new"), || None), 2);
+    }
 }
