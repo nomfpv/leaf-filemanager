@@ -5721,7 +5721,17 @@ impl Workspace {
                         .hover(|s| s.bg(p.hover).text_color(p.text))
                         .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Show the git-ignored items")).build(w, cx))
                         .child(format!("{} {}", ignored, t!("ignored items hidden")))
-                        .on_click(|_, _, cx| crate::settings::update(cx, |s| s.hide_ignored = false)),
+                        // (the switch holds for every folder: a click down here asks before it turns it off)
+                        .on_click(|_, window, cx| {
+                            let question = t!("This turns \"Hide git-ignored files\" off for every folder. You can turn it on again in the Layout menu.");
+                            let answer = crate::prompt::ask(t!("Show the git-ignored items?"), question.to_string(), window, cx);
+                            cx.spawn(async move |cx| {
+                                if answer.await.unwrap_or(false) {
+                                    let _ = cx.update(|cx| crate::settings::update(cx, |s| s.hide_ignored = false));
+                                }
+                            })
+                            .detach();
+                        }),
                 );
             }
             if let Some(free) = free {
