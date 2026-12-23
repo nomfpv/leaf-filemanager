@@ -1064,7 +1064,10 @@ fn edit_server(index: Option<usize>, window: &mut Window, cx: &mut App) {
             settings::update(cx, move |s| {
                 if i < s.usenet_servers.len() {
                     let gone = s.usenet_servers.remove(i);
-                    let _ = leaf_remote::vault().forget(&secret_id(&gone));
+                    // (on its own thread: a keyring can wait for the user)
+                    std::thread::spawn(move || {
+                        let _ = leaf_remote::vault().forget(&secret_id(&gone));
+                    });
                 }
             });
             Ok(())
@@ -1089,20 +1092,41 @@ fn edit_server(index: Option<usize>, window: &mut Window, cx: &mut App) {
 }
 
 fn ask_server_password(srv: UsenetServer, window: &mut Window, cx: &mut App) {
+    // (the keyring is asked off the UI thread, here and when saving: it can wait for the user)
     let id = secret_id(&srv);
-    let has = leaf_remote::vault().get(&id).is_some();
+    let look = cx.background_spawn(async move { leaf_remote::vault().get(&id).is_some() });
+    let w = window.window_handle();
+    cx.spawn(async move |cx| {
+        let has = look.await;
+        let _ = w.update(cx, move |_, window, cx| show_server_password(srv, has, window, cx));
+    })
+    .detach();
+}
+
+fn show_server_password(srv: UsenetServer, has: bool, window: &mut Window, cx: &mut App) {
+    let id = secret_id(&srv);
     let line = if has { t!("Leave it empty to keep the saved password.") } else { t!("It is kept in the system's keyring, never in leaf's settings.") };
     prompt::show_secret(
         format!("{} {}", t!("Password for"), srv.host),
         Some(format!("{}\n{}", srv.user, line)),
         t!("Password").to_string(),
         vec![
-            Button::new(t!("Save"), Kind::Primary, move |pw, _, _| {
+            Button::new(t!("Save"), Kind::Primary, move |pw, window, cx| {
                 let pw = pw.unwrap_or_default();
                 if pw.is_empty() {
                     return if has { Ok(()) } else { Err(t!("Enter the password").to_string()) };
                 }
-                leaf_remote::vault().keep(&id, &leaf_remote::Secret::new(pw)).map_err(|e| format!("{}\n{}", t!("The keyring did not take the password"), crate::i18n::td(&e)))
+                let (id, secret) = (id.clone(), leaf_remote::Secret::new(pw));
+                let keep = cx.background_spawn(async move { leaf_remote::vault().keep(&id, &secret) });
+                let w = window.window_handle();
+                cx.spawn(async move |cx| {
+                    if let Err(e) = keep.await {
+                        let text = format!("{}\n{}", t!("The keyring did not take the password"), crate::i18n::td(&e));
+                        let _ = w.update(cx, move |_, window, cx| prompt::notice(t!("Usenet server"), text, window, cx));
+                    }
+                })
+                .detach();
+                Ok(())
             }),
             Button::cancel(),
         ],
