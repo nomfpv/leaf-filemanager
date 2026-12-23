@@ -230,6 +230,8 @@ pub struct Workspace {
     recycle_epoch: u64,
     /// The free space under the status line: (the folder it is for, when it was read, the bytes).
     free_cache: Option<(PathBuf, std::time::Instant, Option<u64>)>,
+    /// The same for the server folder shown last: (folder, asked when, bytes).
+    server_free_cache: Option<(rf_core::vpath::VPath, std::time::Instant, Option<u64>)>,
     /// The sidebar's folder tree (empty unless the setting is on).
     side_tree: sidebar_tree::Holder,
     /// Window width from the last frame (breadcrumb collapsing).
@@ -1158,6 +1160,7 @@ impl Workspace {
             recycle_asked: None,
             recycle_epoch: 0,
             free_cache: None,
+            server_free_cache: None,
             side_tree: Default::default(),
             viewport_w: 1300.,
             viewport_h: 800.,
@@ -5384,6 +5387,32 @@ impl Workspace {
     }
 
     /// The free bytes on the volume `path` is on, and its root: read in the background, at most every 3 seconds per volume.
+    /// "214 GB free on nas" for the server folder `v`: asked on a worker, again after a minute.
+    fn server_free(&mut self, v: &rf_core::vpath::VPath, cx: &mut Context<Self>) -> Option<String> {
+        let now = std::time::Instant::now();
+        if self.server_free_cache.as_ref().is_none_or(|(at, asked, _)| at != v || now.duration_since(*asked) > std::time::Duration::from_secs(60)) {
+            let kept = self.server_free_cache.take().filter(|(at, ..)| at == v).and_then(|c| c.2);
+            self.server_free_cache = Some((v.clone(), now, kept));
+            let at = v.clone();
+            cx.spawn(async move |this, cx| {
+                let asked = at.clone();
+                let got = cx.background_spawn(async move { leaf_vfs::fs_for(asked.scheme()).ok()?.free_space(&asked).ok().flatten().map(|s| s.free) }).await;
+                let _ = this.update(cx, |w, cx| {
+                    if let Some((v, _, bytes)) = &mut w.server_free_cache
+                        && *v == at
+                        && *bytes != got
+                    {
+                        *bytes = got;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        let free = self.server_free_cache.as_ref()?.2?;
+        Some(format!("{} {} {}", format::size(free), t!("free on"), v.host()))
+    }
+
     fn free_space(&mut self, path: &Path, cx: &mut Context<Self>) -> Option<(u64, PathBuf)> {
         let root = path.ancestors().last()?.to_path_buf();
         if crate::remote::is_address_path(path) || root.as_os_str().is_empty() {
@@ -5511,7 +5540,7 @@ impl Workspace {
         let details = {
             let on = cx.global::<crate::settings::Settings>().selection_details;
             let tab = self.active_tab().clone();
-            (on && tab.read(cx).selection_summary().0 > 0).then(|| tab.update(cx, |t, cx| t.selection_details(cx)))
+            (on && !matches!(tab.read(cx).location(), Location::Remote(_)) && tab.read(cx).selection_summary().0 > 0).then(|| tab.update(cx, |t, cx| t.selection_details(cx)))
         };
         let tab = self.active_tab().read(cx);
         let count = tab.item_count();
@@ -5520,7 +5549,7 @@ impl Workspace {
         let has_dir = details.as_ref().map_or(has_dir, |(_, pending)| has_dir && *pending);
         let loading = tab.loading;
         let ms = tab.load_ms;
-        let in_folder = tab.location().path().is_some() || matches!(tab.location(), Location::Tag(_) | Location::Library { .. });
+        let in_folder = tab.location().path().is_some() || matches!(tab.location(), Location::Tag(_) | Location::Library { .. } | Location::Remote(_));
         let git = tab.git.clone();
         // Settings → Developer tools → "Open in editor" button
         let ide_button = {
@@ -5554,6 +5583,11 @@ impl Workspace {
         if let Some(text) = tab.page_status(cx) {
             left = left.child(text);
         }
+        // (a server says it too, once its folder is listed: the question never starts a connection of its own)
+        let server = match tab.location() {
+            Location::Remote(v) if !tab.loading && tab.error.is_none() => Some(v.clone()),
+            _ => None,
+        };
         // the free space of the drive the folder is on ("214 GB free on C:")
         let here = tab.location().path().map(Path::to_path_buf);
         let listed = here.as_ref().and_then(|path| {
@@ -5565,6 +5599,7 @@ impl Workspace {
         let free = here.as_ref().and_then(|path| crate::mockup_demo::free_space(path)).or(listed).or_else(|| here.as_ref().and_then(|path| self.free_space(path, cx))).map(|(bytes, root)| {
             format!("{} {} {}", format::size(bytes), t!("free on"), root.to_string_lossy().trim_end_matches('\\'))
         });
+        let free = free.or_else(|| server.and_then(|v| self.server_free(&v, cx)));
         let tab = self.active_tab().read(cx);
         let dot = || div().size(px(3.)).rounded_full().bg(p.text_tertiary).flex_shrink_0();
         // the duplicate finder's page: what it found and what is ticked
@@ -6589,7 +6624,7 @@ impl Render for Workspace {
             _ => None,
         };
         // the command bar acts on folder contents: not on Home, Settings, the Recycle Bin…
-        let show_commandbar = matches!(self.active_tab().read(cx).location(), Location::Path(_) | Location::Search { .. } | Location::Library { .. } | Location::Tag(_) | Location::Shell { .. });
+        let show_commandbar = matches!(self.active_tab().read(cx).location(), Location::Path(_) | Location::Search { .. } | Location::Library { .. } | Location::Tag(_) | Location::Shell { .. } | Location::Remote(_));
         // Adaptive layout (as Files does): a narrow window gives the list its room first by
         // hiding the preview, then the sidebar. The settings themselves are not changed.
         const LIST_MIN: f32 = 380.;

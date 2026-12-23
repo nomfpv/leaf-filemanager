@@ -129,6 +129,7 @@ fn wait_for_room(cx: &mut App) {
 fn question_open(window: &Window, cx: &App) -> bool {
     crate::prompt::current(window, cx).is_some()
         || crate::conflict_dialog::current(window, cx).is_some()
+        || crate::connect_box::current(window, cx).is_some()
         || crate::prop_chooser::is_open(window, cx)
         || crate::organizer::is_open(window, cx)
 }
