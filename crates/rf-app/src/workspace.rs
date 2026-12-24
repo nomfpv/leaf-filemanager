@@ -3925,7 +3925,8 @@ impl Workspace {
                 cloud_place: self.places.read(cx).cloud.iter().any(|c| c.path == path),
                 drive: crate::settings_view::drive_letter(&path).is_some(),
                 bluray: crate::bluray_ui::offers(std::slice::from_ref(&path)),
-                prefs: s.menu.clone(),
+                // (this menu has no layout of its own; Tags taken out of the file menu are out of this one too)
+                prefs: crate::settings::MenuPrefs { tags: s.menu.tags && !s.menu.items.hides("Tags"), ..s.menu.clone() },
                 ..Default::default()
             }
         };
@@ -3983,7 +3984,7 @@ impl Workspace {
                                 }
                             })
                         }
-                        _ => Item::Sub { label: label.into(), icon: ic, items: Sub::Pending { key: "more", fallback: None }, click: None },
+                        _ => Item::Sub { label: label.into(), icon: ic, items: Sub::Pending { key: "more", fallback: None }, click: None, id: None },
                     };
                     if p.hint.is_empty() { item } else { item.hint(p.hint) }
                 }

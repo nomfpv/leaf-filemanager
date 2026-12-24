@@ -488,9 +488,9 @@ pub static STEPS: &[Step] = &[
         essential: false,
         scene: Scene::ContextMenu,
         items: &[
-            item(Page::General, "Quick actions in the right-click menu", &[], Spot::Whole, "Cut, copy and paste form a row of icons or ordinary lines."),
-            item(Page::General, "Context menu options", &["menu"], Spot::Whole, "Each switch adds or removes its line."),
-            item(Page::General, "Move shell extensions to a submenu", &[], Spot::Whole, "Entries of other programs hide behind one line."),
+            item(Page::Menu, "Quick actions in the right-click menu", &[], Spot::Whole, "Cut, copy and paste form a row of icons or ordinary lines."),
+            item(Page::Menu, "Right-click menu", &["menu"], Spot::Whole, "Click x to remove an entry, drag it to move it, click one beside it to add it."),
+            item(Page::Menu, "Move shell extensions to a submenu", &[], Spot::Whole, "Entries of other programs hide behind one line."),
             item(Page::Advanced, "Show the flatten option", &["show_flatten"], Spot::Whole, "A folder's menu gains the flatten command."),
         ],
     },

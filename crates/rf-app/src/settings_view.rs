@@ -26,6 +26,8 @@ pub enum Page {
     General,
     Appearance,
     Layout,
+    /// The right-click menu's editor (`menu_page.rs`).
+    Menu,
     Files,
     FileTypes,
     Actions,
@@ -54,10 +56,11 @@ pub enum Page {
 }
 
 /// The pages in the order of the list, which shows them under the headings of [`group_of`].
-const PAGES: [(Page, L, &str); 23] = [
+const PAGES: [(Page, L, &str); 24] = [
     (Page::General, L::Settings, "General"),
     (Page::Appearance, L::Palette, "Appearance"),
     (Page::Layout, L::LayoutGrid, "Layout"),
+    (Page::Menu, L::SquareMenu, "Right-click menu"),
     (Page::Look, L::Eye, "Preview"),
     (Page::Files, L::Folder, "Files and folders"),
     (Page::FileTypes, L::FileType, "File types"),
@@ -84,7 +87,7 @@ const PAGES: [(Page, L, &str); 23] = [
 fn group_of(page: Page) -> Option<&'static str> {
     Some(match page {
         Page::General => return None,
-        Page::Appearance | Page::Layout | Page::Look => t!("Look"),
+        Page::Appearance | Page::Layout | Page::Menu | Page::Look => t!("Look"),
         Page::Files | Page::FileTypes | Page::Tags | Page::Organizer => t!("Files"),
         Page::Hosts | Page::Nearby | Page::Vpn => t!("Servers and devices"),
         Page::Search | Page::Actions | Page::YourActions => t!("Search and commands"),
@@ -377,6 +380,7 @@ fn build_page(page: Page, p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyEle
         Page::General => general(p, s, cx),
         Page::Appearance => appearance(p, s, cx),
         Page::Layout => layout(p, s, cx),
+        Page::Menu => right_click_menu(p, s, cx),
         Page::Files => files(p, s, cx),
         Page::FileTypes => own_group(t!("Programs by file type"), cx, |_| crate::open_rules_page::page(p, s)),
         Page::Actions => actions(p, s, cx),
@@ -761,6 +765,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     let s = cx.global::<Settings>().clone();
     crate::features_page::ensure_search(window, cx);
     crate::guide_page::ensure_search(window, cx);
+    crate::menu_page::ensure_search(window, cx);
     let search = match place(cx).search.clone() {
         Some(e) => e,
         None => {
@@ -1231,29 +1236,15 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         ),
     ));
 
-    v.push(section(p, t!("Context menu")));
-    let m = s.menu.clone();
-    let pp = *p;
-    v.push(expander(
-        "ctx",
-        p,
-        L::SquareMenu,
-        t!("Context menu options"),
-        Some(t!("Which commands appear in the menu")),
-        None,
-        move || {
-            // (one switch for each name the rows of the menu give, `menu_model::switches`: a new row with a switch shows up here)
-            crate::menu_model::switches()
-                .into_iter()
-                .enumerate()
-                .map(|(i, sw)| {
-                    let on = m.get(sw.key);
-                    sub(&pp, crate::i18n::t(sw.label), None, switch(("ctx-sw", i), &pp, on, move |_, cx| settings::update(cx, |s| s.menu.set(sw.key, !on))))
-                })
-                .collect()
-        },
-        cx,
-    ));
+    v.push(section(p, t!("Scrolling")));
+    v.push(card(p, L::ChevronsUpDown, t!("Smooth scrolling"), None, sw("smooth", p, s.smooth_scroll, |s, v| s.smooth_scroll = v)));
+    v
+}
+
+/// Settings > Right-click menu: the editor (`menu_page.rs`), then how the menu is drawn.
+fn right_click_menu(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
+    let mut v = own_group(t!("Right-click menu"), cx, |cx| crate::menu_page::page(p, s, cx));
+    v.push(section(p, t!("How it is shown")));
     v.push(card(
         p,
         L::Ellipsis,
@@ -1275,9 +1266,6 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             |s, v| s.menu.quick_row = v,
         ),
     ));
-
-    v.push(section(p, t!("Scrolling")));
-    v.push(card(p, L::ChevronsUpDown, t!("Smooth scrolling"), None, sw("smooth", p, s.smooth_scroll, |s, v| s.smooth_scroll = v)));
     v
 }
 

@@ -12,6 +12,7 @@ use rf_core::{Location, SortDir, SortKey};
 use leaf_sys::ctxmenu::{MenuOutcome, ShellItem, ShellTarget};
 use leaf_sys::fileops::Transfer;
 
+use crate::menu_layout as layout;
 use crate::fluent_menu::{self, Item, Menu, MenuIcon, Pending, Quick, Sub};
 use crate::folder_view::{FolderEvent, FolderView, GroupBy, ViewMode};
 use crate::menu_model::{Entry, MenuContext, MenuPlace, Slot, Target, plan};
@@ -86,13 +87,13 @@ fn generate(b: &Build) -> Vec<Item> {
         .map(|e| match e {
             Entry::Separator => Item::Separator,
             Entry::Row(p) => row_item(p, b),
-            Entry::Group(g, rows) => Item::sub(crate::i18n::t(g.label), icon(g.icon), rows.into_iter().map(|p| row_item(p, b)).collect()),
+            Entry::Group(g, rows) => Item::sub(crate::i18n::t(g.label), icon(g.icon), rows.into_iter().map(|p| row_item(p, b)).collect()).with_id(layout::TOOLS),
         })
         .collect()
 }
 
 fn row_item(p: &MenuPlace, b: &Build) -> Item {
-    let item = build_item(p, b);
+    let item = build_item(p, b).with_id(layout::slot_id(p.slot));
     if p.hint.is_empty() { item } else { item.hint(p.hint) }
 }
 
@@ -113,7 +114,7 @@ fn build_item(p: &MenuPlace, b: &Build) -> Item {
         // what Ctrl+Z and Ctrl+Y would do, when there is something (issue 55: Explorer's "Undo Delete")
         Slot::Undo => Item::action(label, ic, |_, cx| crate::undo::undo(cx)),
         Slot::Redo => Item::action(label, ic, |_, cx| crate::undo::redo(cx)),
-        Slot::New => Item::Sub { label: label.into(), icon: ic, items: Sub::Pending { key: "new", fallback: Some(Rc::new(own_new_items(me))) }, click: None },
+        Slot::New => Item::Sub { label: label.into(), icon: ic, items: Sub::Pending { key: "new", fallback: Some(Rc::new(own_new_items(me))) }, click: None, id: None },
         Slot::PasteShortcut => Item::action(label, ic, act(me, |v, w, cx| v.paste_shortcuts(w, cx))).enabled(leaf_sys::clipboard::has_files()),
         Slot::Pin => Item::action(label, ic, act(me, move |v, _, cx| v.pin(d.clone(), cx))),
         Slot::Unpin => Item::action(label, ic, act(me, move |v, _, cx| v.unpin(d.clone(), cx))),
@@ -155,9 +156,9 @@ fn build_item(p: &MenuPlace, b: &Build) -> Item {
             }))
         }
         Slot::OpenOtherPane => Item::action(label, ic, act(me, move |_, _, cx| cx.emit(FolderEvent::OpenInOtherPane(Location::Path(d.clone()))))),
-        Slot::OpenWith => Item::Sub { label: label.into(), icon: ic, items: Sub::Pending { key: "openwith", fallback: None }, click: None },
+        Slot::OpenWith => Item::Sub { label: label.into(), icon: ic, items: Sub::Pending { key: "openwith", fallback: None }, click: None, id: None },
         // Explorer's "Send to" in the first menu (issue 117): its entries come with the shell's items (see `show_context_menu`)
-        Slot::SendTo => Item::Sub { label: label.into(), icon: ic, items: Sub::Pending { key: "sendto", fallback: None }, click: None },
+        Slot::SendTo => Item::Sub { label: label.into(), icon: ic, items: Sub::Pending { key: "sendto", fallback: None }, click: None, id: None },
         Slot::OpenLocation => {
             let p = b.items[0].clone();
             Item::action(label, ic, act(me, move |v, _, cx| {
@@ -507,6 +508,9 @@ impl FolderView {
             crate::nearby::localsend(cx);
         }
         let mut menu = if background { self.background_menu(&me, &dir, cx) } else { self.items_menu(&me, &dir, &items, cx) };
+        // the user's own layout (Settings > Right-click menu): rows taken out, put in, moved
+        let kind = if background { layout::Kind::Background } else { layout::Kind::Items };
+        layout::apply(&mut menu, kind, cx);
         // an extension's own entries, at the end (nothing when none is registered)
         if crate::ext::active() {
             let ctx = crate::ext::CmdCtx { dir: Some(dir.clone()), selection: items.clone() };
@@ -521,8 +525,10 @@ impl FolderView {
             menu.items.push(Item::Separator);
             menu.items.push(more);
         }
+        let send_to_row = fluent_menu::has_pending_row(&menu.items, "sendto");
         let at = self.menu_point(window);
         let menu_view = fluent_menu::show(menu, at, window, cx);
+        menu_view.update(cx, |m, _| m.set_kind(kind));
 
         // Shell items in the background: QueryContextMenu can take a second with slow extensions.
         let target = if background { ShellTarget::Background(dir.clone()) } else { ShellTarget::Items(items.clone()) };
@@ -530,7 +536,7 @@ impl FolderView {
         // icons are read on the worker, with the shell's items: never on the UI thread.
         let own: Vec<String> = if background { Vec::new() } else { items.first().map(|f| leaf_sys::openrules::programs_for(f)).unwrap_or_default() };
         // "Send to" (issue 117): its entries and their icons are read on the worker too, only when the menu has the row
-        let send_to = !background && send_to_fits(&items, cx);
+        let send_to = !background && send_to_row;
         let drives = if send_to { self.send_to_drives(cx) } else { Vec::new() };
         let send_items = items.clone();
         // the packaged apps' commands of Windows 11's new menu (issue 107), read on the worker with their icons
@@ -577,8 +583,21 @@ impl FolderView {
                     }
                 };
                 let open_with = with_own_programs(&me, own, open_with);
-                let more = match with_packaged(packaged, more) {
-                    Pending::Ready(all) if inline => Pending::Ready(Rc::new(fluent_menu::capped(&all, INLINE_MAX))),
+                let layout::Late { mut pinned, rest } = layout::split_apps(with_packaged(packaged, more), kind, cx);
+                let without_more = layout::without_more(kind, cx);
+                let failed = matches!(rest, Pending::Failed);
+                let more = match rest {
+                    // (the ones the user wants in the menu are all there, however many)
+                    Pending::Ready(rest) if inline => {
+                        let max = INLINE_MAX.max(pinned.len());
+                        let mut all = std::mem::take(&mut pinned);
+                        all.extend(rest.iter().cloned());
+                        let mut all = fluent_menu::capped(&all, max);
+                        if without_more {
+                            all.retain(|i| i.id() != Some(layout::MORE));
+                        }
+                        Pending::Ready(Rc::new(all))
+                    }
                     other => other,
                 };
                 if let Some(m) = menu_weak.upgrade() {
@@ -590,9 +609,10 @@ impl FolderView {
                             m.set_pending("sendto", send_to_items(targets, drives, send_items), cx);
                         }
                         // Settings: shell extensions listed in the menu itself, not in a submenu
-                        if inline {
+                        if inline && !(failed && without_more) {
                             m.inline_pending("more", cx);
                         }
+                        m.append(pinned, cx);
                     });
                 }
             });
@@ -686,14 +706,14 @@ impl FolderView {
                 menu_items.push(Item::action(t!("Which session changed this?"), icon(L::Brain), act(me, move |_, _, cx| {
                     crate::agents_view::want_who(file.clone());
                     cx.emit(FolderEvent::OpenInNewTab(Location::Agents));
-                })));
+                })).with_id("who"));
             }
         }
         // OneDrive and other sync roots: what is kept on this device and what is freed (the documented attributes; nothing is read)
         if !in_archive && !items.is_empty() && self.in_cloud_folder(items, cx) {
             menu_items.push(Item::Separator);
-            menu_items.push(Item::action(t!("Always keep on this device"), icon(L::CircleCheck), act(me, |v, _, cx| v.cloud_keep(true, cx))));
-            menu_items.push(Item::action(t!("Free up space"), icon(L::Cloud), act(me, |v, _, cx| v.cloud_keep(false, cx))));
+            menu_items.push(Item::action(t!("Always keep on this device"), icon(L::CircleCheck), act(me, |v, _, cx| v.cloud_keep(true, cx))).with_id("cloud.keep"));
+            menu_items.push(Item::action(t!("Free up space"), icon(L::Cloud), act(me, |v, _, cx| v.cloud_keep(false, cx))).with_id("cloud.free"));
         }
         Menu { quick, items: menu_items }
     }
@@ -1355,7 +1375,7 @@ fn packaged_commands(shown: Vec<leaf_sys::pkgverbs::Shown>) -> Vec<Packaged> {
 }
 
 /// What two entries are the same by: the title without case, "&", spaces and a trailing ellipsis.
-fn same_title(title: &str) -> String {
+pub(crate) fn same_title(title: &str) -> String {
     let t: String = title.chars().filter(|c| *c != '&' && !c.is_whitespace()).flat_map(char::to_lowercase).collect();
     t.trim_end_matches(['…', '.']).to_string()
 }
@@ -1419,13 +1439,8 @@ fn with_packaged(packaged: Vec<Packaged>, rest: Pending) -> Pending {
 /// An entry of the SendTo folder with its icon (read on the shell's worker thread).
 type SendTarget = (leaf_sys::sendto::Target, Option<leaf_sys::thumbs::Bgra>);
 
-/// The menu has "Send to" for these items: the setting is on and they are files of one folder on disk (not members of an archive, not
-/// on an FTP server: a drop needs the shell's own items of real files).
-fn send_to_fits(items: &[PathBuf], cx: &App) -> bool {
-    cx.global::<crate::settings::Settings>().menu.send_to && send_to_fits_files(items)
-}
-
-/// The same without the setting (the menu's row has the switch itself).
+/// "Send to" is for these items: files of one folder on disk (not members of an archive, not on an FTP server: a drop needs the
+/// shell's own items of real files).
 fn send_to_fits_files(items: &[PathBuf]) -> bool {
     let Some(parent) = items.first().and_then(|p| p.parent()) else { return false };
     !crate::remote::is_address_path(parent)
@@ -1603,7 +1618,7 @@ fn to_items(me: &Me, session: u64, items: &[ShellItem], cx: &mut App) -> Vec<Ite
                 _ => it.label.clone().into(),
             };
             if !it.children.is_empty() {
-                return Item::Sub { label, icon, items: Sub::Items(Rc::new(to_items(me, session, &tidy(it.children.clone()), cx))), click: None };
+                return Item::Sub { label, icon, items: Sub::Items(Rc::new(to_items(me, session, &tidy(it.children.clone()), cx))), click: None, id: None };
             }
             let (id, me) = (it.id, me.clone());
             // a default that was not set would go unnoticed until the next file opens: say it

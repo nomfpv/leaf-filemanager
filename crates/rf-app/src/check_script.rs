@@ -281,6 +281,7 @@ impl Workspace {
                     "general" => Page::General,
                     "appearance" => Page::Appearance,
                     "layout" => Page::Layout,
+                    "menu" => Page::Menu,
                     "files" => Page::Files,
                     "filetypes" => Page::FileTypes,
                     "actions" => Page::Actions,

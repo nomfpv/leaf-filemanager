@@ -256,6 +256,27 @@ pub enum QuickCompress {
     Rar,
 }
 
+/// What the user made of one right-click menu (`menu_layout.rs`, which also says how the rows are named).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct MenuLayout {
+    /// Rows taken out.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<String>,
+    /// Commands put in, and rows that stand in the menu itself instead of a submenu.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<String>,
+    /// Every row in the user's order, `-` for a dividing line; empty: leaf's own order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
+}
+
+impl MenuLayout {
+    fn untouched(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MenuPrefs {
@@ -277,6 +298,12 @@ pub struct MenuPrefs {
     /// Switches of rows added later (`menu_model::Switch::key`): the ones with no field of their own. Missing: on.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub more: std::collections::BTreeMap<String, bool>,
+    /// The menu of selected files and folders, as the user arranged it.
+    #[serde(skip_serializing_if = "MenuLayout::untouched")]
+    pub items: MenuLayout,
+    /// The menu of a folder's empty part.
+    #[serde(skip_serializing_if = "MenuLayout::untouched")]
+    pub background: MenuLayout,
 }
 
 impl MenuPrefs {
@@ -334,6 +361,8 @@ impl Default for MenuPrefs {
             shell_submenu: true,
             quick_row: true,
             more: Default::default(),
+            items: Default::default(),
+            background: Default::default(),
         }
     }
 }

@@ -54,6 +54,8 @@ pub enum Item {
         enabled: bool,
         checked: bool,
         run: Run,
+        /// The name the user's own menu layout knows the row by (`menu_layout.rs`); most menus' rows have none.
+        id: Option<SharedString>,
     },
     Sub {
         label: SharedString,
@@ -62,20 +64,47 @@ pub enum Item {
         /// What a click on the row itself does (the submenu still opens on hover and with the right arrow). "Sıkıştır" compresses
         /// in the default format with a click (Discord: "be able to just click compress from the get-go").
         click: Option<Run>,
+        /// As in [`Item::Action`].
+        id: Option<SharedString>,
     },
     Separator,
 }
 
 impl Item {
     pub fn action(label: impl Into<SharedString>, icon: MenuIcon, run: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        Item::Action { label: label.into(), icon, hint: None, enabled: true, checked: false, run: Rc::new(run) }
+        Item::Action { label: label.into(), icon, hint: None, enabled: true, checked: false, run: Rc::new(run), id: None }
     }
     pub fn sub(label: impl Into<SharedString>, icon: MenuIcon, items: Vec<Item>) -> Self {
-        Item::Sub { label: label.into(), icon, items: Sub::Items(Rc::new(items)), click: None }
+        Item::Sub { label: label.into(), icon, items: Sub::Items(Rc::new(items)), click: None, id: None }
     }
     /// A submenu whose row does `run` when it is clicked.
     pub fn sub_click(label: impl Into<SharedString>, icon: MenuIcon, items: Vec<Item>, run: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        Item::Sub { label: label.into(), icon, items: Sub::Items(Rc::new(items)), click: Some(Rc::new(run)) }
+        Item::Sub { label: label.into(), icon, items: Sub::Items(Rc::new(items)), click: Some(Rc::new(run)), id: None }
+    }
+    /// Names the row for the user's own menu layout.
+    pub fn with_id(mut self, name: impl Into<SharedString>) -> Self {
+        if let Item::Action { id, .. } | Item::Sub { id, .. } = &mut self {
+            *id = Some(name.into());
+        }
+        self
+    }
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            Item::Action { id, .. } | Item::Sub { id, .. } => id.as_deref(),
+            Item::Separator => None,
+        }
+    }
+    pub fn label(&self) -> Option<SharedString> {
+        match self {
+            Item::Action { label, .. } | Item::Sub { label, .. } => Some(label.clone()),
+            Item::Separator => None,
+        }
+    }
+    pub fn icon(&self) -> Option<MenuIcon> {
+        match self {
+            Item::Action { icon, .. } | Item::Sub { icon, .. } => Some(icon.clone()),
+            Item::Separator => None,
+        }
     }
     /// The quieter text at the right of a row. A shortcut given as the built-in one is shown as the user has it now.
     pub fn hint(self, h: impl Into<SharedString>) -> Self {
@@ -142,7 +171,7 @@ impl Quick {
 
 /// The quick actions as ordinary rows (Settings: "As normal entries"): the same order, each with its icon, label and shortcut
 /// (the tip reads "Cut  (Ctrl+X)"), then a separator before the rest.
-fn quick_rows(quick: Vec<Quick>, rest: bool) -> Vec<Item> {
+pub(crate) fn quick_rows(quick: Vec<Quick>, rest: bool) -> Vec<Item> {
     let mut out: Vec<Item> = quick
         .into_iter()
         .map(|q| {
@@ -151,7 +180,7 @@ fn quick_rows(quick: Vec<Quick>, rest: bool) -> Vec<Item> {
                 None => (q.tip.to_string(), None),
             };
             let run = q.run.clone();
-            let it = Item::action(label, MenuIcon::Lucide(q.icon), move |w, cx| run(w, cx)).enabled(q.enabled);
+            let it = Item::action(label, MenuIcon::Lucide(q.icon), move |w, cx| run(w, cx)).enabled(q.enabled).with_id(crate::menu_layout::quick_id(q.icon));
             match hint {
                 Some(h) => it.hint(h),
                 None => it,
@@ -203,6 +232,8 @@ pub struct MenuView {
     placed: RefCell<Placed>,
     /// The scroll position of each level's list.
     scrolls: RefCell<BTreeMap<Vec<usize>, ScrollHandle>>,
+    /// Which of the user's menus this is: a right click on a named row offers to remove it. `None`: a menu that is as it is.
+    kind: Option<crate::menu_layout::Kind>,
 }
 
 /// The top-left corner of each level on screen, keyed by the path of open submenus that leads to it.
@@ -284,6 +315,7 @@ fn show_ex(menu: Menu, pos: Point<Pixels>, liquid: Option<bool>, window: &mut Wi
         glides: RefCell::new(BTreeMap::new()),
         placed: RefCell::new(BTreeMap::new()),
         scrolls: RefCell::new(BTreeMap::new()),
+        kind: None,
     });
 
     // Acrylic popups (Windows 11); elsewhere, with RF_INWINDOW_MENU=1 or after a failure the menu is drawn inside the window
@@ -662,7 +694,7 @@ fn revealed(items: &[Item], ix: usize, offset: f32, view: f32, m: &Metrics) -> f
 }
 
 /// No separator at the start or the end, never two in a row.
-fn tidy(items: Vec<Item>) -> Vec<Item> {
+pub(crate) fn tidy(items: Vec<Item>) -> Vec<Item> {
     let mut out: Vec<Item> = Vec::with_capacity(items.len());
     for it in items {
         if matches!(it, Item::Separator) && matches!(out.last(), None | Some(Item::Separator)) {
@@ -686,9 +718,14 @@ pub fn take_pending_row(items: &mut Vec<Item>, key: &str) -> Option<Item> {
     Some(items.remove(at))
 }
 
+/// Whether the lazy submenu `key` has its row in `items`.
+pub fn has_pending_row(items: &[Item], key: &str) -> bool {
+    items.iter().any(|i| is_pending_row(i, key))
+}
+
 /// The "Show more options" row, filled in later.
 pub fn more_row() -> Item {
-    Item::Sub { label: crate::t!("Show more options").into(), icon: MenuIcon::Lucide(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None }
+    Item::Sub { label: crate::t!("Show more options").into(), icon: MenuIcon::Lucide(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None, id: Some(crate::menu_layout::MORE.into()) }
 }
 
 /// At most `max` of `items` as they are, the others in "Show more options" under them.
@@ -696,7 +733,7 @@ pub fn capped(items: &[Item], max: usize) -> Vec<Item> {
     let entries: Vec<usize> = items.iter().enumerate().filter(|(_, i)| !matches!(i, Item::Separator)).map(|(ix, _)| ix).collect();
     let Some(&cut) = entries.get(max) else { return items.to_vec() };
     let mut out = tidy(items[..cut].to_vec());
-    out.push(Item::sub(crate::t!("Show more options"), MenuIcon::Lucide(L::Ellipsis), tidy(items[cut..].to_vec())));
+    out.push(Item::sub(crate::t!("Show more options"), MenuIcon::Lucide(L::Ellipsis), tidy(items[cut..].to_vec())).with_id(crate::menu_layout::MORE));
     out
 }
 
@@ -838,6 +875,33 @@ impl MenuView {
             self.hl = None;
         }
         cx.notify();
+    }
+
+    /// This is one of the menus the user can change.
+    pub fn set_kind(&mut self, kind: crate::menu_layout::Kind) {
+        self.kind = Some(kind);
+    }
+
+    /// More rows at the end of the top level, under a line: no row on screen moves.
+    pub fn append(&mut self, items: Vec<Item>, cx: &mut Context<Self>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut root = self.root.to_vec();
+        root.push(Item::Separator);
+        root.extend(items);
+        self.root = Rc::new(tidy(root));
+        cx.notify();
+    }
+
+    /// A right click on row `ix` of `level`: the small menu that removes it (`menu_layout::row_menu`), in this one's place.
+    fn change_row(&mut self, level: usize, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(kind) = self.kind else { return };
+        let levels = self.levels();
+        let Some(item) = levels.get(level).and_then(|l| l.get(ix)) else { return };
+        let (Some(id), Some(label)) = (item.id().map(SharedString::new), item.label()) else { return };
+        let pos = self.pos;
+        run_in_main(Rc::new(move |w, cx| crate::menu_layout::row_menu(kind, id.clone(), label.clone(), level > 0, pos, w, cx)), window, cx);
     }
 
     pub fn set_pending(&mut self, key: &'static str, p: Pending, cx: &mut Context<Self>) {
@@ -1095,6 +1159,7 @@ impl MenuView {
                         }
                     }))
                     .when(enabled, |d| d.on_click(cx.listener(move |m, _, window, cx| m.activate(level, ix, window, cx))))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |m, _, window, cx| m.change_row(level, ix, window, cx)))
                     .child(content)
                     .into_any_element()
             }
@@ -1108,6 +1173,7 @@ impl MenuView {
                     }
                 }))
                 .on_click(cx.listener(move |m, _, window, cx| m.activate(level, ix, window, cx)))
+                .on_mouse_down(MouseButton::Right, cx.listener(move |m, _, window, cx| m.change_row(level, ix, window, cx)))
                 .child(row_content(label.clone(), icon.clone(), None, true, true, liquid::tick_slot(column, false), p))
                 .into_any_element(),
         }
@@ -1115,17 +1181,20 @@ impl MenuView {
 }
 
 fn placeholder(text: &str) -> Item {
-    Item::Action { label: text.to_string().into(), icon: MenuIcon::None, hint: None, enabled: false, checked: false, run: Rc::new(|_, _| {}) }
+    Item::Action { label: text.to_string().into(), icon: MenuIcon::None, hint: None, enabled: false, checked: false, run: Rc::new(|_, _| {}), id: None }
 }
 
-fn row_content(label: SharedString, icon: MenuIcon, hint: Option<SharedString>, sub: bool, enabled: bool, tick: liquid::TickSlot, p: &Palette) -> AnyElement {
-    let icon_el: AnyElement = match icon {
+pub(crate) fn icon_el(icon: MenuIcon) -> AnyElement {
+    match icon {
         MenuIcon::None => div().into_any_element(),
         MenuIcon::Lucide(l) => Icon::new(l).size(px(16.)).into_any_element(),
         MenuIcon::Tinted(l, c) => Icon::new(l).size(px(16.)).text_color(c).into_any_element(),
         MenuIcon::Image(img) => gpui_kit::img(img).size(px(16.)).into_any_element(),
         MenuIcon::Dot(c) => div().size(px(10.)).rounded_full().bg(c).into_any_element(),
-    };
+    }
+}
+
+fn row_content(label: SharedString, icon: MenuIcon, hint: Option<SharedString>, sub: bool, enabled: bool, tick: liquid::TickSlot, p: &Palette) -> AnyElement {
     h_flex()
         .h_full()
         .px_3()
@@ -1134,7 +1203,7 @@ fn row_content(label: SharedString, icon: MenuIcon, hint: Option<SharedString>, 
         .text_sm()
         .text_color(if enabled { p.text } else { p.text_tertiary })
         .children(liquid::tick_cell(tick, if enabled { p.text } else { p.text_tertiary }))
-        .child(div().w(px(16.)).flex_shrink_0().flex().items_center().justify_center().child(icon_el))
+        .child(div().w(px(16.)).flex_shrink_0().flex().items_center().justify_center().child(icon_el(icon)))
         .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label))
         .children(hint.map(|h| div().flex_shrink_0().text_xs().text_color(p.text_secondary).child(h)))
         .when(sub, |d| d.child(Icon::new(L::ChevronRight).size(px(12.)).text_color(p.text_secondary)))

@@ -55,6 +55,11 @@ impl Targets {
     pub const fn contains(self, t: Target) -> bool {
         self.0 & (1 << t as u8) != 0
     }
+
+    /// Whether the two sets have a target in common.
+    pub const fn meets(self, o: Targets) -> bool {
+        self.0 & o.0 != 0
+    }
 }
 
 /// A part of the menu. Sections of one block (see [`Section::block`]) follow each other without a separator.
@@ -106,7 +111,7 @@ pub struct Group {
 pub const MORE_TOOLS: Group = Group { label: "More tools", icon: L::Wrench };
 
 /// The block the submenu of [`MORE_TOOLS`] stands at the end of: before "Your actions" and "Show more options".
-const TOOLS_BLOCK: u8 = 3;
+pub(crate) const TOOLS_BLOCK: u8 = 3;
 
 /// One of the switches of Settings > Right-click menu: it hides every row that names it. Stored in `settings.toml` `[menu]` under `key`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

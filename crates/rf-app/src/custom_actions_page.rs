@@ -136,7 +136,7 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
 }
 
 /// The add / edit form. `current` is the action being edited (found again by its name when saved).
-fn edit(current: Option<CustomAction>, window: &mut Window, cx: &mut App) {
+pub(crate) fn edit(current: Option<CustomAction>, window: &mut Window, cx: &mut App) {
     let init = current.clone().unwrap_or(CustomAction { places: vec![Place::MenuFile, Place::Palette], ..Default::default() });
     let name = cx.new(|cx| InputState::new(window, cx).default_value(init.name.clone()).placeholder(tx("Name")));
     let command = cx.new(|cx| InputState::new(window, cx).default_value(init.command.clone()).placeholder("code {path}"));
