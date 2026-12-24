@@ -5575,7 +5575,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "leaf-agents"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "dirs 6.0.0",
  "log",
@@ -5587,7 +5587,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-bluray"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "leaf-proc",
  "log",
@@ -5596,7 +5596,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-common"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5621,7 +5621,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-copy"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "crc32fast",
  "libc",
@@ -5629,7 +5629,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-decode"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "heifer",
@@ -5643,7 +5643,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-dev"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "ignore",
  "leaf-proc",
@@ -5653,7 +5653,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-download"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "log",
  "md-5 0.10.6",
@@ -5666,7 +5666,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-helper"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "leaf-common",
@@ -5678,7 +5678,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-mcp"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "leaf-sys",
  "serde_json",
@@ -5686,7 +5686,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-nmhost"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "dirs 6.0.0",
  "leaf-sys",
@@ -5696,7 +5696,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-nzb"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "crc32fast",
  "log",
@@ -5713,14 +5713,14 @@ dependencies = [
 
 [[package]]
 name = "leaf-open"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "windows 0.62.2",
 ]
 
 [[package]]
 name = "leaf-proc"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "libc",
  "windows 0.62.2",
@@ -5728,7 +5728,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-remote"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5760,7 +5760,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-scrub"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -5777,7 +5777,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-share"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "if-addrs",
@@ -5796,7 +5796,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-sync"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "ignore",
  "leaf-vfs",
@@ -5809,7 +5809,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-sys"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "leaf-common",
  "leaf-unix",
@@ -5818,7 +5818,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-torrent"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -5837,7 +5837,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-unix"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5862,7 +5862,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-vfs"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "leaf-sys",
  "log",
@@ -5871,7 +5871,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-vpn"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "base64 0.22.1",
  "boringtun",
@@ -5890,7 +5890,7 @@ dependencies = [
 
 [[package]]
 name = "leaf-ytdlp"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "leaf-download",
  "leaf-proc",
@@ -9005,7 +9005,7 @@ dependencies = [
 
 [[package]]
 name = "rf-app"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -9059,7 +9059,7 @@ dependencies = [
 
 [[package]]
 name = "rf-archive"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "bzip2",
@@ -9084,7 +9084,7 @@ dependencies = [
 
 [[package]]
 name = "rf-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "chardetng 0.1.17",
@@ -9107,7 +9107,7 @@ dependencies = [
 
 [[package]]
 name = "rf-nearby"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -9132,7 +9132,7 @@ dependencies = [
 
 [[package]]
 name = "rf-player"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "filmcraft-codecs",
@@ -9147,7 +9147,7 @@ dependencies = [
 
 [[package]]
 name = "rf-win"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -9528,7 +9528,7 @@ dependencies = [
 
 [[package]]
 name = "rustdecoder"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "crc32fast",
  "flate2",

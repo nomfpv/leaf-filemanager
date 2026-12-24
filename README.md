@@ -143,7 +143,7 @@ leaf is young and moves fast.
 - **Linux (KDE)** works too, tested on an Arch-based system. A few things exist on Windows only so far, and leaf does not
   offer what cannot work on your system.
 
-| **0.10.0** | [latest release](https://github.com/nomfpv/leaf-filemanager/releases/latest) |
+| **0.11.0** | [latest release](https://github.com/nomfpv/leaf-filemanager/releases/latest) |
 |---|---|
 | **Windows 11** | [`leaf-win-Setup.exe`](https://github.com/nomfpv/leaf-filemanager/releases/latest/download/leaf-win-Setup.exe), or the `windows-x64.zip` to run it without installing |
 | **Arch, CachyOS** | the `.pkg.tar.zst`, then `sudo pacman -U <file>` |

@@ -1,7 +1,7 @@
 # Maintainer: leaf contributors
 # AUR package that builds leaf from the repository's default branch (a -git package: pkgver follows the commits).
 pkgname=leaf-git
-pkgver=0.10.0.r0.g0000000
+pkgver=0.11.0.r0.g0000000
 pkgrel=1
 pkgdesc='A fast, keyboard-friendly dual-pane file manager (GPUI)'
 arch=('x86_64' 'aarch64')
