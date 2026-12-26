@@ -446,6 +446,9 @@ impl FolderView {
         items.push(Item::Separator);
         // the addresses of the chosen items, or of this folder
         items.push(Item::action(t!("Copy path"), icon(L::ClipboardCopy), act(&me, |v, _, cx| v.copy_path(cx))).keys_of("CopyPath"));
+        if !self.unmeasured_remote_dirs().is_empty() {
+            items.push(Item::action(t!("Measure all"), icon(L::ChartPie), act(&me, |v, _, cx| v.measure_all_remote(cx))));
+        }
         items.push(Item::action(t!("Refresh"), icon(L::RefreshCw), act(&me, |v, _, cx| v.refresh(cx))));
         let properties = act(&me, move |v, _, cx| if background { v.folder_properties(cx) } else { v.properties(cx) });
         items.push(Item::action(t!("Properties"), icon(L::Wrench), properties).keys_of("Properties"));

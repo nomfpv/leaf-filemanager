@@ -5065,6 +5065,27 @@ impl FolderView {
         cx.notify();
     }
 
+    /// The folders shown here, on a server, whose size is neither known nor being measured (links are not followed).
+    pub(crate) fn unmeasured_remote_dirs(&self) -> Vec<rf_core::vpath::VPath> {
+        if !self.on_server() {
+            return Vec::new();
+        }
+        let dirs = self.visible.iter().filter(|&&ei| self.entries.get(ei as usize).is_some_and(|e| e.is_dir() && !e.is_symlink()));
+        let known = |d: &rf_core::vpath::VPath| self.remote_sizes.get(d).is_some_and(|s| !matches!(s.state, crate::remote_sizes::State::Failed(_)));
+        dirs.filter_map(|&ei| self.remote_of(ei)).filter(|d| !known(d)).collect()
+    }
+
+    /// "Measure all": the sizes of all folders shown here, a few at a time.
+    pub(crate) fn measure_all_remote(&mut self, cx: &mut Context<Self>) {
+        let dirs = self.unmeasured_remote_dirs();
+        let started = crate::remote_sizes::Sizing::start_all(dirs, cx, |d| {
+            let key = d.clone();
+            move |v: &mut Self| v.remote_sizes.get_mut(&key)
+        });
+        self.remote_sizes.extend(started);
+        cx.notify();
+    }
+
     fn folder_size(&mut self, p: PathBuf, cx: &mut Context<Self>) -> DirSize {
         if let Some(v) = self.folder_sizes.get(&p) {
             return *v;
