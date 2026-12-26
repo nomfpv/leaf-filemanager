@@ -55,6 +55,7 @@ pub mod lock;
 pub mod locks;
 pub mod look;
 pub mod nameindex;
+mod namewatch;
 pub mod network;
 pub mod nmhost;
 pub mod openrules;
@@ -139,6 +140,16 @@ fn process_age_from(stat: &str, uptime: &str, ticks: u64) -> Option<u64> {
     let up_secs: f64 = uptime.split_whitespace().next()?.parse().ok()?;
     let start_ms = start_ticks * 1000 / ticks.max(1);
     Some(((up_secs * 1000.0) as u64).saturating_sub(start_ms))
+}
+
+/// For the start of the program, before its threads: glibc gives nearly every thread a heap of its own, and each keeps what was freed in it.
+/// A few shared ones hold far less.
+pub fn few_heaps() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: only sets a number inside the allocator
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 4);
+    }
 }
 
 #[cfg(test)]

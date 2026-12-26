@@ -506,6 +506,8 @@ pub fn run() {
 
 /// Starts leaf with the given extensions registered (see [`ext`] and `docs/extensions.md`). An empty set is the normal program.
 pub fn run_with(ext: ext::Extensions) {
+    #[cfg(target_os = "linux")]
+    leaf_sys::few_heaps();
     start_mark("main");
     wait_for_the_old_one();
     // Not in the installation folder: the updater renames it, and Windows refuses while it is a working directory of this process

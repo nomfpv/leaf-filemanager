@@ -5850,7 +5850,6 @@ dependencies = [
  "leaf-proc",
  "libc",
  "log",
- "notify",
  "parking_lot 0.12.5",
  "resvg 0.46.0",
  "rf-core",
@@ -5858,6 +5857,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "zbus",
+ "zstd",
 ]
 
 [[package]]

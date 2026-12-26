@@ -1,21 +1,20 @@
 //! Linux backend of rf_win::indexer. Status: REAL (a name index per root, kept fresh by inotify)
 //!
 //! [`start`] loads each root's saved index (searchable at once), walks the root again on its own thread (cancellable) and swaps the
-//! fresh index in. A recursive `notify` watcher (inotify) collects changed folders; every second they are listed again
-//! ([`Index::refresh_dir`]). Indexes are saved after a build and at most every ten minutes while they change, and when [`stop`]
+//! fresh index in. The walk watches every folder it enters ([`crate::namewatch`]); every second the changed ones are listed again
+//! ([`Index::refresh`]). Indexes are saved after a build and at most every ten minutes while they change, and when [`stop`]
 //! runs. The files live in `dir` (the app passes `XDG_CACHE_HOME/leaf/index`). Folders in the exclusion list
 //! ([`crate::nameindex`]) are not walked. Without an index, [`search`] answers `None` and the caller walks the disk.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use notify::{RecursiveMode, Watcher};
 use parking_lot::{Mutex, RwLock};
 
 use crate::nameindex::Index;
+use crate::namewatch::{Changes, Watch};
 use crate::search::Matcher;
 
 // TYPE-COPY(rf-win src/indexer.rs:23)
@@ -34,7 +33,6 @@ struct Slot {
     file: PathBuf,
     index: RwLock<Option<Index>>,
     state: AtomicU8,
-    dirty: Mutex<HashSet<PathBuf>>,
     changed_since_save: AtomicBool,
     /// The saved index is in use while the disk is walked again.
     behind: AtomicBool,
@@ -43,7 +41,6 @@ struct Slot {
 struct Service {
     slots: Vec<Arc<Slot>>,
     cancel: Arc<AtomicBool>,
-    _watchers: Vec<notify::RecommendedWatcher>,
 }
 
 static SERVICE: OnceLock<Mutex<Option<Service>>> = OnceLock::new();
@@ -63,48 +60,22 @@ pub fn start(roots: Vec<PathBuf>, dir: PathBuf) {
     let _ = std::fs::create_dir_all(&dir);
     let cancel = Arc::new(AtomicBool::new(false));
     let mut slots = Vec::new();
-    let mut watchers = Vec::new();
     for root in roots {
         let slot = Arc::new(Slot {
             file: file_for(&dir, &root),
             root,
             index: RwLock::new(None),
             state: AtomicU8::new(State::Building as u8),
-            dirty: Mutex::new(HashSet::new()),
             changed_since_save: AtomicBool::new(false),
             behind: AtomicBool::new(false),
         });
-        // changed folders, collected from the start (a walk running meanwhile misses nothing: the fresh index is refreshed with them)
-        let s2 = slot.clone();
-        let ignore = dir.clone();
-        match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            let Ok(ev) = res else { return };
-            if matches!(ev.kind, notify::EventKind::Access(_)) {
-                return;
-            }
-            let mut d = s2.dirty.lock();
-            for p in ev.paths {
-                if p.starts_with(&ignore) {
-                    continue;
-                }
-                if let Some(parent) = p.parent() {
-                    d.insert(parent.to_path_buf());
-                }
-            }
-        }) {
-            Ok(mut w) => match w.watch(&slot.root, RecursiveMode::Recursive) {
-                Ok(()) => watchers.push(w),
-                Err(e) => log::info!("indexer: no watch on {}: {e}", slot.root.display()),
-            },
-            Err(e) => log::info!("indexer: watcher: {e}"),
-        }
         slots.push(slot);
     }
     for slot in &slots {
         let (slot, cancel) = (slot.clone(), cancel.clone());
         let _ = std::thread::Builder::new().name("leaf-indexer".into()).spawn(move || run(slot, cancel));
     }
-    *service().lock() = Some(Service { slots, cancel, _watchers: watchers });
+    *service().lock() = Some(Service { slots, cancel });
 }
 
 /// Stops indexing (the indexes are dropped; saved files stay).
@@ -128,55 +99,115 @@ fn save(slot: &Slot) {
     }
 }
 
+/// Gives memory freed in many small pieces back to the system: glibc keeps it otherwise, whoever in the program used it.
+fn give_back_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: takes no pointers and may be called from any thread
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+/// Brings `ix` up to date with what the watch saw.
+fn apply(ix: &mut Index, ch: &Changes, watch: &mut Option<Watch>, cancel: &AtomicBool) {
+    if let Some(w) = watch {
+        w.new_walk();
+    }
+    ix.refresh(&ch.listed, &ch.replaced, cancel, &mut |p| {
+        if let Some(w) = watch {
+            w.add(p);
+        }
+    });
+}
+
+/// Walks the root and swaps the fresh index in; false when cancelled or the root cannot be read.
+fn walk(slot: &Slot, watch: &mut Option<Watch>, cancel: &AtomicBool) -> bool {
+    // what changes while walking (read as it goes: the system keeps only so many events)
+    let mut ch = Changes::default();
+    let mut n = 0u32;
+    if let Some(w) = watch {
+        w.new_walk();
+    }
+    let fresh = Index::build(&slot.root, cancel, &mut |p| {
+        if let Some(w) = watch {
+            w.add(p);
+            n = n.wrapping_add(1);
+            if n % 256 == 0 {
+                w.read(&mut ch);
+            }
+        }
+    });
+    let Some(mut fresh) = fresh else { return false };
+    if let Some(w) = watch {
+        w.read(&mut ch);
+    }
+    apply(&mut fresh, &ch, watch, cancel);
+    *slot.index.write() = Some(fresh);
+    slot.behind.store(false, Ordering::Relaxed);
+    slot.state.store(State::Ready as u8, Ordering::Relaxed);
+    slot.changed_since_save.store(true, Ordering::Relaxed);
+    save(slot);
+    give_back_memory();
+    true
+}
+
+/// At most this often an index is saved, and walked again after lost events.
+const PAUSE: Duration = Duration::from_secs(600);
+
 fn run(slot: Arc<Slot>, cancel: Arc<AtomicBool>) {
     if let Some(ix) = Index::load(&slot.file, &slot.root) {
         *slot.index.write() = Some(ix);
         slot.behind.store(true, Ordering::Relaxed);
         slot.state.store(State::Ready as u8, Ordering::Relaxed);
     }
-    // the walk reads the disk at the same pace for a long time: stay out of the way
-    match Index::build(&slot.root, &cancel) {
-        Some(mut fresh) => {
-            // what changed while walking
-            let d: Vec<PathBuf> = slot.dirty.lock().drain().collect();
-            for dir in d {
-                fresh.refresh_dir(&dir, &cancel);
-            }
-            *slot.index.write() = Some(fresh);
-            slot.behind.store(false, Ordering::Relaxed);
-            slot.state.store(State::Ready as u8, Ordering::Relaxed);
-            slot.changed_since_save.store(true, Ordering::Relaxed);
-            save(&slot);
+    let mut watch = Watch::new().map_err(|e| log::warn!("indexer: no watch on {}: {e}", slot.root.display())).ok();
+    if !walk(&slot, &mut watch, &cancel) {
+        if cancel.load(Ordering::Relaxed) {
+            return;
         }
-        None => {
-            if cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            slot.behind.store(false, Ordering::Relaxed);
-            if slot.index.read().is_none() {
-                slot.state.store(State::Failed as u8, Ordering::Relaxed);
-                return;
-            }
+        slot.behind.store(false, Ordering::Relaxed);
+        if slot.index.read().is_none() {
+            slot.state.store(State::Failed as u8, Ordering::Relaxed);
+            return;
         }
     }
-    let mut last_save = Instant::now();
+    let (mut last_save, mut last_walk) = (Instant::now(), Instant::now());
+    let mut lost = false;
+    let mut last_tidy = Instant::now();
     while !cancel.load(Ordering::Relaxed) {
+        let mut ch = Changes::default();
         for _ in 0..5 {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(200));
+            if let Some(w) = &mut watch {
+                w.read(&mut ch);
+            }
         }
-        let d: Vec<PathBuf> = slot.dirty.lock().drain().collect();
-        if !d.is_empty() {
+        // (the index's own files, where they lie below the root)
+        if let Some(own) = slot.file.parent() {
+            ch.listed.remove(own);
+        }
+        lost |= ch.lost;
+        if !ch.listed.is_empty() {
             if let Some(ix) = slot.index.write().as_mut() {
-                for dir in d {
-                    ix.refresh_dir(&dir, &cancel);
-                }
+                apply(ix, &ch, &mut watch, &cancel);
             }
             slot.changed_since_save.store(true, Ordering::Relaxed);
         }
-        if last_save.elapsed() > Duration::from_secs(600) {
+        if lost && last_walk.elapsed() > PAUSE {
+            slot.behind.store(true, Ordering::Relaxed);
+            lost = false;
+            walk(&slot, &mut watch, &cancel);
+            slot.behind.store(false, Ordering::Relaxed);
+            last_walk = Instant::now();
+        }
+        if last_tidy.elapsed() > Duration::from_secs(60) {
+            give_back_memory();
+            last_tidy = Instant::now();
+        }
+        if last_save.elapsed() > PAUSE {
             save(&slot);
             last_save = Instant::now();
         }
@@ -292,4 +323,62 @@ pub fn local_roots() -> Vec<PathBuf> {
         v.push(d.root);
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// All names of an index, in order.
+    fn all(ix: &Index) -> Vec<PathBuf> {
+        let mut v = Vec::new();
+        ix.matches(None, true, &mut |_| true, &mut |p, _| {
+            v.push(p);
+            true
+        });
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn the_watch_keeps_the_index_like_a_fresh_walk() {
+        let root = std::env::temp_dir().join(format!("leaf-namewatch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["a/b/c", "gone/x", "node_modules/m", "swap/old"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let mut w = Watch::new().unwrap();
+        let mut entered = Vec::new();
+        let mut ix = Index::build(&root, &cancel, &mut |p| {
+            w.add(p);
+            entered.push(p.to_path_buf());
+        })
+        .unwrap();
+        assert!(entered.contains(&root.join("a/b/c")) && !entered.iter().any(|p| p.ends_with("m") || p.ends_with("node_modules")), "left-out folders are not watched");
+        let mut watch = Some(w);
+        let mut step = |ix: &mut Index, what: &str| {
+            let mut ch = Changes::default();
+            watch.as_mut().unwrap().read(&mut ch);
+            assert!(!ch.lost && !ch.listed.is_empty(), "{what}: seen");
+            apply(ix, &ch, &mut watch, &cancel);
+            assert_eq!(all(ix), all(&Index::build(&root, &cancel, &mut |_| {}).unwrap()), "{what}");
+        };
+        std::fs::create_dir_all(root.join("new/deep/er")).unwrap();
+        std::fs::write(root.join("new/deep/er/f.txt"), b"x").unwrap();
+        std::fs::remove_dir_all(root.join("gone")).unwrap();
+        step(&mut ix, "made and removed");
+        std::fs::write(root.join("new/deep/er/later.txt"), b"x").unwrap();
+        step(&mut ix, "a file in a folder made later");
+        std::fs::rename(root.join("a/b"), root.join("new/moved")).unwrap();
+        step(&mut ix, "a folder moved");
+        std::fs::write(root.join("new/moved/c/in-moved.txt"), b"x").unwrap();
+        step(&mut ix, "a file in a moved folder");
+        std::fs::remove_dir_all(root.join("swap")).unwrap();
+        std::fs::create_dir_all(root.join("swap/other")).unwrap();
+        step(&mut ix, "another folder under the same name");
+        std::fs::write(root.join("swap/other/f"), b"x").unwrap();
+        step(&mut ix, "a file in it");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

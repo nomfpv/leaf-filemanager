@@ -23,6 +23,10 @@ pub use os::{
     sound, sta, syncroots, sysparams, taskbar_progress, thumbs, toast_post, tray, vfiles, volume, window, wsearch,
 };
 
+// glibc's heaps: nothing like it on Windows
+#[cfg(target_os = "linux")]
+pub use leaf_unix::few_heaps;
+
 // what rf-app did with Win32 itself until the Linux seam (A3)
 pub use os::{args, fileattr, input, lock, locks, process, registry};
 
