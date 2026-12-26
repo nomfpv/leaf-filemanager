@@ -3164,6 +3164,7 @@ impl Workspace {
         let text = match self.active_tab().read(cx).location() {
             Location::Path(p) => p.to_string_lossy().into_owned(),
             Location::Search { root, .. } => root.to_string_lossy().into_owned(),
+            Location::Remote(v) => v.to_string(),
             Location::RemoteSearch { root, .. } => root.to_string(),
             _ => String::new(),
         };
