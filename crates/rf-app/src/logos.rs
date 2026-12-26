@@ -201,9 +201,15 @@ pub fn symbol(id: &str, size: f32, text: Hsla, cx: &App) -> Option<Arc<RenderIma
     on(cx).then(|| by_id(id)).flatten().and_then(|ix| image(ix, size, text))
 }
 
+/// Folders outside the places wear the plain folder (Settings, Appearance).
+fn plain_folders(cx: &App) -> bool {
+    cx.global::<crate::settings::Settings>().plain_folders
+}
+
 /// An item's icon where no picture of its own is at hand: its logo, else the line icon of its kind.
 pub fn item(name: &str, dir: bool, cat: crate::icons::Category, size: f32, p: &Palette, cx: &App) -> AnyElement {
-    let logo = on(cx).then(|| for_item(name, dir).or_else(|| if dir { by_id("folder") } else { None })).flatten();
+    let named = if dir && plain_folders(cx) { None } else { for_item(name, dir) };
+    let logo = on(cx).then(|| named.or_else(|| if dir { by_id("folder") } else { None })).flatten();
     logo.and_then(|ix| image(ix, size, p.text)).map_or_else(
         || Icon::new(crate::icons::icon_for(cat)).size(px(size)).flex_shrink_0().text_color(crate::theme::kind_color(cat, p.dark)).into_any_element(),
         |im| element(im, size),
@@ -213,6 +219,14 @@ pub fn item(name: &str, dir: bool, cat: crate::icons::Category, size: f32, p: &P
 /// The picture of an item in the folder `dir`: a program's own icon and that of a folder Windows gives one to come from the system,
 /// the others wear their logo; a kind of file without one gets the system's. `None`: real icons are off, or it is still being made.
 pub fn picture(dir: Option<&Path>, e: &Entry, size: f32, text: Hsla, images: &Entity<ImageCache>, cx: &mut App) -> Option<Arc<RenderImage>> {
+    if e.is_dir() && plain_folders(cx) {
+        return symbol("folder", size, text, cx);
+    }
+    own_picture(dir, e, size, text, images, cx)
+}
+
+/// [`picture`], whatever the setting for folders says.
+fn own_picture(dir: Option<&Path>, e: &Entry, size: f32, text: Hsla, images: &Entity<ImageCache>, cx: &mut App) -> Option<Arc<RenderImage>> {
     if !on(cx) {
         return None;
     }
@@ -241,7 +255,7 @@ pub fn place(path: &Path, title: &str, known: bool, size: f32, text: Hsla, image
     }
     let Some(name) = path.file_name() else { return symbol("hard-drive", size, text, cx) };
     let e = Entry::new(&name.to_string_lossy(), EntryKind::Dir, 0, 0, 0, if known { 0x10 | 0x1 } else { 0x10 });
-    picture(path.parent(), &e, size, text, images, cx)
+    own_picture(path.parent(), &e, size, text, images, cx)
 }
 
 /// A drive's picture: Windows' logo on the drive it starts from, a hard disk or an SSD, a stick, a disc, a server's.

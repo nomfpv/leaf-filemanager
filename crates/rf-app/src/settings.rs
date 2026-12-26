@@ -680,6 +680,8 @@ pub struct Settings {
     /// Programs' and systems' own logos and coloured pictures for folders, files and places (`logos`), while neither `system_icons` nor
     /// an icon pack is chosen. Off: line icons.
     pub real_icons: bool,
+    /// With real icons: folders in lists and previews all wear the plain folder; only places (sidebar, tabs, Home) keep their own picture.
+    pub plain_folders: bool,
     /// File icons from Windows (the colourful system icons, a program's own picture). Off (the default, the mockups' look): quiet line
     /// icons in the theme's kind colours.
     pub system_icons: bool,
@@ -1109,6 +1111,7 @@ impl Default for Settings {
             download_defaults_raised: false,
             show_extensions: true,
             real_icons: true,
+            plain_folders: false,
             system_icons: false,
             icon_pack: String::new(),
             whats_new_seen: String::new(),

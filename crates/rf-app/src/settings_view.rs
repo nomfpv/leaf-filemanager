@@ -2051,6 +2051,13 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         ),
         accent_card(p, s),
         icons_card(p, s),
+        card(
+            p,
+            L::Folder,
+            t!("Folder pictures only in Places"),
+            Some(t!("With real icons: folders in lists all show the plain folder. Places, tabs and Home keep their own pictures.")),
+            sw("plain-folders", p, s.plain_folders, |s, v| s.plain_folders = v),
+        ),
         backdrop_card(p, s),
         themes_folder_card(p),
         card(

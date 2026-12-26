@@ -62,6 +62,7 @@ pub static STEPS: &[Step] = &[
         scene: Scene::Browser,
         items: &[
             item(Page::Appearance, "Icons", &["real_icons", "system_icons", "icon_pack"], Spot::Icons, "The pictures before the names change for folders and files."),
+            item(Page::Appearance, "Folder pictures only in Places", &["plain_folders"], Spot::Icons, "Folders in the list all look the same; the sidebar keeps its pictures."),
             item(Page::Files, "Show thumbnails", &["show_thumbnails"], Spot::Icons, "The photo files show their picture or a plain file icon."),
             item(Page::Files, "Show other programs' icon overlays", &["show_overlays"], Spot::Icons, "A small sync mark appears in the corner of some icons."),
         ],
