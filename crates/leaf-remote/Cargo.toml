@@ -3,7 +3,7 @@ name = "leaf-remote"
 description = "leaf: places on other machines (SFTP over russh, FTP/FTPS over suppaftp, WebDAV) behind the leaf-vfs interface"
 version.workspace = true
 edition.workspace = true
-license = "MIT"
+license = "LicenseRef-leaf"
 publish.workspace = true
 
 [dependencies]

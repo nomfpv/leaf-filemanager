@@ -3,7 +3,7 @@ name = "leaf-unix"
 description = "leaf: the Linux platform backend (the twin of rf-win), reached through leaf-sys"
 version.workspace = true
 edition.workspace = true
-license = "MIT"
+license = "LicenseRef-leaf"
 publish.workspace = true
 
 [dependencies]

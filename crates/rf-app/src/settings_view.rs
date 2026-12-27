@@ -4292,7 +4292,7 @@ fn about_base(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             .px_1()
             .text_xs()
             .text_color(p.text_secondary)
-            .child(t!("leaf is free software under the MIT License."))
+            .child(t!("© 2026 nomfpv. All rights reserved."))
             .into_any_element(),
         div()
             .px_1()

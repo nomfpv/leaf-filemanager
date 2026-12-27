@@ -3,7 +3,7 @@ name = "leaf-bluray"
 description = "leaf: reads an unprotected Blu-ray / AVCHD structure (playlists, chapters, tracks) and remuxes its streams into a Matroska file, losslessly, in Rust"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license = "LicenseRef-leaf"
 publish.workspace = true
 
 [dependencies]

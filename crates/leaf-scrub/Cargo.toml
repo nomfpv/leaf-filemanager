@@ -3,7 +3,7 @@ name = "leaf-scrub"
 description = "leaf: Remove metadata. Writes a cleaned copy of a picture, PDF, Office document or audio/video file and lists what it found and removed; no UI"
 version.workspace = true
 edition.workspace = true
-license = "MIT"
+license = "LicenseRef-leaf"
 publish.workspace = true
 
 [dependencies]

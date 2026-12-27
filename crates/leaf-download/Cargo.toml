@@ -3,7 +3,7 @@ name = "leaf-download"
 description = "leaf: HTTP/HTTPS downloads in segments with resume (portable, no async runtime)"
 version.workspace = true
 edition.workspace = true
-license = "MIT"
+license = "LicenseRef-leaf"
 publish.workspace = true
 
 [dependencies]

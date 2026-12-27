@@ -3,7 +3,7 @@ name = "leaf-common"
 description = "leaf: the data types and portable modules shared by the platform backends (rf-win, leaf-unix)"
 version.workspace = true
 edition.workspace = true
-license = "MIT"
+license = "LicenseRef-leaf"
 publish.workspace = true
 
 [dependencies]

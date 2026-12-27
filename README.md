@@ -216,4 +216,4 @@ Inside leaf, `F1` opens a searchable guide of short how-to steps.
 Bug reports and ideas are welcome in the [issues](https://github.com/nomfpv/leaf-filemanager/issues). For a bug, say what you
 did, what you expected and what happened, with your system and leaf's version (Settings > About).
 
-<sub>MIT, see [LICENSE](LICENSE). leaf is a fork of [rustyfiles](https://github.com/gelenmedya/rustyfiles) by Özer Güzel (MIT), and is built on [GPUI](https://www.gpui.rs). The licences of everything leaf is built on, and of the bundled icons, are listed in [THIRD-PARTY.md](THIRD-PARTY.md); regenerate it with `tools\third-party.ps1`.</sub>
+<sub>Copyright (c) 2026 nomfpv. All rights reserved: you may read the code and use leaf, but not copy, change or redistribute it, see [LICENSE](LICENSE). leaf is a fork of [rustyfiles](https://github.com/gelenmedya/rustyfiles) by Özer Güzel (MIT), and is built on [GPUI](https://www.gpui.rs). The licences of everything leaf is built on, and of the bundled icons, are listed in [THIRD-PARTY.md](THIRD-PARTY.md); regenerate it with `tools\third-party.ps1`.</sub>

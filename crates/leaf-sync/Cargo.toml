@@ -3,7 +3,7 @@ name = "leaf-sync"
 description = "leaf: sync and backup jobs between two places of any kind (local, sftp, ftp): plan first, then run"
 version.workspace = true
 edition.workspace = true
-license = "MIT"
+license = "LicenseRef-leaf"
 publish.workspace = true
 
 [dependencies]
