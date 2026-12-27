@@ -3,7 +3,7 @@
 //! the card shows the first three.
 
 /// The release the lists below are about.
-pub(crate) const VERSION: &str = "0.11.1";
+pub(crate) const VERSION: &str = "0.11.2";
 
 /// The system a line concerns.
 #[derive(Clone, Copy, PartialEq)]
@@ -29,31 +29,17 @@ pub(crate) fn here(list: &'static [Line]) -> impl Iterator<Item = &'static str> 
 
 use On::{Both as B, Linux as L, Win as W};
 
-pub(crate) const FIXED: &[Area] = &[
-    Area {
-        name: "Servers",
-        summary: "address bar on servers",
-        lines: &[(B, "The address bar shows a server folder's path")],
-    },
-    Area {
-        name: "Memory",
-        summary: "much less memory used",
-        lines: &[
-            (L, "leaf needs far less memory with many files"),
-            (L, "The file name index is kept compressed"),
-        ],
-    },
-];
+pub(crate) const FIXED: &[Area] = &[];
 
 pub(crate) const IMPROVED: &[Line] = &[
-    (B, "Measure all sizes every folder on a server"),
-    (B, "Folder pictures can stay in Places only"),
+    (B, "Choose whether dragging moves or copies"),
+    (B, "Set it per drive and for the network"),
 ];
 
 pub(crate) const NEW: &[Line] = &[
-    (B, "Edit the right-click menu in Settings"),
-    (B, "Right-click a menu entry to remove it"),
-    (W, "Other programs' menu entries can go too"),
+    (L, "leaf can be every program's Open and Save window"),
+    (L, "Open and save on your servers from any program"),
+    (L, "The desktop's own title bar can be used"),
 ];
 
 pub(crate) const REMOVED: &[Line] = &[];
