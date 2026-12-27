@@ -3,7 +3,7 @@ name = "leaf-copy"
 description = "leaf: what the copy engines of every system share (the crash-safe job journal and the resume decision)"
 version.workspace = true
 edition.workspace = true
-license = "LicenseRef-leaf"
+license = "MIT"
 publish.workspace = true
 
 [dependencies]

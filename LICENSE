@@ -1,42 +1,15 @@
-leaf License (all rights reserved)
+MIT License
 
-Copyright (c) 2026 nomfpv. All rights reserved.
+Copyright (c) 2026 leaf contributors
+Copyright (c) 2026 Özer Güzel (gelenmedya)
 
-leaf is not open source. The source code is public so that it can be read.
-"leaf" below means the source code, the programs built from it, the artwork,
-the texts and the name and logo of leaf.
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
 
-1. What you may do
-   a) Read the source code.
-   b) Install and use the official releases of leaf, unmodified, free of charge.
-   c) Build leaf, unmodified, from this repository for your own use.
-
-2. What you may not do without prior written permission from the copyright holder
-   a) Copy, publish, mirror, share, sell, rent or sublicense leaf or parts of it.
-   b) Modify leaf, or make or distribute works based on it.
-   c) Use code, artwork or texts of leaf in another project or product.
-   d) Offer leaf, or anything based on it, under this or another name.
-   e) Use leaf to train, tune or evaluate machine learning models.
-   f) Remove or change copyright or licence notices.
-
-3. GitHub
-   GitHub's Terms of Service let other GitHub users view and fork public
-   repositories through GitHub's own functions. This licence takes nothing away
-   from that, and it grants nothing beyond it.
-
-4. Ending
-   The permissions in section 1 end by themselves when you break this licence.
-   You then have to stop using leaf and delete every copy you have.
-
-5. Work of others
-   Third-party components stay under their own licences (THIRD-PARTY.md,
-   extension/NOTICE and the notice below). Nothing in this licence limits rights
-   those licences give you, or rights the law gives you that cannot be waived.
-
-6. No warranty
-   LEAF IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED.
-   AS FAR AS THE LAW ALLOWS, THE COPYRIGHT HOLDER IS NOT LIABLE FOR ANY CLAIM,
-   DAMAGES OR OTHER LIABILITY ARISING FROM LEAF OR ITS USE.
 The above copyright notice and this permission notice shall be included in all
 copies or substantial portions of the Software.
 

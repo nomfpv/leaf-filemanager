@@ -93,4 +93,4 @@ New permissions for it:
 ## Licence
 
 `src/background.js` adapts code from AB Download Manager browser integration (Apache-2.0); see `NOTICE` and `LICENSE-APACHE-2.0`.
-The rest is leaf's: all rights reserved, see [LICENSE](../LICENSE).
+The rest is leaf's (MIT).

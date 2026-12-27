@@ -3,7 +3,7 @@ name = "leaf-share"
 description = "leaf: shared folders between two leafs (one folder kept the same on two PCs), on rf-nearby's identity and QUIC and leaf-sync's two-way planner"
 version.workspace = true
 edition.workspace = true
-license = "LicenseRef-leaf"
+license = "MIT"
 publish.workspace = true
 
 [dependencies]

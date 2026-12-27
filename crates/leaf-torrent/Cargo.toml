@@ -3,7 +3,7 @@ name = "leaf-torrent"
 description = "leaf: BitTorrent downloads (magnet links and .torrent files) that go through leaf's VPN and nowhere else unless that rule is turned off"
 version.workspace = true
 edition.workspace = true
-license = "LicenseRef-leaf"
+license = "MIT"
 publish.workspace = true
 
 [dependencies]

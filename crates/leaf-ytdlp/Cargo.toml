@@ -3,7 +3,7 @@ name = "leaf-ytdlp"
 description = "leaf: videos and audio from web pages through the separate program yt-dlp (found on PATH, never shipped or installed by leaf)"
 version.workspace = true
 edition.workspace = true
-license = "LicenseRef-leaf"
+license = "MIT"
 publish.workspace = true
 
 [dependencies]

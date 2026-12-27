@@ -3,7 +3,7 @@ name = "leaf-helper"
 description = "leaf: the administrator helper; does a fixed list of file operations for leaf after one UAC (or pkexec) prompt, then ends"
 version.workspace = true
 edition.workspace = true
-license = "LicenseRef-leaf"
+license = "MIT"
 publish.workspace = true
 
 [[bin]]

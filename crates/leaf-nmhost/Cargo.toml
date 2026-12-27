@@ -3,7 +3,7 @@ name = "leaf-nmhost"
 description = "leaf: the browser's native-messaging host; hands a download the browser started to the running leaf"
 version.workspace = true
 edition.workspace = true
-license = "LicenseRef-leaf"
+license = "MIT"
 publish.workspace = true
 
 [[bin]]

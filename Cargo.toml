@@ -6,7 +6,7 @@ exclude = ["vendor/velopack"]
 [workspace.package]
 version = "0.11.1"
 edition = "2024"
-license = "LicenseRef-leaf AND MIT"
+license = "MIT"
 publish = false
 
 [workspace.dependencies]
