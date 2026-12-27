@@ -446,8 +446,8 @@ fn open(place: Option<(At, bool)>, cx: &mut App) {
         focus: !leaf_sys::window::offscreen(),
         window_background: theme::window_material(WindowBackgroundAppearance::MicaBackdrop),
         app_id: (!cfg!(windows)).then(|| "leaf".to_string()),
-        // Linux: the window draws its own caption buttons, edges and shadow (Windows ignores this)
-        window_decorations: Some(gpui_kit::WindowDecorations::Client),
+        // Linux: the window draws its own caption buttons, edges and shadow, or the desktop does (Windows ignores this)
+        window_decorations: Some(crate::settings::decorations(cx)),
         ..TitleBar::window_options()
     };
     let opened = gpui_kit::open_window(options, cx, |window, cx| {
@@ -681,8 +681,8 @@ impl Render for SetupView {
                     step_by(back, cx);
                 }
             })
-            .child(
-                TitleBar::new().h(theme::TITLEBAR_H).bg(p.titlebar_bg).border_color(gpui_kit::transparent_black()).child(
+            .when(!crate::settings::has_system_titlebar(window), |d| {
+                d.child(TitleBar::new().h(theme::TITLEBAR_H).bg(p.titlebar_bg).border_color(gpui_kit::transparent_black()).child(
                     h_flex()
                         .w(px(bar_w))
                         .min_w_0()
@@ -692,8 +692,8 @@ impl Render for SetupView {
                         .text_xs()
                         .child(Icon::new(L::Sparkles).size(px(14.)).flex_shrink_0())
                         .child(div().flex_1().min_w_0().truncate().child(t!("Set up leaf"))),
-                ),
-            )
+                ))
+            })
             .when(at != At::Start, |d| d.child(rail(&p, f32::from(vw.width), cx)))
             .child(div().flex_1().min_h_0().w_full().child(body))
             .when(at != At::Start, |d| d.child(footer(&p, cx)))

@@ -6,6 +6,7 @@
     leaf download <address> [<folder>]
     leaf nmhost --register | --unregister
     leaf default-fm status | on | off
+    leaf file-dialog status | on | off
 
 - `leaf <folder>` opens the folder. When leaf is already running, the running window takes it over as a new tab (or as a new
   window when "open folders from other programs in a new window" is on). A relative path is read from the folder the command
@@ -23,4 +24,9 @@
 - `leaf default-fm status|on|off` is the "Default file manager" switch of Settings > Advanced: it prints one line and exits with 0 (done, or
   yes for `status`) or 1 (not done, or no), 2 for a wrong use. `on` keeps the refusal of the switch for a build folder copy without
   `leaf-open.exe` beside it. `tools\install-local.ps1 -Uninstall` uses `off` before it removes the installed copy.
+- `leaf file-dialog status|on|off` (Linux) is "Open and Save windows of other programs" in Settings > Advanced, with the same exit codes.
+  It writes a file chooser backend for xdg-desktop-portal into the user's own folders (`leaf.portal`, a D-Bus service that runs
+  `leaf file-portal`, a `*-portals.conf` that names leaf before the desktop's own backend) and an `environment.d` file that makes GTK and
+  KDE programs ask the portal. If leaf cannot show the window, the desktop's own one opens. `leaf --file-chooser` is what the service
+  starts when leaf is not running.
 - Also understood: `rclone://remote/path` (needs rclone installed; WebDAV and other storage come through an rclone remote), `docker://local/` (containers and their mounts), `sftp://`, `ftp://` addresses, `shell:` names and `::{...}` namespaces, `--settings=<page>`.

@@ -60,8 +60,10 @@ pub fn open_with(paths: Vec<PathBuf>, images: Entity<ImageCache>, locked: bool, 
         display_id: display,
         window_min_size: Some(size(px(420.), px(460.))),
         window_background: crate::theme::window_material(WindowBackgroundAppearance::MicaBackdrop),
-        // Linux: the window draws its own caption buttons, edges and shadow (Windows ignores this)
-        window_decorations: Some(gpui_kit::WindowDecorations::Client),
+        // Linux: the window draws its own caption buttons, edges and shadow, or the desktop does (Windows ignores this)
+        window_decorations: Some(crate::settings::decorations(cx)),
+        // (the desktop's title bar and task list take the icon from it)
+        app_id: (!cfg!(windows)).then(|| "leaf".to_string()),
         ..TitleBar::window_options()
     };
     if let Err(e) = gpui_kit::open_window(options, cx, move |window, cx| {
@@ -2335,8 +2337,8 @@ impl Render for PropsView {
                 "enter" => v.apply(true, window, cx),
                 _ => {}
             }))
-            .child(
-                TitleBar::new()
+            .when(!crate::settings::has_system_titlebar(window), |d| {
+                d.child(TitleBar::new()
                     .h(theme::TITLEBAR_H)
                     .bg(p.titlebar_bg)
                     .border_color(gpui_kit::transparent_black())
@@ -2350,8 +2352,8 @@ impl Render for PropsView {
                             .text_xs()
                             .child(Icon::new(L::Info).size(px(14.)).flex_shrink_0())
                             .child(div().flex_1().min_w_0().truncate().child(title.clone())),
-                    ),
-            )
+                    ))
+            })
             .child(
                 v_flex()
                     .id("props-body")

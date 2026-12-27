@@ -60,44 +60,37 @@ pub(super) fn start(window: &mut Window, cx: &mut Context<Workspace>) {
                     sleep(300).await;
                 }
                 "shot" => {
-                    println!("LEAF_SHOT {arg}");
-                    use std::io::Write as _;
-                    let _ = std::io::stdout().flush();
-                    // the wrapper writes <LEAF_CHECK_SHOTDIR>/<name>.png; without one, a fixed wait
-                    match std::env::var_os("LEAF_CHECK_SHOTDIR") {
-                        Some(dir) => {
-                            let png = std::path::Path::new(&dir).join(format!("{arg}.png"));
-                            let t = Instant::now();
-                            while !png.exists() && t.elapsed() < Duration::from_secs(15) {
-                                sleep(200).await;
-                            }
-                            sleep(400).await;
-                        }
-                        None => sleep(1500).await,
-                    }
+                    shot(arg, &ex).await;
                 }
                 "quit" => {
                     let _ = this.update_in(cx, |_, _, cx| crate::quit_when_idle(cx));
                     return;
                 }
-                // `click x y`, `rclick x y`, `move x y`: a mouse event at that point of the window, in the pixels of the pictures `shot` takes
-                "click" | "rclick" | "move" => {
+                // `click x y`, `rclick x y`, `dclick x y`, `move x y`: a mouse event at that point of the window, in the pixels of the pictures `shot` takes
+                "click" | "rclick" | "dclick" | "move" => {
                     let xy: Vec<f32> = arg.split_whitespace().filter_map(|n| n.parse().ok()).collect();
                     if let [x, y] = xy[..] {
-                        let _ = cx.update(|window, cx| {
-                            let at = point(px(x / window.scale_factor()), px(y / window.scale_factor()));
-                            let button = if cmd == "rclick" { MouseButton::Right } else { MouseButton::Left };
-                            let m = Modifiers::default();
-                            window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: at, pressed_button: None, modifiers: m }), cx);
-                            if cmd != "move" {
-                                window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button, position: at, modifiers: m, click_count: 1, first_mouse: false }), cx);
-                                window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position: at, modifiers: m, click_count: 1 }), cx);
-                            }
-                        });
+                        let _ = cx.update(|window, cx| mouse(cmd, x, y, window, cx));
                     } else {
                         log::warn!("check script: unknown line: {line}");
                     }
                     sleep(350).await;
+                }
+                // `drop x y <path>|<path>`: files dragged in from another program are dropped at that point
+                "drop" => {
+                    let mut it = arg.splitn(3, ' ');
+                    if let (Some(Ok(x)), Some(Ok(y)), Some(paths)) = (it.next().map(str::parse::<f32>), it.next().map(str::parse::<f32>), it.next()) {
+                        let _ = cx.update(|window, cx| {
+                            let position = point(px(x / window.scale_factor()), px(y / window.scale_factor()));
+                            let paths = ExternalPaths(paths.split('|').map(std::path::PathBuf::from).collect());
+                            window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Entered { position, paths }), cx);
+                            window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Pending { position }), cx);
+                            window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Submit { position }), cx);
+                        });
+                    } else {
+                        log::warn!("check script: unknown line: {line}");
+                    }
+                    sleep(700).await;
                 }
                 // `scroll x y dy`: the mouse wheel over that point, dy in window pixels (negative = the content moves up)
                 "scroll" => {
@@ -148,6 +141,87 @@ pub(super) fn start(window: &mut Window, cx: &mut Context<Workspace>) {
         }
     })
     .detach();
+}
+
+/// Asks the wrapper for a picture and waits until it is there: it writes <LEAF_CHECK_SHOTDIR>/<name>.png; without one, a fixed wait.
+async fn shot(name: &str, ex: &BackgroundExecutor) {
+    println!("LEAF_SHOT {name}");
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    match std::env::var_os("LEAF_CHECK_SHOTDIR") {
+        Some(dir) => {
+            let png = std::path::Path::new(&dir).join(format!("{name}.png"));
+            let t = Instant::now();
+            while !png.exists() && t.elapsed() < Duration::from_secs(15) {
+                ex.timer(Duration::from_millis(200)).await;
+            }
+            ex.timer(Duration::from_millis(400)).await;
+        }
+        None => ex.timer(Duration::from_millis(1500)).await,
+    }
+}
+
+/// `click`, `rclick`, `dclick` or `move` at a point of the window, in the pixels of the pictures.
+fn mouse(cmd: &str, x: f32, y: f32, window: &mut Window, cx: &mut App) {
+    let at = point(px(x / window.scale_factor()), px(y / window.scale_factor()));
+    let button = if cmd == "rclick" { MouseButton::Right } else { MouseButton::Left };
+    let m = Modifiers::default();
+    window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: at, pressed_button: None, modifiers: m }), cx);
+    let clicks = match cmd {
+        "move" => 0,
+        "dclick" => 2,
+        _ => 1,
+    };
+    for n in 1..=clicks {
+        window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button, position: at, modifiers: m, click_count: n, first_mouse: false }), cx);
+        window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position: at, modifiers: m, click_count: n }), cx);
+    }
+}
+
+/// The script of the Open / Save window (`LEAF_CHECK_CHOOSER=<file>`, the first such window only): `wait`, `shot`, the mouse, `type`,
+/// `key` and `run` of the lines above.
+#[cfg(unix)]
+pub(crate) fn start_in_chooser(window: &Window, cx: &mut App) {
+    static TAKEN: AtomicBool = AtomicBool::new(false);
+    let Some(path) = std::env::var_os("LEAF_CHECK_CHOOSER") else { return };
+    if TAKEN.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let ex = cx.background_executor().clone();
+    window
+        .spawn(cx, async move |cx| {
+            ex.timer(Duration::from_millis(1500)).await;
+            for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+                let (cmd, arg) = line.split_once(' ').map_or((line, ""), |(c, a)| (c, a.trim_start()));
+                log::info!("chooser script: {line}");
+                match cmd {
+                    "wait" => ex.timer(Duration::from_millis(arg.parse().unwrap_or(500))).await,
+                    "shot" => shot(arg, &ex).await,
+                    _ => {
+                        let xy: Vec<f32> = arg.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+                        let alive = cx.update(|window, cx| match cmd {
+                            "click" | "rclick" | "dclick" | "move" if xy.len() == 2 => mouse(cmd, xy[0], xy[1], window, cx),
+                            "run" => {
+                                if let Some(spec) = crate::registry::by_id(arg) {
+                                    window.dispatch_action((spec.action)(), cx);
+                                }
+                            }
+                            _ => {
+                                for k in keystrokes(cmd, arg).unwrap_or_default() {
+                                    window.dispatch_keystroke(k, cx);
+                                }
+                            }
+                        });
+                        if alive.is_err() {
+                            return;
+                        }
+                        ex.timer(Duration::from_millis(350)).await;
+                    }
+                }
+            }
+        })
+        .detach();
 }
 
 /// The keystrokes of a `type` or `key` line (None: not one of those, or a key that is not known).
@@ -221,6 +295,15 @@ impl Workspace {
                     cx.notify();
                 }
             }
+            // the Open / Save window another program would get: a request as JSON; $LEAF_CHECK_CHOOSER is that window's own script
+            #[cfg(unix)]
+            "choose" => match serde_json::from_str(arg) {
+                Ok(r) => crate::file_chooser::open(r, None, cx),
+                Err(e) => {
+                    log::warn!("check script: {e}");
+                    return false;
+                }
+            },
             // the setup guide's window, at `start`, `parts`, `end` or a step's id
             "setup" => crate::setup::begin_at(arg, cx),
             // made-up data (`check_demo.rs`): `demo home|usenet|video|bluray|agents`, and `demo project goto|usage|changes|brain` goes to

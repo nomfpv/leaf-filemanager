@@ -293,6 +293,12 @@ pub enum FolderEvent {
     NeedPassword(PathBuf, bool),
     /// Settings → "Typing filters this folder": a letter typed in the list opens the filter bar with it (issue 106).
     StartFilter(String),
+    /// In the Open / Save window ([`FolderView::picking`]): these files were double-clicked, or Enter was pressed (none: whatever is selected).
+    Pick(#[cfg_attr(windows, allow(dead_code))] Vec<PathBuf>),
+    /// As `Pick`, for a file on a server.
+    PickRemote(#[cfg_attr(windows, allow(dead_code))] rf_core::vpath::VPath),
+    /// The same window: Escape in the list.
+    PickCancel,
 }
 
 /// Details columns shown right now (see `FolderView::visible_cols`).
@@ -504,6 +510,8 @@ pub struct FolderView {
     pub history: History,
     /// Set by the workspace while this view is one of two panes.
     pub(crate) dual: bool,
+    /// The list of the Open / Save window (`file_chooser.rs`): it stays among this PC's folders, and a file is picked, not opened.
+    pub(crate) picking: bool,
     /// Set by the workspace: this is the pane that owns the settings page's glass lens (the focused pane, when it shows Settings). The
     /// other pane of a split tab that shows Settings too keeps the flat selection fill, so two panes never fight over one lens slot.
     pub(crate) lens_owner: bool,
@@ -882,6 +890,7 @@ impl FolderView {
         let mut this = Self {
             history: History::new(location),
             dual: false,
+            picking: false,
             lens_owner: false,
             library_save: None,
             places,
@@ -1148,6 +1157,9 @@ impl FolderView {
     pub fn navigate(&mut self, to: Location, cx: &mut Context<Self>) {
         // `ftp://...` that an older leaf kept as a path opens as the remote place now
         let to = crate::remote::upgrade_address_path(to);
+        if self.picking && !matches!(&to, Location::Path(_) | Location::Remote(_)) {
+            return;
+        }
         if to == Location::RecycleBin {
             self.recycle = None; // fresh listing each visit
         }
@@ -1270,6 +1282,9 @@ impl FolderView {
             show_hidden: self.filter.show_hidden,
             show_system: self.filter.show_system,
             dot_hidden: self.filter.dot_hidden,
+            // (the Open / Save window's file types)
+            patterns: self.filter.patterns.clone(),
+            folders_only: self.filter.folders_only,
             ..Default::default()
         };
         let d2 = dir.clone();
@@ -3580,6 +3595,28 @@ impl FolderView {
         }
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
+    /// Makes this the list of the Open / Save window: folders only, or the files of the chosen type (`patterns` as in [`Filter`]).
+    pub(crate) fn set_picking(&mut self, folders_only: bool, patterns: String, cx: &mut Context<Self>) {
+        self.picking = true;
+        self.filter.folders_only = folders_only;
+        self.filter.patterns = patterns;
+        self.column_cache.clear();
+        self.rebuild_visible(cx);
+        cx.notify();
+    }
+
+    #[cfg_attr(windows, allow(dead_code))]
+    /// One item at a time can be chosen: of several selected ones the one last touched stays.
+    pub(crate) fn keep_one_selected(&mut self, cx: &mut Context<Self>) {
+        if self.selected.len() > 1
+            && let Some(vi) = self.cursor
+        {
+            self.select_only(vi);
+            cx.notify();
+        }
+    }
+
     pub fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
         let v = !self.filter.show_hidden;
         crate::settings::update(cx, |s| s.show_hidden = v);
@@ -4277,7 +4314,7 @@ impl FolderView {
         self.drag_origin = Some(RowPress { ei, origin: ev.position, open_on_release: plain && single && ev.click_count == 1, pick_on_release, only_on_release });
         // Explorer: a click on the name of the item that was already the only one selected
         // renames it, once the double-click time passes without a second click or a drag
-        if plain && !single && ev.click_count == 1 && on_name && was_only && had_focus && !was_renaming {
+        if plain && !single && !self.picking && ev.click_count == 1 && on_name && was_only && had_focus && !was_renaming {
             self.arm_slow_click(ei, cx);
         }
         cx.notify();
@@ -4293,6 +4330,8 @@ impl FolderView {
 
     fn opens_on_single_click(&self, ei: u32, cx: &App) -> bool {
         match cx.global::<crate::settings::Settings>().single_click {
+            // (one click selects a file for the name row or the button; only a folder may open with it)
+            _ if self.picking && !self.entries[ei as usize].is_dir() => false,
             crate::settings::ClickPref::Never => false,
             crate::settings::ClickPref::Folders => self.entries[ei as usize].is_dir(),
             crate::settings::ClickPref::Always => true,
@@ -5562,12 +5601,13 @@ impl FolderView {
                 match found {
                     Ok((to, true, _)) => {
                         let loc = Location::Remote(to);
-                        if in_tab || cx.global::<crate::settings::Settings>().open_folders_in_new_tab {
+                        if !v.picking && (in_tab || cx.global::<crate::settings::Settings>().open_folders_in_new_tab) {
                             cx.emit(FolderEvent::OpenInNewTab(loc));
                         } else {
                             v.navigate(loc, cx);
                         }
                     }
+                    Ok((to, false, _)) if v.picking => cx.emit(FolderEvent::PickRemote(to)),
                     Ok((to, false, size)) => crate::remote::open_file(cx, to, size),
                     Err(why) => say(cx, format!("{} {name}", t!("Open")), why),
                 }
@@ -5683,11 +5723,15 @@ impl FolderView {
             let Some(at) = self.remote_of(ei) else { return };
             if e.is_dir() && !e.link {
                 let loc = Location::Remote(at);
-                if in_tab || cx.global::<crate::settings::Settings>().open_folders_in_new_tab {
+                if self.picking {
+                    self.navigate(loc, cx);
+                } else if in_tab || cx.global::<crate::settings::Settings>().open_folders_in_new_tab {
                     cx.emit(FolderEvent::OpenInNewTab(loc));
                 } else {
                     self.navigate(loc, cx);
                 }
+            } else if !e.link && self.picking {
+                cx.emit(FolderEvent::PickRemote(at));
             } else if !e.link {
                 crate::remote::open_file(cx, at, e.size);
             } else {
@@ -5697,6 +5741,10 @@ impl FolderView {
         }
         let Some(path) = self.path_of(ei) else { return };
         let e = &self.entries[ei as usize];
+        if self.picking {
+            if e.is_dir() { self.navigate(Location::Path(path), cx) } else { cx.emit(FolderEvent::Pick(vec![path])) }
+            return;
+        }
         let browse = !e.is_dir()
             && cx.global::<crate::settings::Settings>().browse_archives
             && crate::archive_view::is_browsable(&path);
@@ -5767,6 +5815,10 @@ impl FolderView {
     /// Enter and "Open": one item as a double click would, several all of them (more than [`ASK_ABOVE`] only after asking).
     pub fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let sel = enter_targets(self.cursor, &self.visible, &self.selected);
+        if self.picking && sel.len() != 1 {
+            cx.emit(FolderEvent::Pick(Vec::new()));
+            return;
+        }
         if sel.len() == 1 {
             self.open_entry(sel[0], cx);
             return;
@@ -7143,7 +7195,7 @@ impl FolderView {
                         if ev.bounds.contains(&ev.event.position)
                             && let Some(dir) = this.current_dir()
                         {
-                            show_drop_effect(ev.drag(cx).paths(), &dir);
+                            show_drop_effect(ev.drag(cx).paths(), &dir, cx);
                         }
                     }))
                     .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
@@ -7158,24 +7210,30 @@ impl FolderView {
                         } else if let Some(dir) = this.remote_writable_dir() {
                             // files of this PC dropped on a folder on a server: uploaded
                             let after = crate::remote::refresh_when_done(cx.entity().downgrade());
-                            crate::remote::upload(cx, paths.paths().to_vec(), dir, Some(after));
+                            upload_dropped(paths.paths().to_vec(), dir, after, cx);
                         }
                     }))
                     // items dragged from a folder on a server: downloaded into this local folder; onto a folder on a server,
                     // moved within the same server, copied from another one
                     .on_drag_move::<crate::remote::RemoteDrag>(cx.listener(|this, ev: &DragMoveEvent<crate::remote::RemoteDrag>, window, cx| {
                         if ev.bounds.contains(&ev.event.position) {
-                            let moves = this.download_dir().is_none()
-                                && this.remote_writable_dir().is_some_and(|dir| drag_moves(&ev.drag(cx).0, &dir, window.modifiers().control));
+                            let to = this.download_dir().map(|d| leaf_vfs::LocalFs::address(&d)).or_else(|| this.remote_writable_dir());
+                            let moves = to.is_some_and(|dir| drag_moves(&ev.drag(cx).0, &dir, window.modifiers(), cx.global::<crate::settings::Settings>()));
                             say_drag(ev.event.position, moves);
                         }
                     }))
                     .on_drop(cx.listener(|this, d: &crate::remote::RemoteDrag, window, cx| {
                         if let Some(dir) = this.download_dir() {
+                            if download_dropped_moves(d, &dir, window.modifiers(), cx) {
+                                return;
+                            }
                             let after = this.select_arrived(dir.clone(), cx);
                             crate::remote::download(cx, d.0.clone(), dir, Some(after));
                         } else if let Some(dir) = this.remote_writable_dir() {
-                            let mv = drag_moves(&d.0, &dir, window.modifiers().control);
+                            if already_there(&d.0, &dir, window.modifiers()) {
+                                return;
+                            }
+                            let mv = drag_moves(&d.0, &dir, window.modifiers(), cx.global::<crate::settings::Settings>());
                             let after = crate::remote::refresh_when_done(cx.entity().downgrade());
                             crate::remote::transfer(cx, d.0.clone(), dir, mv, Some(after));
                         }
@@ -7450,8 +7508,16 @@ fn static_column(
                                     if is_dir {
                                         view.update(cx, |v, cx| v.navigate(Location::Path(target.clone()), cx));
                                     } else if ev.click_count() >= 2 {
-                                        view.update(cx, |v, _| v.static_pick += 1);
-                                        open_in_background(target.clone(), cx);
+                                        let picking = view.update(cx, |v, cx| {
+                                            v.static_pick += 1;
+                                            if v.picking {
+                                                cx.emit(FolderEvent::Pick(vec![target.clone()]));
+                                            }
+                                            v.picking
+                                        });
+                                        if !picking {
+                                            open_in_background(target.clone(), cx);
+                                        }
                                     } else {
                                         // one click selects the file, as in the list's own column (issue 118: it opened it)
                                         view.update(cx, |v, cx| v.pick_in_column(dir.clone(), name.clone(), cx));
@@ -7923,6 +7989,10 @@ impl Render for FolderView {
                 }
                 if this.renaming.is_some() {
                     this.cancel_rename(window, cx);
+                    return;
+                }
+                if this.picking {
+                    cx.emit(FolderEvent::PickCancel);
                     return;
                 }
                 this.selected.clear();
@@ -8618,35 +8688,66 @@ impl Render for RemoteChip {
     }
 }
 
+/// Whether files of this PC dropped on a server's folder are moved there (a copy-only drag never is).
+fn upload_moves(paths: &[PathBuf], cx: &App) -> bool {
+    use crate::platform::gpui::dnd_hint;
+    let (ctrl, shift) = (leaf_sys::input::ctrl_down_now(), leaf_sys::input::shift_down_now());
+    !leaf_sys::dnd::marked_copy_only(paths)
+        && dnd_hint::allowed() & dnd_hint::MOVE != 0
+        && crate::ops::drop_moves(crate::ops::Way::Network, ctrl, shift, cx.global::<crate::settings::Settings>())
+}
+
+/// Files of this PC dropped on the folder `to` on a server.
+fn upload_dropped(paths: Vec<PathBuf>, to: rf_core::vpath::VPath, after: crate::status_center::OnDone, cx: &mut App) {
+    if upload_moves(&paths, cx) {
+        crate::remote::upload_move(cx, paths, to, Some(after));
+    } else {
+        crate::remote::upload(cx, paths, to, Some(after));
+    }
+}
+
+/// Items of a server dropped on the local folder `dir`: moved here if that is set for the network (or Shift is held); `false`: they are
+/// to be downloaded.
+fn download_dropped_moves(d: &crate::remote::RemoteDrag, dir: &std::path::Path, keys: Modifiers, cx: &mut App) -> bool {
+    let to = leaf_vfs::LocalFs::address(dir);
+    // (an archive takes no moved files: they are copied into it as before)
+    if crate::archive_view::split(dir).is_some() || !drag_moves(&d.0, &to, keys, cx.global::<crate::settings::Settings>()) {
+        return false;
+    }
+    crate::remote::transfer(cx, d.0.clone(), to, true, None);
+    true
+}
+
 /// A folder row in a folder on a server: files of this PC are uploaded into it, items of a server are moved or copied into
 /// it. Highlighted like a local folder row.
 fn remote_drop_row(row: Stateful<Div>, to: rf_core::vpath::VPath, view: WeakEntity<FolderView>, p: &Palette) -> Stateful<Div> {
     let (color, border) = (p.selection, p.accent);
     let (hover, over, dest, to_move) = (to.clone(), view.clone(), to.clone(), to.clone());
     row.drag_over::<ExternalPaths>(move |s, paths, _, _| if paths.paths().is_empty() { s } else { s.bg(color).border_1().border_color(border) })
-        .on_drag_move::<ExternalPaths>(|ev, _, _| {
+        .on_drag_move::<ExternalPaths>(|ev, _, cx| {
             if ev.bounds.contains(&ev.event.position) {
-                crate::platform::gpui::dnd_hint::set(crate::platform::gpui::dnd_hint::COPY);
+                use crate::platform::gpui::dnd_hint;
+                dnd_hint::set(if upload_moves(ev.drag(cx).paths(), cx) { dnd_hint::MOVE } else { dnd_hint::COPY });
             }
         })
         .on_drop(move |paths: &ExternalPaths, _, cx| {
             if !paths.paths().is_empty() {
                 let after = crate::remote::refresh_when_done(over.clone());
-                crate::remote::upload(cx, paths.paths().to_vec(), to.clone(), Some(after));
+                upload_dropped(paths.paths().to_vec(), to.clone(), after, cx);
             }
         })
         .on_drag_move::<crate::remote::RemoteDrag>({
             let to = to_move;
             move |ev, window, cx| {
                 if ev.bounds.contains(&ev.event.position) && drops_into(&ev.drag(cx).0, &to) {
-                    say_drag(ev.event.position, drag_moves(&ev.drag(cx).0, &to, window.modifiers().control));
+                    say_drag(ev.event.position, drag_moves(&ev.drag(cx).0, &to, window.modifiers(), cx.global::<crate::settings::Settings>()));
                 }
             }
         })
         .drag_over::<crate::remote::RemoteDrag>(move |s, d, _, _| if drops_into(&d.0, &hover) { s.bg(color).border_1().border_color(border) } else { s })
         .on_drop(move |d: &crate::remote::RemoteDrag, window, cx| {
-            if drops_into(&d.0, &dest) {
-                let mv = drag_moves(&d.0, &dest, window.modifiers().control);
+            if drops_into(&d.0, &dest) && !already_there(&d.0, &dest, window.modifiers()) {
+                let mv = drag_moves(&d.0, &dest, window.modifiers(), cx.global::<crate::settings::Settings>());
                 let after = crate::remote::refresh_when_done(view.clone());
                 crate::remote::transfer(cx, d.0.clone(), dest.clone(), mv, Some(after));
             }
@@ -8708,7 +8809,7 @@ fn say(cx: &mut App, title: String, why: String) {
 }
 
 /// What is at the end of a link on a server: (where, is a folder, the file's size), or why that can't be told.
-fn follow_link(link: &rf_core::vpath::VPath) -> Result<(rf_core::vpath::VPath, bool, u64), String> {
+pub(crate) fn follow_link(link: &rf_core::vpath::VPath) -> Result<(rf_core::vpath::VPath, bool, u64), String> {
     let fs = leaf_vfs::fs_for(link.scheme()).map_err(|e| e.to_string())?;
     let mut at = link.clone();
     for _ in 0..16 {
@@ -8744,7 +8845,7 @@ fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palet
                 return;
             }
             if is_dir {
-                show_drop_effect(ev.drag(cx).paths(), &target);
+                show_drop_effect(ev.drag(cx).paths(), &target, cx);
             } else {
                 crate::platform::gpui::dnd_hint::set(crate::platform::gpui::dnd_hint::COPY);
             }
@@ -8767,7 +8868,11 @@ fn file_drop_target(row: Stateful<Div>, target: PathBuf, is_dir: bool, p: &Palet
 fn server_drop_folder(row: Stateful<Div>, target: PathBuf, p: &Palette) -> Stateful<Div> {
     let (color, border) = (p.selection, p.accent);
     row.drag_over::<crate::remote::RemoteDrag>(move |s, _, _, _| s.bg(color).border_1().border_color(border))
-        .on_drop(move |d: &crate::remote::RemoteDrag, _, cx| crate::remote::download(cx, d.0.clone(), target.clone(), None))
+        .on_drop(move |d: &crate::remote::RemoteDrag, window, cx| {
+            if !download_dropped_moves(d, &target, window.modifiers(), cx) {
+                crate::remote::download(cx, d.0.clone(), target.clone(), None)
+            }
+        })
 }
 
 fn valid_item_drop(sources: &[PathBuf], target: &std::path::Path, is_dir: bool) -> bool {
@@ -8938,11 +9043,11 @@ mod file_drop_tests {
 }
 
 /// Tells Windows which effect to show under the pointer ("Move to", "Copy to") for files dragged over a drop target whose folder is
-/// `dir`: what the drop will do there (`leaf_sys::dnd::default_transfer`: the same drive moves, another drive copies). Every drop target
+/// `dir`: what the drop will do there (`ops::drop_kind`: as it is set for the same drive, another drive and the network). Every drop target
 /// says it for its own folder (issue 54: dragging from W: onto the tree's D: row said "Move" and copied: the tree said nothing, and
 /// the list's last word, W: onto W:, stayed).
-pub(crate) fn show_drop_effect(paths: &[PathBuf], dir: &std::path::Path) {
-    let t = leaf_sys::dnd::default_transfer(paths, dir, false, false);
+pub(crate) fn show_drop_effect(paths: &[PathBuf], dir: &std::path::Path, cx: &App) {
+    let t = crate::ops::drop_kind(paths, dir, false, false, cx);
     log::debug!("drag over {}: {t:?} ({} item(s), the first {:?})", dir.display(), paths.len(), paths.first());
     crate::platform::gpui::dnd_hint::set(match t {
         leaf_sys::fileops::Transfer::Move => crate::platform::gpui::dnd_hint::MOVE,
@@ -8954,7 +9059,7 @@ pub(crate) fn show_drop_effect(paths: &[PathBuf], dir: &std::path::Path) {
 pub(crate) fn drop_effect_over(dir: PathBuf) -> impl Fn(&DragMoveEvent<ExternalPaths>, &mut Window, &mut App) + 'static {
     move |ev, _, cx| {
         if ev.bounds.contains(&ev.event.position) {
-            show_drop_effect(ev.drag(cx).paths(), &dir);
+            show_drop_effect(ev.drag(cx).paths(), &dir, cx);
         }
     }
 }

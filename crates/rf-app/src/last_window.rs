@@ -29,6 +29,11 @@ pub(crate) fn next(main_window_open: bool, run_in_background: bool, quitting: bo
 /// left behind (menus, flyouts) go with the last main window, so the process cannot linger with nothing on the screen.
 pub(crate) fn settle(cx: &mut App) {
     let main = crate::workspace::any_main_window(cx);
+    // (another program waits for its Open / Save window: looked at again when that closes)
+    #[cfg(unix)]
+    if !main && crate::file_chooser::is_open(cx) {
+        return;
+    }
     let background = cx.global::<crate::settings::Settings>().run_in_background;
     let what = next(main, background, crate::background::quitting());
     if what == Next::Nothing {

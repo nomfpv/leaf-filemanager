@@ -210,6 +210,14 @@ pub enum DeletePref {
     Never,
 }
 
+/// What a plain drop does with the files (Settings > Files > "Drag and drop"); Ctrl and Shift say otherwise for one drop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DropPref {
+    Move,
+    Copy,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ClickPref {
@@ -777,6 +785,12 @@ pub struct Settings {
     pub show_overlays: bool,
     pub show_checkboxes: bool,
     pub single_click: ClickPref,
+    /// Files dropped on a folder of the drive (or server) they are on.
+    pub drop_same_drive: DropPref,
+    /// ...on another drive of this PC.
+    pub drop_other_drive: DropPref,
+    /// ...to, from or between network drives and servers.
+    pub drop_network: DropPref,
     pub open_folders_in_new_tab: bool,
     pub confirm_delete: DeletePref,
     pub warn_extension_change: bool,
@@ -791,6 +805,8 @@ pub struct Settings {
     pub tab_full_path: bool,
     /// The window's title shows the folder's full path.
     pub title_full_path: bool,
+    /// Linux: the desktop's own title bar and borders (KWin's, for one) around leaf's windows, instead of the buttons and edges leaf draws.
+    pub system_titlebar: bool,
     /// Typing in a folder's list filters it by name (the filter bar opens with the letters); off: typing selects the item whose
     /// name starts with them. Issue 106.
     pub type_to_filter: bool,
@@ -1161,6 +1177,9 @@ impl Default for Settings {
             show_overlays: true,
             show_checkboxes: false,
             single_click: ClickPref::Never,
+            drop_same_drive: DropPref::Move,
+            drop_other_drive: DropPref::Copy,
+            drop_network: DropPref::Copy,
             open_folders_in_new_tab: false,
             confirm_delete: DeletePref::PermanentOnly,
             warn_extension_change: true,
@@ -1170,6 +1189,7 @@ impl Default for Settings {
             address_full_path: false,
             tab_full_path: false,
             title_full_path: false,
+            system_titlebar: false,
             preview_details: true,
             type_to_filter: false,
             double_click_up: true,
@@ -1335,6 +1355,16 @@ pub fn main_window_only(b: BackdropPref) -> bool {
 /// HyperGlass is drawn by the Windows engine only: elsewhere it is not offered, and a settings file that names it gets "Solid".
 pub fn glass_available() -> bool {
     cfg!(windows)
+}
+
+/// Who draws the title bar of leaf's windows (Settings > Appearance > "Title bar of the desktop"). Windows ignores it.
+pub fn decorations(cx: &App) -> gpui_kit::WindowDecorations {
+    if cx.global::<Settings>().system_titlebar { gpui_kit::WindowDecorations::Server } else { gpui_kit::WindowDecorations::Client }
+}
+
+/// Whether the desktop draws this window's title bar: what it really does, not what was asked for (GNOME on Wayland has none to give).
+pub fn has_system_titlebar(window: &gpui_kit::Window) -> bool {
+    cfg!(target_os = "linux") && matches!(window.window_decorations(), gpui_kit::Decorations::Server)
 }
 
 /// Whether Windows gives windows a material (Mica, Mica Alt, Acrylic): from Windows 11 22H2 on (`leaf_sys::osver`, issue 24). Where it

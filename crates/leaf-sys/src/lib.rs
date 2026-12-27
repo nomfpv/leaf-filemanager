@@ -23,6 +23,10 @@ pub use os::{
     sound, sta, syncroots, sysparams, taskbar_progress, thumbs, toast_post, tray, vfiles, volume, window, wsearch,
 };
 
+// the desktop portal's file dialog: Windows has nothing a program could stand in for
+#[cfg(unix)]
+pub use leaf_unix::file_portal;
+
 // glibc's heaps: nothing like it on Windows
 #[cfg(target_os = "linux")]
 pub use leaf_unix::few_heaps;

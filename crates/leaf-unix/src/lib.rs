@@ -29,6 +29,7 @@ pub mod encoding;
 pub mod engine_guard;
 pub mod fastcopy;
 pub mod fastdelete;
+pub mod file_portal;
 pub mod fileactions;
 pub mod fileattr;
 pub mod fileinfo;

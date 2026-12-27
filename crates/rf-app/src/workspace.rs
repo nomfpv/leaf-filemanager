@@ -29,7 +29,7 @@ mod preview_dock;
 mod address_cmd;
 // the scripted test driver (`LEAF_CHECK_SCRIPT`, tools/TESTING.md)
 #[path = "check_script.rs"]
-mod check_script;
+pub(crate) mod check_script;
 #[path = "check_demo.rs"]
 mod check_demo;
 
@@ -145,6 +145,8 @@ pub struct Workspace {
     frame_dark: Option<(bool, WindowAppearance)>,
     /// Background material last applied to the window.
     applied_backdrop: Option<crate::settings::BackdropPref>,
+    /// Who was last asked to draw the title bar (Settings > Appearance > "Title bar of the desktop").
+    applied_decorations: gpui_kit::WindowDecorations,
     /// The backdrop setting last seen: a change of it lets Glass try again after a failure.
     backdrop_pref_seen: Option<crate::settings::BackdropPref>,
     /// This window's Glass: the HWND the engine was given (0: none), the tint it was given, and whether it failed (the window is on Mica).
@@ -548,6 +550,33 @@ pub fn main_windows(cx: &App) -> Vec<AnyWindowHandle> {
     cx.try_global::<OpenWorkspaces>()
         .map(|g| open.into_iter().filter(|w| g.0.iter().any(|(h, ws)| ws.upgrade().is_some() && w.window_id() == h.window_id())).collect())
         .unwrap_or_default()
+}
+
+/// What lies under everything in a window: the theme's colour wash (Canopy's glows; `washes`), the tint and the picture.
+pub(crate) fn backdrop_layers(p: &Palette, washes: bool, window: &Window, cx: &App) -> Vec<AnyElement> {
+    let prefs = cx.global::<crate::settings::Settings>();
+    let mut layers: Vec<AnyElement> = Vec::new();
+    if washes {
+        let vs = window.viewport_size();
+        layers.extend(theme::wash_layers(p, f32::from(vs.width), f32::from(vs.height)));
+    }
+    if let Some(c) = prefs.tint {
+        let mut h: Hsla = rgb(c).into();
+        h.a = if p.dark { 0.22 } else { 0.16 };
+        layers.push(div().absolute().inset_0().bg(h).into_any_element());
+    }
+    if let Some(path) = prefs.background_image.clone() {
+        layers.push(
+            img(crate::md_images::file(path))
+                .absolute()
+                .inset_0()
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .opacity(prefs.background_opacity.clamp(0.05, 0.6))
+                .into_any_element(),
+        );
+    }
+    layers
 }
 
 /// Deletes the selection of the active tab of the focused main window (the first one when none has the focus), through the same code
@@ -1415,6 +1444,7 @@ impl Workspace {
             box_place: None,
             frame_dark: None,
             applied_backdrop: None,
+            applied_decorations: crate::settings::decorations(cx),
             backdrop_pref_seen: None,
             glass_hwnd: 0,
             glass_dark: None,
@@ -1801,6 +1831,8 @@ impl Workspace {
                 this.shelf_open = true;
                 cx.notify();
             }
+            // (only the list of the Open / Save window sends these)
+            FolderEvent::Pick(_) | FolderEvent::PickRemote(_) | FolderEvent::PickCancel => {}
         });
         self._subs.push(sub);
         cx.observe(&tab, |_, _, cx| cx.notify()).detach();
@@ -3237,7 +3269,7 @@ impl Workspace {
         // (the extensions' items at the right of the strip: their room is taken from the tabs')
         let (ext_title, ext_title_w) = if prefs_shown { crate::ext::title_items(cx) } else { (Vec::new(), 0.) };
         let prefs_w = if prefs_shown { crate::titlebar_prefs::width(cx) } else { 0. } + ext_title_w;
-        let strip = (self.viewport_w - 150. - if pill { TITLEBAR_LEAD_PILL } else { TITLEBAR_LEAD } - 40. - 40. - prefs_w).max(120.);
+        let strip = (self.viewport_w - caption_room(window) - if pill { TITLEBAR_LEAD_PILL } else { TITLEBAR_LEAD } - 40. - 40. - prefs_w).max(120.);
         let n = self.tabs.len().max(1) as f32;
         let tab_max = p.tab_w.max(TAB_MIN_W);
         let tab_w = ((strip - 4.) / n - 4.).clamp(TAB_MIN_W, tab_max);
@@ -3528,7 +3560,7 @@ impl Workspace {
                     .h_full()
                     // explicit width: the component's title bar never shrinks its content, so
                     // many tabs would push the window buttons off-screen (min/max/close ~140 px)
-                    .w(px((self.viewport_w - 150.).max(200.)))
+                    .w(px((self.viewport_w - caption_room(window)).max(200.)))
                     .min_w_0()
                     .overflow_hidden()
                     // (pill tabs sit in the middle of the strip below the window's own gap)
@@ -6502,6 +6534,12 @@ impl Workspace {
     }
 }
 
+/// What the tab strip leaves free of the window's width: the title bar's own padding and leaf's window buttons, or the padding alone
+/// where the desktop draws the title bar.
+fn caption_room(window: &Window) -> f32 {
+    if crate::settings::has_system_titlebar(window) { 24. } else { 150. }
+}
+
 /// Title bar: width of the leading corner button, tab width range.
 const TITLEBAR_LEAD: f32 = 32.;
 /// The brand box left of pill tabs (Canopy): the mockups' 44 px.
@@ -6632,13 +6670,13 @@ pub(crate) fn drop_files(paths: &ExternalPaths, dest: PathBuf, cx: &mut App) {
     {
         let (nzbs, to) = (sources.clone(), dest.clone());
         let copy: Box<dyn FnOnce(&mut App)> = Box::new(move |cx| {
-            let kind = crate::ops::drop_transfer(&sources, &dest, ctrl, shift);
+            let kind = crate::ops::drop_transfer(&sources, &dest, ctrl, shift, cx);
             crate::status_center::transfer(cx, kind, sources, dest);
         });
         crate::ask_window::later(cx, w, move |window, cx| crate::usenet::ask_dropped(nzbs, to, copy, window, cx));
         return;
     }
-    let kind = crate::ops::drop_transfer(&sources, &dest, ctrl, shift);
+    let kind = crate::ops::drop_transfer(&sources, &dest, ctrl, shift, cx);
     crate::status_center::transfer(cx, kind, sources, dest);
 }
 
@@ -7160,11 +7198,8 @@ impl Render for Workspace {
         // Mica / frame follow the app's theme, not only the system one (re-applied when either
         // changes: GPUI resets it on a system theme switch)
         let prefs = cx.global::<crate::settings::Settings>();
-        let (backdrop, tint, bg_image, bg_opacity, show_toolbar, show_statusbar) = (
+        let (backdrop, show_toolbar, show_statusbar) = (
             prefs.backdrop_in_use(),
-            prefs.tint,
-            prefs.background_image.clone(),
-            prefs.background_opacity,
             prefs.show_toolbar,
             prefs.show_statusbar,
         );
@@ -7186,6 +7221,11 @@ impl Render for Workspace {
         // black must not let anything through)
         let black = crate::settings::theme_override() == crate::settings::ThemePref::Black;
         let backdrop = if black { BackdropPref::Solid } else { backdrop };
+        let decorations = crate::settings::decorations(cx);
+        if !cfg!(windows) && self.applied_decorations != decorations {
+            self.applied_decorations = decorations;
+            window.request_decorations(decorations);
+        }
         if self.applied_backdrop != Some(backdrop) {
             let was_glass = self.applied_backdrop == Some(BackdropPref::Glass);
             self.applied_backdrop = Some(backdrop);
@@ -7224,28 +7264,8 @@ impl Render for Workspace {
             leaf_sys::glass::set_dark(self.glass_hwnd, p.dark);
         }
         // background color tint and picture (under everything)
-        let mut backdrop_layers: Vec<AnyElement> = Vec::new();
-        // the theme's colour wash (Canopy's glows), under the tint and the picture; the glass has washes of its own
-        if !(self.glass_shown && self.glass_hwnd != 0) {
-            let vs = window.viewport_size();
-            backdrop_layers.extend(theme::wash_layers(&p, f32::from(vs.width), f32::from(vs.height)));
-        }
-        if let Some(c) = tint {
-            let mut h: Hsla = rgb(c).into();
-            h.a = if p.dark { 0.22 } else { 0.16 };
-            backdrop_layers.push(div().absolute().inset_0().bg(h).into_any_element());
-        }
-        if let Some(path) = bg_image {
-            backdrop_layers.push(
-                img(crate::md_images::file(path))
-                    .absolute()
-                    .inset_0()
-                    .size_full()
-                    .object_fit(ObjectFit::Cover)
-                    .opacity(bg_opacity.clamp(0.05, 0.6))
-                    .into_any_element(),
-            );
-        }
+        // (the glass has washes of its own)
+        let backdrop_layers = backdrop_layers(&p, !(self.glass_shown && self.glass_hwnd != 0), window, cx);
         let frame_key = (p.dark, window.appearance());
         if self.frame_dark != Some(frame_key) {
             self.frame_dark = Some(frame_key);

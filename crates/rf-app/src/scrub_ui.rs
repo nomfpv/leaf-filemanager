@@ -191,7 +191,9 @@ pub fn open(files: Vec<PathBuf>, cx: &mut App) {
         display_id: display,
         window_min_size: Some(size(px(440.), px(420.))),
         window_background: crate::theme::window_material(WindowBackgroundAppearance::MicaBackdrop),
-        window_decorations: Some(gpui_kit::WindowDecorations::Client),
+        window_decorations: Some(crate::settings::decorations(cx)),
+        // (the desktop's title bar and task list take the icon from it)
+        app_id: (!cfg!(windows)).then(|| "leaf".to_string()),
         ..TitleBar::window_options()
     };
     if let Err(e) = gpui_kit::open_window(options, cx, move |window, cx| {
@@ -612,8 +614,8 @@ impl Render for ScrubView {
                     window.remove_window();
                 }
             }))
-            .child(
-                TitleBar::new().h(theme::TITLEBAR_H).bg(p.titlebar_bg).border_color(gpui_kit::transparent_black()).child(
+            .when(!crate::settings::has_system_titlebar(window), |d| {
+                d.child(TitleBar::new().h(theme::TITLEBAR_H).bg(p.titlebar_bg).border_color(gpui_kit::transparent_black()).child(
                     h_flex()
                         .w(px(bar_w))
                         .min_w_0()
@@ -623,8 +625,8 @@ impl Render for ScrubView {
                         .text_xs()
                         .child(Icon::new(L::Eraser).size(px(14.)).flex_shrink_0())
                         .child(div().flex_1().min_w_0().truncate().child(t!("Remove metadata"))),
-                ),
-            )
+                ))
+            })
             .child(v_flex().id("scrub-body").flex_1().min_h_0().overflow_y_scroll().px_5().pt_2().pb_4().gap_3().children(body))
             .child(
                 h_flex()

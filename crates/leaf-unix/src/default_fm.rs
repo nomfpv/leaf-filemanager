@@ -133,7 +133,7 @@ fn edit_default(text: &str, mime: &str, f: impl Fn(Vec<String>) -> Vec<String>) 
 }
 
 /// Writes `text` to `path` through a temporary file beside it, so that a crash leaves the old file whole.
-fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
+pub(crate) fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }

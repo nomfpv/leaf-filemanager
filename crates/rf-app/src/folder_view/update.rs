@@ -196,9 +196,16 @@ pub(super) fn drops_into(items: &[(VPath, bool)], to: &VPath) -> bool {
     !items.is_empty() && !items.iter().any(|(v, _)| to.starts_with(v))
 }
 
-/// A drag of items on a server moves them within that server (with Ctrl it copies); to another server it copies.
-pub(super) fn drag_moves(items: &[(VPath, bool)], to: &VPath, ctrl: bool) -> bool {
-    !ctrl && items.iter().all(|(v, _)| v.scheme() == to.scheme() && v.authority() == to.authority())
+/// Whether a drag of items on a server moves them into `to`: within that server as on one drive, else as over the network.
+pub(super) fn drag_moves(items: &[(VPath, bool)], to: &VPath, keys: gpui_kit::Modifiers, s: &crate::settings::Settings) -> bool {
+    use crate::ops::{Way, drop_moves};
+    let same = items.iter().all(|(v, _)| v.scheme() == to.scheme() && v.authority() == to.authority());
+    drop_moves(if same { Way::SameDrive } else { Way::Network }, keys.control, keys.shift, s)
+}
+
+/// Files dropped on the server's folder they are in: nothing to do, unless Ctrl asks for copies.
+pub(super) fn already_there(items: &[(VPath, bool)], to: &VPath, keys: gpui_kit::Modifiers) -> bool {
+    !keys.control && items.iter().all(|(v, _)| v.parent().as_ref() == Some(to))
 }
 
 /// Ctrl or Shift click on row `vi`. Ctrl toggles it; Shift selects from `anchor` to it, and with Ctrl as well keeps what
@@ -263,7 +270,7 @@ pub(super) fn open_several(visible: &[u32], selected: &HashSet<u32>) -> (Vec<u32
 mod tests {
     // (not `use super::super::*`: that brings gpui's `test` attribute macro into scope and #[test] then loops)
     use super::super::{GroupBy, compute_view};
-    use super::{Carried, GONE, Patched, Stamp, carried, drag_moves, drops_into, enter_targets, open_several, patch_entries, patch_entries_as, patch_order, pick, remap_by_name, row_of, starts_with_folded};
+    use super::{Carried, GONE, Patched, already_there, Stamp, carried, drag_moves, drops_into, enter_targets, open_several, patch_entries, patch_entries_as, patch_order, pick, remap_by_name, row_of, starts_with_folded};
     use rf_core::entry::Filter;
     use rf_core::{Entry, EntryKind, SortKey, SortSpec};
     use std::collections::HashSet;
@@ -406,9 +413,15 @@ mod tests {
     fn a_drag_on_a_server_moves_only_within_it_and_never_into_itself() {
         let at = |s: &str| rf_core::vpath::VPath::parse(s).unwrap();
         let items = [(at("sftp://me@one/home/a"), true)];
-        assert!(drag_moves(&items, &at("sftp://me@one/srv"), false));
-        assert!(!drag_moves(&items, &at("sftp://me@one/srv"), true), "Ctrl copies");
-        assert!(!drag_moves(&items, &at("sftp://me@two/srv"), false), "another server");
+        let (plain, ctrl) = (gpui_kit::Modifiers::default(), gpui_kit::Modifiers { control: true, ..Default::default() });
+        let mut s = crate::settings::Settings::default();
+        assert!(drag_moves(&items, &at("sftp://me@one/srv"), plain, &s));
+        assert!(!drag_moves(&items, &at("sftp://me@one/srv"), ctrl, &s), "Ctrl copies");
+        assert!(!drag_moves(&items, &at("sftp://me@two/srv"), plain, &s), "another server");
+        s.drop_network = crate::settings::DropPref::Move;
+        assert!(drag_moves(&items, &at("sftp://me@two/srv"), plain, &s), "another server, set to move");
+        let home = items[0].0.parent().unwrap();
+        assert!(already_there(&items[..1], &home, plain) && !already_there(&items[..1], &home, ctrl));
         assert!(drops_into(&items, &at("sftp://me@one/home/b")));
         assert!(!drops_into(&items, &at("sftp://me@one/home/a")));
         assert!(!drops_into(&items, &at("sftp://me@one/home/a/sub")));

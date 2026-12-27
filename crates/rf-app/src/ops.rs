@@ -1814,13 +1814,72 @@ mod tests {
     }
 }
 
-/// Copy or move for files dropped from another program (or another of our processes): [`leaf_sys::dnd::default_transfer`], but a
+/// Where a drop goes, as the settings tell it apart ("Drag and drop").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Way {
+    SameDrive,
+    OtherDrive,
+    Network,
+}
+
+/// Whether a drop moves: the key held, else what is set for this way.
+pub(crate) fn drop_moves(way: Way, ctrl: bool, shift: bool, s: &crate::settings::Settings) -> bool {
+    let set = match way {
+        Way::SameDrive => s.drop_same_drive,
+        Way::OtherDrive => s.drop_other_drive,
+        Way::Network => s.drop_network,
+    };
+    !ctrl && (shift || set == crate::settings::DropPref::Move)
+}
+
+/// Copy or move for local files dropped on the local folder `dest`, by the settings and the keys. Files of a copy-only drag are copied.
+pub(crate) fn drop_kind(sources: &[std::path::PathBuf], dest: &std::path::Path, ctrl: bool, shift: bool, cx: &App) -> leaf_sys::fileops::Transfer {
+    use leaf_sys::fileops::Transfer;
+    if leaf_sys::dnd::marked_copy_only(sources) {
+        return Transfer::Copy;
+    }
+    // (without keys: a move is what it says of one drive)
+    let way = if leaf_sys::dnd::default_transfer(sources, dest, false, false) == Transfer::Move {
+        Way::SameDrive
+    } else if leaf_sys::localized::is_network(dest) || sources.iter().any(|s| leaf_sys::localized::is_network(s)) {
+        Way::Network
+    } else {
+        Way::OtherDrive
+    };
+    if drop_moves(way, ctrl, shift, cx.global::<crate::settings::Settings>()) { Transfer::Move } else { Transfer::Copy }
+}
+
+#[cfg(test)]
+mod drop_tests {
+    use super::{Way, drop_moves};
+    use crate::settings::{DropPref, Settings};
+
+    #[test]
+    fn each_way_follows_its_setting_and_the_keys_decide_first() {
+        let mut s = Settings::default();
+        // as it always was
+        assert!(drop_moves(Way::SameDrive, false, false, &s));
+        assert!(!drop_moves(Way::OtherDrive, false, false, &s));
+        assert!(!drop_moves(Way::Network, false, false, &s));
+        s.drop_same_drive = DropPref::Copy;
+        s.drop_network = DropPref::Move;
+        assert!(!drop_moves(Way::SameDrive, false, false, &s));
+        assert!(!drop_moves(Way::OtherDrive, false, false, &s));
+        assert!(drop_moves(Way::Network, false, false, &s));
+        for way in [Way::SameDrive, Way::OtherDrive, Way::Network] {
+            assert!(!drop_moves(way, true, false, &s), "Ctrl copies");
+            assert!(drop_moves(way, false, true, &s), "Shift moves");
+        }
+    }
+}
+
+/// Copy or move for files dropped from another program (or another of our processes): [`drop_kind`], but a
 /// copy when the drag's source does not allow moving (an archive's files extracted for the drag, a phone, a mail's attachment).
 /// Moving them anyway took the source's own files away, and Windows refused the drop outright before the GPUI fork chose an effect
 /// the source allows: a file dragged from an archive onto the desktop did nothing (2026-11-18).
-pub(crate) fn drop_transfer(sources: &[std::path::PathBuf], dest: &std::path::Path, ctrl: bool, shift: bool) -> leaf_sys::fileops::Transfer {
+pub(crate) fn drop_transfer(sources: &[std::path::PathBuf], dest: &std::path::Path, ctrl: bool, shift: bool, cx: &App) -> leaf_sys::fileops::Transfer {
     use crate::platform::gpui::dnd_hint;
-    let kind = leaf_sys::dnd::default_transfer(sources, dest, ctrl, shift);
+    let kind = drop_kind(sources, dest, ctrl, shift, cx);
     if kind == leaf_sys::fileops::Transfer::Move && dnd_hint::allowed() & dnd_hint::MOVE == 0 { leaf_sys::fileops::Transfer::Copy } else { kind }
 }
 
@@ -1839,8 +1898,10 @@ pub(crate) fn drop_on_program(program: PathBuf, files: Vec<PathBuf>, window: &mu
         let Ok((files, result)) = rx.await else { return };
         match result {
             Ok(Some(dest)) if !leaf_sys::dnd::is_invalid_drop(&files, &dest) => {
-                let kind = leaf_sys::dnd::default_transfer(&files, &dest, ctrl, shift);
-                cx.update(|cx| crate::status_center::transfer(cx, kind, files, dest));
+                cx.update(|cx| {
+                    let kind = drop_kind(&files, &dest, ctrl, shift, cx);
+                    crate::status_center::transfer(cx, kind, files, dest)
+                });
             }
             Err(err) => {
                 let _ = window.update(cx, |_, window, cx| crate::program_launch::launch_error(err, window, cx));

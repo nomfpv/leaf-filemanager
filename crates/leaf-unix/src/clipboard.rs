@@ -217,7 +217,7 @@ fn uri_list(paths: &[PathBuf]) -> String {
     paths.iter().map(|p| format!("file://{}\r\n", encode(p))).collect()
 }
 
-fn encode(p: &Path) -> String {
+pub(crate) fn encode(p: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
     let mut s = String::new();
     for &b in p.as_os_str().as_bytes() {

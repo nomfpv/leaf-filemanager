@@ -202,6 +202,7 @@ pub static STEPS: &[Step] = &[
         items: &[
             item(Page::Files, "Show the full path in the address bar", &["address_full_path"], Spot::AddressBar, "Clickable folder parts turn into one line of text."),
             item(Page::Files, "Show the full path in the window title", &["title_full_path"], Spot::TitleBar, "The title of the window grows from a name to a path."),
+            item(Page::Appearance, "Title bar of the desktop", &["system_titlebar"], Spot::TitleBar, "Your desktop's own bar and buttons sit above the tabs."),
             item(Page::Files, "Run commands from the address bar", &["address_commands"], Spot::AddressBar, "Type a program name into the address bar to start it here."),
             item(Page::Files, "Aliases", &["folder_aliases"], Spot::AddressBar, "A short @name in the address bar stands for a folder."),
         ],
@@ -338,6 +339,7 @@ pub static STEPS: &[Step] = &[
             item(Page::General, "A new tab opens", &["new_tab_opens"], Spot::Tabs, "The next tab shows Home or the folder in front."),
             item(Page::General, "Always switch to the newly opened tab", &["focus_new_tab"], Spot::Tabs, "The new tab comes to the front or waits behind."),
             item(Page::General, "Open folders from other programs in a new window", &["launch_in_new_window"], Spot::Whole, "A folder from outside arrives as a tab or as a window."),
+            system(Page::Advanced, "Open and Save windows of other programs", &[], Spot::Whole, "Another program asks for a file and leaf's window opens for it."),
             item(Page::General, "Open saved sessions in this window", &["sessions_in_this_window"], Spot::Tabs, "A saved session replaces these tabs or opens beside them."),
         ],
     },
@@ -528,6 +530,7 @@ pub static STEPS: &[Step] = &[
         essential: false,
         scene: Scene::Transfer,
         items: &[
+            item(Page::Files, "Drag and drop", &["drop_same_drive", "drop_other_drive", "drop_network"], Spot::List, "Files dropped on a folder move there or are copied, by where they come from."),
             item(Page::Advanced, "Fast file operations", &["fast_file_ops"], Spot::Whole, "The copy's speed and progress come from leaf's own engine or from the system's."),
             item(Page::Advanced, "Verify copies", &["copy_verify"], Spot::Whole, "A verifying phase follows the copy."),
             item(Page::Advanced, "Copy speed limit", &["copy_speed_limit"], Spot::Whole, "The speed stops climbing at your limit."),

@@ -199,6 +199,30 @@ pub fn save_as_copy(v: &VPath, local: &Path, cancelled: &dyn Fn() -> bool) -> Re
     }
 }
 
+/// Uploads `local` as the new file `v`: under a part name first, and never over anything (`Exists`).
+pub fn save_new(v: &VPath, local: &Path, cancelled: &dyn Fn() -> bool) -> Result<Fetched, FsError> {
+    if v.scheme() == "sftp" {
+        save_new_with(&*crate::sftp_backend(), v, local, cancelled)
+    } else {
+        save_new_with(&*backend(v)?, v, local, cancelled)
+    }
+}
+
+fn save_new_with(fs: &dyn Fs, v: &VPath, local: &Path, cancelled: &dyn Fn() -> bool) -> Result<Fetched, FsError> {
+    let part = v.parent().ok_or(FsError::Denied)?.join(&leaf_vfs::copy::part_name(v.name()));
+    let sent = match fs.open_write(&part, WriteOpts::CREATE_NEW).and_then(|w| send(local, w, cancelled)).and_then(|n| fs.rename(&part, v, false).map(|()| n)) {
+        Ok(n) => n,
+        Err(e) => {
+            // (a part file someone else put there is not ours to remove)
+            if e != FsError::Exists || fs.stat(v).is_ok() {
+                let _ = fs.remove(&part, false);
+            }
+            return Err(e);
+        }
+    };
+    Ok(state_after(fs, v, sent))
+}
+
 pub(crate) fn save_back_with(fs: &SftpFs, v: &VPath, local: &Path, fetched: &Fetched, allow_empty: bool, cancelled: &dyn Fn() -> bool) -> Result<Fetched, SaveError> {
     unchanged(fs, v, local, fetched, allow_empty)?;
     let w = fs.open_write_keeping_backup(v, &backup_name(v.name()))?;
@@ -393,6 +417,24 @@ mod steps_tests {
         fn set_meta(&self, p: &VPath, m: &MetaChange) -> Result<(), FsError> {
             self.0.set_meta(p, m)
         }
+    }
+
+    #[test]
+    fn a_new_file_is_never_written_over_another() {
+        let dir = std::env::temp_dir().join(format!("leaf-new-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("a.txt");
+        std::fs::write(&local, b"mine").unwrap();
+        let mem = MemFs::new();
+        let at = |p: &str| VPath::parse(&format!("mem://new/{p}")).unwrap();
+        mem.put_dir(&at("d"), 1);
+        assert_eq!(save_new_with(&mem, &at("d/a.txt"), &local, &|| false).unwrap().size, 4);
+        assert_eq!(save_new_with(&mem, &at("d/a.txt"), &local, &|| false), Err(FsError::Exists));
+        assert_eq!(save_new_with(&mem, &at("d/b.txt"), &local, &|| true), Err(FsError::Cancelled));
+        let mut names = Vec::new();
+        mem.list(&at("d"), 10, &|| false, &mut |v| names.extend(v.into_iter().map(|e| e.name.to_string()))).unwrap();
+        assert_eq!(names, ["a.txt"], "no part file stays behind");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

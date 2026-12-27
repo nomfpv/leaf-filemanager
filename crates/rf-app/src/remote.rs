@@ -310,8 +310,11 @@ pub fn init_ui(cx: &mut App) {
 }
 
 fn try_show(pending: &mut Option<Ask>, cx: &mut App) {
-    let mains = crate::workspace::main_windows(cx);
-    let w = cx.active_window().filter(|a| mains.contains(a)).or_else(|| mains.first().copied());
+    let mut windows = crate::workspace::main_windows(cx);
+    // (an Open / Save window goes first: it is what the user has in front of them)
+    #[cfg(unix)]
+    windows.splice(0..0, crate::file_chooser::windows(cx));
+    let w = cx.active_window().filter(|a| windows.contains(a)).or_else(|| windows.first().copied());
     let Some(w) = w else {
         // no window to ask in: no
         if let Some(a) = pending.take() {
@@ -2329,22 +2332,8 @@ pub fn edit_file(cx: &mut App, v: VPath, size: u64) {
                 Err(e) => return Err(anyhow_of(e)),
             }
         };
-        let dir = local.parent().map(Path::to_path_buf).ok_or_else(|| anyhow::anyhow!("no folder"))?;
         let stamp = Arc::new(Mutex::new(local_stamp(&local)));
-        let watch = {
-            let (stamp, local, tx) = (stamp.clone(), local.clone(), tx.clone());
-            let file = local.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            leaf_sys::watch::watch_dir_changes(&dir, std::time::Duration::from_millis(500), move |c| {
-                if !c.rescan && !c.names.iter().any(|n| *n == file) {
-                    return;
-                }
-                // (editors save in steps; only a copy that is there and differs from the last one counts)
-                let now = local_stamp(&local);
-                if now.is_some() && now != *stamp.lock().unwrap_or_else(|e| e.into_inner()) {
-                    let _ = tx.unbounded_send(local.clone());
-                }
-            })?
-        };
+        let watch = watch_edit(&local, stamp.clone(), tx.clone())?;
         let e = Editing { remote: v.clone(), fetched: Arc::new(Mutex::new(leaf_remote::edit::Fetched::of(&meta))), stamp, saving: Arc::default(), _watch: watch };
         {
             let mut edits = EDITS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2354,6 +2343,253 @@ pub fn edit_file(cx: &mut App, v: VPath, size: u64) {
         leaf_sys::openrules::open(&local)?;
         Ok(true)
     }, Some(done));
+}
+
+// ------------------------------------------------------------------------------------------------ the Open / Save window
+
+/// What stands where the Open / Save window is to go or to save.
+#[cfg(unix)]
+pub(crate) enum Stands {
+    Folder(VPath),
+    File(VPath, leaf_remote::edit::Fetched),
+    Free,
+    NoFolder,
+}
+
+/// Looks at a place on a server, through links. Blocks: a worker thread.
+#[cfg(unix)]
+pub(crate) fn look_at(v: &VPath) -> Result<Stands, String> {
+    let fs = leaf_vfs::fs_for(v.scheme()).map_err(message)?;
+    match fs.stat(v) {
+        Ok(_) => {
+            let (to, dir, _) = crate::folder_view::follow_link(v)?;
+            if dir {
+                return Ok(Stands::Folder(to));
+            }
+            let m = fs.stat(&to).map_err(message)?;
+            Ok(Stands::File(to, leaf_remote::edit::Fetched::of(&m)))
+        }
+        Err(FsError::NotFound) => match v.parent().map(|p| crate::folder_view::follow_link(&p)) {
+            Some(Ok((_, true, _))) => Ok(Stands::Free),
+            _ => Ok(Stands::NoFolder),
+        },
+        Err(e) => Err(message(e)),
+    }
+}
+
+/// Read-only copies on this PC of files on a server, for a program that opens them. `progress`: bytes so far of this file, of how
+/// many. Blocks: a worker thread.
+#[cfg(unix)]
+pub(crate) fn copies(files: &[VPath], cancelled: &dyn Fn() -> bool, progress: &dyn Fn(u64, u64)) -> Result<Vec<PathBuf>, String> {
+    files
+        .iter()
+        .map(|v| {
+            let (at, dir, size) = crate::folder_view::follow_link(v)?;
+            if dir {
+                return Err(t!("This is a folder on the server.").to_string());
+            }
+            if size > OPEN_MAX {
+                return Err(t!("This file is too big to open straight from the server (over 512 MB): copy it to this PC first.").to_string());
+            }
+            fetch(&at, OPEN_MAX, cancelled, &mut |d, all| progress(d, all)).map_err(message)
+        })
+        .collect()
+}
+
+/// A new, empty folder of its own for a file a program is to write and leaf then uploads as `to`. On the disk, not in the temp
+/// folder: a file that could not be sent is still there after a restart.
+#[cfg(unix)]
+pub(crate) fn save_slot(to: &VPath) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    static N: AtomicU64 = AtomicU64::new(0);
+    let root = crate::settings::local_data_dir().ok_or_else(|| std::io::Error::other("no data folder"))?.join("server-saves");
+    drop_sent(&root, std::time::Duration::from_secs(7 * 24 * 3600));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let dir = root.join(format!("{now}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    Ok(dir.join(leaf_vfs::names::safe_local_name(to.name())))
+}
+
+/// Beside a slot's folder: its file is on the server.
+#[cfg(unix)]
+fn sent_mark(dir: &Path) -> PathBuf {
+    dir.with_extension("sent")
+}
+
+/// Removes the slots whose file went to the server at least `age` ago and was not written since. Any other one is kept.
+#[cfg(unix)]
+fn drop_sent(root: &Path, age: std::time::Duration) {
+    for dir in std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+        let mark = sent_mark(&dir);
+        let Ok(sent) = std::fs::metadata(&mark).and_then(|m| m.modified()) else { continue };
+        let untouched = slot_state(&dir.join("x")).0.iter().all(|(_, _, t)| *t <= sent);
+        if untouched && sent.elapsed().is_ok_and(|e| e >= age) && std::fs::remove_dir_all(&dir).is_ok() {
+            let _ = std::fs::remove_file(&mark);
+        }
+    }
+}
+
+/// The files in the folder of `local`, with size and time; and whether one of them is a download that still runs.
+#[cfg(unix)]
+fn slot_state(local: &Path) -> (Vec<(std::ffi::OsString, u64, std::time::SystemTime)>, bool) {
+    let mut v: Vec<_> = local
+        .parent()
+        .and_then(|d| std::fs::read_dir(d).ok())
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let e = e.ok()?;
+            let m = e.metadata().ok()?;
+            Some((e.file_name(), m.len(), m.modified().ok()?))
+        })
+        .collect();
+    v.sort();
+    let part = v.iter().any(|(n, ..)| {
+        let n = n.to_string_lossy().to_ascii_lowercase();
+        [".part", ".crdownload", ".download", ".opdownload"].iter().any(|e| n.ends_with(e))
+    });
+    (v, part)
+}
+
+/// Whether a program has `p` open for writing (as far as this user may look).
+#[cfg(unix)]
+fn being_written(p: &Path) -> bool {
+    let Ok(procs) = std::fs::read_dir("/proc") else { return false };
+    procs.flatten().filter(|e| e.file_name().as_encoded_bytes().iter().all(u8::is_ascii_digit)).any(|e| {
+        std::fs::read_dir(e.path().join("fd")).into_iter().flatten().flatten().any(|fd| {
+            std::fs::read_link(fd.path()).is_ok_and(|to| to == p)
+                && std::fs::read_to_string(e.path().join("fdinfo").join(fd.file_name()))
+                    .ok()
+                    .and_then(|s| s.lines().find_map(|l| u32::from_str_radix(l.strip_prefix("flags:")?.trim(), 8).ok()))
+                    // (O_WRONLY or O_RDWR)
+                    .is_some_and(|f| f & 3 != 0)
+        })
+    })
+}
+
+/// How long the wait goes on while the program has written nothing at all.
+#[cfg(unix)]
+const NOTHING_CAME: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Waits until the program is done writing `local`: it is there, nobody has it open for writing, no download runs beside it, and the
+/// folder has held still for a moment (longer for an empty file: that is often only a place held). `false`: nothing ever came.
+#[cfg(unix)]
+fn wait_written(local: &Path, nothing_came: std::time::Duration, cancelled: &dyn Fn() -> bool) -> Result<bool, FsError> {
+    use std::time::{Duration, Instant};
+    let began = Instant::now();
+    let (mut last, mut since) = (slot_state(local), Instant::now());
+    loop {
+        if cancelled() {
+            return Err(FsError::Cancelled);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        let now = slot_state(local);
+        if now != last {
+            (last, since) = (now, Instant::now());
+            continue;
+        }
+        if last.0.is_empty() && began.elapsed() > nothing_came {
+            return Ok(false);
+        }
+        let Some(size) = local.file_name().and_then(|n| last.0.iter().find(|f| f.0 == n)).map(|f| f.1) else { continue };
+        let still = if size == 0 { Duration::from_secs(60) } else { Duration::from_millis(900) };
+        if !last.1 && since.elapsed() >= still && !being_written(local) {
+            return Ok(true);
+        }
+    }
+}
+
+/// A program was told to save as `local` (a [`save_slot`]): once it has written the file, it goes to the server as `to`, over the
+/// version `had` the user agreed to replace, or as a new file. As long as leaf runs, further saves of `local` go there too.
+#[cfg(unix)]
+pub(crate) fn send_when_written(local: PathBuf, to: VPath, had: Option<leaf_remote::edit::Fetched>, cx: &mut App) {
+    let tx = edit_channel(cx);
+    let title = format!("{} {}", t!("Saving to the server:"), to.name());
+    let why: Arc<Mutex<Option<String>>> = Arc::default();
+    let (why_w, kept, name, place) = (why.clone(), local.clone(), to.name().to_string(), to.parent());
+    let done: crate::status_center::OnDone = Box::new(move |ok, cx| {
+        if ok && let Some(dir) = &place {
+            touched(dir, cx);
+        }
+        // the program believes the file is saved: a failure must be seen, with no leaf window open too
+        let Some(why) = why.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let text = format!("{name}: {why}\n{} {}", t!("The file is kept here:"), kept.display());
+        std::thread::spawn(move || leaf_sys::tray::notify(t!("Not saved to the server"), &text));
+    });
+    crate::status_center::start_with(
+        cx,
+        title,
+        move |tr| {
+            let cancelled = || tr.cancel.load(Ordering::Relaxed);
+            let forget = || {
+                if let Some(d) = local.parent() {
+                    let _ = std::fs::remove_dir_all(d);
+                }
+            };
+            let sent = (|| {
+                if !wait_written(&local, NOTHING_CAME, &cancelled)? {
+                    return Ok(false);
+                }
+                let stamp = Arc::new(Mutex::new(local_stamp(&local)));
+                let after = match &had {
+                    Some(had) => leaf_remote::edit::save_back(&to, &local, had, true, &cancelled).map_err(|e| match e {
+                        leaf_remote::edit::SaveError::Fs(e) => e,
+                        e => FsError::Other(e.to_string()),
+                    })?,
+                    None => leaf_remote::edit::save_new(&to, &local, &cancelled)?,
+                };
+                // (only the version that was sent makes the slot one to clear away)
+                if local_stamp(&local) == *stamp.lock().unwrap_or_else(|e| e.into_inner())
+                    && let Some(d) = local.parent()
+                {
+                    let _ = std::fs::write(sent_mark(d), b"");
+                }
+                match watch_edit(&local, stamp.clone(), tx.clone()) {
+                    Ok(watch) => {
+                        let e = Editing { remote: to.clone(), fetched: Arc::new(Mutex::new(after)), stamp: stamp.clone(), saving: Arc::default(), _watch: watch };
+                        EDITS.lock().unwrap_or_else(|e| e.into_inner()).push((local.clone(), e));
+                        // (saved again while the first version was on its way)
+                        if local_stamp(&local) != *stamp.lock().unwrap_or_else(|e| e.into_inner()) {
+                            let _ = tx.unbounded_send(local.clone());
+                        }
+                    }
+                    Err(e) => log::warn!("remote: later saves of {} are not seen: {e:#}", local.display()),
+                }
+                Ok(true)
+            })();
+            match sent {
+                Ok(true) => Ok(true),
+                Ok(false) => {
+                    forget();
+                    Ok(false)
+                }
+                Err(FsError::Cancelled) => Ok(false),
+                Err(e) => {
+                    let e = anyhow_of(e);
+                    *why_w.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{e:#}"));
+                    Err(anyhow::anyhow!("{e:#}\n{} {}", t!("The file is kept here:"), local.display()))
+                }
+            }
+        },
+        Some(done),
+    );
+}
+
+/// Watches the editing copy `local`: a save that differs from `stamp` is sent to `tx`.
+fn watch_edit(local: &Path, stamp: Arc<Mutex<Option<(u64, std::time::SystemTime)>>>, tx: mpsc::UnboundedSender<PathBuf>) -> anyhow::Result<leaf_sys::watch::DirWatch> {
+    let dir = local.parent().ok_or_else(|| anyhow::anyhow!("no folder"))?;
+    let local = local.to_path_buf();
+    let file = local.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    leaf_sys::watch::watch_dir_changes(dir, std::time::Duration::from_millis(500), move |c| {
+        if !c.rescan && !c.names.iter().any(|n| *n == file) {
+            return;
+        }
+        // (editors save in steps; only a copy that is there and differs from the last one counts)
+        let now = local_stamp(&local);
+        if now.is_some() && now != *stamp.lock().unwrap_or_else(|e| e.into_inner()) {
+            let _ = tx.unbounded_send(local.clone());
+        }
+    })
 }
 
 /// Says where an unsent editing copy went, when the job moved one aside.
@@ -2673,6 +2909,46 @@ mod tests {
         // another file under the name, longer than what was read
         assert_eq!(look("a new log, longer\n", 5), (TailStep::Restarted, "a new log, longer\n".into()));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_file_is_sent_only_when_it_is_whole() {
+        use std::time::{Duration, Instant};
+        let root = std::env::temp_dir().join(format!("leaf-slot-{}", std::process::id()));
+        let dir = root.join("1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.bin");
+        // a browser: a place held, the download beside it, then the name
+        let (f2, d2) = (file.clone(), dir.clone());
+        let t = std::thread::spawn(move || {
+            std::fs::write(&f2, b"").unwrap();
+            std::fs::write(d2.join("a.bin.part"), b"half").unwrap();
+            std::thread::sleep(Duration::from_millis(1800));
+            std::fs::rename(d2.join("a.bin.part"), &f2).unwrap();
+            // and a program that keeps the file open while it thinks
+            let open = std::fs::OpenOptions::new().append(true).open(&f2).unwrap();
+            std::thread::sleep(Duration::from_millis(1500));
+            drop(open);
+            Instant::now()
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(super::wait_written(&file, Duration::from_secs(60), &|| false), Ok(true));
+        assert!(t.is_finished(), "not before the program closed it");
+        assert_eq!(std::fs::read(&file).unwrap(), b"half");
+        assert!(super::wait_written(&file, Duration::from_secs(60), &|| true).is_err(), "cancelled");
+        // sent: cleared away later, unless it was written again
+        super::drop_sent(&root, Duration::ZERO);
+        assert!(file.exists(), "never sent");
+        std::fs::write(super::sent_mark(&dir), b"").unwrap();
+        super::drop_sent(&root, Duration::from_secs(60));
+        assert!(file.exists(), "too soon");
+        super::drop_sent(&root, Duration::ZERO);
+        assert!(!dir.exists() && !super::sent_mark(&dir).exists());
+        // nothing was ever written
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(super::wait_written(&file, Duration::from_millis(300), &|| false), Ok(false));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

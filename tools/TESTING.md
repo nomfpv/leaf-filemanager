@@ -54,6 +54,9 @@ when unset; code in `crates/rf-app/src/check_script.rs`). One line per step, `#`
 - `tag <name>` (toggles that tag on the selection), `gototag <name>` (the tag's page)
 - `sort name|modified|created|size|type`: a click on that column header; `clip <file>`: writes the clipboard's text to the file
 - `click x y`, `rclick x y`, `move x y`: a mouse event at that point of the window, in the pixels of the pictures `shot` takes
+- `drop <x> <y> <path>|<path>`: files from another program dropped at that point of the window.
+- `choose <json>`: opens the Open / Save window (a `file_portal::Request`); `LEAF_CHECK_CHOOSER=<file>` is a script of its own for that
+  window (`wait`, `shot`, `click`, `dclick`, `rclick`, `move`, `type`, `key`, `run`), also when a program asked through the portal.
 - `shot <name>`: prints `LEAF_SHOT <name>` on stdout; if `LEAF_CHECK_SHOTDIR` is set it waits (15 s at most) for
   `<dir>/<name>.png` to appear, else 1.5 s. The wrapper takes the picture.
 - `quit`: leaves (after running operations)

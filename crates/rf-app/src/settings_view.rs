@@ -13,7 +13,7 @@ use crate::platform::gpui::hybrid;
 
 use crate::fluent_menu::{self, Item, Menu, MenuIcon};
 use crate::select_box::{Choice, select_box};
-use crate::settings::{
+use crate::settings::{DropPref, 
     self, AnimPref, BackdropPref, ClickPref, DatePref, DefaultView, DeletePref, IdePref, RendererPref, Settings, StartupPref, ThemePref,
     Visibility,
 };
@@ -2099,6 +2099,15 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             sw("scrollbar", p, s.show_scrollbar, |s, v| s.show_scrollbar = v),
         ),
     ];
+    if !cfg!(windows) {
+        v.push(card(
+            p,
+            L::PanelTop,
+            t!("Title bar of the desktop"),
+            Some(t!("Your desktop's own title bar and window buttons above the tabs, instead of the buttons leaf draws. Needs a desktop that has one to give, as KDE Plasma does.")),
+            sw("system-titlebar", p, s.system_titlebar, |s, v| s.system_titlebar = v),
+        ));
+    }
     // HyperGlass look, right under the backdrop card (index 5) while Glass is the material
     let glass = s.backdrop_in_use() == BackdropPref::Glass || crate::glass::forced();
     if glass || (collecting() && crate::settings::glass_available()) {
@@ -2593,6 +2602,27 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             vec![(ClickPref::Never, t!("Never").into()), (ClickPref::Folders, t!("Folders only").into()), (ClickPref::Always, t!("Always").into())],
             |s, v| s.single_click = v,
         ),
+    ));
+    let moves = |id: &'static str, label: &'static str, now: DropPref, set: fn(&mut Settings, DropPref)| {
+        h_flex()
+            .gap_3()
+            .items_center()
+            .justify_end()
+            .child(div().text_sm().text_color(p.text_secondary).child(label))
+            .child(dropdown(id, p, now, vec![(DropPref::Move, t!("Move").into()), (DropPref::Copy, t!("Copy").into())], set))
+    };
+    v.push(card(
+        p,
+        L::Move,
+        t!("Drag and drop"),
+        Some(t!("What happens to files you drop on a folder. The network row is for drops between this PC and a network drive or server, or between two of them; within one server the first row counts. Hold Ctrl to copy or Shift to move, whatever is set here.")),
+        v_flex()
+            .gap_2()
+            .py_2()
+            .child(moves("drop-same", t!("On the same drive"), s.drop_same_drive, |s, v| s.drop_same_drive = v))
+            .child(moves("drop-other", t!("To another drive"), s.drop_other_drive, |s, v| s.drop_other_drive = v))
+            .child(moves("drop-network", t!("Over the network"), s.drop_network, |s, v| s.drop_network = v))
+            .into_any_element(),
     ));
     v.push(card(p, L::SquarePlus, t!("Open folders in a new tab"), None, sw("dir-newtab", p, s.open_folders_in_new_tab, |s, v| s.open_folders_in_new_tab = v)));
     v.push(card(
@@ -3689,6 +3719,94 @@ fn apply_default_file_manager(on: bool) -> anyhow::Result<()> {
     r
 }
 
+/// At leaf's start: the state of the Open / Save switch, and its files name this leaf (`follow`: not from a test copy).
+#[cfg(unix)]
+pub(crate) fn file_dialog_at_start(follow: bool) {
+    use leaf_sys::file_portal as fp;
+    if follow
+        && let Ok(exe) = std::env::current_exe()
+        && !is_build_folder_exe(&exe)
+    {
+        fp::refresh(&exe);
+    }
+    crate::FILE_DIALOG.store(fp::is_on(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Why the Open / Save switch cannot be turned on from this copy, if it cannot.
+#[cfg(unix)]
+fn file_dialog_refusal() -> Option<&'static str> {
+    (!crate::FILE_DIALOG.load(std::sync::atomic::Ordering::Relaxed)
+        && std::env::current_exe().is_ok_and(|e| is_build_folder_exe(&e))
+        && std::env::var_os("LEAF_DFM_ALLOW_BUILD").is_none())
+    .then(|| t!("This copy of leaf runs from a build folder (target). Other programs would start that file for their Open and Save windows. Turn this on from an installed leaf."))
+}
+
+/// The work of the switch, on the calling thread.
+#[cfg(unix)]
+fn apply_file_dialog(on: bool) -> anyhow::Result<()> {
+    let r = std::env::current_exe().map_err(Into::into).and_then(|exe| leaf_sys::file_portal::set(on, &exe));
+    crate::FILE_DIALOG.store(leaf_sys::file_portal::is_on(), std::sync::atomic::Ordering::Relaxed);
+    r
+}
+
+/// `leaf file-dialog status|on|off`: as [`default_fm_cli`].
+#[cfg(unix)]
+pub(crate) fn file_dialog_cli(arg: Option<&str>) -> i32 {
+    let is_on = leaf_sys::file_portal::is_on();
+    crate::FILE_DIALOG.store(is_on, std::sync::atomic::Ordering::Relaxed);
+    match arg {
+        Some("status") => {
+            println!("{}", if is_on { "leaf is the file dialog of other programs" } else { "leaf is not the file dialog of other programs" });
+            if is_on { 0 } else { 1 }
+        }
+        Some(a @ ("on" | "off")) => {
+            let on = a == "on";
+            if let Some(why) = file_dialog_refusal().filter(|_| on) {
+                println!("{why}");
+                return 1;
+            }
+            match apply_file_dialog(on) {
+                Ok(()) if on => println!("leaf is now the file dialog of other programs; programs of the desktop itself use it after the next sign-in"),
+                Ok(()) => println!("leaf is no longer the file dialog of other programs"),
+                Err(e) => {
+                    println!("could not change the file dialog: {e:#}");
+                    return 1;
+                }
+            }
+            0
+        }
+        _ => {
+            eprintln!("leaf file-dialog status | on | off");
+            2
+        }
+    }
+}
+
+/// The card of that switch.
+#[cfg(unix)]
+fn file_dialog_card(p: &Palette) -> AnyElement {
+    let on = crate::FILE_DIALOG.load(std::sync::atomic::Ordering::Relaxed);
+    let refused = file_dialog_refusal();
+    card(
+        p,
+        L::FolderOpen,
+        t!("Open and Save windows of other programs"),
+        Some(refused.unwrap_or(t!("When another program asks for a file or a folder, leaf shows the window for it instead of the desktop's own. Browsers and Flatpak programs use it at once, the desktop's own programs after you sign out and in. Programs that draw their own file window keep it. Switching it ends a running screen share."))),
+        switch("file-dialog", p, on, move |window, _| {
+            if refused.is_some() {
+                return;
+            }
+            std::thread::spawn(move || {
+                if let Err(e) = apply_file_dialog(!on) {
+                    log::warn!("file dialog: {e:#}");
+                    settings::tell(format!("{}\n\n{e:#}", t!("The Open and Save windows could not be changed.")));
+                }
+            });
+            window.refresh();
+        }),
+    )
+}
+
 /// `leaf default-fm status|on|off`: one plain line, the exit code (0 done / yes, 1 not done / no, 2 wrong use). `on` keeps the
 /// build-folder refusal of the Settings switch.
 pub(crate) fn default_fm_cli(arg: Option<&str>) -> i32 {
@@ -4043,6 +4161,8 @@ fn advanced(p: &Palette, s: &Settings, cx: &App) -> Vec<AnyElement> {
             }),
         ),
     ];
+    #[cfg(unix)]
+    out.push(file_dialog_card(p));
     out.extend(archives);
     out.extend([
         card(

@@ -41,6 +41,8 @@ mod branch_map;
 mod agent_usage;
 mod agents;
 mod agents_view;
+#[cfg(unix)]
+mod file_chooser;
 mod session_view;
 mod lanes;
 mod launch;
@@ -255,6 +257,9 @@ pub(crate) fn install_panic_log() {
 
 /// Whether leaf is registered as the default file manager (HKCU).
 pub static DEFAULT_FM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether leaf is the Open / Save window of the user's programs (`leaf_sys::file_portal`; read once at start, then kept by the switch).
+#[cfg(unix)]
+pub static FILE_DIALOG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Opens a leaf window. `start = None` restores the session (first window) or opens Home.
 pub fn open_main_window(
     start: Option<Location>,
@@ -317,8 +322,8 @@ fn open_placed(
         window_background: crate::theme::window_material(WindowBackgroundAppearance::MicaBackdrop),
         // Wayland app id / X11 WM_CLASS: the desktop file leaf.desktop gives the window its icon and name
         app_id: (!cfg!(windows)).then(|| "leaf".to_string()),
-        // Linux: the window draws its own caption buttons, edges and shadow (Windows ignores this)
-        window_decorations: Some(gpui_kit::WindowDecorations::Client),
+        // Linux: the window draws its own caption buttons, edges and shadow, or the desktop does (Windows ignores this)
+        window_decorations: Some(crate::settings::decorations(cx)),
         ..TitleBar::window_options()
     };
     let opened = gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| Workspace::new(start, ipc, window, cx)));
@@ -528,6 +533,14 @@ pub fn run_with(ext: ext::Extensions) {
     if std::env::args().nth(1).as_deref() == Some("default-fm") {
         std::process::exit(settings_view::default_fm_cli(std::env::args().nth(2).as_deref()));
     }
+    // `leaf file-portal`: the service the desktop's portal asks for Open / Save windows (started by the session bus);
+    // `leaf file-dialog status|on|off`: the switch of Settings
+    #[cfg(unix)]
+    match std::env::args().nth(1).as_deref() {
+        Some("file-portal") => std::process::exit(leaf_sys::file_portal::serve()),
+        Some("file-dialog") => std::process::exit(settings_view::file_dialog_cli(std::env::args().nth(2).as_deref())),
+        _ => {}
+    }
     // Velopack (installer / updater): first, it may run an install hook and exit
     installer::startup();
     // the id Velopack gives the Start menu / taskbar shortcuts: a pin survives updates. Only the installed copy takes it: a copy
@@ -585,7 +598,12 @@ pub fn run_with(ext: ext::Extensions) {
     // user's own can run this)
     let quick_search = cli.args.iter().cloned().nth(1).as_deref() == Some(quick_search::LAUNCH_ARG);
     let arg = cli.args.iter().cloned().nth(1).map(|a| a.trim().trim_matches('"').to_string()).filter(|a| !a.is_empty());
-    let arg = arg.filter(|_| !open_look_settings && !quick_search);
+    // `--file-chooser`: no window; the request for an Open / Save window follows over the socket
+    #[cfg(unix)]
+    let for_chooser = cli.args.iter().cloned().nth(1).as_deref() == Some(leaf_sys::file_portal::LAUNCH_ARG);
+    #[cfg(not(unix))]
+    let for_chooser = false;
+    let arg = arg.filter(|_| !open_look_settings && !quick_search && !for_chooser);
     // jump list task "New window"
     let new_window = arg.as_deref() == Some(leaf_sys::jumplist::NEW_WINDOW_ARG);
     let arg = arg.filter(|_| !new_window);
@@ -770,6 +788,8 @@ pub fn run_with(ext: ext::Extensions) {
         if registers {
             crate::capture::refresh();
         }
+        #[cfg(unix)]
+        crate::settings_view::file_dialog_at_start(registers);
         DEFAULT_FM.store(
             leaf_sys::default_fm::is_enabled(leaf_sys::default_fm::CLASSES),
             std::sync::atomic::Ordering::Relaxed,
@@ -819,6 +839,8 @@ pub fn run_with(ext: ext::Extensions) {
         _ if open_look_settings => look::ipc::ToApp::OpenSettings.encode(),
         _ if new_window => leaf_sys::jumplist::NEW_WINDOW_ARG.to_string(),
         _ if quick_search => quick_search::LAUNCH_ARG.to_string(),
+        #[cfg(unix)]
+        _ if for_chooser => leaf_sys::file_portal::LAUNCH_ARG.to_string(),
         _ if select.is_some() => format!("{}{}", workspace::SELECT_PREFIX, select.as_deref().unwrap_or_default()),
         // (the running window finds the nearest folder itself, and says it there)
         Some(Location::Path(p)) => gone.as_ref().unwrap_or(p).to_string_lossy().into_owned(),
@@ -882,7 +904,7 @@ pub fn run_with(ext: ext::Extensions) {
     // a drag of files that live inside the source (a mail's attachment, a browser's image) is dropped as files (see leaf_sys::vfiles)
     crate::platform::gpui::dnd_hint::set_virtual_reader(leaf_sys::vfiles::drag_paths);
     // (the first window on the CPU renderer or on the card: what this machine was like the last time, see `fast_start`)
-    fast_start::before_app(!quick_search && !open_look_settings);
+    fast_start::before_app(!quick_search && !open_look_settings && !for_chooser);
     start_mark("before the app");
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         start_mark("app running");
@@ -956,6 +978,9 @@ pub fn run_with(ext: ext::Extensions) {
             // started for the quick search only: no main window (it quits when that closes,
             // unless running in the background)
             quick_search::toggle(cx);
+        } else if for_chooser {
+            #[cfg(unix)]
+            file_chooser::leave_if_unused(cx);
         } else {
             start_mark("opening the window");
             open_main_window(if open_look_settings { Some(Location::Settings) } else { start }, None, None, cx);
@@ -1040,6 +1065,24 @@ pub fn run_with(ext: ext::Extensions) {
                     cx.update(|cx| capture::handle(req, ack, cx));
                     continue;
                 }
+                // another program's Open / Save window, from `leaf file-portal`: answered when the user has chosen
+                #[cfg(unix)]
+                {
+                    use leaf_sys::file_portal as fp;
+                    if let Some(req) = msg.strip_prefix(fp::PREFIX) {
+                        cx.update(|cx| file_chooser::handle(req, ack, cx));
+                        continue;
+                    }
+                    if let Some(id) = msg.strip_prefix(fp::CLOSE_PREFIX) {
+                        cx.update(|cx| file_chooser::close(id, ack, cx));
+                        continue;
+                    }
+                    // (two requests at once started leaf twice: this one is here already)
+                    if msg == fp::LAUNCH_ARG {
+                        ack.done();
+                        continue;
+                    }
+                }
                 leaf_sys::handover::trace("first: acting on a request");
                 let shown = cx.update(|cx| workspace::route_ipc_shown(msg, cx));
                 // (no window could be made: the second launch is told, and shows the folder itself)
@@ -1064,7 +1107,7 @@ pub fn run_with(ext: ext::Extensions) {
             share_ui::init(cx);
         }
         // "Your numbers": one launch, and the time a window is in front (not in the helper process of quick search)
-        if !quick_search {
+        if !quick_search && !for_chooser {
             usage::bump(usage::Counter::Launches, 1);
             usage::start_focus_clock(cx);
         }
@@ -1077,6 +1120,8 @@ pub fn run_with(ext: ext::Extensions) {
             conflict_dialog::window_closed(id, cx);
             settings_view::window_closed(id, cx);
             status_note::window_closed(id, cx);
+            #[cfg(unix)]
+            file_chooser::window_closed(id, cx);
             last_window::settle(cx);
         })
         .detach();

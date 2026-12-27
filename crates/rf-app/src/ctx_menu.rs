@@ -469,8 +469,36 @@ impl FolderView {
         fluent_menu::show(Menu { quick: Vec::new(), items }, at, window, cx);
     }
 
+    /// The Open / Save window's menu: what helps to find or make the place, nothing that opens tabs or programs.
+    fn show_picking_menu(&mut self, background: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let me = cx.entity().downgrade();
+        let mut items = Vec::new();
+        let one = if self.on_server() { self.remote_items_writable() && self.selection_remote_all().len() == 1 } else { self.selection_paths().len() == 1 };
+        if !background && one {
+            items.push(Item::action(t!("Rename"), icon(L::Pencil), act(&me, |v, _, cx| {
+                v.request_rename();
+                cx.notify();
+            })));
+            items.push(Item::Separator);
+        }
+        items.extend([
+            Item::action(t!("New folder"), icon(L::FolderPlus), act(&me, |v, _, cx| v.create_new(true, cx))),
+            Item::action(t!("Refresh"), icon(L::RefreshCw), act(&me, |v, _, cx| v.refresh(cx))),
+            Item::action(t!("Show hidden items"), icon(L::Eye), act(&me, |v, _, cx| v.toggle_hidden(cx))).checked(self.filter.show_hidden),
+            Item::Separator,
+            Item::sub(t!("View"), icon(L::LayoutGrid), layout_items(&me, self.shown_mode(), self.grid_style, self.current_dir().is_some())),
+            Item::sub(t!("Sort"), icon(L::ArrowUpDown), sort_items(&me, self.sort, self.sort_offers(cx))),
+        ]);
+        let at = self.menu_point(window);
+        fluent_menu::show(Menu { quick: Vec::new(), items }, at, window, cx);
+    }
+
     /// Opens our context menu for the selection (or the folder background) at the mouse.
     pub fn show_context_menu(&mut self, background: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picking {
+            self.show_picking_menu(background, window, cx);
+            return;
+        }
         if matches!(self.location(), rf_core::history::Location::Shell { .. }) {
             if shift_down() {
                 self.show_shell_folder_menu(background, cx);

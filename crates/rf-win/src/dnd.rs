@@ -93,6 +93,11 @@ pub fn mark_copy_only(items: &[PathBuf], for_how_long: Duration) {
 }
 
 /// Whether every one of `sources` belongs to a copy-only drag that is going on or has just ended at `now`.
+/// Whether `sources` belong to a drag that was started copy-only: such files are never moved.
+pub fn marked_copy_only(sources: &[PathBuf]) -> bool {
+    copy_only_at(sources, Instant::now())
+}
+
 fn copy_only_at(sources: &[PathBuf], now: Instant) -> bool {
     let Ok(marks) = COPY_ONLY.lock() else { return false };
     !sources.is_empty() && sources.iter().all(|s| marks.iter().any(|(m, until)| *until > now && *m == key(s)))
