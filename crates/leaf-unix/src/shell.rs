@@ -34,7 +34,34 @@ pub(crate) fn which(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(name)).find(|p| is_exe(p))
 }
 
+/// An AppImage the user made executable: an ELF program with the AppImage mark (`AI`, then its type 1 or 2) at byte 8.
+fn is_runnable_appimage(path: &Path) -> bool {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    // (metadata first: opening a pipe would wait for its other end)
+    if !path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) {
+        return false;
+    }
+    let mut head = [0u8; 11];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok() && head.starts_with(b"\x7fELF") && matches!(&head[8..], b"AI\x01" | b"AI\x02")
+}
+
+/// Starts a program file itself, in its own folder.
+fn run_program(path: &Path) -> anyhow::Result<()> {
+    let abs = std::path::absolute(path)?;
+    let mut c = Command::new(&abs);
+    if let Some(dir) = abs.parent() {
+        c.current_dir(dir);
+    }
+    spawn_reaped(c)
+}
+
+/// Opens a file or an address with the desktop's default. An executable AppImage is started directly: KDE's opener behind `xdg-open`
+/// refuses every program ("launching executables is not allowed in this context"), whatever its permissions.
 pub fn open(path: &Path) -> anyhow::Result<()> {
+    if is_runnable_appimage(path) {
+        return run_program(path);
+    }
     crate::fileops::require_text_names(&[path])?;
     let exe = which("xdg-open").ok_or_else(|| anyhow::anyhow!("xdg-open is not installed"))?;
     let mut c = Command::new(exe);
@@ -257,4 +284,31 @@ pub fn open_terminal_running(kind: Terminal, dir: &Path, program: &Path, args: &
         return spawn_reaped(c);
     }
     anyhow::bail!("no terminal program found")
+}
+
+#[cfg(test)]
+mod appimage_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn only_an_executable_file_with_the_appimage_mark_is_started_directly() {
+        let dir = std::env::temp_dir().join(format!("leaf-appimage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, bytes: &[u8], mode: u32| {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            p
+        };
+        let app = b"\x7fELF\x02\x01\x01\x00AI\x02\x00";
+        assert!(is_runnable_appimage(&file("a.AppImage", app, 0o755)));
+        assert!(is_runnable_appimage(&file("no-extension", app, 0o755)));
+        assert!(!is_runnable_appimage(&file("not-allowed.AppImage", app, 0o644)));
+        assert!(!is_runnable_appimage(&file("text.AppImage", b"just some text", 0o755)));
+        assert!(!is_runnable_appimage(&file("short.AppImage", b"\x7fELF", 0o755)));
+        assert!(!is_runnable_appimage(&dir));
+        assert!(!is_runnable_appimage(&dir.join("missing")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
