@@ -3,7 +3,7 @@
 //! the card shows the first three.
 
 /// The release the lists below are about.
-pub(crate) const VERSION: &str = "0.11.2";
+pub(crate) const VERSION: &str = "0.11.3";
 
 /// The system a line concerns.
 #[derive(Clone, Copy, PartialEq)]
@@ -29,18 +29,25 @@ pub(crate) fn here(list: &'static [Line]) -> impl Iterator<Item = &'static str> 
 
 use On::{Both as B, Linux as L, Win as W};
 
-pub(crate) const FIXED: &[Area] = &[];
-
-pub(crate) const IMPROVED: &[Line] = &[
-    (B, "Choose whether dragging moves or copies"),
-    (B, "Set it per drive and for the network"),
+pub(crate) const FIXED: &[Area] = &[
+    Area {
+        name: "Details list",
+        summary: "columns in narrow windows",
+        lines: &[
+            (B, "Columns adapt when the window gets narrow"),
+            (B, "Your column widths return in a wider window"),
+        ],
+    },
+    Area {
+        name: "AppImages",
+        summary: "start with double click",
+        lines: &[(L, "An executable AppImage starts with a double click")],
+    },
 ];
 
-pub(crate) const NEW: &[Line] = &[
-    (L, "leaf can be every program's Open and Save window"),
-    (L, "Open and save on your servers from any program"),
-    (L, "The desktop's own title bar can be used"),
-];
+pub(crate) const IMPROVED: &[Line] = &[];
+
+pub(crate) const NEW: &[Line] = &[];
 
 pub(crate) const REMOVED: &[Line] = &[];
 
