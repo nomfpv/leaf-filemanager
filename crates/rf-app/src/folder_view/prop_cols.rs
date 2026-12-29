@@ -256,7 +256,7 @@ impl FolderView {
         if chosen.is_empty() {
             return Vec::new();
         }
-        let room = f32::from(self.content_width) - self.name_fixed(cx).unwrap_or(180.) - 24. - self.gutter();
+        let room = f32::from(self.content_width) - self.name_wanted(cx).map_or(180., |w| w.min(180.)) - 24. - self.gutter();
         let n = pc::fit_count(chosen.iter().map(|c| c.width), room);
         chosen.iter().take(n).cloned().enumerate().collect()
     }

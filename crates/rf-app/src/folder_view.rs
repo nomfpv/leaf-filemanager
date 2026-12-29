@@ -317,6 +317,8 @@ struct Cols {
     perms: bool,
 }
 
+/// The names have this much (or the width they were dragged to, when that is less) before the other columns get room they do not need.
+const NAME_EASY: f32 = 300.;
 /// The width of the permissions column.
 const PERMS_COL_W: f32 = 170.;
 /// How long the status bar says what was just done.
@@ -5879,17 +5881,53 @@ impl FolderView {
         self.col_live.unwrap_or_else(|| {
             let c = &cx.global::<crate::settings::Settings>().columns;
             let (a, b, g) = (c.widths, c.extra_widths, c.git_widths);
-            self.auto_cols.apply([a[0], a[1], a[2], a[3], b[0], b[1], b[2], g[0], g[1], g[2], g[3]].map(f32::from))
+            let mut w = self.auto_cols.apply([a[0], a[1], a[2], a[3], b[0], b[1], b[2], g[0], g[1], g[2], g[3]].map(f32::from));
+            self.give_slack(&mut w, cx);
+            w
         })
     }
 
+    /// In a pane too narrow for all of it, a column dragged wider than its content gives that empty room up before the names are
+    /// squeezed or a column is hidden. The stored widths stay: they are back once there is room.
+    fn give_slack(&self, w: &mut [f32; 11], cx: &App) {
+        let pane = f32::from(self.content_width);
+        if pane <= 0. {
+            return;
+        }
+        let c = self.wanted_cols(cx);
+        // (in a search the type column is the location, with a width of its own)
+        let search = self.is_search();
+        let shown = [c.modified, c.created, c.kind && !search, c.size, c.tags, c.git, c.sync, c.commit[0], c.commit[1], c.commit[2], c.commit[3]];
+        let mut need = 24. + self.gutter() + self.props_used_width(cx) + self.name_wanted(cx).map_or(NAME_EASY, |n| n.min(NAME_EASY));
+        need += w.iter().zip(shown).filter(|(_, on)| *on).map(|(w, _)| w).sum::<f32>();
+        if c.perms {
+            need += PERMS_COL_W;
+        }
+        if c.kind && search {
+            need += f32::from(self.type_col_w(cx));
+        }
+        self.auto_cols.give_slack(w, shown, need - pane);
+    }
+
     /// The Name column's width when it has one (a divider was dragged: the columns stand from the left, the room left over is at the
-    /// right end, as in Explorer); `None` while it takes what the other columns leave.
+    /// right end, as in Explorer); `None` while it takes what the other columns leave. In a pane too narrow for it the names give way
+    /// before a column is hidden; the width that was set comes back with the room.
     fn name_fixed(&self, cx: &App) -> Option<f32> {
+        self.name_wanted(cx).map(|w| auto_cols::name_given(w, self.name_room(cx)))
+    }
+
+    /// The width the Name column was given by a drag, whatever the pane has room for.
+    fn name_wanted(&self, cx: &App) -> Option<f32> {
         self.name_live.or_else(|| {
             let w = cx.global::<crate::settings::Settings>().columns.name_width;
             (w > 0).then_some(f32::from(w))
         })
+    }
+
+    /// The room the Name column can have beside the columns that show (0 before the first layout).
+    fn name_room(&self, cx: &App) -> f32 {
+        let pane = f32::from(self.content_width);
+        if pane <= 0. { 0. } else { (pane - 24. - self.gutter() - self.cols_used(cx)).max(1.) }
     }
 
     /// The width the Name column has now (what it is given, or what the other columns leave it).
@@ -5897,10 +5935,9 @@ impl FolderView {
         self.name_fixed(cx).unwrap_or_else(|| 180. + self.spare_width(cx))
     }
 
-    /// Which Details columns show: the ones turned on that make sense here (git inside a
-    /// repository, sync with cloud files, location in search), then as many as fit the pane
-    /// in priority order — the name column keeps at least 180 px.
-    fn visible_cols(&self, cx: &App) -> Cols {
+    /// The Details columns that are turned on and make sense here (git inside a repository, sync with cloud files, location in
+    /// search), whether or not they fit the pane.
+    fn wanted_cols(&self, cx: &App) -> Cols {
         let c = &cx.global::<crate::settings::Settings>().columns;
         const PINNED: u32 = 0x80000;
         let cloud = c.sync && self.location().path().is_some() && {
@@ -5913,10 +5950,34 @@ impl FolderView {
                 }
             }
         };
+        // the mockups' rule for a narrow pane: Type goes at 560 px and less, Modified at 400 px and less (a half-width pane of a
+        // 1280 px window shows Name, Size and Modified; Type comes back from about 1400 px)
+        let pane = f32::from(self.content_width);
+        let repo = self.git.is_some() && !self.is_search();
+        Cols {
+            modified: c.modified && (pane > 400. || pane <= 0.),
+            created: c.created && !self.is_search(),
+            kind: c.kind && (pane > 560. || pane <= 0.),
+            size: c.size,
+            // (the tag column only where an item has a tag, as the Git column only inside a repository)
+            tags: c.tags && !self.is_search() && self.auto_cols.tags_any,
+            git: c.git && self.git.is_some(),
+            sync: cloud,
+            commit: [c.git_message && repo, c.git_author && repo, c.git_date && repo, c.git_hash && repo],
+            // (only where the entries carry Unix permissions: Linux paths and SFTP hosts)
+            perms: c.permissions && self.entries.first().is_some_and(|e| e.mode != 0),
+        }
+    }
+
+    /// Which Details columns show: of the wanted ones as many as fit the pane in priority order. The name column gives way down to
+    /// 150 px first, also when it was dragged to a width.
+    fn visible_cols(&self, cx: &App) -> Cols {
+        let c = self.wanted_cols(cx);
         let w = self.col_widths(cx);
         // the property columns the user added are placed first: the fixed columns share what is left
         // (the Name column keeps at least 150 px: with the mockups' tight widths Name, Size, Modified and Type share a half-width pane)
-        let mut free = f32::from(self.content_width) - self.name_fixed(cx).unwrap_or(150.) - 24. - self.gutter() - self.props_used_width(cx);
+        let mut free =
+            f32::from(self.content_width) - self.name_wanted(cx).map_or(150., |w| w.min(150.)) - 24. - self.gutter() - self.props_used_width(cx);
         let mut take = |want: bool, width: f32| -> bool {
             if want && width <= free {
                 free -= width;
@@ -5925,29 +5986,23 @@ impl FolderView {
                 false
             }
         };
-        // the mockups' rule for a narrow pane: Type goes at 560 px and less, Modified at 400 px and less (a half-width pane of a
-        // 1280 px window shows Name, Size and Modified; Type comes back from about 1400 px)
-        let pane = f32::from(self.content_width);
         let size = take(c.size, w[3]);
-        let modified = (pane > 400. || pane <= 0.) && take(c.modified, w[0]);
-        let kind = (pane > 560. || pane <= 0.) && take(c.kind, f32::from(self.type_col_w(cx)));
-        let git = take(c.git && self.git.is_some(), w[5]);
-        // (the tag column only where an item has a tag, as the Git column only inside a repository)
-        let tags = take(c.tags && !self.is_search() && self.auto_cols.tags_any, w[4]);
-        let sync = take(cloud, w[6]);
-        let created = take(c.created && !self.is_search(), w[1]);
-        let repo = self.git.is_some() && !self.is_search();
-        let message = take(c.git_message && repo, w[7]);
-        let date = take(c.git_date && repo, w[9]);
-        let author = take(c.git_author && repo, w[8]);
-        let hash = take(c.git_hash && repo, w[10]);
-        // (only where the entries carry Unix permissions: Linux paths and SFTP hosts)
-        let perms = take(c.permissions && self.entries.first().is_some_and(|e| e.mode != 0), PERMS_COL_W);
+        let modified = take(c.modified, w[0]);
+        let kind = take(c.kind, f32::from(self.type_col_w(cx)));
+        let git = take(c.git, w[5]);
+        let tags = take(c.tags, w[4]);
+        let sync = take(c.sync, w[6]);
+        let created = take(c.created, w[1]);
+        let message = take(c.commit[0], w[7]);
+        let date = take(c.commit[2], w[9]);
+        let author = take(c.commit[1], w[8]);
+        let hash = take(c.commit[3], w[10]);
+        let perms = take(c.perms, PERMS_COL_W);
         Cols { modified, created, kind, size, tags, git, sync, commit: [message, author, date, hash], perms }
     }
 
-    /// Width the visible Details columns leave unused (what [`Self::visible_cols`] still had free).
-    fn spare_width(&self, cx: &App) -> f32 {
+    /// Width the visible Details columns take, without the Name column.
+    fn cols_used(&self, cx: &App) -> f32 {
         let vis = self.visible_cols(cx);
         let w = self.col_widths(cx);
         let mut used = 0.;
@@ -5968,7 +6023,12 @@ impl FolderView {
                 used += w[7 + i];
             }
         }
-        (f32::from(self.content_width) - self.name_fixed(cx).unwrap_or(180.) - 24. - self.gutter() - used).max(0.)
+        used
+    }
+
+    /// Width the visible Details columns leave unused.
+    fn spare_width(&self, cx: &App) -> f32 {
+        (f32::from(self.content_width) - self.name_fixed(cx).unwrap_or(180.) - 24. - self.gutter() - self.cols_used(cx)).max(0.)
     }
 
     fn render_header(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -6080,9 +6140,9 @@ impl FolderView {
                 // make the last one vanish under the pointer
                 let (name0, spare0) = this.drag_room;
                 if ix == NAME_COL {
-                    // the Name column may take the whole width: the columns that no longer fit after it are hidden, as in a narrow
-                    // window (Explorer scrolls sideways instead; this list has no sideways scrolling)
-                    let most = f32::from(this.content_width) - 24. - this.gutter() - this.props_used_width(cx);
+                    // up to the room the other columns leave: past it they would be pushed out (Explorer scrolls sideways instead;
+                    // this list has no sideways scrolling)
+                    let most = this.name_room(cx);
                     this.name_live = Some((sw + dx).clamp(120., most.max(120.)).round());
                 } else {
                     let mut w = this.col_widths(cx);

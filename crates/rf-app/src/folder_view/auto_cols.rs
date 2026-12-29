@@ -69,6 +69,12 @@ pub(super) fn kept(ix: usize, width: f32) -> u16 {
     (if automatic(ix, w) { w + 1. } else { w }) as u16
 }
 
+/// The Name column's width for the one it was dragged to (`wanted`) and the `room` the other columns leave it (0: not known yet).
+/// Never under 120 px. Pure.
+pub(super) fn name_given(wanted: f32, room: f32) -> f32 {
+    if room <= 0. { wanted } else { wanted.min(room).max(120.) }
+}
+
 /// What this listing's automatic columns measure.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct AutoCols {
@@ -87,6 +93,20 @@ impl AutoCols {
             }
         }
         stored
+    }
+
+    /// Takes `over` pixels out of the shown columns that are wider than their content measures, each in proportion to what it has to
+    /// spare and none below that content. Pure.
+    pub(super) fn give_slack(&self, w: &mut [f32; 11], shown: [bool; 11], over: f32) {
+        let spare = |ix: usize, w: f32| self.w.get(ix).copied().flatten().filter(|_| shown[ix]).map_or(0., |m| (w - m).max(0.));
+        let total: f32 = w.iter().enumerate().map(|(ix, w)| spare(ix, *w)).sum();
+        if over <= 0. || total <= 0. {
+            return;
+        }
+        let part = (over / total).min(1.);
+        for (ix, w) in w.iter_mut().enumerate() {
+            *w = (*w - spare(ix, *w) * part).floor();
+        }
     }
 }
 
@@ -234,13 +254,38 @@ impl FolderView {
 mod tests {
     use std::sync::Arc;
 
-    use super::{AIR, ARROW, AutoCols, KINDS, Kinds, NARROWEST, PAD, STOCK_W, WIDEST, automatic, fit, kept, kinds};
+    use super::{AIR, ARROW, AutoCols, KINDS, Kinds, NARROWEST, PAD, STOCK_W, WIDEST, automatic, fit, kept, kinds, name_given};
 
     #[test]
     fn the_stock_widths_are_the_settings_defaults() {
         let d = crate::settings::ColumnPrefs::default();
         let stored: Vec<f32> = d.widths.iter().chain(d.extra_widths.iter()).map(|w| f32::from(*w)).collect();
         assert_eq!(stored, STOCK_W, "a column is automatic while its stored width is the default one: the two lists must agree");
+    }
+
+    #[test]
+    fn a_dragged_name_column_gives_way_in_a_narrow_pane_and_comes_back() {
+        assert_eq!(name_given(520., 900.), 520., "with room it is what was set");
+        assert_eq!(name_given(520., 210.), 210., "without, it gives way to the other columns");
+        assert_eq!(name_given(520., 1.), 120., "but stays readable");
+        assert_eq!(name_given(520., 0.), 520., "no layout yet");
+    }
+
+    #[test]
+    fn a_column_dragged_wider_than_its_content_gives_the_empty_room_up_first() {
+        let auto = AutoCols { w: [Some(120.), Some(120.), Some(90.), Some(80.), None, None, None], tags_any: false };
+        let stored = [120., 160., 90., 180., 130., 120., 150., 240., 130., 140., 90.];
+        let mut shown = [false; 11];
+        shown[..4].fill(true);
+        let given = |over: f32, shown: [bool; 11]| {
+            let mut w = stored;
+            auto.give_slack(&mut w, shown, over);
+            w
+        };
+        assert_eq!(given(0., shown), stored, "room for all: as stored");
+        assert_eq!(given(70., shown)[..4], [120., 140., 90., 130.], "half of what is to spare");
+        assert_eq!(given(900., shown)[..4], [120., 120., 90., 80.], "never below the content");
+        assert_eq!(given(900., shown)[4..], stored[4..], "what is not measured or not shown stays");
     }
 
     #[test]
